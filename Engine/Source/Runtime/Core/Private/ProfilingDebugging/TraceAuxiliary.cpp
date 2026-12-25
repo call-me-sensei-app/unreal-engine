@@ -73,6 +73,7 @@
 #include "Windows/HideWindowsPlatformTypes.h"
 #endif
 #if PLATFORM_LINUX || PLATFORM_MAC
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <semaphore.h>
 #include <unistd.h>
@@ -2934,6 +2935,18 @@ static bool LaunchTraceServerCommand(ELaunchTraceServerCommand Command, bool bAd
 		// Launch UTS from the child process.
 		char* Args[] = { BinPath.GetData(), ForkArg.GetData(), SponsorArg.GetData(), nullptr };
 		extern char** environ;
+		const int NullFd = open("/dev/null", O_RDWR);
+		if (NullFd >= 0)
+		{
+			dup2(NullFd, STDIN_FILENO);
+			dup2(NullFd, STDOUT_FILENO);
+			dup2(NullFd, STDERR_FILENO);
+		}
+		const int MaxFd = FMath::Min(int(sysconf(_SC_OPEN_MAX)), 65536);
+		for (int Fd = STDERR_FILENO + 1; Fd < MaxFd; ++Fd)
+		{
+			close(Fd);
+		}
 		execve(*BinPath, Args, environ);
 		_exit(0x80 | (errno & 0x7f));
 	}

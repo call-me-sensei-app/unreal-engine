@@ -4038,11 +4038,13 @@ public:
 
 		uint64 StartTime = FPlatformTime::Cycles64();
 
+		const bool bAbortPSOCompileDueToShutdown = IsEngineExitRequested() && Initializer.bPSOPrecache;
+
 		// TODO: Send the priority to the RHI.
-		ComputePipeline->RHIPipeline = RHICreateComputePipelineState(Initializer);
+		ComputePipeline->RHIPipeline = bAbortPSOCompileDueToShutdown ? nullptr : RHICreateComputePipelineState(Initializer);
 		uint64 PSOCompilationTime = CheckAndUpdateHitchCountStat(FPSOPrecacheRequestID::EType::Compute, !IsPrecachedPSO(Initializer), PSOCompilationDebugData, StartTime, PSOPrecacheResult);
 
-		if (!ComputePipeline->RHIPipeline)
+		if (!ComputePipeline->RHIPipeline && !bAbortPSOCompileDueToShutdown)
 		{
 			HandlePipelineCreationFailure(Initializer);
 		}

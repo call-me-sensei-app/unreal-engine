@@ -107,6 +107,7 @@ TSharedPtr<SWidget> UDeveloperSettings::GetCustomSettingsWidget() const
 #if WITH_EDITOR
 
 static FName DeveloperSettingsConsoleVariableMetaFName("ConsoleVariable");
+static FName DeveloperSettingsConsoleVariableOptionalMetaFName("ConsoleVariableOptional");
 
 void UDeveloperSettings::ImportConsoleVariableValues()
 {
@@ -128,7 +129,7 @@ void UDeveloperSettings::ImportConsoleVariableValues()
 					UE_LOGF(LogInit, Error, "%ls import failed for %ls on console variable %ls (=%ls)", *GetClass()->GetName(), *Property->GetName(), *CVarName, *CVar->GetString());
 				}
 			}
-			else
+			else if (!Property->HasMetaData(DeveloperSettingsConsoleVariableOptionalMetaFName))
 			{
 				UE_LOGF(LogInit, Error, "%ls failed to find console variable %ls for %ls", *GetClass()->GetName(), *CVarName, *Property->GetName());
 			}

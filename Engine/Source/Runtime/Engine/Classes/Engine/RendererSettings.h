@@ -998,6 +998,7 @@ class URendererSettings : public UDeveloperSettings
 
 	UPROPERTY(config, EditAnywhere, Category = Optimizations, meta = (
 		ConsoleVariable = "fx.GPUSimulationTextureSizeX",
+		ConsoleVariableOptional = true,
 		DisplayName = "GPU Particle simulation texture size - X",
 		ToolTip = "The X size of the GPU simulation texture size. SizeX*SizeY determines the maximum number of GPU simulated particles in an emitter. Potentially overridden by CVar settings in BaseDeviceProfile.ini.",
 		ConfigRestartRequired = true))
@@ -1005,6 +1006,7 @@ class URendererSettings : public UDeveloperSettings
 
 	UPROPERTY(config, EditAnywhere, Category = Optimizations, meta = (
 		ConsoleVariable = "fx.GPUSimulationTextureSizeY",
+		ConsoleVariableOptional = true,
 		DisplayName = "GPU Particle simulation texture size - Y",
 		ToolTip = "The Y size of the GPU simulation texture size. SizeX*SizeY determines the maximum number of GPU simulated particles in an emitter. Potentially overridden by CVar settings in BaseDeviceProfile.ini.",
 		ConfigRestartRequired = true))

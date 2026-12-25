@@ -454,6 +454,7 @@ public:
 	bool IsPaused(ELLMAllocType AllocType);
 
 	void Clear();
+	void ForgetAllocations();
 
 	// Dump the allocation count and size for each tag, along with the proportion that is private/shared/unreferenced
 	// on linux machines. This will dump to a CSV in the project Saved/LLM directory with a separate file for each

@@ -2376,7 +2376,14 @@ void FLLMGlobals::ProcessCommandLineInner(const TCHAR* CmdLine)
 		bCsvWriterEnabled = false;
 		bTraceWriterEnabled = false;
 		bCanEnable = false; // Reenabling after a clear is not implemented
-		Clear();
+
+		if (bInitializedTracking)
+		{
+			for (FLLMTracker* Tracker : Trackers)
+			{
+				Tracker->ForgetAllocations();
+			}
+		}
 		return;
 	}
 	CSV_METADATA(TEXT("LLM"), TEXT("1"));
@@ -5457,6 +5464,14 @@ void FLLMTracker::Clear()
 	CsvWriter.Clear();
 	TraceWriter.Clear();
 	CsvProfilerWriter.Clear();
+}
+
+void FLLMTracker::ForgetAllocations()
+{
+#if !UE_ONLY_USE_PLATFORM_TRACKER
+	constexpr int32 SmallStripeCapacity = 16;
+	AllocationMap.Clear(SmallStripeCapacity);
+#endif
 }
 
 void FLLMTracker::OnPreFork()

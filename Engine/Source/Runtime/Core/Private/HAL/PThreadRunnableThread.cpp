@@ -2,16 +2,25 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "HAL/PThreadRunnableThread.h"
+#include "Async/InheritedContext.h"
 #include "Stats/Stats.h"
 
 #if	PLATFORM_USE_PTHREADS
 
+
+static void InitializeThreadLocalContext()
+{
+	UE::FInheritedContextBase InheritedContext;
+	InheritedContext.CaptureInheritedContext();
+}
 
 uint32 FRunnableThreadPThread::Run()
 {
 	// Assume we'll fail init
 	uint32 ExitCode = 1;
 	check(Runnable);
+
+	InitializeThreadLocalContext();
 
 	// Initialize the runnable object
 	if (Runnable->Init() == true)

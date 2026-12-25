@@ -235,7 +235,7 @@ public:
 		}
 	}
 
-	void Clear()
+	void Clear(SizeType NewStripeCapacity = 0)
 	{
 		for (StripeData& Stripe : MapStripes)
 		{
@@ -251,6 +251,11 @@ public:
 			Stripe.Map = NULL;
 			Stripe.Count = 0;
 			Stripe.Capacity = 0;
+
+			if (NewStripeCapacity > 0)
+			{
+				Stripe.Reserve(NewStripeCapacity);
+			}
 		}
 	}
 

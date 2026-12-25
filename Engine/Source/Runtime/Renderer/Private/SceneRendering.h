@@ -3298,6 +3298,8 @@ extern TConstArrayView<FProjectedShadowInfo*> GetProjectedDistanceFieldShadows(c
 /** Triggers shadow gather dynamic mesh elements task graph to start processing. */
 extern void BeginShadowGatherDynamicMeshElements(FDynamicShadowsTaskData* TaskData);
 
+extern bool CanWaitForFilterDynamicShadowsTask(const FDynamicShadowsTaskData* TaskData);
+
 extern bool UseCachedMeshDrawCommands();
 extern bool UseCachedMeshDrawCommands_AnyThread();
 extern bool IsDynamicInstancingEnabled(ERHIFeatureLevel::Type FeatureLevel);

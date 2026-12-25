@@ -2340,6 +2340,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		&& !IsForwardShadingEnabled(ShaderPlatform)
 		&& CustomRenderPassInfos.IsEmpty();
 	const bool bRanSkyAtmosphereBeforePrePass = bShouldRenderSkyAtmosphere
+		&& CanWaitForFilterDynamicShadowsTask(InitViewTaskDatas.DynamicShadows)
 		&& (SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforePrePass || bRunCloudsAndSkyLutBeforePrePass);
 
 	if (bRunCloudsAndSkyLutBeforePrePass)
@@ -2775,7 +2776,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		// Generate sky LUTs
 		// TODO: Valid shadow maps (for volumetric light shafts) have not yet been generated at this point in the frame. Need to resolve dependency ordering!
 		// This also must happen before the BasePass for Sky material to be able to sample valid LUTs.
-		if (!bRanSkyAtmosphereBeforePrePass && SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforeBasePass && bShouldRenderSkyAtmosphere)
+		if (!bRanSkyAtmosphereBeforePrePass && bShouldRenderSkyAtmosphere)
 		{
 			// Generate the Sky/Atmosphere look up tables
 			RenderSkyAtmosphereLookUpTables(GraphBuilder, /* out */ SkyAtmospherePendingRDGResources);

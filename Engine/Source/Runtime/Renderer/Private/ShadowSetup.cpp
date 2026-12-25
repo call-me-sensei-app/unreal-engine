@@ -8428,8 +8428,14 @@ void FSceneRenderer::CreateDynamicShadows(FDynamicShadowsTaskData& TaskData)
 	}
 }
 
+bool CanWaitForFilterDynamicShadowsTask(const FDynamicShadowsTaskData* TaskData)
+{
+	return !TaskData || TaskData->bMultithreadedCreateAndFilterShadows;
+}
+
 void WaitForFilterDynamicShadowsTask(FDynamicShadowsTaskData* TaskData)
 {
+	check(CanWaitForFilterDynamicShadowsTask(TaskData));
 	if (TaskData)
 	{
 		TaskData->FilterDynamicShadowsTask.Wait();

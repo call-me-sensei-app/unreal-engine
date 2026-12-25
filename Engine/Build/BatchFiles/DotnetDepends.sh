@@ -34,7 +34,7 @@ MSBuild_Verbosity="${3:-quiet}"
 TEMPDIR=$(mktemp -q -d)
 
 "$SCRIPT_DIR/DotnetRetry.sh" msbuild "$SLN" -t:Scan -p:Configuration=Development -p:Platform="Any CPU" -p:OutputPath="$TEMPDIR"/ -p:DependsEncoding=Ascii -noLogo -v:"$MSBuild_Verbosity"
-cat "$TEMPDIR"/*.dep.csv | sort -u -o "$DEPENDS_FILE"
+cat "$TEMPDIR"/*.dep.csv | LC_ALL=C sort -u -o "$DEPENDS_FILE"
 rm -rf "$TEMPDIR"
 
 popd >/dev/null || return

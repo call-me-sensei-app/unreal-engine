@@ -164,6 +164,12 @@ namespace UnrealBuildTool
 					List<DirectoryReference> ReadOnlyDirectories = BaseDirs.Where(x => RulesAssembly.IsReadOnly(x)).ToList();
 					BaseDirs.ExceptWith(ReadOnlyDirectories);
 
+					bool bKeepEngineFiles = OperatingSystem.IsLinux() && Target.ProjectFile != null;
+					if (bKeepEngineFiles)
+					{
+						BaseDirs.RemoveWhere(x => x.IsUnderDirectory(Unreal.EngineDirectory));
+					}
+
 					// Get all the names which can prefix build products
 					List<string> NamePrefixes = new List<string>();
 					if (Target.Type != TargetType.Program)
@@ -187,7 +193,7 @@ namespace UnrealBuildTool
 					// Add all the makefiles and caches to be deleted
 					FileReference MakefileLocation = TargetMakefile.GetLocation(Target.ProjectFile, Target.Name, Target.Platform, Target.Architectures, Target.Configuration, IntermediateEnvironment);
 					FilesToDelete.Add(MakefileLocation);
-					FilesToDelete.UnionWith(SourceFileMetadataCache.GetFilesToClean(Target.ProjectFile));
+					FilesToDelete.UnionWith(SourceFileMetadataCache.GetFilesToClean(Target.ProjectFile).Where(x => !bKeepEngineFiles || !x.IsUnderDirectory(Unreal.EngineDirectory)));
 					MakefileDirectories.Add(MakefileLocation.Directory);
 
 					// Find any clean scripts the last build wrote next to the makefile

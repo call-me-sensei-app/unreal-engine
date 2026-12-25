@@ -3379,6 +3379,12 @@ namespace UnrealBuildTool
 		/// <param name="logger">Logger</param>
 		public void UpdateBuildEnvironmentIfNeeded(RulesAssembly rulesAssembly, CommandLineArguments? arguments, ILogger logger)
 		{
+			if (!BuildEnvironmentOverride.HasValue && OperatingSystem.IsLinux() && !Unreal.IsEngineInstalled() && Platform == UnrealTargetPlatform.Linux && ProjectFile != null && LinkType == TargetLinkType.Monolithic
+				&& (Type == TargetType.Game || Type == TargetType.Client || Type == TargetType.Server))
+			{
+				BuildEnvironmentOverride = TargetBuildEnvironment.UniqueIfNeeded;
+			}
+
 			// only do anything here when using UniqueIfNeeded
 			if (!BuildEnvironmentOverride.HasValue || BuildEnvironmentOverride.Value != TargetBuildEnvironment.UniqueIfNeeded)
 			{

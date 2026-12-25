@@ -611,7 +611,7 @@ namespace UnrealBuildTool
 		private void Write()
 		{
 			DirectoryReference.CreateDirectory(Location.Directory);
-			using (FileStream Stream = File.Open(Location.FullName, FileMode.Create, FileAccess.Write, FileShare.Read))
+			using (ReplaceFileStream Stream = new(Location))
 			{
 				using (BinaryArchiveWriter Writer = new BinaryArchiveWriter(Stream))
 				{
@@ -637,6 +637,7 @@ namespace UnrealBuildTool
 						Writer.WriteList(Pair.Value.InlinedFileNames, Item => Writer.WriteString(Item));
 					}
 				}
+				Stream.Complete();
 			}
 			bModified = false;
 		}

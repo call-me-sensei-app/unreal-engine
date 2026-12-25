@@ -733,7 +733,7 @@ namespace UnrealBuildTool.Modes
 				{
 					Tables = Tables,
 					Config = Config,
-					FileManager = new UhtStdFileManager(),
+					FileManager = new EngineBuildLock.HeaderToolFileManager(),
 					EngineDirectory = Unreal.EngineDirectory.FullName,
 					ProjectFile = ProjectFile,
 					ProjectDirectory = String.IsNullOrEmpty(ProjectPath) ? null : ProjectPath,

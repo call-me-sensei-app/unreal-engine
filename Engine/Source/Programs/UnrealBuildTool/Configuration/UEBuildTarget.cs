@@ -4190,6 +4190,7 @@ namespace UnrealBuildTool
 				{
 					if (outputNameToLocation.TryGetValue(existingFile.GetFileName(), out FileReference? OutputFile) && !outputFiles.Contains(existingFile))
 					{
+						EngineBuildLock.CheckWrite(existingFile);
 						logger.LogInformation("Deleting '{ExistingFile}' to avoid ambiguity with '{OutputFile}'", existingFile, OutputFile);
 						try
 						{
@@ -6297,7 +6298,8 @@ namespace UnrealBuildTool
 				{
 					// Compile in the build plugins list for the runtime plugin manager to filter optional plugin references against. Only plugins that were actually built
 					// should be enabled when another plugin has an optional dependency on the plugin.
-					IEnumerable<string> BuildPluginStrings = BuildPlugins?.Select(x => $"TEXT(\"{x}\")") ?? Array.Empty<string>();
+					bool bHasOptionalReferences = BuildPlugins?.Any(x => x.Descriptor.Plugins?.Any(y => y.bOptional) ?? false) ?? false;
+					IEnumerable<string> BuildPluginStrings = Rules.Type == TargetType.Program && !bHasOptionalReferences ? [] : BuildPlugins?.Select(x => $"TEXT(\"{x}\")") ?? [];
 					moduleRules.PrivateDefinitions.Add($"UBT_TARGET_BUILD_PLUGINS={String.Join(", ", BuildPluginStrings)}");
 				}
 			}
@@ -7401,7 +7403,18 @@ namespace UnrealBuildTool
 
 					// now get the cleaned engine path (Root/Engine), and make sure to end with /
 					string EnginePath = Utils.CleanDirectorySeparators(Path.Combine(RootPath, "Engine/"), '/');
-					GlobalCompileEnvironment.Definitions.Add(String.Format("UE_ENGINE_DIRECTORY=\"{0}\"", EnginePath));
+					string EngineDefinition = String.Format("UE_ENGINE_DIRECTORY=\"{0}\"", EnginePath);
+					if (bUseSharedBuildEnvironment && TargetType != TargetType.Program)
+					{
+						foreach (UEBuildModuleCPP Module in Modules.Values.OfType<UEBuildModuleCPP>().Where(x => ProjectFile != null && x.RulesFile.IsUnderDirectory(ProjectFile.Directory)))
+						{
+							Module.Rules.PrivateDefinitions.Add(EngineDefinition);
+						}
+					}
+					else
+					{
+						GlobalCompileEnvironment.Definitions.Add(EngineDefinition);
+					}
 				}
 			}
 

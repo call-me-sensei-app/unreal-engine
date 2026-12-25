@@ -458,8 +458,7 @@ namespace EpicGames.UHT.Types
 		{
 
 			// Use the pairings which happens prior to all other phase to propagate the UhtHeaderFileExportFlags.Referenced hack.
-			// This is only needed when we are reading from the input cache.
-			if (Session.EnableInputCacheRead && resolvePhase == UhtResolvePhase.Pairings)
+			if (resolvePhase == UhtResolvePhase.Pairings)
 			{
 				foreach (UhtHeaderFile headerFile in _referencedHeaders)
 				{

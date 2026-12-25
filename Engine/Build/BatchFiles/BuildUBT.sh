@@ -34,10 +34,15 @@ MSBuild_Verbosity="${1:-quiet}"
 
 mkdir -p ../Intermediate/Build
 
+if command -v flock >/dev/null; then
+  exec 8>>../Intermediate/Build/UnrealBuildToolBuild.lock || exit 1
+  flock 8
+fi
+
 DEPENDS_FILE=../Intermediate/Build/UnrealBuildTool.dep.csv
 TEMP_DEPENDS_FILE=$(mktemp)
 
-"$SCRIPT_DIR/DotnetDepends.sh" Programs/UnrealBuildTool/UnrealBuildTool.sln "$TEMP_DEPENDS_FILE" "$MSBuild_Verbosity"
+"$SCRIPT_DIR/DotnetDepends.sh" Programs/UnrealBuildTool/UnrealBuildTool.sln "$TEMP_DEPENDS_FILE" "$MSBuild_Verbosity" 8>&-
 
 PERFORM_REBUILD=0
 if [ "$2" == "FORCE" ]; then
@@ -61,11 +66,16 @@ fi
 
 if [ $PERFORM_REBUILD -eq 1 ]; then
   echo "Building UnrealBuildTool..."
-  "$SCRIPT_DIR/DotnetRetry.sh" build Programs/UnrealBuildTool/UnrealBuildTool.csproj -c Development -v "$MSBuild_Verbosity"
+  "$SCRIPT_DIR/DotnetRetry.sh" build Programs/UnrealBuildTool/UnrealBuildTool.csproj -c Development -v "$MSBuild_Verbosity" 8>&-
   if [ $? -ne 0 ]; then
     echo "UnrealBuildTool compilation failed"
     popd >/dev/null || exit 1
     exit 1
+  fi
+
+  if command -v flock >/dev/null; then
+    exec 6<>../Intermediate/Build/EngineBuild.lock || exit 1
+    flock -n 6 || { echo "Waiting for running builds to finish..."; flock 6; }
   fi
 
   echo "Publishing UnrealBuildTool..."
@@ -75,7 +85,7 @@ if [ $PERFORM_REBUILD -eq 1 ]; then
   if [ ! -d ../Binaries/DotNET/UnrealBuildTool ]; then
     mkdir -p ../Binaries/DotNET/UnrealBuildTool >/dev/null
   fi
-  "$SCRIPT_DIR/DotnetRetry.sh" publish Programs/UnrealBuildTool/UnrealBuildTool.csproj -c Development --output ../Binaries/DotNET/UnrealBuildTool --no-build -v "$MSBuild_Verbosity"
+  "$SCRIPT_DIR/DotnetRetry.sh" publish Programs/UnrealBuildTool/UnrealBuildTool.csproj -c Development --output ../Binaries/DotNET/UnrealBuildTool --no-build -v "$MSBuild_Verbosity" 6>&- 8>&-
   if [ $? -ne 0 ]; then
     echo "UnrealBuildTool publish failed"
     popd >/dev/null || exit 1

@@ -1090,7 +1090,7 @@ namespace UnrealBuildTool
 				// than other platforms. So for now we'll change Mac and leave Windows/Linux using the old behavior
 				long TotalSystemMemoryBytes = GetPhysicalSystemMemoryBytes(out long OsAvailPhysBytes);
 				long AvailableMemoryBytes = OperatingSystem.IsMacOS() ? TotalSystemMemoryBytes : SystemUtils.GetFreeMemoryBytes();
-				if (!OperatingSystem.IsMacOS() && AvailableMemoryBytes <= 0 && OsAvailPhysBytes > 0)
+				if (!OperatingSystem.IsMacOS() && (AvailableMemoryBytes <= 0 || OperatingSystem.IsLinux()) && OsAvailPhysBytes > 0)
 				{
 					AvailableMemoryBytes = OsAvailPhysBytes;
 				}
@@ -1562,6 +1562,7 @@ namespace UnrealBuildTool
 			FileReference Location = FileItem.Location;
 			if (!FileItem.Exists)
 			{
+				EngineBuildLock.CheckWrite(Location);
 				DirectoryReference.CreateDirectory(Location.Directory);
 				FileReference.WriteAllText(Location, Contents);
 				FileItem.ResetCachedInfo();
@@ -1573,6 +1574,7 @@ namespace UnrealBuildTool
 				string CurrentContents = Utils.ReadAllText(FileItem.FullName);
 				if (!String.Equals(CurrentContents, Contents, Comparison))
 				{
+					EngineBuildLock.CheckWrite(Location);
 					FileReference BackupFile = new FileReference(FileItem.FullName + ".old");
 					try
 					{

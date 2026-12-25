@@ -1534,6 +1534,8 @@ namespace UnrealBuildTool
 						CompilationResult UHTResult = (CompilationResult)UHTTool.ExecuteAsync(Arguments, Logger).Result;
 						Timer.End();
 
+						EngineBuildLock.ThrowIfRefused();
+
 						if (UHTResult != CompilationResult.Succeeded)
 						{
 							// On Linux and Mac, the shell will return 128+signal number exit codes if UHT gets a signal (e.g. crashes or is interrupted)

@@ -712,18 +712,6 @@ namespace UnrealBuildTool
 				throw new CompilationResultException(CompilationResult.RulesError, KnownLogEvents.RulesAssembly, "TargetRules.LinkType should be inferred from TargetType");
 			}
 
-			if (bValidateTarget)
-			{
-				// Delayed-fixup of TargetBuildEnvironment.UniqueIfNeeded
-				Rules.UpdateBuildEnvironmentIfNeeded(this, arguments: null, Logger);
-
-				// Set the default value for whether to use the shared build environment
-				if (Rules.BuildEnvironment == TargetBuildEnvironment.Unique && Unreal.IsEngineInstalled())
-				{
-					throw new CompilationResultException(CompilationResult.RulesError, KnownLogEvents.RulesAssembly, "Targets with a unique build environment cannot be built with an installed engine.");
-				}
-			}
-
 			// Automatically include CoreUObject
 			if (Rules.bCompileAgainstEngine)
 			{
@@ -855,6 +843,15 @@ namespace UnrealBuildTool
 			{
 				UEBuildPlatform Platform = UEBuildPlatform.GetBuildPlatform(Rules.Platform);
 				Platform.ValidateTarget(Rules);
+
+				// Delayed-fixup of TargetBuildEnvironment.UniqueIfNeeded, once both this target and the one it is compared with are complete
+				Rules.UpdateBuildEnvironmentIfNeeded(this, arguments: null, Logger);
+
+				// Set the default value for whether to use the shared build environment
+				if (Rules.BuildEnvironment == TargetBuildEnvironment.Unique && Unreal.IsEngineInstalled())
+				{
+					throw new CompilationResultException(CompilationResult.RulesError, KnownLogEvents.RulesAssembly, "Targets with a unique build environment cannot be built with an installed engine.");
+				}
 			}
 
 			// make sure any SDK overrides are valid

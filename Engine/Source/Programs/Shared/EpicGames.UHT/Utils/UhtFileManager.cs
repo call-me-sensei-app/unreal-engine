@@ -52,6 +52,12 @@ namespace EpicGames.UHT.Utils
 		/// <param name="newFilePath">New file path name</param>
 		/// <returns>True if the file was renamed</returns>
 		public bool RenameOutput(string oldFilePath, string newFilePath);
+
+		/// <summary>
+		/// Delete the given file
+		/// </summary>
+		/// <param name="filePath">File path</param>
+		public void DeleteOutput(string filePath) => File.Delete(filePath);
 	}
 
 	/// <summary>

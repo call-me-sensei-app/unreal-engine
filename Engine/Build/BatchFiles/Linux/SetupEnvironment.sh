@@ -15,6 +15,8 @@ if [ -f .unrealrc ]; then
     source .unrealrc
 fi
 
+export MSBUILDDISABLENODEREUSE=1
+
 while test $# -gt 0
 do
     case "$1" in

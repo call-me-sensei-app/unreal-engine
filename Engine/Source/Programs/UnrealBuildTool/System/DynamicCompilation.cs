@@ -295,8 +295,8 @@ namespace UnrealBuildTool
 				);
 
 			{
-				using FileStream AssemblyStream = FileReference.Open(OutputAssemblyPath, FileMode.Create);
-				using FileStream PdbStream = FileReference.Open(OutputAssemblyPath.ChangeExtension(".pdb"), FileMode.Create);
+				using ReplaceFileStream AssemblyStream = new(OutputAssemblyPath);
+				using ReplaceFileStream PdbStream = new(OutputAssemblyPath.ChangeExtension(".pdb"));
 
 				EmitOptions EmitOptions = new(
 					includePrivateMembers: true,
@@ -313,6 +313,8 @@ namespace UnrealBuildTool
 				{
 					return null;
 				}
+				AssemblyStream.Complete();
+				PdbStream.Complete();
 			}
 
 			return Assembly.LoadFrom(OutputAssemblyPath.FullName);
@@ -334,6 +336,8 @@ namespace UnrealBuildTool
 		/// <returns>The assembly that was loaded</returns>
 		public static async Task<Assembly?> CompileAndLoadAssemblyAsync(FileReference OutputAssemblyPath, IEnumerable<FileReference> SourceFileNames, ILogger Logger, IEnumerable<string>? ReferencedAssembies = null, IEnumerable<string>? PreprocessorDefines = null, bool DoNotCompile = false, bool ForceCompile = false, bool TreatWarningsAsErrors = false)
 		{
+			using IDisposable AssemblyLock = await SingleInstanceMutex.AcquireAsync(GlobalSingleInstanceMutex.GetUniqueMutexForPath("UnrealBuildTool_Assembly", OutputAssemblyPath));
+
 			// Check to see if the resulting assembly is compiled and up to date
 			FileReference AssemblyManifestFilePath = FileReference.Combine(OutputAssemblyPath.Directory, Path.GetFileNameWithoutExtension(OutputAssemblyPath.FullName) + "Manifest.json");
 

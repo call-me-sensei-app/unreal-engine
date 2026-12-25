@@ -188,6 +188,12 @@ namespace UnrealBuildTool
 		/// <returns>Zero on success, non-zero on error</returns>
 		private static int Main(string[] ArgumentsArray)
 		{
+			int Result = Run(ArgumentsArray);
+			return EngineBuildLock.NeedsExclusive ? EngineBuildLock.Restart(ArgumentsArray) : Result;
+		}
+
+		private static int Run(string[] ArgumentsArray)
+		{
 			ToolModeOptions ModeOptions = ToolModeOptions.None;
 			FileReference? RunFile = null;
 			DirectoryReference? TempDirectory = null;
@@ -361,15 +367,6 @@ namespace UnrealBuildTool
 					HttpMessageHandlers.UseIpv6DnsResolving = false;
 				}
 
-				// Start prefetching the contents of the engine folder
-				if ((ModeOptions & ToolModeOptions.StartPrefetchingEngine) != 0)
-				{
-					using (UbtTracer.StartActiveSpan("FileMetadataPrefetch.QueueEngineDirectory()"))
-					{
-						FileMetadataPrefetch.QueueEngineDirectory();
-					}
-				}
-
 				bShowTimeline = Options.ShowTimeline;
 				ConfigureLogging(Options, ModeDescriptor.BaseLogName);
 
@@ -434,6 +431,10 @@ namespace UnrealBuildTool
 						}
 
 						OverrideTempDirectory = DirectoryReference.Combine(OverrideTempDirectory, ContentHash.MD5(Encoding.UTF8.GetBytes(Unreal.UnrealBuildToolDllPath.FullName)).ToString().Substring(0, 8));
+						if (Options.DeleteTempDirectory && OperatingSystem.IsLinux())
+						{
+							OverrideTempDirectory = DirectoryReference.Combine(OverrideTempDirectory, Environment.ProcessId.ToString());
+						}
 						DirectoryReference.CreateDirectory(OverrideTempDirectory);
 
 						Logger.LogDebug("Setting temp directory to '{Path}'", OverrideTempDirectory);
@@ -459,7 +460,18 @@ namespace UnrealBuildTool
 					using (UbtTracer.StartActiveSpan("SingleInstanceMutex.Acquire()"))
 					{
 						string MutexName = GlobalSingleInstanceMutex.GetUniqueMutexForPath("UnrealBuildTool_Mutex", FileReference.FromString(Assembly.GetExecutingAssembly().Location));
-						Mutex = Options.WaitMutex ? SingleInstanceMutex.Acquire(MutexName) : GlobalSingleInstanceMutex.AcquireNowOrThrow(MutexName);
+						Mutex = OperatingSystem.IsLinux()
+							? EngineBuildLock.Acquire(MutexName, ModeDescriptor.ModeType, Arguments, Logger)
+							: Options.WaitMutex ? SingleInstanceMutex.Acquire(MutexName) : GlobalSingleInstanceMutex.AcquireNowOrThrow(MutexName);
+					}
+				}
+
+				// Start prefetching the contents of the engine folder
+				if ((ModeOptions & ToolModeOptions.StartPrefetchingEngine) != 0)
+				{
+					using (UbtTracer.StartActiveSpan("FileMetadataPrefetch.QueueEngineDirectory()"))
+					{
+						FileMetadataPrefetch.QueueEngineDirectory();
 					}
 				}
 
@@ -501,7 +513,10 @@ namespace UnrealBuildTool
 			}
 			catch (Exception Ex)
 			{
-				Ex.LogException(Logger);
+				if (!EngineBuildLock.NeedsExclusive)
+				{
+					Ex.LogException(Logger);
+				}
 				// CompilationResultException is used to return a propagate a specific exit code after an error has occurred.
 				ApplicationResult = Ex.GetCompilationResult();
 				return (int)ApplicationResult;
@@ -537,7 +552,7 @@ namespace UnrealBuildTool
 				Utils.LogWriteFileIfChangedActivity(Logger);
 
 				// Print out all the performance info
-				bool bShowExecutionTime = ModeOptions.HasFlag(ToolModeOptions.ShowExecutionTime);
+				bool bShowExecutionTime = ModeOptions.HasFlag(ToolModeOptions.ShowExecutionTime) && !EngineBuildLock.NeedsExclusive;
 				LogLevel ExecutionLogLevel = bShowExecutionTime ? LogLevel.Information : LogLevel.Debug;
 				LogLevel TimelineLogLevel = bShowExecutionTime && bShowTimeline && ApplicationResult == CompilationResult.Succeeded ? LogLevel.Information : LogLevel.Debug;
 				loggerSummaryExporter.LogLevel = TimelineLogLevel;

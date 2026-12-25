@@ -237,8 +237,8 @@ namespace UnrealBuildTool
 					try
 					{
 						DirectoryReference.CreateDirectory(partition.Location.Directory);
-						using FileStream stream = File.Open(partition.Location.FullName, FileMode.Create, FileAccess.Write, FileShare.Read);
-						using BinaryWriter writer = new(stream, Encoding.Default, leaveOpen: false);
+						using ReplaceFileStream stream = new(partition.Location);
+						using BinaryWriter writer = new(stream, Encoding.Default, leaveOpen: true);
 						writer.Write(Partition.CurrentVersion);
 						writer.Write(files.Length);
 
@@ -257,6 +257,7 @@ namespace UnrealBuildTool
 							writer.Write((ulong)(pair.Value.hash >> 64));
 							writer.Write(pair.Value.lastWriteTimeUtc);
 						}
+						stream.Complete();
 					}
 					catch (Exception ex)
 					{
@@ -365,6 +366,8 @@ namespace UnrealBuildTool
 			{
 				return;
 			}
+
+			EngineBuildLock.CheckWrite(fileItem.Location);
 
 			// Same file is written with different content multiple times
 			if (writtenBefore)

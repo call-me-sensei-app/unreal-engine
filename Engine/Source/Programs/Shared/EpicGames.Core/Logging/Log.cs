@@ -273,7 +273,14 @@ namespace EpicGames.Core
 				fileTime = fileTime.AddSeconds(1);
 			}
 
-			FileReference.Move(outputFile, backupFile);
+			try
+			{
+				FileReference.Move(outputFile, backupFile);
+			}
+			catch (FileNotFoundException)
+			{
+				Logger.LogDebug("Another process already moved {File}", outputFile);
+			}
 		}
 
 		/// <summary>

@@ -588,7 +588,7 @@ namespace EpicGames.UHT.Utils
 				{
 					try
 					{
-						File.Delete(filePath);
+						Session.FileManager!.DeleteOutput(filePath);
 					}
 					catch (Exception)
 					{

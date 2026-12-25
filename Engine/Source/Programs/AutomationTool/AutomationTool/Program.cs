@@ -521,7 +521,10 @@ namespace AutomationToolDriver
 				? null
 				: AutomationToolCommandLine.CommandsToExecute;
 			bool bBuildSuccess;
-			HashSet<FileReference> ScriptModuleAssemblyPaths = CompileScriptModule.InitializeScriptModules(
+			HashSet<FileReference> ScriptModuleAssemblyPaths;
+			using (IDisposable ScriptModuleLock = SingleInstanceMutex.Acquire(GlobalSingleInstanceMutex.GetUniqueMutexForPath("AutomationTool_ScriptModules", Unreal.EngineDirectory)))
+			{
+				ScriptModuleAssemblyPaths = CompileScriptModule.InitializeScriptModules(
 					Rules.RulesFileType.AutomationModule,
 					ScriptsForProject,
 					AdditionalScriptDirs,
@@ -531,6 +534,7 @@ namespace AutomationToolDriver
 					bUseBuildRecords, 
 					out bBuildSuccess,
 					Logger);
+			}
 
 			if (!bBuildSuccess)
 			{

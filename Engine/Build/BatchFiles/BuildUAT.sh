@@ -33,10 +33,15 @@ MSBuild_Verbosity="${1:-quiet}"
 
 mkdir -p ../Intermediate/Build
 
+if [ "$UE_RUNNING_UAT" != "$SCRIPT_DIR" ] && command -v flock >/dev/null; then
+  exec 9>>../Intermediate/Build/AutomationToolBuild.lock || exit 1
+  flock 9
+fi
+
 DEPENDS_FILE=../Intermediate/Build/AutomationTool.dep.csv
 TEMP_DEPENDS_FILE=$(mktemp)
 
-"$SCRIPT_DIR/DotnetDepends.sh" Programs/AutomationTool/AutomationTool.sln "$TEMP_DEPENDS_FILE" "$MSBuild_Verbosity"
+"$SCRIPT_DIR/DotnetDepends.sh" Programs/AutomationTool/AutomationTool.sln "$TEMP_DEPENDS_FILE" "$MSBuild_Verbosity" 9>&-
 
 PERFORM_REBUILD=0
 if [ "$2" == "FORCE" ]; then
@@ -60,11 +65,16 @@ fi
 
 if [ $PERFORM_REBUILD -eq 1 ]; then
   echo "Building AutomationTool..."
-  "$SCRIPT_DIR/DotnetRetry.sh" build Programs/AutomationTool/AutomationTool/AutomationTool.csproj -c Development -v "$MSBuild_Verbosity"
+  "$SCRIPT_DIR/DotnetRetry.sh" build Programs/AutomationTool/AutomationTool/AutomationTool.csproj -c Development -v "$MSBuild_Verbosity" 9>&-
   if [ $? -ne 0 ]; then
     echo "AutomationTool compilation failed"
     popd >/dev/null || exit 1
     exit 1
+  fi
+
+  if [ "$UE_RUNNING_UAT" != "$SCRIPT_DIR" ] && command -v flock >/dev/null; then
+    exec 7>>../Intermediate/Build/AutomationToolRun.lock || exit 1
+    flock -n 7 || { echo "Waiting for running AutomationTool instances to finish..."; flock 7; }
   fi
 
   echo "Publishing AutomationTool..."
@@ -74,7 +84,7 @@ if [ $PERFORM_REBUILD -eq 1 ]; then
   if [ ! -d ../Binaries/DotNET/AutomationTool ]; then
     mkdir -p ../Binaries/DotNET/AutomationTool >/dev/null
   fi
-  "$SCRIPT_DIR/DotnetRetry.sh" publish Programs/AutomationTool/AutomationTool/AutomationTool.csproj -c Development --output ../Binaries/DotNET/AutomationTool --no-build -v "$MSBuild_Verbosity"
+  "$SCRIPT_DIR/DotnetRetry.sh" publish Programs/AutomationTool/AutomationTool/AutomationTool.csproj -c Development --output ../Binaries/DotNET/AutomationTool --no-build -v "$MSBuild_Verbosity" 7>&- 9>&-
   if [ $? -ne 0 ]; then
     echo "AutomationTool publish failed"
     popd >/dev/null || exit 1

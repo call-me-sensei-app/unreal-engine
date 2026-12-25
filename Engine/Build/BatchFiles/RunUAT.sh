@@ -73,7 +73,7 @@ else
 	MSBuild_Verbosity=quiet
 fi
 
-if [ -f Build/InstalledBuild.txt ]; then
+if [ -f Build/InstalledBuild.txt ] || [ "$UE_RUNNING_UAT" = "$SCRIPT_DIR" ]; then
 	UATCompileArg=
 fi
 
@@ -106,6 +106,13 @@ fi
 
 ## Run AutomationTool
 
+if command -v flock >/dev/null; then
+	mkdir -p Intermediate/Build
+	exec 7>>Intermediate/Build/AutomationToolRun.lock || exit 1
+	flock -s 7
+fi
+export UE_RUNNING_UAT="$SCRIPT_DIR"
+
 #run UAT
 cd $UATDirectory
 if [ -z "$uebp_LogFolder" ]; then
@@ -122,7 +129,7 @@ if [ "$UE_DesktopUnrealProcess" = "1" ]; then
 	# a list of env vars set, including dotted ones
 	echo Start UAT Non-Interactively: dotnet AutomationTool.dll "$@"
 	trap TermHandler SIGTERM SIGINT
-	env uebp_LogFolder="$LogDir" dotnet AutomationTool.dll "$@" &
+	env uebp_LogFolder="$LogDir" dotnet AutomationTool.dll "$@" 7>&- &
 	UATPid=$!
 	wait $UATPid
 else
@@ -130,7 +137,7 @@ else
 	# a list of env vars set, including dotted ones
 	echo Start UAT Interactively: dotnet AutomationTool.dll "$@"
 	which dotnet
-	env uebp_LogFolder="$LogDir" dotnet AutomationTool.dll "$@"
+	env uebp_LogFolder="$LogDir" dotnet AutomationTool.dll "$@" 7>&-
 fi
 
 UATReturn=$?

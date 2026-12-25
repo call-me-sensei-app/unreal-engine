@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 using System;
+using System.IO;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
@@ -38,7 +39,7 @@ namespace UnrealBuildBase
 		{
 			try
 			{
-				bool allowMultipleInsances = (Environment.GetEnvironmentVariable("uebp_UATMutexNoWait") == "1");
+				bool allowMultipleInsances = (Environment.GetEnvironmentVariable("uebp_UATMutexNoWait") ?? (OperatingSystem.IsLinux() && !bWaitForUATMutex ? "1" : "0")) == "1";
 
 				FileReference entryAssemblyLocation = FileReference.FromString(Assembly.GetEntryAssembly()?.GetOriginalLocation())
 					?? Unreal.DotnetPath;
@@ -66,6 +67,7 @@ namespace UnrealBuildBase
 						}
 					}
 
+					using FileStream? folders = !IsSoleInstance && allowMultipleInsances && OperatingSystem.IsLinux() ? ReserveFolders(logger) : null;
 					ExitCode exitCode = Task.Run(() => main()).Result;
 
 					if (IsSoleInstance)
@@ -79,6 +81,36 @@ namespace UnrealBuildBase
 			catch (Exception ex)
 			{
 				result.TrySetException(ex);
+			}
+		}
+
+		/// <summary>
+		/// Gives this instance its own log and saved folders, which hold the lists of files to package
+		/// </summary>
+		static FileStream ReserveFolders(ILogger logger)
+		{
+			const int EWOULDBLOCK = 11;
+			string savedFolder = Environment.GetEnvironmentVariable("uebp_EngineSavedFolder") is { Length: > 0 } folder
+				? folder
+				: DirectoryReference.Combine(Unreal.EngineDirectory, "Programs", "AutomationTool", "Saved").FullName;
+			for (int index = 2; ; index++)
+			{
+				string instanceFolder = Path.Combine(savedFolder, $"Instance{index}");
+				Directory.CreateDirectory(instanceFolder);
+				try
+				{
+					FileStream reservation = new(Path.Combine(instanceFolder, ".lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+					Environment.SetEnvironmentVariable("uebp_EngineSavedFolder", instanceFolder);
+					if (Environment.GetEnvironmentVariable("uebp_LogFolder") is { Length: > 0 } logFolder)
+					{
+						Environment.SetEnvironmentVariable("uebp_LogFolder", $"{logFolder}{index}");
+					}
+					logger.LogInformation("Other instances are running. Log folder: {Folder}", Environment.GetEnvironmentVariable("uebp_LogFolder") ?? Path.Combine(instanceFolder, "Logs"));
+					return reservation;
+				}
+				catch (IOException ex) when (ex.HResult == EWOULDBLOCK)
+				{
+				}
 			}
 		}
 

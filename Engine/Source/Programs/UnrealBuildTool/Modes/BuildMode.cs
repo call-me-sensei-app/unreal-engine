@@ -142,7 +142,7 @@ namespace UnrealBuildTool
 			}
 
 			// now that we know the available platforms, we can delete other platforms' junk. if we're only building specific modules from the editor, don't touch anything else (it may be in use).
-			if (!bIgnoreJunk && !Unreal.IsEngineInstalled())
+			if (!bIgnoreJunk && !Unreal.IsEngineInstalled() && !EngineBuildLock.IsShared)
 			{
 				using (UbtTracer.StartActiveSpan("DeleteJunk()"))
 				{
@@ -246,7 +246,7 @@ namespace UnrealBuildTool
 					// project build against a shared engine regroups an engine module's unity files whenever an engine file is
 					// writable or modified (a checkout, an edit in another workspace sharing the engine); the regenerated
 					// makefile then wants to rebuild that module and rewrite every engine manifest, and the build is refused.
-					using (ISourceFileWorkingSet WorkingSet = bNoEngineChanges
+					using (ISourceFileWorkingSet WorkingSet = bNoEngineChanges || OperatingSystem.IsLinux()
 						? new NonEngineSourceFileWorkingSet(SourceFileWorkingSet.Create(Unreal.RootDirectory, ProjectDirs, Logger))
 						: SourceFileWorkingSet.Create(Unreal.RootDirectory, ProjectDirs, Logger))
 					{
@@ -711,6 +711,11 @@ namespace UnrealBuildTool
 					MergedActionsToExecute = LiveCodingActionsToExecute;
 				}
 
+				foreach (FileItem ProducedItem in MergedActionsToExecute.SelectMany(x => x.ProducedItems))
+				{
+					EngineBuildLock.CheckWrite(ProducedItem.Location);
+				}
+
 				// Make sure we're not modifying any existing engine files while allowing new engine files to be created
 				if (Options.HasFlag(BuildOptions.NoEngineChanges))
 				{
@@ -1085,6 +1090,7 @@ namespace UnrealBuildTool
 			}
 
 			// Execute the scripts.
+			EngineBuildLock.CheckCustomSteps(makefile.PreBuildScripts);
 			Utils.ExecuteCustomBuildSteps(makefile.PreBuildScripts, logger);
 
 			// Check that the makefile is still valid
@@ -1271,6 +1277,7 @@ namespace UnrealBuildTool
 									FileReference[] InitScripts = CreateInitScripts(descriptor);
 									if (InitScripts.Length > 0)
 									{
+										EngineBuildLock.CheckCustomSteps(InitScripts);
 										Utils.ExecuteCustomBuildSteps(InitScripts, logger);
 									}
 								}
@@ -1326,6 +1333,7 @@ namespace UnrealBuildTool
 										// Execute the pre-build scripts
 										if (!ranPrebuildScripts)
 										{
+											EngineBuildLock.CheckCustomSteps(PreBuildScripts);
 											Utils.ExecuteCustomBuildSteps(PreBuildScripts, captureLogger);
 											ranPrebuildScripts = true;
 										}

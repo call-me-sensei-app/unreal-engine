@@ -2299,6 +2299,7 @@ namespace UnrealBuildTool
 		[CommandLine("-LeanDevDebugInfo")]
 		[CommandLine("-NoLeanDevDebugInfo", Value = "false")]
 		[XmlConfigFile(Category = "BuildConfiguration")]
+		[RequiresUniqueBuildEnvironment]
 		public bool bLeanDevDebugInfo { get; set; } = false;
 
 		/// <summary>

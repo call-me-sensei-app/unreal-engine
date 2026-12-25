@@ -105,8 +105,12 @@ namespace UE::AgentEditor
 
 		static TAutoConsoleVariable<float> CVarAgentEditorIdleReleaseSeconds(
 			TEXT("AgentEditor.IdleReleaseSeconds"),
+#if PLATFORM_LINUX
 			5.0f,
-			TEXT("Seconds without CLI work after which an idle -AgentEditor in Edit Mode frees its scene GPU memory. The next command restores it. 0 disables."),
+#else
+			0.0f,
+#endif
+			TEXT("Seconds without CLI work after which an idle -AgentEditor in Edit Mode frees its scene GPU memory. The next command restores it. 0 disables (default 5s on Linux, 0 on other platforms)."),
 			ECVF_Default);
 
 		static TAutoConsoleVariable<int32> CVarAgentEditorGPUSlots(

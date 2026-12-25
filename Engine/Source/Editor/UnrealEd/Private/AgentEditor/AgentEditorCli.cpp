@@ -1127,7 +1127,8 @@ namespace UE::AgentEditor
 			{
 				ULevel* Level = World->GetCurrentLevel();
 				auto NeedsSave = [](const UPackage* Package) { return Package->IsDirty() || Package->HasAnyPackageFlags(PKG_NewlyCreated); };
-				const bool bNeedsSave = NeedsSave(Level->GetPackage()) || Level->GetLoadedExternalObjectPackages().ContainsByPredicate(NeedsSave);
+				auto ExternalNeedsSave = [&NeedsSave](UPackage* Package) { return NeedsSave(Package) || UPackage::IsEmptyPackage(Package); };
+				const bool bNeedsSave = NeedsSave(Level->GetPackage()) || Level->GetLoadedExternalObjectPackages().ContainsByPredicate(ExternalNeedsSave);
 				bSaved = !bNeedsSave || (CanSaveLevel(*Level, Level->GetPackage()->GetName()) && FEditorFileUtils::SaveLevel(Level));
 				SavedFilename = Level->GetPackage()->GetName();
 			}

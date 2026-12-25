@@ -133,9 +133,9 @@ namespace UE::AgentEditor
 		AddPackage(PackageName, FPackageName::GetMapPackageExtension());
 		if (PackageName == Level.GetPackage()->GetName())
 		{
-			for (const UPackage* Package : Level.GetLoadedExternalObjectPackages())
+			for (UPackage* Package : Level.GetLoadedExternalObjectPackages())
 			{
-				if (Package->IsDirty())
+				if (Package->IsDirty() || Package->HasAnyPackageFlags(PKG_NewlyCreated) || UPackage::IsEmptyPackage(Package))
 				{
 					AddPackage(Package->GetName(), FPackageName::GetAssetPackageExtension());
 				}

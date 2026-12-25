@@ -853,7 +853,7 @@ int32 FShaderCompileThreadRunnable::PullTasksFromQueue()
 	FScopeLock WorkerScopeLock(&WorkerInfosLock); // Must be entered before CompileQueueSection
 
 #if PLATFORM_LINUX
-	if (GShaderCompilerCurrentMemoryLimitInMiB <= 0 && Manager->NumShaderCompilingThreads > 0)
+	if (GShaderCompilerCurrentMemoryLimitInMiB <= 0 && !bDynamicSCWBudgetEnabled && Manager->NumShaderCompilingThreads > 0)
 	{
 		const int32 NumUsableWorkers = GetFairShareOfWorkers(static_cast<int32>(Manager->NumShaderCompilingThreads));
 		for (int32 WorkerIndex = 0; WorkerIndex < WorkerInfos.Num(); WorkerIndex++)

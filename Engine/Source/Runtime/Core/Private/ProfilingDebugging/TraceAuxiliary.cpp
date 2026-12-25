@@ -2942,7 +2942,8 @@ static bool LaunchTraceServerCommand(ELaunchTraceServerCommand Command, bool bAd
 			dup2(NullFd, STDOUT_FILENO);
 			dup2(NullFd, STDERR_FILENO);
 		}
-		const int MaxFd = FMath::Min(int(sysconf(_SC_OPEN_MAX)), 65536);
+		const long OpenMax = sysconf(_SC_OPEN_MAX);
+		const int MaxFd = static_cast<int>(OpenMax > 0 ? FMath::Min<long>(OpenMax, 65536L) : 1024L);
 		for (int Fd = STDERR_FILENO + 1; Fd < MaxFd; ++Fd)
 		{
 			close(Fd);

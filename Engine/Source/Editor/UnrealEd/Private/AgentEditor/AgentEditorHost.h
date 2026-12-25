@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "AgentEditor/AgentEditorGPUSlot.h"
 #include "CoreMinimal.h"
 #include "IAssetViewport.h"
 #include "LevelEditorViewport.h"
@@ -63,6 +64,7 @@ namespace UE::AgentEditor
 
 		void HandleMapChanged(UWorld* InWorld, EMapChangeType MapChangeType);
 		void SetGridEnabled(bool bEnabled);
+		void ResetViewHistory();
 		bool IsGridEnabled() const { return DrawHelper.bDrawGrid; }
 
 	private:
@@ -197,6 +199,12 @@ namespace UE::AgentEditor
 		/** Defer allocator trim to the next tick after PIE/SIE teardown completes (avoids mid-teardown GC reentrancy). */
 		void SchedulePostTransitionMemoryTrim();
 
+		bool NotifyActivity(double SecondsLeft = MAX_dbl);
+
+		int32 ConsumeConvergenceFrames();
+
+		bool IsGPUMemoryReleased() const { return bGPUMemoryReleased; }
+
 		/** Inject synthetic keyboard / mouse button input into active PIE, SIE, or Edit viewport. */
 		bool InjectKeyEvent(const FKey& Key, EInputEvent EventType, bool* OutHandled = nullptr);
 
@@ -215,6 +223,11 @@ namespace UE::AgentEditor
 		~FAgentEditorHost();
 
 		bool TickHost(float DeltaTime);
+		bool IsIdle() const;
+		void ApplyGPUBudgets();
+		void TickIdleRelease();
+		void ReleaseGPUMemory();
+		bool AcquireGPUSlot(double SecondsLeft = MAX_dbl);
 
 		bool bInitialized = false;
 		bool bLowMemMode = false;
@@ -222,6 +235,11 @@ namespace UE::AgentEditor
 		bool bExplicitRealtime = false;
 		bool bStreamingForcedRealtime = false;
 		bool bPendingPostPIEMemoryTrim = false;
+		bool bGPUMemoryReleased = false;
+		bool bWasInPIE = false;
+		bool bNeedsConvergence = false;
+		double LastActivitySeconds = 0.0;
+		FAgentGPUSlot GPUSlot;
 		int32 LastSeenRealtimeCVar = 0;
 		int32 LastSeenGridCVar = 0;
 		FIntPoint DesiredResolution = FIntPoint(1280, 720);

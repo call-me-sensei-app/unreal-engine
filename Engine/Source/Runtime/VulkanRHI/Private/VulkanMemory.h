@@ -284,6 +284,7 @@ namespace VulkanRHI
 		{
 			FDeviceMemoryAllocation* Allocation;
 			uint32 FrameFreed;
+			double TimeFreed;
 		};
 		TArray<FFreeBlock> Allocations;
 

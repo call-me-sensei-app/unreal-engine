@@ -774,6 +774,52 @@ uint32 FShaderCompileThreadRunnableBase::Run()
 
 static std::atomic_uint64_t GLocalShaderCompileBatchCounter = 0;
 
+#if PLATFORM_LINUX
+static bool GShaderCompilerShareWorkers = true;
+static FAutoConsoleVariableRef CVarShaderCompilerShareWorkers(
+	TEXT("r.ShaderCompiler.ShareWorkers"),
+	GShaderCompilerShareWorkers,
+	TEXT("Divide the machine's shader compile workers evenly between the running editors and cooks."),
+	ECVF_Default
+);
+
+static int32 GetFairShareOfWorkers(int32 NumWorkers)
+{
+	if (!GShaderCompilerShareWorkers)
+	{
+		return NumWorkers;
+	}
+
+	static FCriticalSection PollSection;
+	static double LastPollTime = 0.0;
+	static int32 NumOwners = 1;
+
+	FScopeLock Lock(&PollSection);
+	const double CurrentTime = FPlatformTime::Seconds();
+	if (CurrentTime - LastPollTime > 0.5)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(ShaderCompiler.GetFairShareOfWorkers);
+		TSet<uint32> Owners = { FPlatformProcess::GetCurrentProcessId() };
+		FPlatformProcess::FProcEnumerator Processes;
+		while (Processes.MoveNext())
+		{
+			const FPlatformProcess::FProcEnumInfo Process = Processes.GetCurrent();
+			if (Process.GetName().StartsWith(TEXT("ShaderCompileWo")))
+			{
+				Owners.Add(Process.GetParentPID());
+			}
+		}
+		if (Owners.Num() != NumOwners)
+		{
+			UE_LOGF(LogShaderCompilers, Display, "Sharing shader compile workers between %d processes, using %d of %d here.", Owners.Num(), FMath::Max(2, NumWorkers / Owners.Num()), NumWorkers);
+		}
+		NumOwners = Owners.Num();
+		LastPollTime = CurrentTime;
+	}
+	return FMath::Min(NumWorkers, FMath::Max(2, NumWorkers / NumOwners));
+}
+#endif
+
 int32 FShaderCompileThreadRunnable::PullTasksFromQueue()
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FShaderCompileThreadRunnable::PullTasksFromQueue);
@@ -805,6 +851,27 @@ int32 FShaderCompileThreadRunnable::PullTasksFromQueue()
 	}
 
 	FScopeLock WorkerScopeLock(&WorkerInfosLock); // Must be entered before CompileQueueSection
+
+#if PLATFORM_LINUX
+	if (GShaderCompilerCurrentMemoryLimitInMiB <= 0 && Manager->NumShaderCompilingThreads > 0)
+	{
+		const int32 NumUsableWorkers = GetFairShareOfWorkers(static_cast<int32>(Manager->NumShaderCompilingThreads));
+		for (int32 WorkerIndex = 0; WorkerIndex < WorkerInfos.Num(); WorkerIndex++)
+		{
+			FShaderCompileWorkerInfo& WorkerInfo = *WorkerInfos[WorkerIndex];
+			if (WorkerIndex < NumUsableWorkers)
+			{
+				WorkerInfo.bAvailable = true;
+			}
+			else if (WorkerInfo.bAvailable && WorkerInfo.QueuedJobs.IsEmpty() && !WorkerInfo.bComplete)
+			{
+				WorkerInfo.bAvailable = false;
+				WorkerInfo.TerminateWorkerProcess();
+				DiscardWorkerOutputFile(WorkerIndex);
+			}
+		}
+	}
+#endif
 
 	int32 NumActiveThreads = 0;
 	int32 NumJobsStarted[NumShaderCompileJobPriorities] = { 0 };

@@ -140,19 +140,19 @@ Executes each JSON-RPC line sequentially (ignoring blank lines and `#` / `//` co
 | `status` | `{}` | Project, map, mode (`edit`/`pie`/`sie`), viewport size, plugin count, tick cap, memory, MCP port, `low_mem`, `low_quality`, `compiling` |
 | `list_plugins` | `{}` | Sorted list of currently enabled plugins + all valid `-AgentEditorPreset=` names |
 | `load_map` | `{"path": "/Game/Maps/Main"}` | Load a level in Edit Mode (must not be in PIE) |
-| `save_map` | `{"path": "/Game/Maps/OptionalNewPath"}` | Save current level (`path` required for untitled maps; never opens blocking Save As modal) |
+| `save_map` | `{"path": "/Game/Maps/OptionalNewPath"}` | Save current level (`path` required for untitled maps; never opens blocking Save As modal). Error `-32010` names the reason when saving failed. If another process changed the map since this editor loaded it, nothing was written: reload it and redo the change, or set `AgentEditor.SaveGuard 0` to overwrite it |
 | `get_camera` | `{}` | Get `[x,y,z]`, `[pitch,yaw,roll]`, `fov` |
 | `set_camera` | `{"location":[x,y,z], "rotation":[p,y,r], "fov":65}` | Move viewport camera (syncs `ViewFOV` + `FOVAngle`) and queue settle frames |
 | `set_view_mode` | `{"mode":"lit"|"unlit"|"wireframe"|"detail_lighting"|"lighting_only"|"shader_complexity"|"visualize_buffer", "buffer":"BaseColor"|"Roughness"|"Metallic"|"WorldNormal"|"SceneDepth"|..., "game_view":bool, "grid":bool}` | Configure viewport rendering mode, G-buffer visualization, & overlays |
 | `set_realtime` | `{"enabled": true|false}` | Toggle continuous viewport rendering |
-| `capture` | `{"path":"/abs/frame.png", "settle_frames":4, "buffer":"BaseColor"}` | Capture exact viewport backbuffer (`.png`) and return dimensions, byte size, and `non_black_ratio` (`buffer` is Edit Mode only; returns error in PIE) |
+| `capture` | `{"path":"/abs/frame.png", "settle_frames":4, "buffer":"BaseColor", "wait_for_shaders":true}` | Wait for unfinished shaders and assets, then capture exact viewport backbuffer (`.png`) and return dimensions, byte size, and `non_black_ratio` (`buffer` is Edit Mode only; returns error in PIE) |
 | `list_actors` | `{"limit": 100, "class": "...", "filter": "..."}` | List actors in active world (Edit or PIE), filtering by class or name/label substring |
 | `spawn_actor` | `{"class":"StaticMeshActor", "mesh":"/Engine/BasicShapes/Cube.Cube", "location":[...], "rotation":[...], "scale":[...], "label":"MyCube"}` | Spawn actor in active world (validates `mesh` before spawning; dirties package in Edit Mode) |
 | `set_actor_transform` | `{"name":"MyCube", "location":[...], "rotation":[...], "scale":[...]}` | Move/rotate/scale actor by name or label (transactional + marks package dirty in Edit Mode) |
 | `get_actor_properties` | `{"name":"MyCube", "component":"", "filter":"", "limit":100}` | Inspect reflected UPROPERTY values on an actor or component |
 | `set_actor_property` | `{"name":"MyCube", "component":"", "property":"bHidden", "value":"True"}` | Modify editable reflected UPROPERTY (validated into temp buffer before commit + `PostEditChangeProperty`) |
 | `destroy_actor` | `{"name":"MyCube"}` | Destroy actor by name or label (transactional + marks package dirty) |
-| `start_pie` | `{"simulate": false, "settle_frames": 8}` | Start single-client in-window PIE (`simulate: false`) or SIE (`simulate: true`) |
+| `start_pie` | `{"simulate": false, "settle_frames": 8, "wait_for_shaders": true}` | Finish shaders and assets, then report ready. Start single-client in-window PIE (`simulate: false`) or SIE (`simulate: true`) |
 | `stop_pie` | `{}` | End PIE/SIE, restore Edit Mode camera/FOV, and schedule deferred allocator trim |
 | `send_key` | `{"key":"W"|"SpaceBar"|"One"|..., "action":"press"|"down"|"up", "hold_frames":6}` | Inject keyboard/button input through active `FSceneViewport` (PIE, SIE, or Edit) |
 | `send_mouse` | `{"action":"move"|"down"|"up"|"click"|"wheel", "x":480, "y":270, "dx":10, "dy":0, "button":"left"|"right"|"middle", "delta":1, "hold_frames":2}` | Inject mouse position, look delta (`MouseX`/`MouseY`), clicks, or wheel |

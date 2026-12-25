@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "AgentEditor/AgentEditorHost.h"
+#include "AgentEditor/AgentEditorSaveGuard.h"
 #include "AgentEditor/AgentEditorCli.h"
 
 #include "AssetCompilingManager.h"
@@ -33,6 +34,7 @@
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "RenderingThread.h"
+#include "RenderTargetPool.h"
 #include "Settings/LevelEditorPlaySettings.h"
 #include "ShaderCompiler.h"
 #include "Slate/SGameLayerManager.h"
@@ -93,6 +95,36 @@ namespace UE::AgentEditor
 			TEXT("AgentEditor.TrimMemoryOnTransition"),
 			1,
 			TEXT("When 1, runs allocator trim after stop_pie and load_map in -AgentEditor mode."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<int32> CVarAgentEditorGPUBudgets(
+			TEXT("AgentEditor.GPUBudgets"),
+			1,
+			TEXT("When 1, -AgentEditor drops the hidden edit scene during PIE, grows the Nanite pool on demand and uses a 2048-page shadow pool up to 1080p, so several editors fit on one GPU. 0 keeps project defaults."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<float> CVarAgentEditorIdleReleaseSeconds(
+			TEXT("AgentEditor.IdleReleaseSeconds"),
+			5.0f,
+			TEXT("Seconds without CLI work after which an idle -AgentEditor in Edit Mode frees its scene GPU memory. The next command restores it. 0 disables."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<int32> CVarAgentEditorGPUSlots(
+			TEXT("AgentEditor.GPUSlots"),
+			-1,
+			TEXT("How many -AgentEditor processes may render at the same time on this machine. Others wait for a slot. -1 derives it from video memory, 0 disables."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<float> CVarAgentEditorGPUSlotTimeout(
+			TEXT("AgentEditor.GPUSlotTimeout"),
+			120.0f,
+			TEXT("Seconds to wait for a GPU slot before rendering without one."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<int32> CVarAgentEditorConvergenceFrames(
+			TEXT("AgentEditor.ConvergenceFrames"),
+			32,
+			TEXT("Minimum settle frames for the first capture after the edit scene was rebuilt (after PIE or an idle release), so Lumen, shadows and exposure match a warm viewport."),
 			ECVF_Default);
 
 		static const FText DisableRealtimeOnPIEText = NSLOCTEXT("AgentEditor", "DisableRealtimeOnPIE", "Disable AgentEditor Viewport Realtime for PIE");
@@ -249,6 +281,12 @@ namespace UE::AgentEditor
 		OnMapChanged(InWorld, MapChangeType);
 	}
 
+	void FAgentEditorViewportClient::ResetViewHistory()
+	{
+		ViewState.Destroy();
+		ViewState.Allocate(GetWorld() ? GetWorld()->GetFeatureLevel() : GMaxRHIFeatureLevel);
+	}
+
 	void FAgentEditorViewportClient::SetGridEnabled(bool bEnabled)
 	{
 		DrawHelper.bDrawGrid = bEnabled;
@@ -332,6 +370,10 @@ namespace UE::AgentEditor
 		bHasSavedPrePIECamera = true;
 
 		AgentViewportClient->PrepareCameraForPIE();
+		if (Private::CVarAgentEditorGPUBudgets.GetValueOnGameThread() != 0)
+		{
+			AgentViewportClient->ResetViewHistory();
+		}
 		PlayClient = InPlayClient;
 
 		InactiveViewport = ActiveViewport;
@@ -806,6 +848,9 @@ namespace UE::AgentEditor
 			Private::CVarAgentEditorTrimMemoryOnTransition->Set(0, ECVF_SetByCommandline);
 		}
 
+		ApplyGPUBudgets();
+		StartSaveGuard();
+
 		// SLevelEditor normally creates and binds the editor's UTypedElementSelectionSet.
 		// Since -AgentEditor bypasses SLevelEditor, bind our own lightweight selection set so
 		// UEdMode::Enter(), FEditorModeTools, and EditorActorSubsystem never dereference null.
@@ -1203,35 +1248,176 @@ namespace UE::AgentEditor
 		return false;
 	}
 
-	float FAgentEditorHost::GetDesiredMaxTickRate() const
+	bool FAgentEditorHost::IsIdle() const
 	{
 		if (!bInitialized || IsInPIE() || IsInSIE() || IsRealtime())
 		{
-			return 0.0f;
+			return false;
 		}
 		if (UE::AgentMode::IsStreamingActive() && UE::AgentMode::GetStreamingPeerCount() > 0)
 		{
-			return 0.0f;
+			return false;
 		}
 		if (IsCompilingAssetsOrShaders())
 		{
-			return 0.0f;
+			return false;
 		}
 		if (CliBridge && CliBridge->HasPendingWork())
 		{
-			return 0.0f;
+			return false;
 		}
 		if (TSharedPtr<FAgentEditorViewportClient> Client = GetViewportClient())
 		{
 			if (Client->GetPendingSettleFrames() > 0)
 			{
-				return 0.0f;
+				return false;
 			}
 			const double LastInput = Client->GetLastInputTimeSeconds();
 			if (LastInput > 0.0 && (FPlatformTime::Seconds() - LastInput) < 1.0)
 			{
-				return 0.0f;
+				return false;
 			}
+		}
+		return true;
+	}
+
+	void FAgentEditorHost::ApplyGPUBudgets()
+	{
+		if (Private::CVarAgentEditorGPUBudgets.GetValueOnGameThread() == 0)
+		{
+			return;
+		}
+
+		auto SetCVarInt = [](const TCHAR* Name, int32 Value)
+		{
+			if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+			{
+				Var->Set(Value, ECVF_SetByConsoleVariablesIni);
+			}
+		};
+
+		AcquireGPUSlot();
+		SetCVarInt(TEXT("r.PurgeEditorSceneDuringPIE"), 1);
+		SetCVarInt(TEXT("r.Nanite.Streaming.InitialStreamingPoolSize"), 64);
+		if (DesiredResolution.X * DesiredResolution.Y <= 1920 * 1080)
+		{
+			SetCVarInt(TEXT("r.Shadow.Virtual.MaxPhysicalPages"), 2048);
+		}
+	}
+
+	bool FAgentEditorHost::AcquireGPUSlot(double SecondsLeft)
+	{
+		if (GUsingNullRHI)
+		{
+			return true;
+		}
+
+		int32 EditorMB = 2300;
+		int32 NumSlots = Private::CVarAgentEditorGPUSlots.GetValueOnGameThread();
+		if (NumSlots < 0)
+		{
+			FTextureMemoryStats Stats;
+			RHIGetTextureMemoryStats(Stats);
+			const int32 TotalMB = static_cast<int32>(Stats.DedicatedVideoMemory / (1024 * 1024));
+			NumSlots = TotalMB > 0 ? FMath::Clamp((TotalMB - 1024) / 2048, 1, 32) : 0;
+			EditorMB = FMath::Min(EditorMB, TotalMB / 2);
+		}
+		const double Timeout = Private::CVarAgentEditorGPUSlotTimeout.GetValueOnGameThread();
+		return GPUSlot.Acquire(NumSlots, EditorMB, static_cast<float>(FMath::Min(Timeout, SecondsLeft))) || SecondsLeft > Timeout;
+	}
+
+	bool FAgentEditorHost::NotifyActivity(double SecondsLeft)
+	{
+		LastActivitySeconds = FPlatformTime::Seconds();
+		if (!bGPUMemoryReleased)
+		{
+			return true;
+		}
+
+		if (!AcquireGPUSlot(SecondsLeft))
+		{
+			return false;
+		}
+		bGPUMemoryReleased = false;
+		bNeedsConvergence = true;
+		if (UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr)
+		{
+			World->RestoreScene();
+		}
+		UE_LOG(LogAgentEditor, Log, TEXT("Restored scene GPU memory in %.2f s."), FPlatformTime::Seconds() - LastActivitySeconds);
+		return true;
+	}
+
+	int32 FAgentEditorHost::ConsumeConvergenceFrames()
+	{
+		if (!bNeedsConvergence || IsInPIE())
+		{
+			return 0;
+		}
+		bNeedsConvergence = false;
+		return FMath::Clamp(Private::CVarAgentEditorConvergenceFrames.GetValueOnGameThread(), 0, 120);
+	}
+
+	void FAgentEditorHost::ReleaseGPUMemory()
+	{
+		UWorld* World = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+		if (!World)
+		{
+			return;
+		}
+
+		World->PurgeScene();
+		if (TSharedPtr<FAgentEditorViewportClient> Client = GetViewportClient())
+		{
+			Client->ResetViewHistory();
+		}
+		ENQUEUE_RENDER_COMMAND(ReleaseAgentEditorTargets)(
+			[](FRHICommandListImmediate&)
+			{
+				GRenderTargetPool.FreeUnusedResources();
+			});
+		GPUSlot.Release();
+		bGPUMemoryReleased = true;
+		UE_LOG(LogAgentEditor, Log, TEXT("Released scene GPU memory while idle."));
+	}
+
+	void FAgentEditorHost::TickIdleRelease()
+	{
+		const bool bInPIE = IsInPIE();
+		const bool bBudgets = Private::CVarAgentEditorGPUBudgets.GetValueOnGameThread() != 0;
+		if (bWasInPIE && !bInPIE && bBudgets)
+		{
+			bNeedsConvergence = true;
+		}
+		bWasInPIE = bInPIE;
+
+		if (bGPUMemoryReleased && (IsRealtime() || (UE::AgentMode::IsStreamingActive() && UE::AgentMode::GetStreamingPeerCount() > 0)))
+		{
+			NotifyActivity();
+			return;
+		}
+
+		const float ReleaseSeconds = Private::CVarAgentEditorIdleReleaseSeconds.GetValueOnGameThread();
+		if (bGPUMemoryReleased || !bBudgets || ReleaseSeconds <= 0.0f || !CliBridge)
+		{
+			return;
+		}
+		if (!IsIdle() || FModuleManager::Get().IsModuleLoaded(TEXT("ModelContextProtocol")))
+		{
+			LastActivitySeconds = FPlatformTime::Seconds();
+			return;
+		}
+		if (FPlatformTime::Seconds() - LastActivitySeconds > ReleaseSeconds)
+		{
+			ReleaseGPUMemory();
+		}
+	}
+
+	float FAgentEditorHost::GetDesiredMaxTickRate() const
+	{
+		if (!IsIdle())
+		{
+			return 0.0f;
 		}
 		const float IdleHz = Private::CVarAgentEditorIdleTickRate.GetValueOnGameThread();
 		return IdleHz > 0.0f ? FMath::Clamp(IdleHz, 1.0f, 120.0f) : 0.0f;
@@ -1289,6 +1475,8 @@ namespace UE::AgentEditor
 		{
 			CliBridge->Tick(DeltaTime);
 		}
+
+		TickIdleRelease();
 
 		return true;
 	}

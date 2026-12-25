@@ -3,7 +3,9 @@
 
 #include "AgentEditor/AgentEditorCli.h"
 #include "AgentEditor/AgentEditorHost.h"
+#include "AgentEditor/AgentEditorSaveGuard.h"
 
+#include "AssetCompilingManager.h"
 #include "BufferVisualizationData.h"
 #include "Camera/CameraActor.h"
 #include "Components/ActorComponent.h"
@@ -22,6 +24,7 @@
 #include "GameFramework/Actor.h"
 #include "Interfaces/IPluginManager.h"
 #include "LevelEditor.h"
+#include "HAL/CriticalSection.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformProcess.h"
@@ -33,6 +36,7 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
+#include "Misc/SecureHash.h"
 #include "Misc/OutputDevice.h"
 #include "Misc/PackageName.h"
 #include "Misc/Parse.h"
@@ -44,6 +48,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Settings/LevelEditorPlaySettings.h"
+#include "ShaderCompiler.h"
 #include "UnrealEdGlobals.h"
 #include "UObject/UnrealType.h"
 
@@ -690,6 +695,28 @@ namespace UE::AgentEditor
 		}
 	}
 
+	static int32 CompilePassesFromParams(const FJsonObject& Params)
+	{
+		bool bWaitForShaders = true;
+		Params.TryGetBoolField(TEXT("wait_for_shaders"), bWaitForShaders);
+		return bWaitForShaders ? 8 : 0;
+	}
+
+	static bool FinishPendingCompilation()
+	{
+		const bool bCompilingShaders = GShaderCompilingManager && GShaderCompilingManager->IsCompiling();
+		if (!bCompilingShaders && FAssetCompilingManager::Get().GetNumRemainingAssets() == 0)
+		{
+			return false;
+		}
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		if (GShaderCompilingManager)
+		{
+			GShaderCompilingManager->FinishAllCompilation();
+		}
+		return true;
+	}
+
 	void FAgentEditorCli::ProcessLine(const FString& Line)
 	{
 		TSharedPtr<FJsonObject> RequestObj;
@@ -711,15 +738,16 @@ namespace UE::AgentEditor
 
 		// Optional client deadline check: reject queued commands that already timed out in the gateway.
 		double DeadlineUnix = 0.0;
-		if (RequestObj->TryGetNumberField(TEXT("deadline_unix"), DeadlineUnix) && DeadlineUnix > 0.0)
+		RequestObj->TryGetNumberField(TEXT("deadline_unix"), DeadlineUnix);
+		auto GetSecondsLeft = [DeadlineUnix]()
 		{
-			const double NowUnix = static_cast<double>(FDateTime::UtcNow().ToUnixTimestamp())
-				+ static_cast<double>(FDateTime::UtcNow().GetMillisecond()) * 0.001;
-			if (NowUnix > DeadlineUnix)
-			{
-				SendError(Id, bHasId, -32022, TEXT("Request deadline expired before dispatch"));
-				return;
-			}
+			const FDateTime Now = FDateTime::UtcNow();
+			return DeadlineUnix > 0.0 ? DeadlineUnix - static_cast<double>(Now.ToUnixTimestamp()) - Now.GetMillisecond() * 0.001 : MAX_dbl;
+		};
+		if (GetSecondsLeft() < 0.0)
+		{
+			SendError(Id, bHasId, -32022, TEXT("Request deadline expired before dispatch"));
+			return;
 		}
 
 		TSharedPtr<FJsonObject> Params;
@@ -731,6 +759,15 @@ namespace UE::AgentEditor
 		else
 		{
 			Params = MakeShared<FJsonObject>();
+		}
+
+		if (Method != TEXT("ping") && Method != TEXT("status"))
+		{
+			if (!Host.NotifyActivity(GetSecondsLeft()) || GetSecondsLeft() < 0.0)
+			{
+				SendError(Id, bHasId, -32022, TEXT("Request deadline expired while waiting for a GPU slot"));
+				return;
+			}
 		}
 
 		DispatchCommand(Id, bHasId, Method, Params);
@@ -807,6 +844,7 @@ namespace UE::AgentEditor
 		Status->SetNumberField(TEXT("streaming_peers"), UE::AgentMode::GetStreamingPeerCount());
 		Status->SetBoolField(TEXT("low_mem"), Host.IsLowMemEnabled());
 		Status->SetBoolField(TEXT("low_quality"), Host.IsLowQualityEnabled());
+		Status->SetBoolField(TEXT("gpu_memory_released"), Host.IsGPUMemoryReleased());
 		Status->SetBoolField(TEXT("compiling"), Host.IsCompilingAssetsOrShaders());
 
 		Status->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
@@ -1052,7 +1090,15 @@ namespace UE::AgentEditor
 			FString ExplicitPath;
 			Params->TryGetStringField(TEXT("path"), ExplicitPath);
 			const FString CurrentPkgName = World->GetOutermost()->GetName();
+			ConsumeSaveConflict();
 			const bool bIsUntitled = CurrentPkgName.StartsWith(TEXT("/Temp/")) || !FPackageName::DoesPackageExist(CurrentPkgName);
+
+			FSystemWideCriticalSection SaveLock(TEXT("AgentEditorSave-") + FMD5::HashAnsiString(*FPaths::ConvertRelativePathToFull(FPaths::ProjectDir())), FTimespan::FromSeconds(30));
+			if (!SaveLock.IsValid())
+			{
+				SendError(Id, bHasId, -32010, TEXT("Not saved: another editor has been saving this project for 30 seconds"));
+				return;
+			}
 
 			bool bSaved = false;
 			FString SavedFilename;
@@ -1069,7 +1115,7 @@ namespace UE::AgentEditor
 					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Could not convert package path to filename: %s"), *ExplicitPath.Left(128)));
 					return;
 				}
-				bSaved = FEditorFileUtils::SaveLevel(World->PersistentLevel, TargetFilename, &SavedFilename);
+				bSaved = CanSaveLevel(*World->PersistentLevel, ExplicitPath) && FEditorFileUtils::SaveLevel(World->PersistentLevel, TargetFilename, &SavedFilename);
 			}
 			else if (bIsUntitled)
 			{
@@ -1079,8 +1125,18 @@ namespace UE::AgentEditor
 			}
 			else
 			{
-				bSaved = FEditorFileUtils::SaveCurrentLevel();
-				SavedFilename = World->GetOutermost()->GetName();
+				ULevel* Level = World->GetCurrentLevel();
+				auto NeedsSave = [](const UPackage* Package) { return Package->IsDirty() || Package->HasAnyPackageFlags(PKG_NewlyCreated); };
+				const bool bNeedsSave = NeedsSave(Level->GetPackage()) || Level->GetLoadedExternalObjectPackages().ContainsByPredicate(NeedsSave);
+				bSaved = !bNeedsSave || (CanSaveLevel(*Level, Level->GetPackage()->GetName()) && FEditorFileUtils::SaveLevel(Level));
+				SavedFilename = Level->GetPackage()->GetName();
+			}
+
+			if (!bSaved)
+			{
+				const FString Conflict = ConsumeSaveConflict();
+				SendError(Id, bHasId, -32010, Conflict.IsEmpty() ? FString::Printf(TEXT("Could not save %s, see the log"), *CurrentPkgName) : Conflict);
+				return;
 			}
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
@@ -1928,7 +1984,7 @@ namespace UE::AgentEditor
 
 			int32 SettleFrames = Host.IsInPIE() ? 1 : 2;
 			Params->TryGetNumberField(TEXT("settle_frames"), SettleFrames);
-			SettleFrames = FMath::Clamp(SettleFrames, 0, 120);
+			SettleFrames = FMath::Max(FMath::Clamp(SettleFrames, 0, 120), Host.ConsumeConvergenceFrames());
 
 			// Optional one-shot buffer visualization override (e.g. BaseColor, Roughness, WorldNormal, SceneDepth).
 			FString BufferStr;
@@ -1953,6 +2009,8 @@ namespace UE::AgentEditor
 			Cmd.bHasId = bHasId;
 			Cmd.OutputPath = OutputPath;
 			Cmd.RemainingFrames = SettleFrames;
+			Cmd.FramesAfterCompile = FMath::Max(2, SettleFrames);
+			Cmd.RemainingCompilePasses = CompilePassesFromParams(*Params);
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 
 			if (BufferName != NAME_None)
@@ -2047,6 +2105,7 @@ namespace UE::AgentEditor
 			Cmd.bSimulate = bSimulate;
 			Cmd.bWaitForPlayWorld = true;
 			Cmd.RemainingFrames = SettleFrames;
+			Cmd.RemainingCompilePasses = CompilePassesFromParams(*Params);
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 			Cmd.TimeoutSeconds = 30.0;
 			ActivePendingCommand = MoveTemp(Cmd);
@@ -2143,6 +2202,16 @@ namespace UE::AgentEditor
 					return;
 				}
 			}
+			if (Cmd.RemainingCompilePasses > 0 && FinishPendingCompilation())
+			{
+				--Cmd.RemainingCompilePasses;
+				Cmd.RemainingFrames = Cmd.FramesAfterCompile;
+				if (!Host.IsInPIE())
+				{
+					Host.RequestRedraw(false, Cmd.RemainingFrames);
+				}
+				return;
+			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
 				const bool bCmdHasId = Cmd.bHasId;
@@ -2211,6 +2280,12 @@ namespace UE::AgentEditor
 			}
 			if (--Cmd.RemainingFrames > 0)
 			{
+				return;
+			}
+			if (Cmd.RemainingCompilePasses > 0 && Host.IsInPIE() && FinishPendingCompilation())
+			{
+				--Cmd.RemainingCompilePasses;
+				Cmd.RemainingFrames = Cmd.FramesAfterCompile;
 				return;
 			}
 			{

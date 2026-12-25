@@ -66,6 +66,8 @@ namespace UE::AgentEditor
 			bool bRestoreViewMode = false;
 			EViewModeIndex SavedViewMode = VMI_Lit;
 			FName SavedBufferVisualizationMode = NAME_None;
+			int32 RemainingCompilePasses = 0;
+			int32 FramesAfterCompile = 2;
 		};
 
 		class FStdinReaderRunnable : public FRunnable

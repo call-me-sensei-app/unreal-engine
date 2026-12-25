@@ -1099,7 +1099,7 @@ namespace VulkanRHI
 			VkDeviceSize AllocationSize = Allocation->Size;
 			FDeviceMemoryBlockKey Key = { Allocation->MemoryTypeIndex, AllocationSize, Allocation->bAllowDeviceAddress != 0 };
 			FDeviceMemoryBlock& Block = Allocations.FindOrAdd(Key);
-			FDeviceMemoryBlock::FFreeBlock FreeBlock = {Allocation, GFrameNumberRenderThread};
+			FDeviceMemoryBlock::FFreeBlock FreeBlock = {Allocation, GFrameNumberRenderThread, FPlatformTime::Seconds()};
 			Block.Allocations.Add(FreeBlock);
 
 
@@ -1170,6 +1170,8 @@ namespace VulkanRHI
 		const uint32 SmallThresholdPartial = 10;
 #endif
 		const uint64 SmallPageSize = (8llu << 20); 
+		const double SecondsThresholdFull = 2.0;
+		const double Now = FPlatformTime::Seconds();
 
 		uint32 Frame = GFrameNumberRenderThread;
 		for(TPair<FDeviceMemoryBlockKey, FDeviceMemoryBlock>& Pair : Allocations)
@@ -1182,7 +1184,7 @@ namespace VulkanRHI
 			while(Index < Block.Allocations.Num())
 			{
 				FDeviceMemoryBlock::FFreeBlock& FreeBlock = Block.Allocations[Index];
-				if (FreeBlock.FrameFreed + FrameThresholdFull < Frame || bFullTrim)
+				if (FreeBlock.FrameFreed + FrameThresholdFull < Frame || FreeBlock.TimeFreed + SecondsThresholdFull < Now || bFullTrim)
 				{
 					VkDeviceSize AllocationSize = FreeBlock.Allocation->GetSize();
 					switch (FreeBlock.Allocation->MemoryTypeIndex)
@@ -3179,7 +3181,7 @@ namespace VulkanRHI
 		if (!ResourceTypeHeaps[TypeIndex]->AllocateResource(OutAllocation, AllocationOwner, EType::Buffer, MemoryReqs.size, MemoryReqs.alignment, bMapped, bForceSeparateAllocation, MetaType, bExternal, File, Line))
 		{
 			// Try another memory type if the allocation failed
-			if (bPreferBAR)
+			if (bPreferBAR || GVulkanMemoryMemoryFallbackToHost)
 			{
 				// Try regular host memory if local+host is not available
 				MemoryPropertyFlags = MemoryPropertyFlags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;

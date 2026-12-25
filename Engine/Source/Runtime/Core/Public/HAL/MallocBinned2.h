@@ -18,8 +18,13 @@
 #include "Templates/Atomic.h"
 
 
-#define UE_MB2_MAX_CACHED_OS_FREES (64)
-#define UE_MB2_MAX_CACHED_OS_FREES_BYTE_LIMIT (64*1024*1024)
+#if PLATFORM_IOS
+#	define UE_MB2_MAX_CACHED_OS_FREES (32)
+#	define UE_MB2_MAX_CACHED_OS_FREES_BYTE_LIMIT (16*1024*1024)
+#else
+#	define UE_MB2_MAX_CACHED_OS_FREES (64)
+#	define UE_MB2_MAX_CACHED_OS_FREES_BYTE_LIMIT (64*1024*1024)
+#endif
 
 #define UE_MB2_LARGE_ALLOC					65536		// Alignment of OS-allocated pointer - pool-allocated pointers will have a non-aligned pointer
 

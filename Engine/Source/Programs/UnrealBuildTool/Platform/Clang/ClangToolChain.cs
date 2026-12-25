@@ -146,6 +146,11 @@ namespace UnrealBuildTool
 		/// If specified along with -PGOProfile or -PGOOptimize, use sample-based PGO instead of instrumented.
 		/// </summary>
 		SampleBasedPGO = 1 << 23,
+
+		/// <summary>
+		/// Indicates that instrumented PGO profiling (PGI) is enabled on this target.
+		/// </summary>
+		EnablePGOProfile = 1 << 24,
 	}
 
 	abstract partial class ClangToolChain : ISPCToolChain
@@ -1099,6 +1104,128 @@ namespace UnrealBuildTool
 				{
 					Arguments.Add("-gsimple-template-names");
 				}
+			}
+
+			GetCompileArguments_TrimPaths(CompileEnvironment, Arguments);
+		}
+
+		/// <summary>
+		/// Escapes and quotes a Clang response-file argument for GNU driver tokenization (llvm::cl::TokenizeGNUCommandLine).
+		/// Returns null when a prefix-map source path contains '=' (which Clang splits on the first '=').
+		/// </summary>
+		internal static string? FormatPrefixMapArgument(string Flag, string From, string To)
+		{
+			if (String.IsNullOrEmpty(From) || From.Contains('=', StringComparison.Ordinal))
+			{
+				return null;
+			}
+			string Raw = $"{Flag}={From}={To}";
+			return $"\"{Raw.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal)}\"";
+		}
+
+		/// <summary>
+		/// Emits Clang path sanitization flags (-fmacro-prefix-map / -ffile-prefix-map / -fdebug-compilation-dir=.)
+		/// to strip local host/user prefixes from macros, PCH-expanded headers, and (in Object/deterministic mode) DWARF debug info.
+		/// Compiler diagnostics stay absolute via -fdiagnostics-absolute-paths.
+		/// Uses CompileEnvironment.RootPaths (rather than TargetRules.ProjectFile) so Shared build-environment Engine modules
+		/// and Shared PCHs never embed project-specific prefix maps.
+		/// </summary>
+		protected virtual void GetCompileArguments_TrimPaths(CppCompileEnvironment CompileEnvironment, List<string> Arguments)
+		{
+			if (CompileEnvironment.RootPaths.bUseVfs || CompilerVersionLessThan(10, 0, 0))
+			{
+				return;
+			}
+
+			ClangTrimPathsMode EffectiveMode = CompilerToolchainOverlay.ResolveClangTrimPathsMode(CompileEnvironment.ClangTrimPaths, CompileEnvironment.bDeterministic);
+			if (EffectiveMode == ClangTrimPathsMode.None)
+			{
+				return;
+			}
+
+			string Flag = EffectiveMode == ClangTrimPathsMode.Object ? "-ffile-prefix-map" : "-fmacro-prefix-map";
+
+			static string NormalizePrefixPath(DirectoryReference Dir) => Dir.FullName.Replace('\\', '/').TrimEnd('/');
+
+			// Order from general to most-specific so both Clang (longest-prefix) and last-wins parsers agree.
+			// Paths under Engine/Source map to '.' matching UBT's WorkingDirectory (Engine/Source).
+			List<(string From, string To)> Mappings =
+			[
+				(NormalizePrefixPath(Unreal.RootDirectory), "../.."),
+				(NormalizePrefixPath(Unreal.EngineDirectory), ".."),
+				(NormalizePrefixPath(Unreal.EngineSourceDirectory), "."),
+			];
+
+			// Pull Project and extra roots (e.g. Apple PortableToolchain) from CompileEnvironment.RootPaths so Shared
+			// build-environment Engine modules / Shared PCHs are never polluted with a specific project's path.
+			foreach ((uint RootId, DirectoryReference VfsRoot, DirectoryReference LocalRoot) in CompileEnvironment.RootPaths)
+			{
+				if (LocalRoot.IsUnderDirectory(Unreal.RootDirectory))
+				{
+					continue;
+				}
+				if (RootId == (uint)CppRootPathFolder.Project)
+				{
+					string ProjectLabel = LocalRoot.GetDirectoryName();
+					if (!String.IsNullOrWhiteSpace(ProjectLabel))
+					{
+						Mappings.Add((NormalizePrefixPath(LocalRoot), ProjectLabel));
+					}
+				}
+				else if (RootId >= (uint)CppRootPathFolder.Count)
+				{
+					string ExtraLabel = VfsRoot.GetDirectoryName();
+					if (!String.IsNullOrWhiteSpace(ExtraLabel))
+					{
+						Mappings.Add((NormalizePrefixPath(LocalRoot), ExtraLabel));
+					}
+				}
+			}
+
+			if (Info.BasePath != null && !Info.BasePath.IsUnderDirectory(Unreal.RootDirectory))
+			{
+				Mappings.Add((NormalizePrefixPath(Info.BasePath), $"{CompileEnvironment.Platform}SDK"));
+			}
+
+			// Also sanitize external compiler toolchain overlays (e.g. ~/.compiler-toolchain/llvm on Linux) whose builtin headers
+			// live outside Info.BasePath (sysroot) and Unreal.RootDirectory.
+			DirectoryReference? ClangPrefix = Info.Clang.Directory.ParentDirectory;
+			if (ClangPrefix != null
+				&& !ClangPrefix.IsUnderDirectory(Unreal.RootDirectory)
+				&& (Info.BasePath == null || !ClangPrefix.IsUnderDirectory(Info.BasePath)))
+			{
+				Mappings.Add((NormalizePrefixPath(ClangPrefix), "ClangToolchain"));
+			}
+
+			HashSet<string> Seen = new(StringComparer.Ordinal);
+			foreach ((string From, string To) in Mappings)
+			{
+				if (!String.IsNullOrEmpty(From) && Seen.Add(From))
+				{
+					string? Formatted = FormatPrefixMapArgument(Flag, From, To);
+					if (Formatted != null)
+					{
+						Arguments.Add(Formatted);
+					}
+					// On Windows cross-compile hosts, Clang may see backslash-delimited paths as well.
+					if (OperatingSystem.IsWindows())
+					{
+						string NativeFrom = From.Replace('/', '\\');
+						if (Seen.Add(NativeFrom))
+						{
+							string? NativeFormatted = FormatPrefixMapArgument(Flag, NativeFrom, To);
+							if (NativeFormatted != null)
+							{
+								Arguments.Add(NativeFormatted);
+							}
+						}
+					}
+				}
+			}
+
+			if (EffectiveMode == ClangTrimPathsMode.Object && CompilerVersionGreaterOrEqual(13, 0, 0))
+			{
+				Arguments.Add("-fdebug-compilation-dir=.");
 			}
 		}
 

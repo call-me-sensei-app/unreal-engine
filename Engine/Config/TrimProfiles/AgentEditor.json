@@ -27,5 +27,15 @@
 	"bWithPerfCounters": false,
 	"bCompileIoStoreOnDemand": false,
 	"bEnableTraceSecureConnection": false,
-	"bUseGameplayDebugger": false
+	"bUseGameplayDebugger": false,
+	"Development": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "Full",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Test": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "Full",
+		"DebugInfoSimpleTemplateNames": "Full"
+	}
 }

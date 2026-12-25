@@ -378,6 +378,14 @@ static FAutoConsoleVariableRef CVarFrustumCullUseFastIntersect(
 	ECVF_RenderThreadSafe
 );
 
+static bool GFrustumCullUseSimd4 = true;
+static FAutoConsoleVariableRef CVarFrustumCullUseSimd4(
+	TEXT("r.Visibility.FrustumCull.UseSimd4"),
+	GFrustumCullUseSimd4,
+	TEXT("Use 4-box SIMD SoA frustum culling for up to 8 frustum planes."),
+	ECVF_RenderThreadSafe
+);
+
 static int32 GOcclusionCullMaxQueriesPerTask = 0;
 static FAutoConsoleVariableRef CVarOcclusionCullMaxQueriesPerTask(
 	TEXT("r.Visibility.OcclusionCull.MaxQueriesPerTask"),
@@ -542,41 +550,107 @@ bool FViewInfo::IsDistanceCulled_AnyThread(float DistanceSquared, float InMinDra
 	return bDistanceCulled && !bOutMayBeFading;
 }
 
-inline bool IntersectBox8Plane(const FVector& InOrigin, const FVector& InExtent, const FPlane*PermutedPlanePtr)
+/** Pre-loaded 8 permuted planes with pre-computed absolute normals to avoid reloading and re-absing per primitive. */
+struct FFrustumPlanes8
 {
-	// this removes a lot of the branches as we know there's 8 planes
-	// copied directly out of ConvexVolume.cpp
+	VectorRegister PlanesX_0;
+	VectorRegister PlanesY_0;
+	VectorRegister PlanesZ_0;
+	VectorRegister PlanesW_0;
+	VectorRegister AbsPlanesX_0;
+	VectorRegister AbsPlanesY_0;
+	VectorRegister AbsPlanesZ_0;
+
+	VectorRegister PlanesX_1;
+	VectorRegister PlanesY_1;
+	VectorRegister PlanesZ_1;
+	VectorRegister PlanesW_1;
+	VectorRegister AbsPlanesX_1;
+	VectorRegister AbsPlanesY_1;
+	VectorRegister AbsPlanesZ_1;
+
+	FORCEINLINE void Init(const FPlane* PermutedPlanePtr)
+	{
+		PlanesX_0 = VectorLoadAligned(&PermutedPlanePtr[0]);
+		PlanesY_0 = VectorLoadAligned(&PermutedPlanePtr[1]);
+		PlanesZ_0 = VectorLoadAligned(&PermutedPlanePtr[2]);
+		PlanesW_0 = VectorLoadAligned(&PermutedPlanePtr[3]);
+		AbsPlanesX_0 = VectorAbs(PlanesX_0);
+		AbsPlanesY_0 = VectorAbs(PlanesY_0);
+		AbsPlanesZ_0 = VectorAbs(PlanesZ_0);
+
+		PlanesX_1 = VectorLoadAligned(&PermutedPlanePtr[4]);
+		PlanesY_1 = VectorLoadAligned(&PermutedPlanePtr[5]);
+		PlanesZ_1 = VectorLoadAligned(&PermutedPlanePtr[6]);
+		PlanesW_1 = VectorLoadAligned(&PermutedPlanePtr[7]);
+		AbsPlanesX_1 = VectorAbs(PlanesX_1);
+		AbsPlanesY_1 = VectorAbs(PlanesY_1);
+		AbsPlanesZ_1 = VectorAbs(PlanesZ_1);
+	}
+};
+
+/** Pre-broadcast actual frustum planes (1..8) for 4-box SoA SIMD culling without redundant padded plane tests. */
+struct FFrustumPlaneSOA
+{
+	VectorRegister4Double NX;
+	VectorRegister4Double NY;
+	VectorRegister4Double NZ;
+	VectorRegister4Double W;
+	VectorRegister4Double AbsNX;
+	VectorRegister4Double AbsNY;
+	VectorRegister4Double AbsNZ;
+};
+
+struct FFrustumPlanesSOA
+{
+	static constexpr int32 MaxPlanes = 8;
+	FFrustumPlaneSOA Planes[MaxPlanes];
+	int32 NumPlanes = 0;
+
+	FORCEINLINE void Init(const FConvexVolume& Volume)
+	{
+		const int32 Count = Volume.Planes.Num();
+		checkSlow(Count >= 0 && Count <= MaxPlanes);
+		NumPlanes = Count;
+		const FPlane* RESTRICT PlaneData = Volume.Planes.GetData();
+		for (int32 PlaneIndex = 0; PlaneIndex < Count; ++PlaneIndex)
+		{
+			const FPlane& P = PlaneData[PlaneIndex];
+			FFrustumPlaneSOA& Dst = Planes[PlaneIndex];
+			Dst.NX = VectorSetDouble1(P.X);
+			Dst.NY = VectorSetDouble1(P.Y);
+			Dst.NZ = VectorSetDouble1(P.Z);
+			Dst.W  = VectorSetDouble1(P.W);
+			Dst.AbsNX = VectorSetDouble1(FMath::Abs(P.X));
+			Dst.AbsNY = VectorSetDouble1(FMath::Abs(P.Y));
+			Dst.AbsNZ = VectorSetDouble1(FMath::Abs(P.Z));
+		}
+	}
+};
+
+FORCEINLINE bool IntersectBox8Plane(const FVector& InOrigin, const FVector& InExtent, const FFrustumPlanes8& Planes)
+{
 	const VectorRegister Origin = VectorLoadFloat3(&InOrigin);
 	const VectorRegister Extent = VectorLoadFloat3(&InExtent);
 
-	const VectorRegister PlanesX_0 = VectorLoadAligned(&PermutedPlanePtr[0]);
-	const VectorRegister PlanesY_0 = VectorLoadAligned(&PermutedPlanePtr[1]);
-	const VectorRegister PlanesZ_0 = VectorLoadAligned(&PermutedPlanePtr[2]);
-	const VectorRegister PlanesW_0 = VectorLoadAligned(&PermutedPlanePtr[3]);
-
-	const VectorRegister PlanesX_1 = VectorLoadAligned(&PermutedPlanePtr[4]);
-	const VectorRegister PlanesY_1 = VectorLoadAligned(&PermutedPlanePtr[5]);
-	const VectorRegister PlanesZ_1 = VectorLoadAligned(&PermutedPlanePtr[6]);
-	const VectorRegister PlanesW_1 = VectorLoadAligned(&PermutedPlanePtr[7]);
-
 	// Splat origin into 3 vectors
-	VectorRegister OrigX = VectorReplicate(Origin, 0);
-	VectorRegister OrigY = VectorReplicate(Origin, 1);
-	VectorRegister OrigZ = VectorReplicate(Origin, 2);
+	const VectorRegister OrigX = VectorReplicate(Origin, 0);
+	const VectorRegister OrigY = VectorReplicate(Origin, 1);
+	const VectorRegister OrigZ = VectorReplicate(Origin, 2);
 	// Splat the already abs Extent for the push out calculation
-	VectorRegister AbsExtentX = VectorReplicate(Extent, 0);
-	VectorRegister AbsExtentY = VectorReplicate(Extent, 1);
-	VectorRegister AbsExtentZ = VectorReplicate(Extent, 2);
+	const VectorRegister AbsExtentX = VectorReplicate(Extent, 0);
+	const VectorRegister AbsExtentY = VectorReplicate(Extent, 1);
+	const VectorRegister AbsExtentZ = VectorReplicate(Extent, 2);
 
 	// Calculate the distance (x * x) + (y * y) + (z * z) - w
-	VectorRegister DistX_0 = VectorMultiply(OrigX, PlanesX_0);
-	VectorRegister DistY_0 = VectorMultiplyAdd(OrigY, PlanesY_0, DistX_0);
-	VectorRegister DistZ_0 = VectorMultiplyAdd(OrigZ, PlanesZ_0, DistY_0);
-	VectorRegister Distance_0 = VectorSubtract(DistZ_0, PlanesW_0);
+	const VectorRegister DistX_0 = VectorMultiply(OrigX, Planes.PlanesX_0);
+	const VectorRegister DistY_0 = VectorMultiplyAdd(OrigY, Planes.PlanesY_0, DistX_0);
+	const VectorRegister DistZ_0 = VectorMultiplyAdd(OrigZ, Planes.PlanesZ_0, DistY_0);
+	const VectorRegister Distance_0 = VectorSubtract(DistZ_0, Planes.PlanesW_0);
 	// Now do the push out FMath::Abs(x * x) + FMath::Abs(y * y) + FMath::Abs(z * z)
-	VectorRegister PushX_0 = VectorMultiply(AbsExtentX, VectorAbs(PlanesX_0));
-	VectorRegister PushY_0 = VectorMultiplyAdd(AbsExtentY, VectorAbs(PlanesY_0), PushX_0);
-	VectorRegister PushOut_0 = VectorMultiplyAdd(AbsExtentZ, VectorAbs(PlanesZ_0), PushY_0);
+	const VectorRegister PushX_0 = VectorMultiply(AbsExtentX, Planes.AbsPlanesX_0);
+	const VectorRegister PushY_0 = VectorMultiplyAdd(AbsExtentY, Planes.AbsPlanesY_0, PushX_0);
+	const VectorRegister PushOut_0 = VectorMultiplyAdd(AbsExtentZ, Planes.AbsPlanesZ_0, PushY_0);
 
 	// Check for completely outside
 	if (VectorAnyGreaterThan(Distance_0, PushOut_0))
@@ -585,14 +659,14 @@ inline bool IntersectBox8Plane(const FVector& InOrigin, const FVector& InExtent,
 	}
 
 	// Calculate the distance (x * x) + (y * y) + (z * z) - w
-	VectorRegister DistX_1 = VectorMultiply(OrigX, PlanesX_1);
-	VectorRegister DistY_1 = VectorMultiplyAdd(OrigY, PlanesY_1, DistX_1);
-	VectorRegister DistZ_1 = VectorMultiplyAdd(OrigZ, PlanesZ_1, DistY_1);
-	VectorRegister Distance_1 = VectorSubtract(DistZ_1, PlanesW_1);
+	const VectorRegister DistX_1 = VectorMultiply(OrigX, Planes.PlanesX_1);
+	const VectorRegister DistY_1 = VectorMultiplyAdd(OrigY, Planes.PlanesY_1, DistX_1);
+	const VectorRegister DistZ_1 = VectorMultiplyAdd(OrigZ, Planes.PlanesZ_1, DistY_1);
+	const VectorRegister Distance_1 = VectorSubtract(DistZ_1, Planes.PlanesW_1);
 	// Now do the push out FMath::Abs(x * x) + FMath::Abs(y * y) + FMath::Abs(z * z)
-	VectorRegister PushX_1 = VectorMultiply(AbsExtentX, VectorAbs(PlanesX_1));
-	VectorRegister PushY_1 = VectorMultiplyAdd(AbsExtentY, VectorAbs(PlanesY_1), PushX_1);
-	VectorRegister PushOut_1 = VectorMultiplyAdd(AbsExtentZ, VectorAbs(PlanesZ_1), PushY_1);
+	const VectorRegister PushX_1 = VectorMultiply(AbsExtentX, Planes.AbsPlanesX_1);
+	const VectorRegister PushY_1 = VectorMultiplyAdd(AbsExtentY, Planes.AbsPlanesY_1, PushX_1);
+	const VectorRegister PushOut_1 = VectorMultiplyAdd(AbsExtentZ, Planes.AbsPlanesZ_1, PushY_1);
 
 	// Check for completely outside
 	if (VectorAnyGreaterThan(Distance_1, PushOut_1))
@@ -600,6 +674,110 @@ inline bool IntersectBox8Plane(const FVector& InOrigin, const FVector& InExtent,
 		return false;
 	}
 	return true;
+}
+
+/** Single-pass 8-plane box intersection + partial-outside outcode test for octree node culling. */
+FORCEINLINE bool IntersectBox8PlaneOutcode(const FVector4& InOrigin, const FVector4& InExtent, const FFrustumPlanes8& Planes, bool& bOutPartiallyOutside)
+{
+	const VectorRegister Origin = VectorLoadAligned(&InOrigin);
+	const VectorRegister AbsExt = VectorAbs(VectorLoadAligned(&InExtent));
+
+	const VectorRegister OrigX = VectorReplicate(Origin, 0);
+	const VectorRegister OrigY = VectorReplicate(Origin, 1);
+	const VectorRegister OrigZ = VectorReplicate(Origin, 2);
+	const VectorRegister AbsExtentX = VectorReplicate(AbsExt, 0);
+	const VectorRegister AbsExtentY = VectorReplicate(AbsExt, 1);
+	const VectorRegister AbsExtentZ = VectorReplicate(AbsExt, 2);
+
+	const VectorRegister DistX_0 = VectorMultiply(OrigX, Planes.PlanesX_0);
+	const VectorRegister DistY_0 = VectorMultiplyAdd(OrigY, Planes.PlanesY_0, DistX_0);
+	const VectorRegister DistZ_0 = VectorMultiplyAdd(OrigZ, Planes.PlanesZ_0, DistY_0);
+	const VectorRegister Distance_0 = VectorSubtract(DistZ_0, Planes.PlanesW_0);
+	const VectorRegister PushX_0 = VectorMultiply(AbsExtentX, Planes.AbsPlanesX_0);
+	const VectorRegister PushY_0 = VectorMultiplyAdd(AbsExtentY, Planes.AbsPlanesY_0, PushX_0);
+	const VectorRegister PushOut_0 = VectorMultiplyAdd(AbsExtentZ, Planes.AbsPlanesZ_0, PushY_0);
+
+	if (VectorAnyGreaterThan(Distance_0, PushOut_0))
+	{
+		bOutPartiallyOutside = true;
+		return false;
+	}
+
+	const VectorRegister DistX_1 = VectorMultiply(OrigX, Planes.PlanesX_1);
+	const VectorRegister DistY_1 = VectorMultiplyAdd(OrigY, Planes.PlanesY_1, DistX_1);
+	const VectorRegister DistZ_1 = VectorMultiplyAdd(OrigZ, Planes.PlanesZ_1, DistY_1);
+	const VectorRegister Distance_1 = VectorSubtract(DistZ_1, Planes.PlanesW_1);
+	const VectorRegister PushX_1 = VectorMultiply(AbsExtentX, Planes.AbsPlanesX_1);
+	const VectorRegister PushY_1 = VectorMultiplyAdd(AbsExtentY, Planes.AbsPlanesY_1, PushX_1);
+	const VectorRegister PushOut_1 = VectorMultiplyAdd(AbsExtentZ, Planes.AbsPlanesZ_1, PushY_1);
+
+	if (VectorAnyGreaterThan(Distance_1, PushOut_1))
+	{
+		bOutPartiallyOutside = true;
+		return false;
+	}
+
+	bOutPartiallyOutside =
+		VectorAnyGreaterThan(Distance_0, VectorNegate(PushOut_0)) != 0 ||
+		VectorAnyGreaterThan(Distance_1, VectorNegate(PushOut_1)) != 0;
+	return true;
+}
+
+/**
+ * Portable 4-box SIMD frustum test (ARM64 NEON + x86 SSE2/AVX + FPU via VectorRegister4Double).
+ * Preserves full LWC double precision and identical FMA operation order to FConvexVolume::IntersectBox.
+ * Returns a 4-bit mask where bit i is 1 iff Bounds4[i] has SphereRadius > 0 and intersects all frustum planes.
+ */
+FORCEINLINE uint32 IntersectBox4WithRadiusCheck(const FFrustumPlanesSOA& RESTRICT PlanesSOA, const FPrimitiveBounds* RESTRICT Bounds4)
+{
+	const FBoxSphereBounds& B0 = Bounds4[0].BoxSphereBounds;
+	const FBoxSphereBounds& B1 = Bounds4[1].BoxSphereBounds;
+	const FBoxSphereBounds& B2 = Bounds4[2].BoxSphereBounds;
+	const FBoxSphereBounds& B3 = Bounds4[3].BoxSphereBounds;
+
+	// Zero or negative sphere radius indicates not visible (matches Bounds.BoxSphereBounds.SphereRadius > 0, including NaN).
+	const VectorRegister4Double Radius = MakeVectorRegisterDouble(B0.SphereRadius, B1.SphereRadius, B2.SphereRadius, B3.SphereRadius);
+	const uint32 ValidRadiusBits = VectorMaskBits(VectorCompareGT(Radius, VectorZeroDouble()));
+	if (ValidRadiusBits == 0)
+	{
+		return 0;
+	}
+
+	const VectorRegister4Double OrigX = MakeVectorRegisterDouble(B0.Origin.X, B1.Origin.X, B2.Origin.X, B3.Origin.X);
+	const VectorRegister4Double OrigY = MakeVectorRegisterDouble(B0.Origin.Y, B1.Origin.Y, B2.Origin.Y, B3.Origin.Y);
+	const VectorRegister4Double OrigZ = MakeVectorRegisterDouble(B0.Origin.Z, B1.Origin.Z, B2.Origin.Z, B3.Origin.Z);
+
+	const VectorRegister4Double AbsExtX = VectorAbs(MakeVectorRegisterDouble(B0.BoxExtent.X, B1.BoxExtent.X, B2.BoxExtent.X, B3.BoxExtent.X));
+	const VectorRegister4Double AbsExtY = VectorAbs(MakeVectorRegisterDouble(B0.BoxExtent.Y, B1.BoxExtent.Y, B2.BoxExtent.Y, B3.BoxExtent.Y));
+	const VectorRegister4Double AbsExtZ = VectorAbs(MakeVectorRegisterDouble(B0.BoxExtent.Z, B1.BoxExtent.Z, B2.BoxExtent.Z, B3.BoxExtent.Z));
+
+	VectorRegister4Double OutsideMask = VectorZeroDouble();
+	const int32 NumPlanes = PlanesSOA.NumPlanes;
+	const FFrustumPlaneSOA* RESTRICT Planes = PlanesSOA.Planes;
+	for (int32 PlaneIndex = 0; PlaneIndex < NumPlanes; ++PlaneIndex)
+	{
+		const FFrustumPlaneSOA& P = Planes[PlaneIndex];
+		const VectorRegister4Double DistX = VectorMultiply(OrigX, P.NX);
+		const VectorRegister4Double DistY = VectorMultiplyAdd(OrigY, P.NY, DistX);
+		const VectorRegister4Double DistZ = VectorMultiplyAdd(OrigZ, P.NZ, DistY);
+		const VectorRegister4Double Distance = VectorSubtract(DistZ, P.W);
+
+		const VectorRegister4Double PushX = VectorMultiply(AbsExtX, P.AbsNX);
+		const VectorRegister4Double PushY = VectorMultiplyAdd(AbsExtY, P.AbsNY, PushX);
+		const VectorRegister4Double PushOut = VectorMultiplyAdd(AbsExtZ, P.AbsNZ, PushY);
+
+		OutsideMask = VectorBitwiseOr(OutsideMask, VectorCompareGT(Distance, PushOut));
+	}
+
+	const uint32 OutsideBits = VectorMaskBits(OutsideMask);
+	return ValidRadiusBits & (~OutsideBits);
+}
+
+inline bool IntersectBox8Plane(const FVector& InOrigin, const FVector& InExtent, const FPlane* PermutedPlanePtr)
+{
+	FFrustumPlanes8 Planes;
+	Planes.Init(PermutedPlanePtr);
+	return IntersectBox8Plane(InOrigin, InExtent, Planes);
 }
 
 struct FFrustumCullingFlags
@@ -614,7 +792,7 @@ struct FFrustumCullingFlags
 };
 
 // Returns true if the frustum and bounds intersect
-inline bool IsPrimitiveVisible(FViewInfo& View, const FPlane* PermutedPlanePtr, const FConvexVolume& ViewCullingFrustum, const FPrimitiveBounds& Bounds, int32 VisibilityId, FFrustumCullingFlags Flags)
+inline bool IsPrimitiveVisible(FViewInfo& View, const FFrustumPlanes8* HoistedPlanes, const FConvexVolume& ViewCullingFrustum, const FPrimitiveBounds& Bounds, int32 VisibilityId, FFrustumCullingFlags Flags)
 {
 	// The custom culling and sphere culling are additional tests, meaning that if they pass, the
 	// remaining culling tests will still be performed.  If any of the tests fail, then the primitive
@@ -632,7 +810,7 @@ inline bool IsPrimitiveVisible(FViewInfo& View, const FPlane* PermutedPlanePtr, 
 
 	if (Flags.bUseFastIntersect)
 	{
-		return IntersectBox8Plane(Bounds.BoxSphereBounds.Origin, Bounds.BoxSphereBounds.BoxExtent, PermutedPlanePtr);
+		return IntersectBox8Plane(Bounds.BoxSphereBounds.Origin, Bounds.BoxSphereBounds.BoxExtent, *HoistedPlanes);
 	}
 	else
 	{
@@ -779,11 +957,18 @@ static void CullOctree(const FScene& Scene, FViewInfo& View, const FFrustumCulli
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(SceneVisibility_CullOctree);
 
+	const int32 NumNodes = Scene.PrimitiveOctree.GetNumNodes();
 	// Two bits per octree node, 1st bit is Inside Frustum, 2nd bit is Outside Frustum
-	OutVisibleNodes.Init(false, Scene.PrimitiveOctree.GetNumNodes() * 2);
+	OutVisibleNodes.Init(false, NumNodes * 2);
+
+	FFrustumPlanes8 HoistedPlanes;
+	if (Flags.bUseFastIntersect)
+	{
+		HoistedPlanes.Init(ViewCullingFrustum.PermutedPlanes.GetData());
+	}
 
 	Scene.PrimitiveOctree.FindNodesWithPredicate(
-		[&View, &OutVisibleNodes, &Flags, &ViewCullingFrustum](FScenePrimitiveOctree::FNodeIndex ParentNodeIndex, FScenePrimitiveOctree::FNodeIndex NodeIndex, const FBoxCenterAndExtent& NodeBounds)
+		[&OutVisibleNodes, &Flags, &ViewCullingFrustum, &HoistedPlanes](FScenePrimitiveOctree::FNodeIndex ParentNodeIndex, FScenePrimitiveOctree::FNodeIndex NodeIndex, const FBoxCenterAndExtent& NodeBounds)
 		{
 			// If the parent node is completely contained there is no need to test containment
 			if (ParentNodeIndex != INDEX_NONE && !OutVisibleNodes[(ParentNodeIndex * 2) + 1])
@@ -793,22 +978,24 @@ static void CullOctree(const FScene& Scene, FViewInfo& View, const FFrustumCulli
 				return true;
 			}
 
-			const FPlane* PermutedPlanePtr = ViewCullingFrustum.PermutedPlanes.GetData();
 			bool bIntersects = false;
+			bool bPartiallyOutside = true;
 
 			if (Flags.bUseFastIntersect)
 			{
-				bIntersects = IntersectBox8Plane(NodeBounds.Center, NodeBounds.Extent, PermutedPlanePtr);
+				bIntersects = IntersectBox8PlaneOutcode(NodeBounds.Center, NodeBounds.Extent, HoistedPlanes, bPartiallyOutside);
 			}
 			else
 			{
-				bIntersects = ViewCullingFrustum.IntersectBox(NodeBounds.Center, NodeBounds.Extent);
+				const FOutcode Outcode = ViewCullingFrustum.GetBoxIntersectionOutcode(NodeBounds.Center, NodeBounds.Extent);
+				bIntersects = Outcode.GetInside();
+				bPartiallyOutside = Outcode.GetOutside();
 			}
 
 			if (bIntersects)
 			{
 				OutVisibleNodes[NodeIndex * 2] = true;
-				OutVisibleNodes[NodeIndex * 2 + 1] = ViewCullingFrustum.GetBoxIntersectionOutcode(NodeBounds.Center, NodeBounds.Extent).GetOutside();
+				OutVisibleNodes[NodeIndex * 2 + 1] = bPartiallyOutside;
 			}
 
 			return bIntersects;
@@ -817,6 +1004,15 @@ static void CullOctree(const FScene& Scene, FViewInfo& View, const FFrustumCulli
 		{
 
 		});
+
+	// Safety guard: primitives not inserted into the octree (e.g. Nanite meshes when ShouldSkipNaniteLPIs is true)
+	// and LWC primitives outside root bounds retain PrimitiveOctreeIndex == 0. If root node 0 is outside the frustum,
+	// mark it visible + partially outside so those primitives fall through to exact per-primitive bounds testing.
+	if (NumNodes > 0 && !OutVisibleNodes[0])
+	{
+		OutVisibleNodes[0] = true;
+		OutVisibleNodes[1] = true;
+	}
 }
 
 static void UpdateAlwaysVisible(const FScene& Scene, FViewInfo& View, FFrustumCullingFlags Flags, const FVisibilityTaskConfig& TaskConfig, int32 TaskIndex, float CurrentWorldTime)
@@ -834,39 +1030,49 @@ static void UpdateAlwaysVisible(const FScene& Scene, FViewInfo& View, FFrustumCu
 
 	const bool bRayTracingEnabled = IsRayTracingEnabled(View.GetShaderPlatform()) && View.IsRayTracingAllowedForView();
 	const FRayTracingCullingHelper RayTracingCullingHelper(Scene, bRayTracingEnabled);
+#else
+	constexpr bool bRayTracingEnabled = false;
 #endif
 
-	for (int32 WordIndex = TaskWordOffset; WordIndex < TaskWordOffset + int32(TaskConfig.AlwaysVisible.NumWordsPerTask) && WordIndex * NumBitsPerDWORD < BitArrayNumInner; ++WordIndex)
+	const int32 EndWord = TaskWordOffset + int32(TaskConfig.AlwaysVisible.NumWordsPerTask);
+
+	if (!bRayTracingEnabled)
+	{
+		for (int32 WordIndex = TaskWordOffset; WordIndex < EndWord && WordIndex * NumBitsPerDWORD < BitArrayNumInner; ++WordIndex)
+		{
+			const int32 Remaining = BitArrayNumInner - WordIndex * NumBitsPerDWORD;
+			VisWords[StartWord + WordIndex] = (Remaining >= NumBitsPerDWORD) ? 0xFFFFFFFFu : ((1u << Remaining) - 1u);
+		}
+		return;
+	}
+
+#if RHI_RAYTRACING
+	for (int32 WordIndex = TaskWordOffset; WordIndex < EndWord && WordIndex * NumBitsPerDWORD < BitArrayNumInner; ++WordIndex)
 	{
 		uint32 Mask = 0x1;
 
 		uint32 VisBits = 0;
-	#if RHI_RAYTRACING
 		uint32 RayTracingBits = 0;
-	#endif
 
 		for (int32 BitSubIndex = 0; BitSubIndex < NumBitsPerDWORD && WordIndex * NumBitsPerDWORD + BitSubIndex < BitArrayNumInner; ++BitSubIndex, Mask <<= 1)
-			{
+		{
 			const int32 Index = (StartWord + WordIndex) * NumBitsPerDWORD + BitSubIndex;
 			VisBits |= Mask;
 
-		#if RHI_RAYTRACING
-			if (bRayTracingEnabled && !IsPrimitiveHidden(Scene, View, Index, Flags) && !RayTracingCullingHelper.ShouldCull(Scene, View, Index))
-					{
-						RayTracingBits |= Mask;
-					}
-		#endif
+			if (!IsPrimitiveHidden(Scene, View, Index, Flags) && !RayTracingCullingHelper.ShouldCull(Scene, View, Index))
+			{
+				RayTracingBits |= Mask;
 			}
+		}
 
 		VisWords[StartWord + WordIndex] = VisBits;
 
-	#if RHI_RAYTRACING
-			if (RayTracingBits)
-			{
+		if (RayTracingBits)
+		{
 			RTWords[StartWord + WordIndex] = RayTracingBits;
 		}
-	#endif
 	}
+#endif
 }
 
 float ScreenVisibilityGetMinScreenBoundsRadiusSquared(const FSceneView& View)
@@ -896,48 +1102,502 @@ bool IsScreenSizeCullingElligible(FViewInfo& View, const FBoxSphereBounds& Bound
 		return false;
 	}
 
-	// Never cull if we are close enough to the object to be culled
-	if (GMinScreenBoundsIgnoreDistance > 0.0f &&
-		((Bounds.Origin - View.CullingOrigin).Length() - Bounds.SphereRadius) < GMinScreenBoundsIgnoreDistance)
+	// Never cull if we are close enough to the object to be culled (squared comparison avoids sqrt)
+	if (GMinScreenBoundsIgnoreDistance > 0.0f)
 	{
-		return false;
+		const double IgnoreThreshold = double(GMinScreenBoundsIgnoreDistance) + Bounds.SphereRadius;
+		if (IgnoreThreshold > 0.0 && FVector::DistSquared(Bounds.Origin, View.CullingOrigin) < IgnoreThreshold * IgnoreThreshold)
+		{
+			return false;
+		}
 	}
 
 	return true;
 }
 
-static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFlags Flags, float MaxDrawDistanceScale, const FHLODVisibilityState* const HLODState, const FSceneBitArray* VisibleNodes, const FVisibilityTaskConfig& TaskConfig, int32 TaskIndex)
+/** Loop-invariant parameters hoisted outside the FrustumCull primitive loop. */
+struct FFrustumCullPostParams
+{
+	FVector ViewOriginForDistanceCulling;
+	FVector ViewOriginForScreenSize;
+	FPrimitiveSceneProxy* const* RESTRICT PrimitiveSceneProxiesData;
+	const FHLODVisibilityState* RESTRICT HLODState;
+	float MaxDrawDistanceScale;
+	float FadeRadius;
+	float MinScreenBoundsRadiusSquared;
+	float ScreenMultiple;
+	double ProjMatrixM23;
+	float MinScreenBoundsSphereRadiusCutoff;
+	float MinScreenBoundsIgnoreDistance;
+	bool bEnableScreenSizeCulling;
+	bool bSameViewAndCullingOrigin;
+	bool bShowFlagDistanceCulledPrimitives;
+	bool bDistanceCullToSphereEdge;
+};
+
+/**
+ * Evaluates HLOD, screen-size, and squared-distance culling (zero sqrt, zero division) for a primitive
+ * that has already passed hidden/radius/frustum checks.
+ */
+FORCEINLINE bool EvaluatePostFrustumCulling(
+	int32 Index,
+	const FPrimitiveBounds& RESTRICT Bounds,
+	const FFrustumCullPostParams& RESTRICT Params,
+	bool bShouldDistanceCull,
+	bool& bOutFading,
+	bool& bOutFarDistanceCulled)
+{
+	bool bHasDistSqToCullingOrigin = false;
+	double DistSqToCullingOrigin = 0.0;
+
+	// Screen size culling (hoisted projection constants, squared ignore-distance, division-free test)
+	if (Params.bEnableScreenSizeCulling)
+	{
+		const double SphereRadius = Bounds.BoxSphereBounds.SphereRadius;
+		if (SphereRadius >= Params.MinScreenBoundsSphereRadiusCutoff)
+		{
+			bool bEligible = true;
+			if (Params.MinScreenBoundsIgnoreDistance > 0.0f)
+			{
+				DistSqToCullingOrigin = FVector::DistSquared(Bounds.BoxSphereBounds.Origin, Params.ViewOriginForDistanceCulling);
+				bHasDistSqToCullingOrigin = true;
+				const double IgnoreThreshold = double(Params.MinScreenBoundsIgnoreDistance) + SphereRadius;
+				if (IgnoreThreshold > 0.0 && DistSqToCullingOrigin < IgnoreThreshold * IgnoreThreshold)
+				{
+					bEligible = false;
+				}
+			}
+
+			if (bEligible)
+			{
+				double DistSqForScreen;
+				if (Params.bSameViewAndCullingOrigin)
+				{
+					if (!bHasDistSqToCullingOrigin)
+					{
+						DistSqToCullingOrigin = FVector::DistSquared(Bounds.BoxSphereBounds.Origin, Params.ViewOriginForDistanceCulling);
+						bHasDistSqToCullingOrigin = true;
+					}
+					DistSqForScreen = DistSqToCullingOrigin;
+				}
+				else
+				{
+					DistSqForScreen = FVector::DistSquared(Bounds.BoxSphereBounds.Origin, Params.ViewOriginForScreenSize);
+				}
+
+				// Equivalent to ComputeBoundsScreenRadiusSquared(...) < MinScreenBoundsRadiusSquared without division
+				// and exact for both perspective (ProjMatrixM23 == 1) and orthographic (ProjMatrixM23 == 0) projections.
+				const float DistSqrScaled = float(DistSqForScreen * Params.ProjMatrixM23);
+				if (FMath::Square(Params.ScreenMultiple * float(SphereRadius)) < Params.MinScreenBoundsRadiusSquared * FMath::Max(1.0f, DistSqrScaled))
+				{
+					return false;
+				}
+			}
+		}
+	}
+
+	if (!bShouldDistanceCull)
+	{
+		return true;
+	}
+
+	// If cull distance is disabled, always show the primitive (except foliage)
+	if (Params.bShowFlagDistanceCulledPrimitives
+		&& !Params.PrimitiveSceneProxiesData[Index]->IsDetailMesh()) // Proxy call is intentionally behind the DistanceCulledPrimitives check to prevent an expensive memory read
+	{
+		return true;
+	}
+
+	// Preserve infinite draw distance
+	const bool bHasMaxDrawDistance = Bounds.MaxCullDistance < FLT_MAX;
+	const bool bHasMinDrawDistance = Bounds.MinDrawDistance > 0;
+
+	if (!bHasMaxDrawDistance && !bHasMinDrawDistance)
+	{
+		return true;
+	}
+
+	const double DistSq = bHasDistSqToCullingOrigin
+		? DistSqToCullingOrigin
+		: FVector::DistSquared(Bounds.BoxSphereBounds.Origin, Params.ViewOriginForDistanceCulling);
+
+	const float MaxDrawDistance = Bounds.MaxCullDistance * Params.MaxDrawDistanceScale;
+	bool bFarDistanceCulled = false;
+	bool bNearDistanceCulled = false;
+
+	if (Params.bDistanceCullToSphereEdge)
+	{
+		// Exact algebraic squared-distance reformulation of ComputeDistances (zero sqrt):
+		//   ClosestDistSq = max(0, D - R)^2 > T^2   <=>  D^2 > (|T| + R)^2
+		//   ClosestDistSq = max(0, D - R)^2 < T^2   <=>  (|T| > 0) && D^2 < (|T| + R)^2
+		//   FurthestDistSq = (D + R)^2 < m^2        <=>  (|m| > R) && D^2 < (|m| - R)^2
+		const double Radius = Bounds.BoxSphereBounds.SphereRadius; // Guaranteed > 0 here
+
+		if (bHasMaxDrawDistance)
+		{
+			if (Params.FadeRadius > 0.0f)
+			{
+				const float MaxFadeDist = FMath::Abs(MaxDrawDistance + Params.FadeRadius);
+				const float MinFadeDist = FMath::Abs(MaxDrawDistance - Params.FadeRadius);
+				const double MaxFadeSum = double(MaxFadeDist) + Radius;
+				const double MinFadeSum = double(MinFadeDist) + Radius;
+				if ((MaxFadeDist > 0.0f && DistSq < MaxFadeSum * MaxFadeSum && DistSq > MinFadeSum * MinFadeSum)
+					&& Params.PrimitiveSceneProxiesData[Index]->IsUsingDistanceCullFade()) // Proxy call is intentionally behind the fade check to prevent an expensive memory read
+				{
+					bOutFading = true;
+				}
+			}
+
+			const double FarSum = double(FMath::Abs(MaxDrawDistance)) + Radius;
+			bFarDistanceCulled = (DistSq > FarSum * FarSum);
+		}
+
+		if (bHasMinDrawDistance)
+		{
+			const double MinDrawDistAbs = double(FMath::Abs(Bounds.MinDrawDistance * Params.MaxDrawDistanceScale));
+			if (MinDrawDistAbs > Radius)
+			{
+				const double NearDiff = MinDrawDistAbs - Radius;
+				bNearDistanceCulled = (DistSq < NearDiff * NearDiff);
+			}
+		}
+	}
+	else
+	{
+		const float DistSqF = float(DistSq);
+
+		if (bHasMaxDrawDistance)
+		{
+			if (Params.FadeRadius > 0.0f)
+			{
+				const float MaxFadeDistanceSquared = FMath::Square(MaxDrawDistance + Params.FadeRadius);
+				const float MinFadeDistanceSquared = FMath::Square(MaxDrawDistance - Params.FadeRadius);
+				if ((DistSqF < MaxFadeDistanceSquared && DistSqF > MinFadeDistanceSquared)
+					&& Params.PrimitiveSceneProxiesData[Index]->IsUsingDistanceCullFade()) // Proxy call is intentionally behind the fade check to prevent an expensive memory read
+				{
+					bOutFading = true;
+				}
+			}
+
+			bFarDistanceCulled = (DistSqF > FMath::Square(MaxDrawDistance));
+		}
+
+		if (bHasMinDrawDistance)
+		{
+			const float MinDrawDistanceSq = FMath::Square(Bounds.MinDrawDistance * Params.MaxDrawDistanceScale);
+			bNearDistanceCulled = (DistSqF < MinDrawDistanceSq);
+		}
+	}
+
+	if (bFarDistanceCulled)
+	{
+		bOutFarDistanceCulled = true;
+	}
+
+	return !(bNearDistanceCulled || bFarDistanceCulled);
+}
+
+template <bool bRayTracingEnabled>
+static int32 FrustumCullImpl(const FScene& Scene, FViewInfo& View, FFrustumCullingFlags Flags, float MaxDrawDistanceScale, const FHLODVisibilityState* const HLODState, const FSceneBitArray* VisibleNodes, const FVisibilityTaskConfig& TaskConfig, int32 TaskIndex)
 {
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_FrustumCull_Loop);
 
-	bool bDisableLODFade = GDisableLODFade || View.bDisableDistanceBasedFadeTransitions;
-	const FPlane* PermutedPlanePtr = View.GetCullingFrustum().PermutedPlanes.GetData();
+	const bool bDisableLODFade = GDisableLODFade || View.bDisableDistanceBasedFadeTransitions;
 	const FConvexVolume& ViewCullingFrustum = View.GetCullingFrustum();
-	FVector ViewOriginForDistanceCulling = View.CullingOrigin;
-	float FadeRadius = bDisableLODFade ? 0.0f : GDistanceFadeMaxTravel;
-	uint8 CustomVisibilityFlags = EOcclusionFlags::CanBeOccluded | EOcclusionFlags::HasPrecomputedVisibility;
+	const uint8 CustomVisibilityFlags = EOcclusionFlags::CanBeOccluded | EOcclusionFlags::HasPrecomputedVisibility;
 
-	int32 BitArrayNumInner = TaskConfig.NumTestedPrimitives;
-
+	const int32 BitArrayNumInner = TaskConfig.NumTestedPrimitives;
 	uint32 NumPrimitivesCulledForTask = 0;
 
 	// Primitives may be explicitly removed from stereo views when using mono
 	const int32 TaskWordOffset = TaskIndex * TaskConfig.FrustumCull.NumWordsPerTask;
+	const int32 EndWord = TaskWordOffset + int32(TaskConfig.FrustumCull.NumWordsPerTask);
 
 	uint32* RESTRICT VisWords = View.PrimitiveVisibilityMap.GetData();
 	uint32* RESTRICT FadeWords = View.PotentiallyFadingPrimitiveMap.GetData();
 #if RHI_RAYTRACING
-	uint32* RESTRICT  RTWords = View.PrimitiveRayTracingVisibilityMap.GetData();
-
-	const bool bRayTracingEnabled = IsRayTracingEnabled(View.GetShaderPlatform()) && View.IsRayTracingAllowedForView();
+	uint32* RESTRICT RTWords = View.PrimitiveRayTracingVisibilityMap.GetData();
 	const FRayTracingCullingHelper RayTracingCullingHelper(Scene, bRayTracingEnabled);
 #endif
 
 	const float MinScreenBoundsRadiusSquared = ScreenVisibilityGetMinScreenBoundsRadiusSquared(View);
+	const FMatrix& ProjMatrix = View.ViewMatrices.GetViewToClip();
 
-	for (int32 WordIndex = TaskWordOffset; WordIndex < TaskWordOffset + int32(TaskConfig.FrustumCull.NumWordsPerTask) && WordIndex * NumBitsPerDWORD < BitArrayNumInner; WordIndex++)
+	FFrustumCullPostParams PostParams;
+	PostParams.ViewOriginForDistanceCulling = View.CullingOrigin;
+	PostParams.ViewOriginForScreenSize = View.ViewMatrices.GetViewOrigin();
+	PostParams.PrimitiveSceneProxiesData = Scene.PrimitiveSceneProxies.GetData();
+	PostParams.HLODState = HLODState;
+	PostParams.MaxDrawDistanceScale = MaxDrawDistanceScale;
+	PostParams.FadeRadius = bDisableLODFade ? 0.0f : GDistanceFadeMaxTravel;
+	PostParams.MinScreenBoundsRadiusSquared = MinScreenBoundsRadiusSquared;
+	PostParams.ScreenMultiple = FMath::Max(0.5f * float(ProjMatrix.M[0][0]), 0.5f * float(ProjMatrix.M[1][1]));
+	PostParams.ProjMatrixM23 = ProjMatrix.M[2][3];
+	PostParams.MinScreenBoundsSphereRadiusCutoff = GMinScreenBoundsSphereRadiusCutoff;
+	PostParams.MinScreenBoundsIgnoreDistance = GMinScreenBoundsIgnoreDistance;
+	PostParams.bEnableScreenSizeCulling = (MinScreenBoundsRadiusSquared > 0.0f);
+	PostParams.bSameViewAndCullingOrigin = (PostParams.ViewOriginForDistanceCulling == PostParams.ViewOriginForScreenSize);
+	PostParams.bShowFlagDistanceCulledPrimitives = View.Family->EngineShowFlags.DistanceCulledPrimitives;
+	PostParams.bDistanceCullToSphereEdge = GDistanceCullToSphereEdge;
+
+	const int32 NumFrustumPlanes = ViewCullingFrustum.Planes.Num();
+	const bool bUseSimd4FastPath =
+		Flags.bShouldVisibilityCull &&
+		GFrustumCullUseSimd4 &&
+		GFrustumCullUseFastIntersect &&
+		!Flags.bUseVisibilityOctree &&
+		!Flags.bUseCustomCulling &&
+		!Flags.bUseSphereTestFirst &&
+		NumFrustumPlanes >= 1 &&
+		NumFrustumPlanes <= FFrustumPlanesSOA::MaxPlanes;
+
+	if (bUseSimd4FastPath)
 	{
-		uint32 Mask = 0x1; 
+		FFrustumPlanesSOA PlanesSOA;
+		PlanesSOA.Init(ViewCullingFrustum);
+
+		FFrustumPlanes8 HoistedPlanes;
+		const bool bHasHoistedPlanes8 = Flags.bUseFastIntersect;
+		if (bHasHoistedPlanes8)
+		{
+			HoistedPlanes.Init(ViewCullingFrustum.PermutedPlanes.GetData());
+		}
+
+		for (int32 WordIndex = TaskWordOffset; WordIndex < EndWord && WordIndex * NumBitsPerDWORD < BitArrayNumInner; WordIndex++)
+		{
+			const int32 WordBaseIndex = WordIndex * NumBitsPerDWORD;
+			const int32 NumInWord = FMath::Min(NumBitsPerDWORD, BitArrayNumInner - WordBaseIndex);
+			// TScenePrimitiveArray uses 1024-element contiguous chunks (1024 % 32 == 0), so all NumInWord <= 32
+			// primitives in a word lie in the same contiguous chunk starting at &Scene.PrimitiveBounds[WordBaseIndex].
+			static_assert(NumBitsPerDWORD == 32, "WordBounds assumes 32-bit visibility words align with TScenePrimitiveArray chunks.");
+			const FPrimitiveBounds* RESTRICT WordBounds = &Scene.PrimitiveBounds[WordBaseIndex];
+			checkSlow(NumInWord <= 0 || &Scene.PrimitiveBounds[WordBaseIndex + NumInWord - 1] == WordBounds + (NumInWord - 1));
+
+			uint32 VisBits = 0;
+			uint32 FadingBits = 0;
+		#if RHI_RAYTRACING
+			uint32 RayTracingBits = 0;
+		#endif
+
+			int32 BitSubIndex = 0;
+			for (; BitSubIndex + 4 <= NumInWord; BitSubIndex += 4)
+			{
+				const int32 GroupIndex = WordBaseIndex + BitSubIndex;
+				if (BitSubIndex + 8 < NumInWord)
+				{
+					FPlatformMisc::Prefetch(WordBounds + BitSubIndex + 8);
+				}
+
+				const uint32 VisMask4 = IntersectBox4WithRadiusCheck(PlanesSOA, WordBounds + BitSubIndex);
+
+				if constexpr (!bRayTracingEnabled)
+				{
+					// Fast skip when all 4 boxes fail radius or frustum culling
+					uint32 SurvivingMask = VisMask4;
+					while (SurvivingMask != 0)
+					{
+						const uint32 Lane = FMath::CountTrailingZeros(SurvivingMask);
+						SurvivingMask &= (SurvivingMask - 1);
+
+						const int32 Index = GroupIndex + int32(Lane);
+						if (IsPrimitiveHidden(Scene, View, Index, Flags))
+						{
+							continue;
+						}
+
+						bool bShouldDistanceCull = true;
+						if (HLODState)
+						{
+							if (HLODState->IsNodeForcedVisible(Index))
+							{
+								bShouldDistanceCull = false;
+							}
+							else if (HLODState->IsNodeForcedHidden(Index))
+							{
+								continue;
+							}
+						}
+
+						bool bFading = false;
+						bool bFarDistanceCulled = false;
+						if (EvaluatePostFrustumCulling(Index, WordBounds[BitSubIndex + int32(Lane)], PostParams, bShouldDistanceCull, bFading, bFarDistanceCulled))
+						{
+							VisBits |= (1u << (BitSubIndex + int32(Lane)));
+						}
+						if (bFading)
+						{
+							FadingBits |= (1u << (BitSubIndex + int32(Lane)));
+						}
+					}
+				}
+				else
+				{
+				#if RHI_RAYTRACING
+					for (int32 Lane = 0; Lane < 4; ++Lane)
+					{
+						const int32 Index = GroupIndex + Lane;
+						const uint32 LaneMask = 1u << (BitSubIndex + Lane);
+						const bool bPrimitiveIsHidden = IsPrimitiveHidden(Scene, View, Index, Flags);
+						bool bIsVisibleInRayTracing = !bPrimitiveIsHidden && !RayTracingCullingHelper.ShouldCull(Scene, View, Index);
+						bool bIsVisible = !bPrimitiveIsHidden && ((VisMask4 & (1u << Lane)) != 0);
+
+						if (bIsVisible)
+						{
+							bool bShouldDistanceCull = true;
+							if (HLODState)
+							{
+								if (HLODState->IsNodeForcedVisible(Index))
+								{
+									bShouldDistanceCull = false;
+								}
+								else if (HLODState->IsNodeForcedHidden(Index))
+								{
+									bIsVisible = false;
+								}
+							}
+
+							if (bIsVisible)
+							{
+								bool bFading = false;
+								bool bFarDistanceCulled = false;
+								bIsVisible = EvaluatePostFrustumCulling(Index, WordBounds[BitSubIndex + Lane], PostParams, bShouldDistanceCull, bFading, bFarDistanceCulled);
+								if (bFading)
+								{
+									FadingBits |= LaneMask;
+								}
+								if (bFarDistanceCulled)
+								{
+									bIsVisibleInRayTracing = false;
+								}
+							}
+						}
+
+						if (bIsVisible)
+						{
+							VisBits |= LaneMask;
+						}
+						if (bIsVisibleInRayTracing)
+						{
+							RayTracingBits |= LaneMask;
+						}
+					}
+				#endif
+				}
+			}
+
+			// Handle trailing 1..3 primitives in the last partial word of the scene
+			for (; BitSubIndex < NumInWord; ++BitSubIndex)
+			{
+				const int32 Index = WordBaseIndex + BitSubIndex;
+				const uint32 Mask = 1u << BitSubIndex;
+				const bool bPrimitiveIsHidden = IsPrimitiveHidden(Scene, View, Index, Flags);
+			#if RHI_RAYTRACING
+				bool bIsVisibleInRayTracing = false;
+				if constexpr (bRayTracingEnabled)
+				{
+					bIsVisibleInRayTracing = !bPrimitiveIsHidden && !RayTracingCullingHelper.ShouldCull(Scene, View, Index);
+				}
+			#endif
+				const FPrimitiveBounds& RESTRICT Bounds = WordBounds[BitSubIndex];
+				bool bIsVisible = !bPrimitiveIsHidden && (Bounds.BoxSphereBounds.SphereRadius > 0);
+				if (bIsVisible)
+				{
+					bool bShouldDistanceCull = true;
+					if (HLODState)
+					{
+						if (HLODState->IsNodeForcedVisible(Index))
+						{
+							bShouldDistanceCull = false;
+						}
+						else if (HLODState->IsNodeForcedHidden(Index))
+						{
+							bIsVisible = false;
+						}
+					}
+
+					if (bIsVisible)
+					{
+						bIsVisible = bHasHoistedPlanes8
+							? IntersectBox8Plane(Bounds.BoxSphereBounds.Origin, Bounds.BoxSphereBounds.BoxExtent, HoistedPlanes)
+							: ViewCullingFrustum.IntersectBox(Bounds.BoxSphereBounds.Origin, Bounds.BoxSphereBounds.BoxExtent);
+					}
+
+					if (bIsVisible)
+					{
+						bool bFading = false;
+						bool bFarDistanceCulled = false;
+						bIsVisible = EvaluatePostFrustumCulling(Index, Bounds, PostParams, bShouldDistanceCull, bFading, bFarDistanceCulled);
+						if (bFading)
+						{
+							FadingBits |= Mask;
+						}
+					#if RHI_RAYTRACING
+						if constexpr (bRayTracingEnabled)
+						{
+							if (bFarDistanceCulled)
+							{
+								bIsVisibleInRayTracing = false;
+							}
+						}
+					#endif
+					}
+				}
+
+				if (bIsVisible)
+				{
+					VisBits |= Mask;
+				}
+			#if RHI_RAYTRACING
+				if constexpr (bRayTracingEnabled)
+				{
+					if (bIsVisibleInRayTracing)
+					{
+						RayTracingBits |= Mask;
+					}
+				}
+			#endif
+			}
+
+			NumPrimitivesCulledForTask += uint32(NumInWord - FMath::CountBits(VisBits));
+
+			if (FadingBits)
+			{
+				FadeWords[WordIndex] = FadingBits;
+			}
+
+			if (VisBits)
+			{
+				VisWords[WordIndex] = VisBits;
+			}
+
+		#if RHI_RAYTRACING
+			if constexpr (bRayTracingEnabled)
+			{
+				if (RayTracingBits)
+				{
+					RTWords[WordIndex] = RayTracingBits;
+				}
+			}
+		#endif
+		}
+
+		return NumPrimitivesCulledForTask;
+	}
+
+	// General path (octree, custom culling, sphere-test-first, >8 planes, SIMD4 disabled, or visibility culling disabled)
+	FFrustumPlanes8 HoistedPlanes;
+	const FFrustumPlanes8* HoistedPlanesPtr = nullptr;
+	if (Flags.bUseFastIntersect)
+	{
+		HoistedPlanes.Init(ViewCullingFrustum.PermutedPlanes.GetData());
+		HoistedPlanesPtr = &HoistedPlanes;
+	}
+
+	for (int32 WordIndex = TaskWordOffset; WordIndex < EndWord && WordIndex * NumBitsPerDWORD < BitArrayNumInner; WordIndex++)
+	{
+		const int32 WordBaseIndex = WordIndex * NumBitsPerDWORD;
+		const FPrimitiveBounds* RESTRICT WordBounds = &Scene.PrimitiveBounds[WordBaseIndex];
+		uint32 Mask = 0x1;
 		uint32 VisBits = 0;
 		uint32 FadingBits = 0;
 	#if RHI_RAYTRACING
@@ -945,29 +1605,28 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 	#endif
 
 		// If visibility culling is disabled, make sure to use the existing visibility state
-			if (!Flags.bShouldVisibilityCull)
-			{
-			VisBits = VisWords[WordIndex];
-			}
-
-		for (int32 BitSubIndex = 0; BitSubIndex < NumBitsPerDWORD && WordIndex * NumBitsPerDWORD + BitSubIndex < BitArrayNumInner; BitSubIndex++, Mask <<= 1)
+		if (!Flags.bShouldVisibilityCull)
 		{
-			int32 Index = WordIndex * NumBitsPerDWORD + BitSubIndex;
-			bool bPrimitiveIsHidden = IsPrimitiveHidden(Scene, View, Index, Flags);
+			VisBits = VisWords[WordIndex];
+		}
+
+		for (int32 BitSubIndex = 0; BitSubIndex < NumBitsPerDWORD && WordBaseIndex + BitSubIndex < BitArrayNumInner; BitSubIndex++, Mask <<= 1)
+		{
+			const int32 Index = WordBaseIndex + BitSubIndex;
+			const bool bPrimitiveIsHidden = IsPrimitiveHidden(Scene, View, Index, Flags);
 			bool bIsVisible = Flags.bShouldVisibilityCull ? true : (VisBits & Mask) == Mask;
 
 			bIsVisible = bIsVisible && !bPrimitiveIsHidden;
 
 		#if RHI_RAYTRACING
-			bool bIsVisibleInRayTracing = true;
-
-			if (bPrimitiveIsHidden || !bRayTracingEnabled || RayTracingCullingHelper.ShouldCull(Scene, View, Index))
+			bool bIsVisibleInRayTracing = false;
+			if constexpr (bRayTracingEnabled)
 			{
-				bIsVisibleInRayTracing = false;
+				bIsVisibleInRayTracing = !bPrimitiveIsHidden && !RayTracingCullingHelper.ShouldCull(Scene, View, Index);
 			}
 		#endif
 
-			const FPrimitiveBounds& RESTRICT Bounds = Scene.PrimitiveBounds[Index];
+			const FPrimitiveBounds& RESTRICT Bounds = WordBounds[BitSubIndex];
 
 			// Zero sized bounds indicates that we are not visible.
 			bIsVisible &= Bounds.BoxSphereBounds.SphereRadius > 0;
@@ -976,7 +1635,6 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 			{
 				bool bShouldDistanceCull = true;
 				bool bPartiallyOutside = true;
-				bool bShouldFrustumCull = true;
 
 				// Fading HLODs and their children must be visible, objects hidden by HLODs can be culled
 				if (HLODState)
@@ -992,18 +1650,17 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 				}
 
 				// Frustum first
-				bShouldFrustumCull = bShouldFrustumCull && bIsVisible;
-				if (bShouldFrustumCull)
+				if (bIsVisible)
 				{
 					if (Flags.bUseVisibilityOctree)
 					{
-						// If the parent octree node was completely contained by the frustum, there is no need do an additional frustum test on the primitive bounds
+						// If the parent octree node was completely contained by the frustum, there is no need to do an additional frustum test on the primitive bounds
 						// If the parent octree node is partially in the frustum, perform an additional test on the primitive bounds
-						uint32 OctreeNodeIndex = Scene.PrimitiveOctreeIndex[Index];
+						const uint32 OctreeNodeIndex = Scene.PrimitiveOctreeIndex[Index];
 
-							bIsVisible = (*VisibleNodes)[OctreeNodeIndex * 2];
-							bPartiallyOutside = (*VisibleNodes)[OctreeNodeIndex * 2 + 1];
-						}
+						bIsVisible = (*VisibleNodes)[OctreeNodeIndex * 2];
+						bPartiallyOutside = (*VisibleNodes)[OctreeNodeIndex * 2 + 1];
+					}
 
 					if (bIsVisible)
 					{
@@ -1012,82 +1669,32 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 						if (Flags.bUseCustomCulling &&
 							((Scene.PrimitiveOcclusionFlags[Index] & CustomVisibilityFlags) == CustomVisibilityFlags))
 						{
-							VisibilityId = Scene.PrimitiveSceneProxies[Index]->GetVisibilityId();
+							VisibilityId = PostParams.PrimitiveSceneProxiesData[Index]->GetVisibilityId();
 						}
 
-						bIsVisible = !bPartiallyOutside || IsPrimitiveVisible(View, PermutedPlanePtr, ViewCullingFrustum, Bounds, VisibilityId, Flags);
+						bIsVisible = !bPartiallyOutside || IsPrimitiveVisible(View, HoistedPlanesPtr, ViewCullingFrustum, Bounds, VisibilityId, Flags);
 					}
 				}
 
-				// Screen size culling next
-				if (bIsVisible && IsScreenSizeCullingElligible(View, Bounds.BoxSphereBounds, MinScreenBoundsRadiusSquared))
+				// Screen size + squared-distance culling (zero sqrt)
+				if (bIsVisible)
 				{
-					bIsVisible = !IsScreenSizeCulled(View, Bounds.BoxSphereBounds, MinScreenBoundsRadiusSquared);
-				}
-
-				// Distance cull if frustum cull passed
-				bShouldDistanceCull = bShouldDistanceCull && bIsVisible;
-				if (bShouldDistanceCull)
-				{
-					// If cull distance is disabled, always show the primitive (except foliage)
-					if (View.Family->EngineShowFlags.DistanceCulledPrimitives
-						&& !Scene.PrimitiveSceneProxies[Index]->IsDetailMesh()) // Proxy call is intentionally behind the DistancedCulledPrimitives check to prevent an expensive memory read
+					bool bFading = false;
+					bool bFarDistanceCulled = false;
+					bIsVisible = EvaluatePostFrustumCulling(Index, Bounds, PostParams, bShouldDistanceCull, bFading, bFarDistanceCulled);
+					if (bFading)
 					{
-						bShouldDistanceCull = false;
+						FadingBits |= Mask;
 					}
-				}
-
-				if (bShouldDistanceCull)
-				{
-					// Preserve infinite draw distance
-					bool bHasMaxDrawDistance = Bounds.MaxCullDistance < FLT_MAX;
-					bool bHasMinDrawDistance = Bounds.MinDrawDistance > 0;
-
-					if (bHasMaxDrawDistance || bHasMinDrawDistance)
+				#if RHI_RAYTRACING
+					if constexpr (bRayTracingEnabled)
 					{
-						float MaxDrawDistance = Bounds.MaxCullDistance * MaxDrawDistanceScale;
-						float MinDrawDistanceSq = FMath::Square(Bounds.MinDrawDistance * MaxDrawDistanceScale);
-						float ClosestDistSquared, FurthestDistSquared;
-
-						if (GDistanceCullToSphereEdge)
-						{
-							ComputeDistances(Bounds, ViewOriginForDistanceCulling, ClosestDistSquared, FurthestDistSquared);
-						}
-						else
-						{
-							ClosestDistSquared = FurthestDistSquared = FVector::DistSquared(Bounds.BoxSphereBounds.Origin, ViewOriginForDistanceCulling);
-						}
-
-						// Always test the fade in distance.  If a primitive was set to always draw, it may need to be faded in.
-						if (bHasMaxDrawDistance)
-						{
-							float MaxFadeDistanceSquared = FMath::Square(MaxDrawDistance + FadeRadius);
-							float MinFadeDistanceSquared = FMath::Square(MaxDrawDistance - FadeRadius);
-							if ((ClosestDistSquared < MaxFadeDistanceSquared && ClosestDistSquared > MinFadeDistanceSquared)
-								&& Scene.PrimitiveSceneProxies[Index]->IsUsingDistanceCullFade())  // Proxy call is intentionally behind the fade check to prevent an expensive memory read
-							{
-								FadingBits |= Mask;
-							}
-						}
-
-						// Check for distance culling first
-						const bool bFarDistanceCulled = bHasMaxDrawDistance && (ClosestDistSquared > FMath::Square(MaxDrawDistance));
-						const bool bNearDistanceCulled = bHasMinDrawDistance && (FurthestDistSquared < MinDrawDistanceSq);
-
-						bool bIsDistanceCulled = bNearDistanceCulled || bFarDistanceCulled;
-
-						if (bIsDistanceCulled)
-						{
-							bIsVisible = false;
-						}
-
-					#if RHI_RAYTRACING
 						if (bFarDistanceCulled)
 						{
 							bIsVisibleInRayTracing = false;
 						}
-					#endif
 					}
+				#endif
 				}
 			}
 
@@ -1102,9 +1709,12 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 			}
 
 		#if RHI_RAYTRACING
-			if (bIsVisibleInRayTracing)
+			if constexpr (bRayTracingEnabled)
 			{
-				RayTracingBits |= Mask;
+				if (bIsVisibleInRayTracing)
+				{
+					RayTracingBits |= Mask;
+				}
 			}
 		#endif
 		}
@@ -1120,14 +1730,28 @@ static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFl
 		}
 
 	#if RHI_RAYTRACING
-		if (RayTracingBits)
+		if constexpr (bRayTracingEnabled)
 		{
-			RTWords[WordIndex] = RayTracingBits;
+			if (RayTracingBits)
+			{
+				RTWords[WordIndex] = RayTracingBits;
+			}
 		}
 	#endif
 	}
 
 	return NumPrimitivesCulledForTask;
+}
+
+static int32 FrustumCull(const FScene& Scene, FViewInfo& View, FFrustumCullingFlags Flags, float MaxDrawDistanceScale, const FHLODVisibilityState* const HLODState, const FSceneBitArray* VisibleNodes, const FVisibilityTaskConfig& TaskConfig, int32 TaskIndex)
+{
+#if RHI_RAYTRACING
+	if (IsRayTracingEnabled(View.GetShaderPlatform()) && View.IsRayTracingAllowedForView())
+	{
+		return FrustumCullImpl<true>(Scene, View, Flags, MaxDrawDistanceScale, HLODState, VisibleNodes, TaskConfig, TaskIndex);
+	}
+#endif
+	return FrustumCullImpl<false>(Scene, View, Flags, MaxDrawDistanceScale, HLODState, VisibleNodes, TaskConfig, TaskIndex);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1600,6 +2224,22 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 	const FHLODVisibilityState* const HLODState = bHLODActive && ViewState ? &ViewState->HLODVisibilityState : nullptr;
 	float MaxDrawDistanceScale = GetCachedScalabilityCVars().ViewDistanceScale;
 	MaxDrawDistanceScale *= GetCachedScalabilityCVars().CalculateFieldOfViewDistanceScale(View.DesiredFOV);
+	const EShaderPlatform ShaderPlatform = View.GetShaderPlatform();
+	const bool bDistanceCulledPrimitivesShowFlag = View.Family->EngineShowFlags.DistanceCulledPrimitives;
+	const bool bAllowTranslucencyAfterDOF = View.Family->AllowTranslucencyAfterDOF();
+	const bool bAllowStandardTranslucencySeparated = View.Family->AllowStandardTranslucencySeparated();
+	const bool bWireframeShowFlag = View.Family->EngineShowFlags.Wireframe;
+	const bool bHasBeforeDOFTranslucencyBoundary = View.AutoBeforeDOFTranslucencyBoundary > 0.0f;
+	const float OverlayMaxDrawDistanceOverride = GOverlayMaterialMaxDrawDistanceOverride;
+	const float DepthPrepassDistanceScaleSq = ViewData.MinScreenRadiusForDepthPrepassSquared * FMath::Square(ViewData.LODScale);
+#if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
+	const bool bUseDebugViewPS = View.Family->UseDebugViewPS();
+#endif
+#if RHI_RAYTRACING
+	const bool bRayTracingShadowsActive = IsRayTracingEnabled() && View.bHasRayTracingShadows && View.IsRayTracingAllowedForView();
+#endif
+	extern bool GUseTranslucencyShadowDepths;
+	const bool bUseTranslucencyShadowDepths = GUseTranslucencyShadowDepths;
 	
 	const auto AddEditorDynamicPrimitive = [this, &DynamicPrimitiveIndexList](int32 PrimitiveIndex)
 	{
@@ -1691,8 +2331,12 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 			const bool bIsLODRange = LODToRender.IsLODRange();
 
 			float DistanceSquared = (Bounds.BoxSphereBounds.Origin - ViewData.ViewOrigin).SizeSquared();
-			const float LODFactorDistanceSquared = DistanceSquared * FMath::Square(ViewData.LODScale);
-			const bool bDrawDepthOnly = ViewData.bFullEarlyZPass || ((ShadingPath != EShadingPath::Mobile) && (FMath::Square(Bounds.BoxSphereBounds.SphereRadius) > GMinScreenRadiusForDepthPrepass * GMinScreenRadiusForDepthPrepass * LODFactorDistanceSquared));
+			const bool bDrawDepthOnly = ViewData.bFullEarlyZPass || ((ShadingPath != EShadingPath::Mobile) && (FMath::Square(Bounds.BoxSphereBounds.SphereRadius) > DepthPrepassDistanceScaleSq * DistanceSquared));
+
+			bool bVelocityEvaluatedForPrimitive = false;
+			bool bPrimitiveHasOpaqueVelocity = false;
+			bool bPrimitiveHasTranslucentVelocity = false;
+			bool bPrimitiveHasTranslucentClippedDepthVelocity = false;
 
 			const int32 NumStaticMeshes = PrimitiveSceneInfo->StaticMeshRelevances.Num();
 			for (int32 MeshIndex = 0; MeshIndex < NumStaticMeshes; MeshIndex++)
@@ -1700,10 +2344,10 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 				const FStaticMeshBatchRelevance& StaticMeshRelevance = PrimitiveSceneInfo->StaticMeshRelevances[MeshIndex];
 				const FStaticMeshBatch& StaticMesh = PrimitiveSceneInfo->StaticMeshes[MeshIndex];
 
-				if (StaticMeshRelevance.bOverlayMaterial && !View.Family->EngineShowFlags.DistanceCulledPrimitives)
+				if (StaticMeshRelevance.bOverlayMaterial && !bDistanceCulledPrimitivesShowFlag)
 				{
 					// Overlay mesh can have its own cull distance that is shorter than primitive cull distance
-					float OverlayMaterialMaxDrawDistance = GOverlayMaterialMaxDrawDistanceOverride > 0.0f ? GOverlayMaterialMaxDrawDistanceOverride : StaticMeshRelevance.ScreenSize;
+					float OverlayMaterialMaxDrawDistance = OverlayMaxDrawDistanceOverride > 0.0f ? OverlayMaxDrawDistanceOverride : StaticMeshRelevance.ScreenSize;
 					if (OverlayMaterialMaxDrawDistance > 0.f && OverlayMaterialMaxDrawDistance != FLT_MAX)
 					{
 						if (DistanceSquared > FMath::Square(OverlayMaterialMaxDrawDistance * MaxDrawDistanceScale))
@@ -1775,19 +2419,18 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 						{
 							// Add velocity commands first to track for case where velocity pass writes depth.
 							bool bIsMeshInVelocityPass = false;
-							if (StaticMeshRelevance.bUseForMaterial && ViewRelevance.bRenderInMainPass)
+							if (StaticMeshRelevance.bUseForMaterial && ViewRelevance.bRenderInMainPass && ViewRelevance.HasVelocity())
 							{
-								if (ViewRelevance.HasVelocity())
+								if (!bVelocityEvaluatedForPrimitive)
 								{
+									bVelocityEvaluatedForPrimitive = true;
 									if (FVelocityMeshProcessor::PrimitiveHasVelocityForView(View, PrimitiveSceneProxy))
 									{
 										if (ViewRelevance.bVelocityRelevance &&
-											FOpaqueVelocityMeshProcessor::PrimitiveCanHaveVelocity(View.GetShaderPlatform(), PrimitiveSceneProxy) &&
-											FOpaqueVelocityMeshProcessor::PrimitiveHasVelocityForFrame(View.GetShaderPlatform(), PrimitiveSceneProxy))
+											FOpaqueVelocityMeshProcessor::PrimitiveCanHaveVelocity(ShaderPlatform, PrimitiveSceneProxy) &&
+											FOpaqueVelocityMeshProcessor::PrimitiveHasVelocityForFrame(ShaderPlatform, PrimitiveSceneProxy))
 										{
-											DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::Velocity);
-											bIsMeshInVelocityPass = true;
-
+											bPrimitiveHasOpaqueVelocity = true;
 											if (PrimitiveSceneProxy->AnyMaterialUsesMotionVectorWorldOffset())
 											{
 												bUsesMotionVectorWorldOffset = true;
@@ -1795,18 +2438,31 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 										}
 
 										if (ViewRelevance.bOutputsTranslucentVelocity &&
-											FTranslucentVelocityMeshProcessor::PrimitiveCanHaveVelocity(View.GetShaderPlatform(), PrimitiveSceneProxy) &&
+											FTranslucentVelocityMeshProcessor::PrimitiveCanHaveVelocity(ShaderPlatform, PrimitiveSceneProxy) &&
 											FTranslucentVelocityMeshProcessor::PrimitiveHasVelocityForFrame(PrimitiveSceneProxy))
 										{
-											DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucentVelocity);
-											
+											bPrimitiveHasTranslucentVelocity = true;
 											// Only Before DoF Translucency needs this pass
-											const bool bAnyMaterialUsesTemporalResponsiveness = PrimitiveSceneProxy->AnyMaterialUsesTemporalResponsiveness();
-											if (ViewRelevance.bNormalTranslucency && bIsTranslucentClippedDepthEnabled && bAnyMaterialUsesTemporalResponsiveness)
-											{
-												DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucentVelocityClippedDepth);
-											}
+											bPrimitiveHasTranslucentClippedDepthVelocity =
+												ViewRelevance.bNormalTranslucency &&
+												bIsTranslucentClippedDepthEnabled &&
+												PrimitiveSceneProxy->AnyMaterialUsesTemporalResponsiveness();
 										}
+									}
+								}
+
+								if (bPrimitiveHasOpaqueVelocity)
+								{
+									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::Velocity);
+									bIsMeshInVelocityPass = true;
+								}
+
+								if (bPrimitiveHasTranslucentVelocity)
+								{
+									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucentVelocity);
+									if (bPrimitiveHasTranslucentClippedDepthVelocity)
+									{
+										DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucentVelocityClippedDepth);
 									}
 								}
 							}
@@ -1827,7 +2483,7 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 								}
 #if RHI_RAYTRACING
 								// Only used by ray traced shadows
-								if (IsRayTracingEnabled() && View.bHasRayTracingShadows && View.IsRayTracingAllowedForView())
+								if (bRayTracingShadowsActive)
 								{
 									if (MarkMask & EMarkMaskBits::StaticMeshFadeOutDitheredLODMapMask)
 									{
@@ -1900,7 +2556,7 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::LightmapDensity);
 								}
 #if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
-								else if (View.Family->UseDebugViewPS())
+								else if (bUseDebugViewPS)
 								{
 									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::DebugViewMode);
 								}
@@ -1930,14 +2586,14 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 							&& !ViewRelevance.bEditorPrimitiveRelevance
 							&& ViewRelevance.bRenderInMainPass)
 						{
-							if (View.Family->AllowTranslucencyAfterDOF())
+							if (bAllowTranslucencyAfterDOF)
 							{
-								if ((ViewRelevance.bNormalTranslucency || (View.AutoBeforeDOFTranslucencyBoundary > 0.0f && ViewRelevance.bSeparateTranslucency)))
+								if ((ViewRelevance.bNormalTranslucency || (bHasBeforeDOFTranslucencyBoundary && ViewRelevance.bSeparateTranslucency)))
 								{
 									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucencyStandard);
 								}
 
-								if ((ViewRelevance.bNormalTranslucency || (View.AutoBeforeDOFTranslucencyBoundary > 0.0f && ViewRelevance.bSeparateTranslucency)) && ViewRelevance.bTranslucencyModulate && View.Family->AllowStandardTranslucencySeparated())
+								if ((ViewRelevance.bNormalTranslucency || (bHasBeforeDOFTranslucencyBoundary && ViewRelevance.bSeparateTranslucency)) && ViewRelevance.bTranslucencyModulate && bAllowStandardTranslucencySeparated)
 								{
 									DrawCommandPacket.AddCommandsForMesh(PrimitiveIndex, PrimitiveSceneInfo, StaticMeshRelevance, StaticMesh, CullingPayloadFlags, Scene, bCanCache, EMeshPass::TranslucencyStandardModulate);
 								}
@@ -2088,14 +2744,14 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 
 		if (bTranslucentRelevance && !bEditorRelevance && ViewRelevance.bRenderInMainPass)
 		{
-			if (View.Family->AllowTranslucencyAfterDOF())
+			if (bAllowTranslucencyAfterDOF)
 			{
-				if ((ViewRelevance.bNormalTranslucency || (View.AutoBeforeDOFTranslucencyBoundary > 0.0f && ViewRelevance.bSeparateTranslucency)))
+				if ((ViewRelevance.bNormalTranslucency || (bHasBeforeDOFTranslucencyBoundary && ViewRelevance.bSeparateTranslucency)))
 				{
 					TranslucentPrimCount.Add(ETranslucencyPass::TPT_TranslucencyStandard, ViewRelevance.bUsesSceneColorCopy);
 				}
 
-				if ((ViewRelevance.bNormalTranslucency || (View.AutoBeforeDOFTranslucencyBoundary > 0.0f && ViewRelevance.bSeparateTranslucency)) && ViewRelevance.bTranslucencyModulate && View.Family->AllowStandardTranslucencySeparated())
+				if ((ViewRelevance.bNormalTranslucency || (bHasBeforeDOFTranslucencyBoundary && ViewRelevance.bSeparateTranslucency)) && ViewRelevance.bTranslucencyModulate && bAllowStandardTranslucencySeparated)
 				{
 					TranslucentPrimCount.Add(ETranslucencyPass::TPT_TranslucencyStandardModulate, ViewRelevance.bUsesSceneColorCopy);
 				}
@@ -2164,8 +2820,7 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 			}
 		}
 
-		extern bool GUseTranslucencyShadowDepths;
-		if (GUseTranslucencyShadowDepths && ViewRelevance.bTranslucentSelfShadow)
+		if (bUseTranslucencyShadowDepths && ViewRelevance.bTranslucentSelfShadow)
 		{
 			TranslucentSelfShadowPrimitives.AddPrim(BitIndex);
 		}
@@ -2173,7 +2828,7 @@ void FRelevancePacket::ComputeRelevance(FDynamicPrimitiveIndexList& DynamicPrimi
 		PrimitiveSceneInfo->LastRenderTime = CurrentWorldTime;
 
 		// Update the last component render time only if we know for certain the primitive is un-occluded.
-		if ((View.PrimitiveDefinitelyUnoccludedMap[BitIndex].AtomicGet() || View.Family->EngineShowFlags.Wireframe) && !PrimitiveSceneProxy->IsAlwaysVisible())
+		if ((View.PrimitiveDefinitelyUnoccludedMap[BitIndex].AtomicGet() || bWireframeShowFlag) && !PrimitiveSceneProxy->IsAlwaysVisible())
 		{
 			const bool bUpdateLastRenderTimeOnScreen = true;
 			PrimitiveSceneInfo->UpdateComponentLastRenderTime(CurrentWorldTime, bUpdateLastRenderTimeOnScreen);
@@ -5771,22 +6426,22 @@ void FSceneRenderer::ComputeLightVisibility()
 				Proxy->GetLightType() == LightType_Rect )
 			{
 				const FSphere& BoundingSphere = Proxy->GetBoundingSphere();
-				const bool bInViewFrustum = View.GetCullingFrustum().IntersectSphere(BoundingSphere.Center, BoundingSphere.W);
 
 				if (View.IsPerspectiveProjection())
 				{
+					// Squared-distance early-reject before screen-radius division and frustum sphere intersection
 					const float DistanceSquared = (BoundingSphere.Center - View.CullingOrigin).SizeSquared();
 					const float ProxyMaxDistance = Proxy->GetMaxDrawDistance();
 					const float ScaledMaxDistance = ProxyMaxDistance * GLightMaxDrawDistanceScale;
-					const bool bDrawLight = (FMath::Square(FMath::Min(0.0002f, GMinScreenRadiusForLights / BoundingSphere.W) * View.LODDistanceFactor) * DistanceSquared < 1.0f)
-												&& (ProxyMaxDistance <= 0.0 || DistanceSquared < FMath::Square(ScaledMaxDistance));
-							
-					VisibleLightViewInfo.bInViewFrustum = bDrawLight && bInViewFrustum;
+					const bool bDrawLight = (ProxyMaxDistance <= 0.0f || DistanceSquared < FMath::Square(ScaledMaxDistance))
+												&& (FMath::Square(FMath::Min(0.0002f, GMinScreenRadiusForLights / BoundingSphere.W) * View.LODDistanceFactor) * DistanceSquared < 1.0f);
+
 					VisibleLightViewInfo.bInDrawRange = bDrawLight;
+					VisibleLightViewInfo.bInViewFrustum = bDrawLight && View.GetCullingFrustum().IntersectSphere(BoundingSphere.Center, BoundingSphere.W);
 				}
 				else
 				{
-					VisibleLightViewInfo.bInViewFrustum = bInViewFrustum;
+					VisibleLightViewInfo.bInViewFrustum = View.GetCullingFrustum().IntersectSphere(BoundingSphere.Center, BoundingSphere.W);
 					VisibleLightViewInfo.bInDrawRange = true;
 				}
 			}
@@ -6311,6 +6966,10 @@ void FLODSceneTree::UpdateVisibilityStates(FViewInfo& View, UE::Tasks::FTaskEven
 			}
 		}
 
+		const FVector ViewOriginForHLOD = View.ViewMatrices.GetViewOrigin();
+		const double FOVDistanceScale = FMath::Sqrt(double(HLODState.FOVDistanceScaleSq));
+		const bool bDistanceCullToSphereEdgeForHLOD = GDistanceCullToSphereEdge;
+
 		for (auto Iter = SceneNodes.CreateIterator(); Iter; ++Iter)
 		{
 			FLODSceneNode& Node = Iter.Value();
@@ -6341,20 +7000,33 @@ void FLODSceneTree::UpdateVisibilityStates(FViewInfo& View, UE::Tasks::FTaskEven
 			FPrimitiveBounds& Bounds = Scene->PrimitiveBounds[NodeIndex];
 			const bool bForcedIntoView = FMath::IsNearlyZero(Bounds.MinDrawDistance);
 
-			// Update visibility states of this node and owned children
-			float ClosestDistSquared, FurthestDistSquared;
+			// Update visibility states of this node and owned children (squared distance avoids sqrt)
+			bool bNearCulled;
+			bool bFarCulled;
 
-			if (GDistanceCullToSphereEdge)
+			if (bDistanceCullToSphereEdgeForHLOD)
 			{
-				ComputeDistances(Bounds, View.ViewMatrices.GetViewOrigin(), ClosestDistSquared, FurthestDistSquared);
+				const double DistSq = FVector::DistSquared(Bounds.BoxSphereBounds.Origin, ViewOriginForHLOD);
+				const double Radius = FMath::Max(0.0, Bounds.BoxSphereBounds.SphereRadius);
+				const double ScaledMinDraw = double(FMath::Abs(Bounds.MinDrawDistance)) * FOVDistanceScale;
+				bNearCulled = (ScaledMinDraw > Radius) && (DistSq < FMath::Square(ScaledMinDraw - Radius));
+
+				if (Bounds.MaxDrawDistance < FLT_MAX)
+				{
+					const double FarSum = double(FMath::Abs(Bounds.MaxDrawDistance)) * FOVDistanceScale + Radius;
+					bFarCulled = (DistSq > FarSum * FarSum);
+				}
+				else
+				{
+					bFarCulled = false;
+				}
 			}
 			else
 			{
-				ClosestDistSquared = FurthestDistSquared = Bounds.BoxSphereBounds.ComputeSquaredDistanceFromBoxToPoint(View.ViewMatrices.GetViewOrigin());
+				const float ClosestDistSquared = Bounds.BoxSphereBounds.ComputeSquaredDistanceFromBoxToPoint(ViewOriginForHLOD);
+				bNearCulled = ClosestDistSquared < FMath::Square(Bounds.MinDrawDistance) * HLODState.FOVDistanceScaleSq;
+				bFarCulled = ClosestDistSquared > Bounds.MaxDrawDistance * Bounds.MaxDrawDistance * HLODState.FOVDistanceScaleSq;
 			}
-
-			const bool bNearCulled = FurthestDistSquared  < FMath::Square(Bounds.MinDrawDistance) * HLODState.FOVDistanceScaleSq;
-			const bool bFarCulled = ClosestDistSquared > Bounds.MaxDrawDistance * Bounds.MaxDrawDistance * HLODState.FOVDistanceScaleSq;
 
 			const bool bIsInDrawRange = !bNearCulled && !bFarCulled;
 

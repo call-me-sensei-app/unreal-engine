@@ -13,8 +13,19 @@
 #if PLATFORM_MAC
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #elif PLATFORM_LINUX
 #include <link.h>
+#include <sys/inotify.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #endif
 
 #define DEBUG_USING_CONSOLE	0
@@ -58,24 +69,37 @@ HMODULE GetUbaModule()
 
 inline bool IsUsingUBA()
 {
-	static bool UbaLoaded;
-	if (UbaLoaded)
+	static const bool bUbaLoaded = []() -> bool
 	{
-		return true;
-	}
-
 #if PLATFORM_WINDOWS // Currently only implemented for windows
-	UbaLoaded = GetUbaModule() != nullptr;
+		return GetUbaModule() != nullptr;
 #elif PLATFORM_MAC
-	for (int i = 0, e = _dyld_image_count() && !UbaLoaded; i != e; i++)
-	{
-		UbaLoaded = strstr(_dyld_get_image_name(i), "UbaDetours.dylib") != nullptr;
-	}
+		for (uint32 i = 0, e = _dyld_image_count(); i < e; ++i)
+		{
+			const char* ImageName = _dyld_get_image_name(i);
+			if (ImageName && strstr(ImageName, "UbaDetours.dylib") != nullptr)
+			{
+				return true;
+			}
+		}
+		return false;
 #elif PLATFORM_LINUX
-	dl_iterate_phdr([](struct dl_phdr_info *info, size_t size, void *data) { UbaLoaded = UbaLoaded || (info->dlpi_name && strstr(info->dlpi_name, "UbaDetours.so") != nullptr); return 0; }, nullptr);
+		bool bFound = false;
+		dl_iterate_phdr([](struct dl_phdr_info* info, size_t size, void* data)
+		{
+			if (info->dlpi_name && strstr(info->dlpi_name, "UbaDetours.so") != nullptr)
+			{
+				*static_cast<bool*>(data) = true;
+				return 1;
+			}
+			return 0;
+		}, &bFound);
+		return bFound;
+#else
+		return false;
 #endif
-
-return UbaLoaded;
+	}();
+	return bUbaLoaded;
 }
 
 #if USING_CODE_ANALYSIS
@@ -157,6 +181,14 @@ public:
 			}
 		}
 	}
+
+	~FWorkLoop()
+	{
+		CloseDirWatcher();
+	}
+
+	FWorkLoop(const FWorkLoop&) = delete;
+	FWorkLoop& operator=(const FWorkLoop&) = delete;
 
 	void Loop(FString& CrashOutputFile)
 	{
@@ -361,23 +393,254 @@ private:
 	FString OutputFilePath;
 	FString TempFilePath;
 
+#if PLATFORM_MAC
+	int KqueueFd = -1;
+	int WatchedDirFd = -1;
+	FString WatchedDirPath;
+	double NextWatcherRetryTime = 0.0;
+#elif PLATFORM_LINUX
+	int InotifyFd = -1;
+	int InotifyWatchDesc = -1;
+	FString WatchedDirPath;
+	double NextWatcherRetryTime = 0.0;
+#endif
+
+	void CloseDirWatcher()
+	{
+#if PLATFORM_MAC
+		if (WatchedDirFd >= 0)
+		{
+			close(WatchedDirFd);
+			WatchedDirFd = -1;
+		}
+		if (KqueueFd >= 0)
+		{
+			close(KqueueFd);
+			KqueueFd = -1;
+		}
+		WatchedDirPath.Reset();
+#elif PLATFORM_LINUX
+		if (InotifyFd >= 0)
+		{
+			close(InotifyFd);
+			InotifyFd = -1;
+		}
+		InotifyWatchDesc = -1;
+		WatchedDirPath.Reset();
+#endif
+	}
+
+#if PLATFORM_MAC || PLATFORM_LINUX
+	bool EnsureDirWatcher()
+	{
+		if (IsUsingUBA() || IsUsingXGE())
+		{
+			return false;
+		}
+		if (WatchedDirPath != WorkingDirectory)
+		{
+			CloseDirWatcher();
+		}
+		const double Now = FPlatformTime::Seconds();
+		if (Now < NextWatcherRetryTime)
+		{
+			return false;
+		}
+#if PLATFORM_MAC
+		if (KqueueFd < 0)
+		{
+			KqueueFd = kqueue();
+			if (KqueueFd < 0)
+			{
+				NextWatcherRetryTime = Now + 1.0;
+				return false;
+			}
+			fcntl(KqueueFd, F_SETFD, FD_CLOEXEC);
+		}
+		if (WatchedDirFd < 0)
+		{
+			FTCHARToUTF8 DirUtf8(*WorkingDirectory);
+#ifdef O_EVTONLY
+			const int OpenFlags = O_EVTONLY | O_CLOEXEC;
+#else
+			const int OpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+			WatchedDirFd = open(DirUtf8.Get(), OpenFlags);
+			if (WatchedDirFd < 0)
+			{
+				CloseDirWatcher();
+				NextWatcherRetryTime = Now + 1.0;
+				return false;
+			}
+			struct kevent Change;
+			EV_SET(&Change, WatchedDirFd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+				NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_DELETE, 0, nullptr);
+			if (kevent(KqueueFd, &Change, 1, nullptr, 0, nullptr) < 0)
+			{
+				CloseDirWatcher();
+				NextWatcherRetryTime = Now + 1.0;
+				return false;
+			}
+			WatchedDirPath = WorkingDirectory;
+		}
+		return true;
+#elif PLATFORM_LINUX
+		if (InotifyFd < 0)
+		{
+			InotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+			if (InotifyFd < 0)
+			{
+				NextWatcherRetryTime = Now + 1.0;
+				return false;
+			}
+		}
+		if (InotifyWatchDesc < 0)
+		{
+			FTCHARToUTF8 DirUtf8(*WorkingDirectory);
+			InotifyWatchDesc = inotify_add_watch(InotifyFd, DirUtf8.Get(),
+				IN_MOVED_TO | IN_CREATE | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF);
+			if (InotifyWatchDesc < 0)
+			{
+				CloseDirWatcher();
+				NextWatcherRetryTime = Now + 1.0;
+				return false;
+			}
+			WatchedDirPath = WorkingDirectory;
+		}
+		return true;
+#endif
+	}
+
+	void DrainDirWatcherEvents()
+	{
+#if PLATFORM_MAC
+		if (KqueueFd < 0 || WatchedDirFd < 0)
+		{
+			return;
+		}
+		struct timespec ZeroTimeout{ 0, 0 };
+		struct kevent Event;
+		while (kevent(KqueueFd, nullptr, 0, &Event, 1, &ZeroTimeout) > 0)
+		{
+			if ((Event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0)
+			{
+				CloseDirWatcher();
+				break;
+			}
+		}
+#elif PLATFORM_LINUX
+		if (InotifyFd < 0)
+		{
+			return;
+		}
+		alignas(struct inotify_event) uint8 Buffer[1024];
+		for (;;)
+		{
+			const ssize_t BytesRead = read(InotifyFd, Buffer, sizeof(Buffer));
+			if (BytesRead <= 0)
+			{
+				if (BytesRead < 0 && errno == EINTR)
+				{
+					continue;
+				}
+				break;
+			}
+			ssize_t Offset = 0;
+			while (Offset + static_cast<ssize_t>(sizeof(struct inotify_event)) <= BytesRead)
+			{
+				const struct inotify_event* Event = reinterpret_cast<const struct inotify_event*>(Buffer + Offset);
+				if ((Event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0)
+				{
+					CloseDirWatcher();
+					return;
+				}
+				Offset += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(Event->len);
+			}
+		}
+#endif
+	}
+
+	bool WaitForDirEvent(int32 TimeoutMs)
+	{
+#if PLATFORM_MAC
+		if (KqueueFd < 0 || WatchedDirFd < 0)
+		{
+			return false;
+		}
+		struct timespec Timeout;
+		Timeout.tv_sec = TimeoutMs / 1000;
+		Timeout.tv_nsec = (TimeoutMs % 1000) * 1000000L;
+		struct kevent Event;
+		const int Rc = kevent(KqueueFd, nullptr, 0, &Event, 1, &Timeout);
+		if (Rc > 0 && (Event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0)
+		{
+			CloseDirWatcher();
+		}
+		return Rc >= 0 || errno == EINTR;
+#elif PLATFORM_LINUX
+		if (InotifyFd < 0 || InotifyWatchDesc < 0)
+		{
+			return false;
+		}
+		struct pollfd Pfd;
+		Pfd.fd = InotifyFd;
+		Pfd.events = POLLIN;
+		Pfd.revents = 0;
+		const int Rc = poll(&Pfd, 1, TimeoutMs);
+		if (Rc > 0)
+		{
+			DrainDirWatcherEvents();
+		}
+		return Rc >= 0 || errno == EINTR;
+#endif
+	}
+#endif
+
 	/** Opens an input file, trying multiple times if necessary. */
 	FArchive* OpenInputFile()
 	{
-		FArchive* InputFile = nullptr;
-		bool bFirstOpenTry = true;
-		while(!InputFile && !IsEngineExitRequested())
+		// Fast path: input file is already ready on disk (avoid extra watcher syscalls).
+		if (FArchive* InputFile = IFileManager::Get().CreateFileReader(*InputFilePath, FILEREAD_Silent))
 		{
-			// Try to open the input file that we are going to process
-			InputFile = IFileManager::Get().CreateFileReader(*InputFilePath,FILEREAD_Silent);
+			return InputFile;
+		}
 
-			if(!InputFile && !bFirstOpenTry)
+		float BackoffSeconds = 0.0005f;
+		constexpr float MaxBackoffSeconds = 0.008f;
+		FArchive* InputFile = nullptr;
+		while (!InputFile && !IsEngineExitRequested())
+		{
+#if PLATFORM_MAC || PLATFORM_LINUX
+			const bool bHasWatcher = EnsureDirWatcher();
+			if (bHasWatcher)
 			{
-				CheckExitConditions();
-				// Give up CPU time while we are waiting
-				FPlatformProcess::Sleep(0.01f);
+				// Drain stale events BEFORE probing the file so any concurrent rename/create
+				// after CreateFileReader is guaranteed to wake WaitForDirEvent (zero lost wakeups).
+				DrainDirWatcherEvents();
 			}
-			bFirstOpenTry = false;
+#endif
+			// Try to open the input file that we are going to process
+			InputFile = IFileManager::Get().CreateFileReader(*InputFilePath, FILEREAD_Silent);
+			if (InputFile)
+			{
+				break;
+			}
+
+			CheckExitConditions();
+			if (IsEngineExitRequested())
+			{
+				break;
+			}
+
+#if PLATFORM_MAC || PLATFORM_LINUX
+			if (bHasWatcher && WaitForDirEvent(10))
+			{
+				continue;
+			}
+#endif
+			// Fallback: adaptive exponential backoff (0.5ms -> 1ms -> 2ms -> 4ms -> 8ms)
+			FPlatformProcess::Sleep(BackoffSeconds);
+			BackoffSeconds = FMath::Min(BackoffSeconds * 2.0f, MaxBackoffSeconds);
 		}
 		return InputFile;
 	}

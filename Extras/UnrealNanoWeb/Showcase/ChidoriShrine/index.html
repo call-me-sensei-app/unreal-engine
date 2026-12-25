@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>CHIDORI SHRINE — Sub-1 MB Modular UE 5.9 Nano-Web</title>
+<style>
+  *{box-sizing:border-box;user-select:none;-webkit-tap-highlight-color:transparent;}
+  html,body,#canvas{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#090d1c;touch-action:none;font-family:system-ui,-apple-system,Segoe UI,sans-serif;}
+  .glass{background:rgba(9,14,28,.62);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);border:1px solid rgba(155,205,255,.22);border-radius:12px;color:#edf5ff;}
+  #top{position:fixed;top:12px;left:12px;right:12px;display:flex;justify-content:space-between;align-items:flex-start;gap:10px;pointer-events:none;flex-wrap:wrap;}
+  #brand{padding:9px 14px;pointer-events:auto;}
+  #brand h1{margin:0;font-size:14px;letter-spacing:.08em;color:#ffd39a;display:flex;align-items:center;gap:8px;}
+  #brand .tag{font-size:10px;padding:2px 7px;border-radius:999px;background:rgba(70,240,180,.18);color:#6df7c7;border:1px solid rgba(70,240,180,.4);letter-spacing:.04em;}
+  #budget{font-size:12px;font-weight:700;color:#7de6ff;margin-top:3px;}
+  #fpsStat{font-size:11px;color:#bfd4f2;margin-top:2px;}
+  #todBar{display:flex;gap:5px;padding:5px;pointer-events:auto;}
+  .todBtn{background:transparent;border:1px solid transparent;color:#cddbf0;padding:5px 10px;border-radius:8px;font-size:11px;font-weight:600;cursor:pointer;}
+  .todBtn.active{background:rgba(255,190,110,.22);border-color:rgba(255,198,125,.55);color:#ffe4be;}
+  #bottom{position:fixed;bottom:12px;left:12px;right:12px;display:flex;justify-content:space-between;align-items:flex-end;gap:10px;pointer-events:none;flex-wrap:wrap;}
+  #xray{padding:8px 10px;pointer-events:auto;max-width:560px;}
+  #xray .lbl{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:#8cb0dc;margin-bottom:5px;}
+  .mods{display:flex;flex-wrap:wrap;gap:5px;}
+  .mod{font-size:11px;padding:4px 8px;border-radius:8px;border:1px solid rgba(160,190,230,.22);background:rgba(255,255,255,.04);color:#8aa0be;cursor:pointer;transition:.15s;}
+  .mod.on{background:rgba(66,214,255,.16);border-color:rgba(92,226,255,.55);color:#e8fbff;font-weight:600;}
+  .mod.net0{background:rgba(52,220,145,.15);border-color:rgba(72,240,165,.45);color:#7ef8c2;cursor:default;font-weight:700;}
+  #actions{display:flex;gap:8px;pointer-events:auto;}
+  .act{border:none;border-radius:12px;padding:10px 16px;font-size:12px;font-weight:700;color:#fff;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.35);}
+  #btnSlash{background:linear-gradient(135deg,#0ea5e9,#6366f1);}
+  #btnDash{background:linear-gradient(135deg,#f59e0b,#ef4444);}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<div id="top">
+  <div id="brand" class="glass">
+    <h1>CHIDORI SHRINE <span class="tag">UE 5.9 NANO-WEB</span></h1>
+    <div id="budget">Measuring Wasm32 bundle...</div>
+    <div id="fpsStat">Booting WebGL2 + 1,600 instanced grass...</div>
+  </div>
+  <div id="todBar" class="glass">
+    <button class="todBtn active" data-tod="0">Golden Hour</button>
+    <button class="todBtn" data-tod="1">Crimson Sunset</button>
+    <button class="todBtn" data-tod="2">Moonlit Shrine</button>
+  </div>
+</div>
+
+<div id="bottom">
+  <div id="xray" class="glass">
+    <div class="lbl">Modular Wasm32 X-Ray · Tap to Hot-Toggle Side-Modules</div>
+    <div class="mods">
+      <button class="mod on" data-mod="core">Core Engine</button>
+      <button class="mod on" data-mod="spring">Spring Scarf ~2 KB</button>
+      <button class="mod on" data-mod="physics">Chaos-Lite ~2.5 KB</button>
+      <button class="mod on" data-mod="particles">Niagara-Lite ~2.5 KB</button>
+      <button class="mod on" data-mod="audio">Koto Synth ~1.5 KB</button>
+      <button class="mod net0" data-mod="net">Net Stack: 0 B (OFFLINE)</button>
+    </div>
+  </div>
+  <div id="actions">
+    <button id="btnSlash" class="act">⚡ Lightning Slash</button>
+    <button id="btnDash" class="act">💨 Dash</button>
+  </div>
+</div>
+
+<script src="chidori_core.js"></script>
+<script src="chidori_loader.js"></script>
+</body>
+</html>

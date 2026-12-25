@@ -100,7 +100,10 @@ window.ueCompat = (() => {
   // 9 storage buffers in one stage for light grid injection (LightGridInjectionCS; GPU scene culling's gathered variant fits in 8;
   // the RHI's "short of the mobile tier" line, WebGPUDevice.cpp). Below that the RHI skips that pass and the lights go missing, so
   // the page stops with the GPU card instead (UE-411844, UE-411886)
-  function engineMinLimits() { return [['maxStorageBuffersPerShaderStage', 9]]; }
+  function engineMinLimits() {
+    const minSsbo = Number(setting('ue-engine-min-ssbo', '8')) || 8;
+    return [['maxStorageBuffersPerShaderStage', minSsbo]];
+  }
   const policy = {
     minCpus: Number(setting('ue-min-cpus', '4')) || 0,
     minMemoryGb: Number(setting('ue-min-memory-gb', '8')) || 0,
@@ -217,7 +220,8 @@ window.ueCompat = (() => {
   }
 
   // Each test: id, pass, and the line a player reads when it fails
-  const MIN_CHROMIUM = 133;   // the oldest Chromium engine the WebGPU RHI runs on (tests(): chromium_version)
+  const MIN_CHROMIUM = Number(setting('ue-min-chromium', '133')) || 133;   // oldest Chromium engine (121 with compat swizzle, 133 default)
+  const noPthread = setting('ue-no-pthread', '0') === '1';
   function tests() {
     const b = browser();
     const isolated = !!window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
@@ -262,10 +266,10 @@ window.ueCompat = (() => {
       { id: 'apple_version', pass: !appleOld, message: appleUpdate(b, version) },
       // (Safari's and iOS's hint for a build that is not lowered states the Memory64 fact itself)
       { id: 'memory64', pass: lowered || validates(memory64), message: !lowered && (b.os === 'iOS' || b.name === 'Safari') ? browserHint : line('This browser has no 64-bit WebAssembly memory (Memory64).') },
-      { id: 'threads', pass: validates(lowered ? memory32Threads : memory64Threads), message: line('This browser cannot share WebAssembly memory between threads.') },
+      { id: 'threads', pass: noPthread || validates(lowered ? memory32Threads : memory64Threads), message: line('This browser cannot share WebAssembly memory between threads.') },
       { id: 'simd', pass: validates(simd), message: line('This browser has no WebAssembly SIMD.') },
-      { id: 'cross_origin_isolated', pass: isolated,
-        message: isolated ? '' : isolationMessage() },
+      { id: 'cross_origin_isolated', pass: noPthread || isolated,
+        message: (noPthread || isolated) ? '' : isolationMessage() },
       { id: 'webgpu', pass: !!navigator.gpu,
         message: b.os === 'Android'
           ? (b.name === 'Firefox' ? 'Firefox for Android has no WebGPU, which the game draws with. Try it in Chrome.' : noAdapterAndroid(b))

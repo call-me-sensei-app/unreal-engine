@@ -4691,7 +4691,7 @@ bool FEngineLoop::LoadStartupCoreModules()
 	}
 
 	// Init Scene Reconstruction support
-#if !UE_SERVER
+#if !UE_SERVER && (!defined(UE_WITH_VR) || UE_WITH_VR)
 	if (!IsRunningDedicatedServer())
 	{
 		FModuleManager::LoadModuleChecked<IMRMeshModule>("MRMesh");
@@ -4798,7 +4798,9 @@ bool FEngineLoop::LoadStartupCoreModules()
 		FModuleManager::Get().LoadModule(TEXT("Overlay"));
 	}
 
+#if !defined(UE_WITH_MEDIA) || UE_WITH_MEDIA
 	FModuleManager::Get().LoadModule(TEXT("MediaAssets"));
+#endif
 	FModuleManager::Get().LoadModule(TEXT("UnrealEmbed"));
 #endif
 
@@ -5006,6 +5008,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	if (FPlatformProcess::SupportsMultithreading())
 	{
 		SCOPED_BOOT_TIMING("SessionService etc");
+#if !defined(UE_WITH_NETWORKING) || UE_WITH_NETWORKING
 		if (!IsRunningCommandlet())
 		{
 			SessionService = FModuleManager::LoadModuleChecked<ISessionServicesModule>("SessionServices").GetSessionService();
@@ -5015,6 +5018,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 				SessionService->Start();
 			}
 		}
+#endif
 
 		EngineService = new FEngineService();
 		TraceService = new FTraceService();
@@ -5058,7 +5062,7 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	FTraceAuxiliary::EnableCommandlineChannels();
 
-#if !UE_SERVER
+#if !UE_SERVER && (!defined(UE_WITH_MEDIA) || UE_WITH_MEDIA)
 	// initialize media framework
 	IMediaModule* MediaModule = FModuleManager::LoadModulePtr<IMediaModule>("Media");
 
@@ -6285,7 +6289,7 @@ void FEngineLoop::Tick()
 		}
 		FMoviePlayerProxy::BlockingForceFinished();
 
-#if !UE_SERVER
+#if !UE_SERVER && (!defined(UE_WITH_MEDIA) || UE_WITH_MEDIA)
 		// tick media framework
 		static const FName MediaModuleName("Media");
 		IMediaModule* MediaModule = FModuleManager::LoadModulePtr<IMediaModule>(MediaModuleName);
@@ -7259,7 +7263,7 @@ void FEngineLoop::PostInitRHI()
 
 void FEngineLoop::PreInitHMDDevice()
 {
-#if WITH_ENGINE && !UE_SERVER
+#if WITH_ENGINE && !UE_SERVER && (!defined(UE_WITH_VR) || UE_WITH_VR)
 	if (!FParse::Param(FCommandLine::Get(), TEXT("nohmd")) && !FParse::Param(FCommandLine::Get(), TEXT("emulatestereo")))
 	{
 		// Get a list of modules that implement this feature

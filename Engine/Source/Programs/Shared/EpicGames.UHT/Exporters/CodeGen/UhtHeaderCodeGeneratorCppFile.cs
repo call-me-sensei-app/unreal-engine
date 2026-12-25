@@ -758,7 +758,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			{
 				using UhtConditionalMacroBlock block = new(builder, "!UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
 				builder.Append("static FEnumRegistrationInfo ").Append(registrationName).Append(";\r\n");
-				builder.Append("UEnum* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
+				builder.Append("UE_MINSIZE UEnum* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
 				builder.Append("{\r\n");
 
 				builder.Append("\tif (Phase == ETypeConstructPhase::Outer)\r\n");
@@ -933,7 +933,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 					if (Session.IsUsingCompiledInObjectFormat(UhtCompiledInObjectFormat.Params))
 					{
 						using UhtConditionalMacroBlock block = new(builder, "!UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
-						builder.Append("\tstatic void* NewStructOps()\r\n");
+						builder.Append("\tstatic UE_COLD UE_MINSIZE void* NewStructOps()\r\n");
 						builder.Append("\t{\r\n");
 						builder.Append($"\t\treturn (UScriptStruct::ICppStructOps*)new UScriptStruct::TCppStructOps<{scriptStruct.Namespace.FullSourceName}{scriptStruct.SourceName}>();\r\n");
 						builder.Append("\t}\r\n");
@@ -1101,7 +1101,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			{
 				using UhtConditionalMacroBlock block = new(builder, "!UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
 				builder.Append("static FStructRegistrationInfo ").Append(registrationName).Append(";\r\n");
-				builder.Append($"U{scriptStruct.EngineLinkClassName}* {singletonName}(ETypeConstructPhase Phase)\r\n");
+				builder.Append($"UE_MINSIZE U{scriptStruct.EngineLinkClassName}* {singletonName}(ETypeConstructPhase Phase)\r\n");
 				builder.Append("{\r\n");
 				string innerSingletonName;
 				if (scriptStruct.ScriptStructFlags.HasAnyFlags(EStructFlags.Native))
@@ -1595,7 +1595,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			if (Session.IsUsingCompiledInObjectFormat(UhtCompiledInObjectFormat.Params))
 			{
 				using UhtConditionalMacroBlock block = new(builder, "!UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
-				builder.Append("UFunction* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
+				builder.Append("UE_COLD UE_MINSIZE UFunction* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
 				builder.Append("{\r\n");
 				builder.Append("\tstatic UFunction* ReturnFunction = nullptr;\r\n");
 				builder.Append("\tif (!ReturnFunction)\r\n");
@@ -3205,7 +3205,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 				if (hasNativeFunctions)
 				{
 					registerNativesFuncName = $"{classObj.SourceName}_StaticRegisterNatives{classObj.SourceName}";
-					builder.Append($"static void {registerNativesFuncName}()\r\n");
+					builder.Append($"static UE_COLD UE_MINSIZE void {registerNativesFuncName}()\r\n");
 					builder.Append("{\r\n");
 					builder.Append($"\tUClass* Class = {classObj.Namespace.FullSourceName}{classObj.SourceName}::StaticClass();\r\n");
 					builder.Append($"\tFNativeFunctionRegistrar::RegisterFunctions(Class, ").AppendArrayView(nativeFunctions, UhtNames.StaticsFuncsId, 2, ");\r\n");
@@ -3219,7 +3219,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 				}
 
 				builder.Append("FClassRegistrationInfo ").Append(registrationName).Append(";\r\n");
-				builder.Append("UClass* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
+				builder.Append("UE_MINSIZE UClass* ").Append(singletonName).Append("(ETypeConstructPhase Phase)\r\n");
 				builder.Append("{\r\n");
 				builder.Append("\tif (Phase == ETypeConstructPhase::Inner)\r\n");
 				builder.Append("\t{\r\n");

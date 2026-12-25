@@ -14,7 +14,16 @@
 
 namespace
 {
-	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4705u; // angelo/main SPIRV-Tools 98d7916d (post-driver-patch Android Mode 2/3, strict symbol export isolation, debug-preserve mode)
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4706u; // angelo/main SPIRV-Tools a70c3a09 (post-driver-patch Android Mode 2/3 + RegisterPressureSchedulePass, strict symbol export isolation, debug-preserve mode)
+
+	bool IsRpScheduleEnabled()
+	{
+		static const bool bEnableRpSchedule = []() -> bool {
+			const char* Env = std::getenv("UE_ANGELO_SPIRV_OPT_RP_SCHEDULE");
+			return !(Env && Env[0] == '0' && Env[1] == '\0');
+		}();
+		return bEnableRpSchedule;
+	}
 
 	const std::string& GetStatsFilePath()
 	{
@@ -128,7 +137,7 @@ extern "C"
 	__attribute__((visibility("default")))
 	uint32_t AngeloSpirvOpt_GetVersion()
 	{
-		return kAngeloSpirvOptVersion;
+		return IsRpScheduleEnabled() ? kAngeloSpirvOptVersion : (kAngeloSpirvOptVersion ^ 0x00010000u);
 	}
 
 	__attribute__((visibility("default")))
@@ -155,9 +164,12 @@ extern "C"
 
 		if (Mode == 2 || Mode == 3)
 		{
-			// Safe intra-block mobile GPU + IEEE-strict size/algebraic passes designed to run AFTER Epic's -O
-			// (preserves Epic's RemoveDuplicates(true), EliminateDeadMembers, CFGCleanup, and avoids
-			// cross-block CFG/loop mutations that can crash mobile drivers like Adreno QGLC).
+			// Safe post-driver-patch mobile GPU + IEEE-strict size/algebraic passes designed to run AFTER
+			// Epic's -O and --android-driver-patch (preserves Epic's RemoveDuplicates(true), EliminateDeadMembers,
+			// CFGCleanup, and avoids CFG mutations or passes like ShaderCleanupPass::NarrowDeadVectorLanes
+			// that could re-introduce vec4->vec3 OpVectorShuffle or CFG rewrites after --android-driver-patch).
+			// RegisterPressureSchedulePass emits zero new instructions, preserves CFG/Dominator/Loop/StructuredCFG,
+			// and lowers cross-block & intra-block register pressure cleanly ahead of RegisterPressureSchedulingPass.
 			// Mode 3 is identical to Mode 2 except debug instructions (OpName/OpLine) are preserved.
 			if (Mode == 2)
 			{
@@ -174,6 +186,12 @@ extern "C"
 			Optimizer.RegisterPass(spvtools::CreateInsertExtractElimPass());
 			Optimizer.RegisterPass(spvtools::CreateDeadInsertElimPass());
 			Optimizer.RegisterPass(spvtools::CreateVectorDCEPass());
+			if (IsRpScheduleEnabled())
+			{
+				// Verified in SPIRV-Tools a70c3a09: RegisterPressureSchedulePass pins implicit-LOD, derivatives,
+				// barriers, OpGroupNonUniform*, OpSampledImage, stores, and atomics (zero CFG mutations).
+				Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulePass());
+			}
 			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulingPass());
 			Optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(bPreserveInterface != 0));
 			Optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());

@@ -420,6 +420,10 @@ namespace UnrealBuildTool
 
 		public bool bDeterministic => Inner.bDeterministic;
 
+		public ClangTrimPathsMode ClangTrimPaths => Inner.ClangTrimPaths;
+
+		public bool bLeanDevDebugInfo => Inner.bLeanDevDebugInfo;
+
 		public bool bUseVFS => Inner.bUseVFS;
 
 		public string? CacheSalt => Inner.CacheSalt;

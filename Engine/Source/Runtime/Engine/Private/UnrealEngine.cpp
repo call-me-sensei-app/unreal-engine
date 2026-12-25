@@ -2805,10 +2805,12 @@ void UEngine::Init(IEngineLoop* InEngineLoop)
 	{
 		FModuleManager::Get().LoadModule("ImageWriteQueue");
 		FModuleManager::Get().LoadModuleChecked("StreamingPauseRendering");
+#if UE_WITH_SEQUENCER
 		FModuleManager::Get().LoadModuleChecked("MovieScene");
 		FModuleManager::Get().LoadModuleChecked("MovieSceneTracks");
 		FModuleManager::Get().LoadModule("LevelSequence");
 		FModuleManager::Get().LoadModule("CinematicCamera");
+#endif
 #if WITH_EDITOR
 		// The SparseVolumeTexture module containing the importer is only loaded and used in the editor.
 		FModuleManager::Get().LoadModuleChecked("SparseVolumeTexture");

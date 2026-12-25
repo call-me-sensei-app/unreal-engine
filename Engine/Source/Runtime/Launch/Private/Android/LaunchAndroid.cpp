@@ -788,7 +788,7 @@ int32 AndroidMain(struct android_app* state)
 
 	AndroidThunkCpp_DismissSplashScreen();
 
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING && (!defined(UE_WITH_NETWORKING) || UE_WITH_NETWORKING)
 	if (FParse::Param(FCommandLine::Get(), TEXT("Messaging")))
 	{
 		// initialize messaging subsystem

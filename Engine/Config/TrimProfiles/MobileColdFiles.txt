@@ -1,0 +1,117 @@
+# Copyright Epic Games, Inc. All Rights Reserved.
+# Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+#
+# Curated strictly-cold source files inside Tier-1 -O3 runtime modules (Core, CoreUObject, Engine,
+# RenderCore, RHI, VulkanRHI, Renderer) for mobile/XR Shipping builds (UnityOptimizeForSizeListFile).
+#
+# On ClangToolChain targets, UBT partitions these files into a dedicated -Oz (+ -moutline on ARM64)
+# unity bucket (Module.<Name>.Size*.cpp), shrinking cold boot/config/console/crash/debug/profiler/
+# visualizer code out of the -O3 unity blobs without affecting any per-frame hot path.
+#
+# Selection rule: ONLY zero-frame-loop cold paths (INI/config, console commands, crash reporting,
+# stack walking, localization bootstrap, stats/profilers/traces, visual logger, replays/cheats,
+# debug drawing/views, validation/dump tools). Never list tick, draw, culling, physics, animation
+# evaluation, streaming, or hot serialization files here.
+
+# --- Core (boot/config/console/crash/logging-setup/stats/trace/i18n-init) ---
+Engine/Source/Runtime/Core/Private/Misc/ConfigCacheIni.cpp
+Engine/Source/Runtime/Core/Private/Misc/ConfigContext.cpp
+Engine/Source/Runtime/Core/Private/Misc/ConfigUtilities.cpp
+Engine/Source/Runtime/Core/Private/Misc/ConfigAccessTracking.cpp
+Engine/Source/Runtime/Core/Private/Misc/ConfigManifest.cpp
+Engine/Source/Runtime/Core/Private/Misc/CommandLine.cpp
+Engine/Source/Runtime/Core/Private/Misc/AutomationTest.cpp
+Engine/Source/Runtime/Core/Private/Misc/AssertionMacros.cpp
+Engine/Source/Runtime/Core/Private/Misc/FeedbackContext.cpp
+Engine/Source/Runtime/Core/Private/Misc/OutputDeviceFile.cpp
+Engine/Source/Runtime/Core/Private/Misc/OutputDeviceHelper.cpp
+Engine/Source/Runtime/Core/Private/HAL/ConsoleManager.cpp
+Engine/Source/Runtime/Core/Private/GenericPlatform/GenericPlatformCrashContext.cpp
+Engine/Source/Runtime/Core/Private/GenericPlatform/GenericPlatformMallocCrash.cpp
+Engine/Source/Runtime/Core/Private/GenericPlatform/GenericPlatformStackWalk.cpp
+Engine/Source/Runtime/Core/Private/Android/AndroidPlatformCrashContext.cpp
+Engine/Source/Runtime/Core/Private/Android/AndroidPlatformStackWalk.cpp
+Engine/Source/Runtime/Core/Private/Android/AndroidStats.cpp
+Engine/Source/Runtime/Core/Private/IOS/IOSPlatformCrashContext.cpp
+Engine/Source/Runtime/Core/Private/Unix/UnixPlatformCrashContext.cpp
+Engine/Source/Runtime/Core/Private/Logging/LogSuppressionInterface.cpp
+Engine/Source/Runtime/Core/Private/ProfilingDebugging/CsvProfiler.cpp
+Engine/Source/Runtime/Core/Private/ProfilingDebugging/TraceAuxiliary.cpp
+Engine/Source/Runtime/Core/Private/ProfilingDebugging/StallDetector.cpp
+Engine/Source/Runtime/Core/Private/ProfilingDebugging/LoadTimeTracker.cpp
+Engine/Source/Runtime/Core/Private/Stats/StatsCommand.cpp
+Engine/Source/Runtime/Core/Private/Stats/StatsData.cpp
+Engine/Source/Runtime/Core/Private/Stats/StatsFile.cpp
+Engine/Source/Runtime/Core/Private/Stats/StatsSystemTypes.cpp
+Engine/Source/Runtime/Core/Private/Internationalization/TextLocalizationResource.cpp
+Engine/Source/Runtime/Core/Private/Internationalization/ICUInternationalization.cpp
+
+# --- CoreUObject (boot registration, diff/trace/debug, JSON formatters, localization metadata) ---
+Engine/Source/Runtime/CoreUObject/Private/UObject/CompiledInUObjectInit.cpp
+Engine/Source/Runtime/CoreUObject/Private/UObject/LinkerDiff.cpp
+Engine/Source/Runtime/CoreUObject/Private/UObject/ObjectTrace.cpp
+Engine/Source/Runtime/CoreUObject/Private/UObject/CookedMetaData.cpp
+Engine/Source/Runtime/CoreUObject/Private/Misc/AssetReadLogger.cpp
+Engine/Source/Runtime/CoreUObject/Private/Serialization/ArchiveStackTrace.cpp
+Engine/Source/Runtime/CoreUObject/Private/Serialization/FindReferencersArchive.cpp
+Engine/Source/Runtime/CoreUObject/Private/Serialization/LoadTimeTrace.cpp
+Engine/Source/Runtime/CoreUObject/Private/Serialization/Formatters/JsonArchiveInputFormatter.cpp
+Engine/Source/Runtime/CoreUObject/Private/Serialization/Formatters/JsonArchiveOutputFormatter.cpp
+Engine/Source/Runtime/CoreUObject/Private/Internationalization/PackageLocalizationCache.cpp
+Engine/Source/Runtime/CoreUObject/Private/Internationalization/PackageLocalizationManager.cpp
+Engine/Source/Runtime/CoreUObject/Private/Internationalization/PackageLocalizationUtil.cpp
+Engine/Source/Runtime/CoreUObject/Private/Internationalization/TextPackageNamespaceUtil.cpp
+
+# --- Engine (replays, cheats, console, debug draw, visual logger, device profiles, JSON/exporters, stats/validation) ---
+Engine/Source/Runtime/Engine/Private/DemoNetDriver.cpp
+Engine/Source/Runtime/Engine/Private/ReplayHelper.cpp
+Engine/Source/Runtime/Engine/Private/ReplaySubsystem.cpp
+Engine/Source/Runtime/Engine/Private/CheatManager.cpp
+Engine/Source/Runtime/Engine/Private/UserInterface/Console.cpp
+Engine/Source/Runtime/Engine/Private/DrawDebugHelpers.cpp
+Engine/Source/Runtime/Engine/Private/Debug/DebugDrawService.cpp
+Engine/Source/Runtime/Engine/Private/VisualLogger/VisualLogger.cpp
+Engine/Source/Runtime/Engine/Private/VisualLogger/VisualLoggerConsoleCommands.cpp
+Engine/Source/Runtime/Engine/Private/DeviceProfiles/DeviceProfileManager.cpp
+Engine/Source/Runtime/Engine/Private/DeviceProfiles/DeviceProfile.cpp
+Engine/Source/Runtime/Engine/Private/DataTableJSON.cpp
+Engine/Source/Runtime/Engine/Private/UnrealExporter.cpp
+Engine/Source/Runtime/Engine/Private/AudioDebug.cpp
+Engine/Source/Runtime/Engine/Private/Animation/AnimTrace.cpp
+Engine/Source/Runtime/Engine/Private/Particles/ParticlePerfStats.cpp
+Engine/Source/Runtime/Engine/Private/ProfilingDebugging/HealthSnapshot.cpp
+Engine/Source/Runtime/Engine/Private/PSOPrecacheValidation.cpp
+Engine/Source/Runtime/Engine/Private/Materials/MaterialAttributeDefinitionMap.cpp
+Engine/Source/Runtime/Engine/Private/HighResScreenshot.cpp
+
+# --- RenderCore / RHI / VulkanRHI (GPU dump, validation, debug visualization, profiler, analytics) ---
+Engine/Source/Runtime/RenderCore/Private/DumpGPU.cpp
+Engine/Source/Runtime/RenderCore/Private/RenderGraphValidation.cpp
+Engine/Source/Runtime/RenderCore/Private/VisualizeTexture.cpp
+Engine/Source/Runtime/RenderCore/Private/RenderGraphTrace.cpp
+Engine/Source/Runtime/RenderCore/Private/ShaderSymbolExport.cpp
+Engine/Source/Runtime/RHI/Private/RHIValidation.cpp
+Engine/Source/Runtime/RHI/Private/GpuProfilerTrace.cpp
+Engine/Source/Runtime/VulkanRHI/Private/VulkanDebug.cpp
+Engine/Source/Runtime/VulkanRHI/Private/VulkanDeviceAnalytics.cpp
+
+# --- Renderer (path tracing, ray-tracing/Lumen/Nanite/Hair debug visualizers, debug view modes, stats) ---
+Engine/Source/Runtime/Renderer/Private/PathTracing.cpp
+Engine/Source/Runtime/Renderer/Private/PathTracingSpatialTemporalDenoising.cpp
+Engine/Source/Runtime/Renderer/Private/RayTracing/RayTracingDebug.cpp
+Engine/Source/Runtime/Renderer/Private/RayTracing/RayTracingTraversalStatistics.cpp
+Engine/Source/Runtime/Renderer/Private/Lumen/LumenVisualize.cpp
+Engine/Source/Runtime/Renderer/Private/Lumen/LumenVisualizeHardwareRayTracing.cpp
+Engine/Source/Runtime/Renderer/Private/Lumen/LumenVisualizeRadianceCache.cpp
+Engine/Source/Runtime/Renderer/Private/Nanite/NaniteVisualize.cpp
+Engine/Source/Runtime/Renderer/Private/HairStrands/HairStrandsDebug.cpp
+Engine/Source/Runtime/Renderer/Private/DebugViewModeRendering.cpp
+Engine/Source/Runtime/Renderer/Private/MeshDrawCommandStats.cpp
+Engine/Source/Runtime/Renderer/Private/DebugProbeRendering.cpp
+Engine/Source/Runtime/Renderer/Private/ViewDebug.cpp
+Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessCompositeDebugPrimitives.cpp
+Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessVisualizeNanite.cpp
+Engine/Source/Runtime/Renderer/Private/PostProcess/PostProcessTestImage.cpp
+Engine/Source/Runtime/Renderer/Private/PostProcess/DebugAlphaChannel.cpp
+Engine/Source/Runtime/Renderer/Private/Skinning/AnimSequenceTransformProviderDebugView.cpp
+Engine/Source/Runtime/Renderer/Private/Skinning/SkinnedMeshDebugView.cpp

@@ -374,16 +374,17 @@ static bool MTLScissorRectEqual(MTL::ScissorRect const& Left, MTL::ScissorRect c
 
 void FMetalStateCache::SetScissorRect(bool const bEnable, MTL::ScissorRect const& Rect)
 {
+	MTL::ScissorRect NewScissor;
 	if (bEnable)
 	{
-		Scissor[0] = Rect;
+		NewScissor = Rect;
 	}
 	else
 	{
-		Scissor[0].x = Viewport[0].originX;
-		Scissor[0].y = Viewport[0].originY;
-		Scissor[0].width = Viewport[0].width;
-		Scissor[0].height = Viewport[0].height;
+		NewScissor.x = Viewport[0].originX;
+		NewScissor.y = Viewport[0].originY;
+		NewScissor.width = Viewport[0].width;
+		NewScissor.height = Viewport[0].height;
 	}
 	
 	// FrameBufferSize will be 0 if using RT-less rasterization, so ignore
@@ -391,29 +392,32 @@ void FMetalStateCache::SetScissorRect(bool const bEnable, MTL::ScissorRect const
 	{
 		const int64 FBWidth = FMath::Max<int64>(1, FMath::RoundToInt64(FrameBufferSize.width));
 		const int64 FBHeight = FMath::Max<int64>(1, FMath::RoundToInt64(FrameBufferSize.height));
-		if ((int64)Scissor[0].x >= FBWidth)
+		if ((int64)NewScissor.x >= FBWidth)
 		{
-			Scissor[0].x = (NS::UInteger)(FBWidth - 1);
-			Scissor[0].width = 1u;
+			NewScissor.x = (NS::UInteger)(FBWidth - 1);
+			NewScissor.width = 1u;
 		}
 		else
 		{
-			Scissor[0].width = (NS::UInteger)FMath::Clamp<int64>((int64)Scissor[0].width, 0, FBWidth - (int64)Scissor[0].x);
+			NewScissor.width = (NS::UInteger)FMath::Clamp<int64>((int64)NewScissor.width, 0, FBWidth - (int64)NewScissor.x);
 		}
-		if ((int64)Scissor[0].y >= FBHeight)
+		if ((int64)NewScissor.y >= FBHeight)
 		{
-			Scissor[0].y = (NS::UInteger)(FBHeight - 1);
-			Scissor[0].height = 1u;
+			NewScissor.y = (NS::UInteger)(FBHeight - 1);
+			NewScissor.height = 1u;
 		}
 		else
 		{
-			Scissor[0].height = (NS::UInteger)FMath::Clamp<int64>((int64)Scissor[0].height, 0, FBHeight - (int64)Scissor[0].y);
+			NewScissor.height = (NS::UInteger)FMath::Clamp<int64>((int64)NewScissor.height, 0, FBHeight - (int64)NewScissor.y);
 		}
 	}
 
-	RasterBits |= EMetalRenderFlagScissorRect;
-	
-	ActiveScissors = 1;
+	if (ActiveScissors != 1 || !MTLScissorRectEqual(Scissor[0], NewScissor))
+	{
+		Scissor[0] = NewScissor;
+		ActiveScissors = 1;
+		RasterBits |= EMetalRenderFlagScissorRect;
+	}
 }
 
 void FMetalStateCache::SetBlendFactor(FLinearColor const& InBlendFactor)
@@ -1064,7 +1068,7 @@ static bool MTLViewportEqual(MTL::Viewport const& Left, MTL::Viewport const& Rig
 
 void FMetalStateCache::SetViewport(const MTL::Viewport& InViewport)
 {
-	if (!MTLViewportEqual(Viewport[0], InViewport))
+	if (ActiveViewports != 1 || !MTLViewportEqual(Viewport[0], InViewport))
 	{
 		Viewport[0] = InViewport;
 	
@@ -1130,6 +1134,10 @@ void FMetalStateCache::SetViewports(const MTL::Viewport InViewport[], uint32 Cou
 	if (ActiveViewports != Count)
 	{
 		RasterBits |= EMetalRenderFlagViewport;
+		RasterBits |= EMetalRenderFlagScissorRect;
+	}
+	else if (ActiveScissors != Count)
+	{
 		RasterBits |= EMetalRenderFlagScissorRect;
 	}
 	

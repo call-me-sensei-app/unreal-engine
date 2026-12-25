@@ -471,6 +471,10 @@ void FAudioDeviceManager::UnregisterWorld(UWorld* InWorld, Audio::FDeviceId Devi
 
 void FAudioDeviceManager::RegisterAudioInfoFactories()
 {
+#if defined(UE_WITH_AUDIO) && !UE_WITH_AUDIO
+	// Target compiled with bCompileAudio=false: audio codec decoder modules are intentionally omitted.
+	return;
+#else
 	// Load any Engine.ini defined modules necessary for registering format factories.
 	TArray<FString> AudioInfoModules;
 	if (!GConfig->GetArray(TEXT("Audio"), TEXT("AudioInfoModules"), AudioInfoModules, GEngineIni))
@@ -542,6 +546,7 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 		}
 	}
 	checkf(NumFailedFormats == 0, TEXT("Failed to find these required AudioFormats: [ %s]"), *FailedFormatsString);
+#endif // !(defined(UE_WITH_AUDIO) && !UE_WITH_AUDIO)
 }
 
 bool FAudioDeviceManager::PreInitializeManager()

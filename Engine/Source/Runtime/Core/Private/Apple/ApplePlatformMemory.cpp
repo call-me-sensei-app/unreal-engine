@@ -256,8 +256,8 @@ void SelectAllocatorToUse(const FPlatformMemoryStats& MemStats)
 	{
 		if (!FApplePlatformMemory::CanOverallocateVirtualMemory())
 		{
-			NSLog(@"MallocBinned3 requested but com.apple.developer.kernel.extended-virtual-addressing entitlement not found. Check your entitlements. Falling back to Ansi.\n");
-			FPlatformMemory::AllocatorToUse = FPlatformMemory::EMemoryAllocatorToUse::Ansi;
+			NSLog(@"MallocBinned3 requested but com.apple.developer.kernel.extended-virtual-addressing entitlement not found. Check your entitlements. Falling back to MallocBinned2.\n");
+			FPlatformMemory::AllocatorToUse = FPlatformMemory::EMemoryAllocatorToUse::Binned2;
 			return;
 		}
 

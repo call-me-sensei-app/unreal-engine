@@ -11,8 +11,8 @@ public class WasmPage : ModuleRules
 	public WasmPage(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PublicDependencyModuleNames.AddRange(new string[] { "Core" });
-		// Engine: the start settings go through UGameUserSettings
-		PrivateDependencyModuleNames.AddRange(new string[] { "CoreUObject", "Engine" });
+		// Engine: the start settings go through UGameUserSettings; UnrealEmbed provides host-app WebView messaging parity
+		PrivateDependencyModuleNames.AddRange(new string[] { "CoreUObject", "Engine", "UnrealEmbed" });
 		// The pipeline prewarm (WasmPipelinePrewarm.cpp): the shader library, RHI states and the web RHI's record and prewarm
 		PrivateDependencyModuleNames.AddRange(new string[] { "Json", "RenderCore", "RHI", "WebGPURHI" });
 		// The canvas's size becomes the game's resolution (WasmPageBridge.cpp OnCanvasResized): the platform application's

@@ -2280,6 +2280,28 @@ namespace UnrealBuildTool
 		private bool? bDeterministicPrivate;
 
 		/// <summary>
+		/// Controls ClangToolChain source-path sanitization (-fmacro-prefix-map / -ffile-prefix-map / -fdebug-compilation-dir=.).
+		/// Default uses Object in deterministic/Shipping builds and Macro in Development/Test builds (preserving local LLDB DWARF paths).
+		/// Can also be overridden via UE_CLANG_TRIM_PATHS=none|macro|object|default.
+		/// </summary>
+		[CommandLine("-ClangTrimPaths=")]
+		[XmlConfigFile(Category = "BuildConfiguration")]
+		[RequiresUniqueBuildEnvironment]
+		public ClangTrimPathsMode ClangTrimPaths { get; set; } = ClangTrimPathsMode.Default;
+
+		/// <summary>
+		/// Enables lean debug info defaults in Development and Test builds (disables debug info on generated .gen.cpp files
+		/// where compatible with PCH/PDB settings, enables -gsimple-template-names across all modules, and uses -gline-tables-only
+		/// for EnginePlugins on engine-only targets or Engine+EnginePlugins+ProjectPlugins on project targets while keeping
+		/// project game modules at full debug info) for dramatically smaller .o files and faster links without losing file:line callstacks.
+		/// Can also be toggled via UE_LEAN_DEV_DEBUG_INFO=1|0; has no effect in Debug, DebugGame, or Shipping.
+		/// </summary>
+		[CommandLine("-LeanDevDebugInfo")]
+		[CommandLine("-NoLeanDevDebugInfo", Value = "false")]
+		[XmlConfigFile(Category = "BuildConfiguration")]
+		public bool bLeanDevDebugInfo { get; set; } = false;
+
+		/// <summary>
 		/// Experimental work in progress: Set flags to use toolchain virtual file system support, to generate consistent pathing in outputs
 		/// </summary>
 		[CommandLine("-VFS", Value = "true")]

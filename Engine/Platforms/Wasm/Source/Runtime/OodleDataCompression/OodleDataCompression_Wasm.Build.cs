@@ -7,9 +7,9 @@ using UnrealBuildTool;
 
 public class OodleDataCompression_Wasm : OodleDataCompression
 {
-	// The real library (Oodle Data 2.9.16 from the engine's own source zip) when the kit has it, so Oodle-compressed cooked data
-	// decodes; otherwise the stub library, which fails loudly on every call.
-	bool bRealOodle => File.Exists(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "OodleData", "wasm64", "libOodleData.a"));
+	// The real library (Oodle Data 2.9.16 from the engine's own source zip) when the kit has it and the target has not opted
+	// into bStripOodleData (for uncompressed containers served over HTTP Brotli); otherwise the 5 KB stub library.
+	bool bRealOodle => !Target.WasmPlatform.bStripOodleData && File.Exists(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "OodleData", "wasm64", "libOodleData.a"));
 	string LibName => bRealOodle ? "OodleData" : "OodleStub";
 	protected override string LibDirectory => Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", LibName, "wasm64");
 	protected override string ReleaseLibraryName => $"lib{LibName}.a";

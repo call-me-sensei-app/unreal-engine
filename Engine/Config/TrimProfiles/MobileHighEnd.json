@@ -142,9 +142,20 @@
 			}
 		}
 	},
+	"Development": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Test": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
 	"Shipping": {
 		"bUseAdaptiveUnityBuild": false,
 		"bUseGameplayDebugger": false,
+		"UnityOptimizeForSizeListFile": "Config/TrimProfiles/MobileColdFiles.txt",
 		"bDisableDebugInfoForGeneratedCode": true,
 		"DebugInfoLineTablesOnly": "EnginePlugins",
 		"DebugInfoSimpleTemplateNames": "Full",

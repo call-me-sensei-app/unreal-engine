@@ -84,7 +84,10 @@ namespace UnrealBuildTool
 			{
 				throw new BuildLogEventException("This version of the Unreal Engine can only be compiled with clang 20.x (or 20.x-24.x via compiler-toolchain overlay). clang {Version} may not build it - please use a different version.", Info.ClangVersion);
 			}
-			if (!LinuxInfo.bUsingOverlayClang && LinuxInfo.CustomLldPath == null && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
+			bool bIntentionalStockFallback = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler)
+				|| Options.HasFlag(ClangToolChainOptions.EnablePGOProfile)
+				|| HasLinuxSanitizerEnabled();
+			if (!LinuxInfo.bUsingOverlayClang && LinuxInfo.CustomLldPath == null && !bIntentionalStockFallback)
 			{
 				CompilerToolchainOverlay.EnsureAvailableIfRequired("Linux Clang 24 + ld.lld");
 			}
@@ -95,11 +98,14 @@ namespace UnrealBuildTool
 		{
 			base.GetVersionInfo(Lines);
 			Lines.Add($"Using {(LinuxInfo.BaseLinuxPath == null ? "system toolchain" : $"toolchain located at '{LinuxInfo.BaseLinuxPath}'")}");
+			bool bIntentionalStockFallback = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler)
+				|| Options.HasFlag(ClangToolChainOptions.EnablePGOProfile)
+				|| HasLinuxSanitizerEnabled();
 			if (LinuxInfo.bUsingOverlayClang || LinuxInfo.CustomLldPath != null)
 			{
 				Lines.Add($"Using Angelo compiler-toolchain overlay (clang: '{Info.Clang}'{(LinuxInfo.bUsingOverlayClang ? " [overlay]" : " [stock]")}{(LinuxInfo.CustomLldPath != null ? $", lld: '{LinuxInfo.CustomLldPath}'" : "")})");
 			}
-			else if (!CompilerToolchainOverlay.IsExplicitlyDisabled() && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
+			else if (!CompilerToolchainOverlay.IsExplicitlyDisabled() && !bIntentionalStockFallback)
 			{
 				Lines.Add(CompilerToolchainOverlay.GetMissingNotice("Linux Clang 24 + ld.lld"));
 			}
@@ -162,7 +168,7 @@ namespace UnrealBuildTool
 			bool bForceUseSystemCompiler = PlatformSDK.ForceUseSystemCompiler();
 			bool bUseAutoRTFM = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler);
 			bool bHasSanitizer = HasLinuxSanitizerEnabled();
-			bool bHasPGOProfile = TargetRules?.bPGOProfile == true;
+			bool bHasPGOProfile = Options.HasFlag(ClangToolChainOptions.EnablePGOProfile);
 			bool bDisableOverlayClang = bUseAutoRTFM || bHasSanitizer || bHasPGOProfile;
 			bool bKeepStockLinkerForBitcode = bUseAutoRTFM
 				|| ((bHasSanitizer || bHasPGOProfile) && Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization));
@@ -448,6 +454,33 @@ namespace UnrealBuildTool
 						{
 							Arguments.Add("-O3");
 						}
+					}
+
+					if (!CompileEnvironment.bAllowLTCG
+						&& !CompileEnvironment.bPGOProfile
+						&& !HasLinuxSanitizerEnabled()
+						&& Info.ClangVersion.Major >= 18)
+					{
+						Arguments.Add("-mllvm -enable-ext-tsp-block-placement=1");
+					}
+
+					if (CompileEnvironment.bPGOOptimize
+						&& !Options.HasFlag(ClangToolChainOptions.SampleBasedPGO)
+						&& !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler)
+						&& !HasLinuxSanitizerEnabled()
+						&& Info.ClangVersion.Major >= 18
+						&& !CompilerToolchainOverlay.IsMfsDisabled())
+					{
+						// Split cold basic blocks of hot functions into .text.split.<fn> for tighter I-cache packing (IRPGO).
+						Arguments.Add("-fsplit-machine-functions");
+					}
+					else if (CompileEnvironment.bPGOProfile
+						&& !Options.HasFlag(ClangToolChainOptions.SampleBasedPGO)
+						&& Info.ClangVersion.Major >= 18
+						&& !CompilerToolchainOverlay.IsTemporalPgoDisabled())
+					{
+						// Record startup function order timestamps in .profraw/.profdata for LLD --bp-startup-sort=function.
+						Arguments.Add("-mllvm -pgo-temporal-instrumentation");
 					}
 				}
 			}
@@ -793,7 +826,14 @@ namespace UnrealBuildTool
 		{
 			base.GetLinkArguments_Optimizations(linkEnvironment, arguments);
 
-			if (Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization))
+			bool bLTOEnabled = Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization);
+			bool bSPGOEnabled = Options.HasFlag(ClangToolChainOptions.SampleBasedPGO);
+			bool bUseAutoRTFM = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler);
+			bool bNoSanitizer = !HasLinuxSanitizerEnabled();
+			bool bHasUserCallGraphOrdering = linkEnvironment.AdditionalArguments.Contains("--call-graph-ordering-file", StringComparison.Ordinal);
+			FileReference LldProbeTool = LinuxInfo.CustomLldPath ?? Info.Clang;
+
+			if (bLTOEnabled)
 			{
 				bool bOptimizeForSpeed = TargetRules == null
 					|| (TargetRules.OptimizationLevel != OptimizationMode.Size && TargetRules.OptimizationLevel != OptimizationMode.SizeAndSpeed);
@@ -802,12 +842,76 @@ namespace UnrealBuildTool
 					arguments.Add("-Wl,--lto-O3");
 					arguments.Add("-Wl,--lto-CGO3");
 				}
-				arguments.Add("-Wl,-mllvm,-enable-ext-tsp-block-placement=1");
+				if (!linkEnvironment.bPGOProfile && bNoSanitizer && Info.ClangVersion.Major >= 18)
+				{
+					arguments.Add("-Wl,-mllvm,-enable-ext-tsp-block-placement=1");
+				}
 
 				if (linkEnvironment.Architecture == UnrealArch.Arm64 && TargetRules != null)
 				{
 					arguments.AddRange(GetArm64CpuTargetArguments(TargetRules.MinArm64CpuTarget));
 				}
+			}
+
+			// In LLVM 24 LLD ELF (Writer.cpp), Balanced Partitioning (--bp-compression-sort-section / --bp-startup-sort)
+			// and --call-graph-profile-sort=cdsort are strictly mutually exclusive; also skip on DLLs (no -ffunction-sections),
+			// throwaway PGI builds, and user --call-graph-ordering-file links.
+			if (linkEnvironment.Configuration == CppConfiguration.Shipping
+				&& !linkEnvironment.bIsBuildingDLL
+				&& !linkEnvironment.bPGOOptimize
+				&& !linkEnvironment.bPGOProfile
+				&& !bHasUserCallGraphOrdering
+				&& CompilerToolchainOverlay.SupportsBPCompressionSortSection(LldProbeTool))
+			{
+				arguments.Add("-Wl,--bp-compression-sort-section=.text.*");
+			}
+
+			if (linkEnvironment.bPGOOptimize)
+			{
+				bool bEnableMfs = !bSPGOEnabled
+					&& !bUseAutoRTFM
+					&& bNoSanitizer
+					&& Info.ClangVersion.Major >= 18
+					&& !CompilerToolchainOverlay.IsMfsDisabled();
+				if (bEnableMfs)
+				{
+					if (bLTOEnabled)
+					{
+						// Clang driver translates -fsplit-machine-functions into -plugin-opt=-function-splitting=all for LLD LTO.
+						arguments.Add("-fsplit-machine-functions");
+					}
+					// Keep .text.hot, .text, .text.split, and .text.unlikely as distinct output sections so MFS cold blocks
+					// never get folded back into .text alongside hot functions.
+					arguments.Add("-Wl,-z,keep-text-section-prefix");
+				}
+
+				if (!linkEnvironment.bIsBuildingDLL && !bHasUserCallGraphOrdering)
+				{
+					bool bUseStartupSort = !bSPGOEnabled
+						&& CompilerToolchainOverlay.IsPgoStartupSortEnabled()
+						&& !String.IsNullOrEmpty(linkEnvironment.PGODirectory)
+						&& !String.IsNullOrEmpty(linkEnvironment.PGOFilenamePrefix)
+						&& CompilerToolchainOverlay.SupportsBPStartupSort(LldProbeTool);
+					if (bUseStartupSort)
+					{
+						DirectoryReference PGODir = new(linkEnvironment.PGODirectory!);
+						string NormalizedPgo = NormalizeCommandLinePath(DirectoryReference.Combine(PGODir, linkEnvironment.PGOFilenamePrefix!), linkEnvironment.RootPaths);
+						arguments.Add("-Wl,--bp-startup-sort=function");
+						arguments.Add($"-Xlinker \"--irpgo-profile={NormalizedPgo}\"");
+					}
+					else if (CompilerToolchainOverlay.SupportsCallGraphProfileSortCdsort(LldProbeTool))
+					{
+						arguments.Add("-Wl,--call-graph-profile-sort=cdsort");
+					}
+				}
+			}
+			else if (linkEnvironment.bPGOProfile
+				&& bLTOEnabled
+				&& !bSPGOEnabled
+				&& Info.ClangVersion.Major >= 18
+				&& !CompilerToolchainOverlay.IsTemporalPgoDisabled())
+			{
+				arguments.Add("-Wl,-mllvm,-pgo-temporal-instrumentation");
 			}
 		}
 

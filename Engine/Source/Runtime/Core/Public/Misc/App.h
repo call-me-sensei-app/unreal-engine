@@ -444,13 +444,13 @@ public:
 	 */
 	FORCEINLINE static bool CanEverRenderAudio()
 	{
-#if UE_SERVER
+#if UE_SERVER || (defined(UE_WITH_AUDIO) && !UE_WITH_AUDIO)
 		return false;
 #else
 		static bool bHasNoAudioOnCommandline = FParse::Param(FCommandLine::Get(), TEXT("nosound")) && !FParse::Param(FCommandLine::Get(), TEXT("enablesound"));
 		static bool bApplicationTypeDoesNotRenderAudio = FApp::IsBenchmarking() || IsRunningDedicatedServer() || (IsRunningCommandlet() && !IsAllowCommandletAudio());
 		return !bApplicationTypeDoesNotRenderAudio && !bHasNoAudioOnCommandline;
-#endif // UE_SERVER
+#endif // UE_SERVER || !UE_WITH_AUDIO
 	}
 
 	/**

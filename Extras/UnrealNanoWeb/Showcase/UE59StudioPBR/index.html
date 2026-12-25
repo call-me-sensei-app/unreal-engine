@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>UE 5.9 Nano-Web AAA PBR Showcase — Real Quinn & Manny</title>
+<style>
+  *{box-sizing:border-box;user-select:none;-webkit-tap-highlight-color:transparent;}
+  html,body,#canvas{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#05070c;touch-action:none;font-family:Inter,system-ui,-apple-system,Segoe UI,sans-serif;}
+  .hud{background:rgba(8,10,16,.64);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#e8eef8;}
+  #top{position:fixed;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;pointer-events:none;flex-wrap:wrap;}
+  #info{padding:7px 11px;pointer-events:auto;}
+  #info h1{margin:0;font-size:12px;letter-spacing:.09em;color:#ffffff;font-weight:700;display:flex;align-items:center;gap:7px;}
+  .badge{font-size:9px;padding:2px 6px;border-radius:4px;background:rgba(56,189,248,.18);color:#7dd3fc;border:1px solid rgba(56,189,248,.4);letter-spacing:.06em;}
+  #budget{font-size:11px;color:#7df7c6;margin-top:3px;}
+  #fpsStat{font-size:10px;color:#9eb3cf;margin-top:2px;}
+  #envBar{display:flex;gap:4px;padding:4px;pointer-events:auto;}
+  .btn{background:transparent;border:1px solid transparent;color:#b8c7de;padding:6px 11px;border-radius:7px;font-size:11px;font-weight:600;cursor:pointer;transition:.15s;}
+  .btn:hover{color:#fff;background:rgba(255,255,255,.06);}
+  .btn.active{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.28);color:#fff;}
+  #bottom{position:fixed;bottom:14px;left:14px;right:14px;display:flex;justify-content:space-between;align-items:center;gap:10px;pointer-events:none;flex-wrap:wrap;}
+  #poseBar,#toolBar{display:flex;gap:4px;padding:4px;pointer-events:auto;}
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<div id="top">
+  <div id="info" class="hud">
+    <h1>UNREAL ENGINE 5.9 NANO-WEB <span class="badge">AAA HDR PBR</span></h1>
+    <div id="budget">Loading engine runtime...</div>
+    <div id="fpsStat">Initializing GPU GGX IBL + Wet Basalt PBR + Planar Reflections...</div>
+  </div>
+  <div id="envBar" class="hud">
+    <button class="btn active" data-env="0">Studio HDR</button>
+    <button class="btn" data-env="1">Golden Hour</button>
+    <button class="btn" data-env="2">Cyber Rain</button>
+  </div>
+</div>
+
+<div id="bottom">
+  <div id="poseBar" class="hud">
+    <button class="btn active" data-pose="0,1">Hero Idle + Attack</button>
+    <button class="btn" data-pose="1,1">Dual Attack</button>
+    <button class="btn" data-pose="2,2">Dual Jog</button>
+    <button class="btn" data-pose="0,0">Studio Turntable</button>
+  </div>
+  <div id="toolBar" class="hud">
+    <button id="btnLightMode" class="btn">Drag: Orbit Camera</button>
+    <button id="btnVfx" class="btn active">Niagara Motes (~2 KB)</button>
+  </div>
+</div>
+
+<script src="ue59_pbr_core.js"></script>
+<script src="ue59_pbr_loader.js"></script>
+</body>
+</html>

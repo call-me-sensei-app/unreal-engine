@@ -186,6 +186,58 @@ namespace UnrealBuildTool
 
 		/// <summary>Extra linker (em++) arguments</summary>
 		public string ExtraLinkArgs = "";
+
+		/// <summary>Swap libOodleData.a (~817 KB) for libOodleStub.a (~5 KB) when containers are served uncompressed with HTTP Brotli</summary>
+		[CommandLine("-WasmStripOodle")]
+		public bool bStripOodleData = false;
+
+		/// <summary>Enable modern Wasm ISA extensions supported by Chrome Android 114+: -mextended-const -mtail-call -mrelaxed-simd -mmultivalue</summary>
+		[CommandLine("-WasmModernISA")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bModernWasmISA = false;
+
+		/// <summary>Enable whole-program devirtualization and virtual function elimination (-fwhole-program-vtables -fvirtual-function-elimination) when LTO is enabled</summary>
+		[CommandLine("-WasmWPVTables")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bWholeProgramVTables = false;
+
+		/// <summary>Pass -fvisibility-inlines-hidden at compile time and aggressive Binaryen size-reduction passes (--merge-similar-functions, --duplicate-function-elimination, --low-memory-unused, --strip-producers, --strip-target-features) at link time</summary>
+		[CommandLine("-WasmAggressiveSize")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bAggressiveBinaryenSize = false;
+
+		/// <summary>Run Closure Compiler (--closure 1) on Shipping JS glue</summary>
+		[CommandLine("-WasmClosure")]
+		public bool bClosureCompiler = false;
+
+		/// <summary>Partially evaluate static constructors at link time (-sEVAL_CTORS)</summary>
+		[CommandLine("-WasmEvalCtors")]
+		public bool bEvalCtors = false;
+
+		/// <summary>Disable Emscripten setjmp/longjmp support (-sSUPPORT_LONGJMP=0) to drop SjLj codegen overhead</summary>
+		[CommandLine("-WasmNoLongjmp")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bNoLongjmp = false;
+
+		/// <summary>Use -fc++-static-destructors=none (even stronger than thread-local) for non-exiting browser tabs</summary>
+		[CommandLine("-WasmNoStaticDtorsNone")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bNoStaticDestructorsNone = false;
+
+		/// <summary>Build a zero-pthread, single-instance Wasm module (no -pthread, no PROXY_TO_PTHREAD, no SharedArrayBuffer/COOP/COEP)</summary>
+		[CommandLine("-WasmNoPthread")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bNoPthread = false;
+
+		/// <summary>Link with -sFILESYSTEM=0 and direct in-memory/fetch platform file (drops Emscripten WasmFS + OPFS proxy worker + POSIX VFS)</summary>
+		[CommandLine("-WasmMinimalFS")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bMinimalFileSystem = false;
+
+		/// <summary>Enable WebGPU Compatibility Mode (featureLevel:'compatibility') and lowered Android 11/12 GPU limits</summary>
+		[CommandLine("-WasmWebGPUCompat")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bWebGPUCompatMode = false;
 	}
 
 	/// <summary>
@@ -225,6 +277,17 @@ namespace UnrealBuildTool
 		public string LTO => Inner.LTO;
 		public string ExtraCompileArgs => Inner.ExtraCompileArgs;
 		public string ExtraLinkArgs => Inner.ExtraLinkArgs;
+		public bool bStripOodleData => Inner.bStripOodleData;
+		public bool bModernWasmISA => Inner.bModernWasmISA;
+		public bool bWholeProgramVTables => Inner.bWholeProgramVTables;
+		public bool bAggressiveBinaryenSize => Inner.bAggressiveBinaryenSize;
+		public bool bClosureCompiler => Inner.bClosureCompiler;
+		public bool bEvalCtors => Inner.bEvalCtors;
+		public bool bNoLongjmp => Inner.bNoLongjmp;
+		public bool bNoStaticDestructorsNone => Inner.bNoStaticDestructorsNone;
+		public bool bNoPthread => Inner.bNoPthread;
+		public bool bMinimalFileSystem => Inner.bMinimalFileSystem;
+		public bool bWebGPUCompatMode => Inner.bWebGPUCompatMode;
 #pragma warning restore CS1591
 	}
 

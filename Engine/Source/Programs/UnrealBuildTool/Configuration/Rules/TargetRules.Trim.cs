@@ -63,14 +63,15 @@ namespace UnrealBuildTool
 		private bool bWriteSizeReportPrivate;
 
 		/// <summary>
-		/// UE 5.9: a text file naming source files that this target compiles favouring size. In the unity file that includes a
-		/// listed file, its #include sits between <c>#pragma optimize("s", on)</c> and <c>#pragma optimize("", on)</c>, so code the
-		/// target rarely runs (a profile tells) gets smaller while the rest keeps the command line's settings. One source path per
-		/// line, relative to the root directory (the one that holds Engine) or to the project directory, or absolute; '#' starts a
-		/// comment. The list file itself is absolute or relative to the project directory (the engine directory for a target
-		/// without a project), and a change to it makes a new makefile. Only files compiled in unity files change, and only with
-		/// the MSVC compiler (the pragma is MSVC's; the unity file guards it, so other compilers ignore the list). Null (the
-		/// default): no file changes.
+		/// UE 5.9: a text file naming source files that this target compiles favouring size. On MSVC, each listed file's
+		/// #include in its unity file sits between <c>#pragma optimize("s", on)</c> and <c>#pragma optimize("", on)</c>; on
+		/// ClangToolChain targets, listed files in unity builds are partitioned into a dedicated <c>-Oz</c>
+		/// (<see cref="OptimizationMode.Size"/>) unity bucket so cold files shrink cleanly without polluting headers,
+		/// templates, or <c>optnone</c> functions in hot unity blobs. One source path per line, relative to the root directory
+		/// (the one that holds Engine) or to the project directory, or absolute; '#' starts a comment. The list file itself is
+		/// absolute or relative to the project directory (falling back to the engine directory when not found in the project
+		/// directory, matching <see cref="ApplyTrimProfile(string)"/>), and a change to it makes a new makefile. Only optimized
+		/// unity files change. Null (the default): no file changes.
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public string? UnityOptimizeForSizeListFile { get; set; }
@@ -157,6 +158,49 @@ namespace UnrealBuildTool
 		public string? UHTFunctionKeepListFile { get; set; }
 
 		/// <summary>
+		/// Modular runtime component switch: include MovieScene / MovieSceneTracks / LevelSequence runtime modules. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileSequencer { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include HeadMountedDisplay / MRMesh / EyeTracker runtime modules. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileVR { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include Media / MediaAssets / MediaUtils runtime modules. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileMedia { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include HarfBuzz complex text shaping in SlateCore (WITH_HARFBUZZ). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileHarfBuzz { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include audio mixer platform backend and audio codec decoder modules. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileAudio { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include multiplayer/online networking runtime modules (Iris, SessionServices, Replay, HTTP dynamic loads). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileNetworking { get; set; } = true;
+
+		/// <summary>
+		/// When true, compiles out desktop FDeferredShadingSceneRenderer instantiation so mobile forward-only targets
+		/// (e.g. low-spec Android / Wasm) do not carry unused desktop renderer code.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileMobileForwardOnlyRenderer { get; set; } = false;
+
+		/// <summary>
 		/// Default dependency filter: drops a dependency on a plugin in <see cref="DisablePlugins"/> when
 		/// <see cref="bDisabledPluginsOverrideDependencies"/> is set (UE 5.9); otherwise keeps every dependency (5.8).
 		/// Targets that override this keep their own rule (call the base to keep this one too).
@@ -207,7 +251,8 @@ namespace UnrealBuildTool
 		/// <c>Config/TrimProfiles/&lt;Name&gt;.json</c>, which wins) to this target: plugin defaults, target switches and
 		/// definitions for a client-only game. Call it from the Target.cs constructor after setting Type; every value it sets can
 		/// be overridden on the next line. A profile names TargetRules members: booleans, strings, enums by name, and string lists
-		/// (appended); "Shipping" holds members applied only to Shipping, "Platforms": { "Wasm": { ... } } per platform. An
+		/// (appended); configuration blocks ("Debug", "DebugGame", "Development", "Test", "Shipping") hold members applied only to
+		/// that configuration, and "Platforms": { "Wasm": { ... } } per platform (which may also contain configuration blocks). An
 		/// unknown member name is an error, so a typo never passes silently. Switches that need a unique build environment are
 		/// skipped (with a warning) on an installed engine; the plugin lists still apply there, as a monolithic target compiles the
 		/// Projects module for itself. A profile cannot set LinkType. The profile file is a makefile dependency of the target.
@@ -242,8 +287,9 @@ namespace UnrealBuildTool
 			{
 				BuildEnvironment = TargetBuildEnvironment.Unique; // the switches differ from the engine's defaults
 			}
-			// Least specific first: the root, the platform, the root's Shipping block, the platform's Shipping block
-			bool bShipping = Configuration == UnrealTargetConfiguration.Shipping;
+			// Least specific first: the root, the platform, the root's configuration block (e.g. Shipping/Development/Test),
+			// and the platform's configuration block.
+			string ConfigName = Configuration.ToString();
 			JsonElement ThisPlatform = default;
 			bool bHasPlatform = Root.TryGetProperty("Platforms", out JsonElement Platforms) && Platforms.TryGetProperty(Platform.ToString(), out ThisPlatform);
 			ApplyTrimProfileMembers(Root, ProfileFile, bUnique);
@@ -251,44 +297,451 @@ namespace UnrealBuildTool
 			{
 				ApplyTrimProfileMembers(ThisPlatform, ProfileFile, bUnique);
 			}
-			if (bShipping && Root.TryGetProperty("Shipping", out JsonElement Shipping))
+			if (Root.TryGetProperty(ConfigName, out JsonElement ConfigBlock))
 			{
-				ApplyTrimProfileMembers(Shipping, ProfileFile, bUnique);
+				ApplyTrimProfileMembers(ConfigBlock, ProfileFile, bUnique);
 			}
-			if (bShipping && bHasPlatform && ThisPlatform.TryGetProperty("Shipping", out JsonElement PlatformShipping))
+			if (bHasPlatform && ThisPlatform.TryGetProperty(ConfigName, out JsonElement PlatformConfigBlock))
 			{
-				ApplyTrimProfileMembers(PlatformShipping, ProfileFile, bUnique);
+				ApplyTrimProfileMembers(PlatformConfigBlock, ProfileFile, bUnique);
 			}
 			AppliedTrimProfiles.Add(ProfileName);
 		}
 
+		/// <summary>
+		/// UE 5.9 Fork: backwards-compatible alias for <see cref="ApplyAutoTrimProfile(string?)"/> defaulting to WebLowSpecAndroid.
+		/// </summary>
+		public void ApplyAutoWebTrimProfile(string FallbackProfileName = "WebLowSpecAndroid")
+		{
+			ApplyAutoTrimProfile(FallbackProfileName);
+		}
+
+		/// <summary>
+		/// UE 5.9 Fork: unified build-time auto-tree-shaking hook for ALL platforms (Wasm, Android, iOS, Mac, Win64, Linux).
+		/// Runs static 5-layer analysis (<c>Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py --ubt-only --platform &lt;Platform&gt;</c>)
+		/// to emit <c>&lt;Project&gt;/Config/TrimProfiles/AutoWebMinimal.json</c> (Wasm) or <c>Auto&lt;Platform&gt;Minimal.json</c>
+		/// (Android/IOS/Mac/Win64/Linux) — rewriting ONLY when contents change so unchanged builds never bust makefile caches.
+		///
+		/// Developer controls (identical across Web and Non-Web):
+		/// - Config: <c>&lt;Project&gt;/Config/AutoTrim.json</c> (falls back to <c>Config/WebTreeShake.json</c>).
+		/// - Bypass immediately: <c>UE_DISABLE_AUTO_TRIM=1</c> (or <c>UE_DISABLE_WEB_TREE_SHAKE=1</c>).
+		/// - Force Dev re-scan: <c>UE_FORCE_AUTO_TRIM=1</c> (or <c>UE_FORCE_WEB_TREE_SHAKE=1</c>, or <c>"DevModeTreeShake": true</c>).
+		/// - Invalid config (e.g. typo in <c>ForceInclude</c>) fails fast with a <see cref="BuildException"/> (exit code 2).
+		/// - See <c>docs/WEB_AUTO_TREE_SHAKING.md</c>.
+		/// </summary>
+		public void ApplyAutoTrimProfile(string? FallbackProfileName = null)
+		{
+			static bool IsTruthyEnv(string? Val)
+			{
+				if (string.IsNullOrWhiteSpace(Val))
+				{
+					return false;
+				}
+				string V = Val.Trim();
+				return V == "1"
+					|| string.Equals(V, "true", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(V, "yes", StringComparison.OrdinalIgnoreCase);
+			}
+
+			static string? GetNonEmptyEnv(string Primary, string Legacy)
+			{
+				string? P = Environment.GetEnvironmentVariable(Primary);
+				if (!string.IsNullOrWhiteSpace(P))
+				{
+					return P.Trim();
+				}
+				string? L = Environment.GetEnvironmentVariable(Legacy);
+				return string.IsNullOrWhiteSpace(L) ? null : L.Trim();
+			}
+
+			static string NormalizePlatformKey(string Raw)
+			{
+				string L = Raw.Trim().ToLowerInvariant();
+				return L switch
+				{
+					"wasm" or "web" => "Wasm",
+					"android" => "Android",
+					"ios" or "tvos" or "visionos" => "IOS",
+					"mac" or "macos" => "Mac",
+					"win64" or "windows" => "Win64",
+					"linux" or "linuxarm64" => "Linux",
+					_ => Raw.Trim(),
+				};
+			}
+
+			string RawPlatformName = Platform.ToString();
+			string PlatformName = NormalizePlatformKey(RawPlatformName);
+			string AutoProfileName = Platform == UnrealTargetPlatform.Wasm
+				? "AutoWebMinimal"
+				: $"Auto{PlatformName}Minimal";
+			string BaseProfile = !string.IsNullOrWhiteSpace(FallbackProfileName)
+				? FallbackProfileName!
+				: PlatformName switch
+				{
+					"Wasm" => "WebLowSpecAndroid",
+					"Android" => "AndroidLowSpec2021",
+					"IOS" => "MobileHighEnd",
+					_ => "DesktopMinimal",
+				};
+
+			bool bEnabled = true;
+			bool bDevModeTreeShake = false;
+			FileReference? ConfigFile = null;
+
+			if (ProjectFile != null)
+			{
+				if (!ExternalDependencies.Contains(ProjectFile.FullName))
+				{
+					ExternalDependencies.Add(ProjectFile.FullName);
+				}
+				// Track Config/*.ini so edits to DefaultEngine.ini / DefaultGame.ini / platform INIs invalidate UBT makefile!
+				DirectoryReference ConfigDir = DirectoryReference.Combine(ProjectFile.Directory, "Config");
+				if (DirectoryReference.Exists(ConfigDir))
+				{
+					foreach (FileReference IniFile in DirectoryReference.EnumerateFiles(ConfigDir, "*.ini", System.IO.SearchOption.AllDirectories))
+					{
+						if (!ExternalDependencies.Contains(IniFile.FullName))
+						{
+							ExternalDependencies.Add(IniFile.FullName);
+						}
+					}
+				}
+				FileReference FingerprintFile = FileReference.Combine(ProjectFile.Directory, "Saved", "AutoTrim", $"{AutoProfileName}.fingerprint");
+				if (FileReference.Exists(FingerprintFile) && !ExternalDependencies.Contains(FingerprintFile.FullName))
+				{
+					ExternalDependencies.Add(FingerprintFile.FullName);
+				}
+
+				FileReference AutoCfgFile = FileReference.Combine(ProjectFile.Directory, "Config", "AutoTrim.json");
+				FileReference LegacyWebCfgFile = FileReference.Combine(ProjectFile.Directory, "Config", "WebTreeShake.json");
+				if (FileReference.Exists(AutoCfgFile) && FileReference.Exists(LegacyWebCfgFile))
+				{
+					throw new BuildException(
+						"ApplyAutoTrimProfile ({0}): both '{1}' and legacy '{2}' exist! Remove one so settings cannot silently shadow each other.",
+						PlatformName, AutoCfgFile.FullName, LegacyWebCfgFile.FullName);
+				}
+				ConfigFile = FileReference.Exists(AutoCfgFile)
+					? AutoCfgFile
+					: (FileReference.Exists(LegacyWebCfgFile) ? LegacyWebCfgFile : null);
+				if (ConfigFile != null)
+				{
+					if (!ExternalDependencies.Contains(ConfigFile.FullName))
+					{
+						ExternalDependencies.Add(ConfigFile.FullName);
+					}
+					try
+					{
+						using JsonDocument Doc = JsonDocument.Parse(System.IO.File.ReadAllText(ConfigFile.FullName),
+							new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+						JsonElement Root = Doc.RootElement;
+						bool bHasBaseProfiles = false;
+						if (Root.TryGetProperty("BaseProfiles", out JsonElement BaseProfilesEl))
+						{
+							if (BaseProfilesEl.ValueKind != JsonValueKind.Object)
+							{
+								throw new BuildException("{0}: 'BaseProfiles' must be a JSON object mapping platform names to TrimProfile names", ConfigFile.FullName);
+							}
+							bHasBaseProfiles = true;
+							foreach (JsonProperty Prop in BaseProfilesEl.EnumerateObject())
+							{
+								if (string.Equals(NormalizePlatformKey(Prop.Name), PlatformName, StringComparison.OrdinalIgnoreCase)
+									&& Prop.Value.ValueKind == JsonValueKind.String
+									&& !string.IsNullOrWhiteSpace(Prop.Value.GetString()))
+								{
+									BaseProfile = Prop.Value.GetString()!;
+								}
+							}
+						}
+						if (!bHasBaseProfiles && Platform == UnrealTargetPlatform.Wasm
+							&& Root.TryGetProperty("TrackABaseProfile", out JsonElement BaseEl)
+							&& BaseEl.ValueKind == JsonValueKind.String
+							&& !string.IsNullOrWhiteSpace(BaseEl.GetString()))
+						{
+							BaseProfile = BaseEl.GetString()!;
+						}
+						if (Root.TryGetProperty("Enabled", out JsonElement EnabledEl))
+						{
+							if (EnabledEl.ValueKind == JsonValueKind.False)
+							{
+								bEnabled = false;
+							}
+							else if (EnabledEl.ValueKind != JsonValueKind.True)
+							{
+								throw new BuildException("{0}: 'Enabled' must be a JSON boolean", ConfigFile.FullName);
+							}
+						}
+						if (Root.TryGetProperty("Mode", out JsonElement ModeEl))
+						{
+							if (ModeEl.ValueKind != JsonValueKind.String)
+							{
+								throw new BuildException("{0}: 'Mode' must be a string (standalone | shared-core | off)", ConfigFile.FullName);
+							}
+							string ModeStr = ModeEl.GetString()!.Trim();
+							if (!string.Equals(ModeStr, "standalone", StringComparison.OrdinalIgnoreCase)
+								&& !string.Equals(ModeStr, "shared-core", StringComparison.OrdinalIgnoreCase)
+								&& !string.Equals(ModeStr, "off", StringComparison.OrdinalIgnoreCase))
+							{
+								throw new BuildException("{0}: invalid 'Mode' '{1}' (expected standalone | shared-core | off)", ConfigFile.FullName, ModeStr);
+							}
+							if (string.Equals(ModeStr, "off", StringComparison.OrdinalIgnoreCase))
+							{
+								bEnabled = false;
+							}
+						}
+						if (Root.TryGetProperty("DevModeTreeShake", out JsonElement DevEl))
+						{
+							if (DevEl.ValueKind == JsonValueKind.True)
+							{
+								bDevModeTreeShake = true;
+							}
+							else if (DevEl.ValueKind != JsonValueKind.False)
+							{
+								throw new BuildException("{0}: 'DevModeTreeShake' must be a JSON boolean", ConfigFile.FullName);
+							}
+						}
+					}
+					catch (BuildException)
+					{
+						throw;
+					}
+					catch (Exception Ex)
+					{
+						throw new BuildException(Ex, "ApplyAutoTrimProfile: failed to parse {0}: {1}", ConfigFile.FullName, Ex.Message);
+					}
+				}
+			}
+
+			// Env overrides (non-empty UE_AUTO_TRIM_MODE > UE_WEB_TREE_SHAKE_MODE; UE_DISABLE_* disables trimming completely!)
+			string? EnvMode = GetNonEmptyEnv("UE_AUTO_TRIM_MODE", "UE_WEB_TREE_SHAKE_MODE");
+			if (EnvMode != null)
+			{
+				if (string.Equals(EnvMode, "off", StringComparison.OrdinalIgnoreCase))
+				{
+					bEnabled = false;
+				}
+				else if (string.Equals(EnvMode, "standalone", StringComparison.OrdinalIgnoreCase)
+					|| string.Equals(EnvMode, "shared-core", StringComparison.OrdinalIgnoreCase))
+				{
+					bEnabled = true;
+				}
+				else
+				{
+					throw new BuildException("ApplyAutoTrimProfile: invalid UE_AUTO_TRIM_MODE / UE_WEB_TREE_SHAKE_MODE '{0}' (expected standalone | shared-core | off)", EnvMode);
+				}
+			}
+
+			if (IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_AUTO_TRIM"))
+				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_WEB_TREE_SHAKE")))
+			{
+				Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled via UE_DISABLE_AUTO_TRIM / UE_DISABLE_WEB_TREE_SHAKE — skipping all auto-trimming (stock engine defaults active)", PlatformName);
+				return;
+			}
+
+			if (ProjectFile == null || !bEnabled)
+			{
+				if (ProjectFile != null)
+				{
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled by config/env (Mode=off / Enabled=false) — skipping all auto-trimming (stock engine defaults active)", PlatformName);
+				}
+				return;
+			}
+
+			FileReference ScriptFile = FileReference.Combine(Unreal.RootDirectory, "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
+			FileReference AutoProfile = FileReference.Combine(ProjectFile.Directory, "Config", "TrimProfiles", AutoProfileName + ".json");
+			bool bForce = IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
+				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
+			if (Configuration != UnrealTargetConfiguration.Shipping && !bDevModeTreeShake && !bForce)
+			{
+				bool bCanReuseAuto = FileReference.Exists(AutoProfile);
+				if (bCanReuseAuto)
+				{
+					DateTime AutoMtime = FileReference.GetLastWriteTimeUtc(AutoProfile);
+					if (FileReference.GetLastWriteTimeUtc(ProjectFile) > AutoMtime
+						|| (ConfigFile != null && FileReference.GetLastWriteTimeUtc(ConfigFile) > AutoMtime)
+						|| (FileReference.Exists(ScriptFile) && FileReference.GetLastWriteTimeUtc(ScriptFile) > AutoMtime))
+					{
+						bCanReuseAuto = false;
+					}
+					if (bCanReuseAuto)
+					{
+						DirectoryReference CfgDir = DirectoryReference.Combine(ProjectFile.Directory, "Config");
+						if (DirectoryReference.Exists(CfgDir))
+						{
+							foreach (FileReference Ini in DirectoryReference.EnumerateFiles(CfgDir, "*.ini", System.IO.SearchOption.AllDirectories))
+							{
+								if (FileReference.GetLastWriteTimeUtc(Ini) > AutoMtime)
+								{
+									bCanReuseAuto = false;
+									break;
+								}
+							}
+						}
+					}
+				}
+				if (bCanReuseAuto)
+				{
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — reusing up-to-date '{Auto}' (set UE_FORCE_AUTO_TRIM=1 to re-scan)",
+						PlatformName, Configuration, AutoProfileName);
+					ApplyTrimProfile(AutoProfileName);
+					return;
+				}
+				if (ConfigFile == null && !FileReference.Exists(AutoProfile))
+				{
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — applying base '{Profile}' for fast iteration (set UE_FORCE_AUTO_TRIM=1 or DevModeTreeShake=true to analyze Dev builds)",
+						PlatformName, Configuration, BaseProfile);
+					ApplyTrimProfile(BaseProfile);
+					return;
+				}
+				// Config, INI, analyzer script, or .uproject is newer than AutoProfile: fall through to run fast (<0.3s) analyzer so Dev stays fresh!
+				Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — refreshing stale '{Auto}'",
+					PlatformName, Configuration, AutoProfileName);
+			}
+
+			if (!FileReference.Exists(ScriptFile))
+			{
+				if (Configuration == UnrealTargetConfiguration.Shipping)
+				{
+					throw new BuildException("ApplyAutoTrimProfile ({0}): analyzer script missing at {1}. Set UE_DISABLE_AUTO_TRIM=1 to build without auto-trimming.", PlatformName, ScriptFile.FullName);
+				}
+				Logger.LogWarning("ApplyAutoTrimProfile ({Platform}): analyzer script not found at {Script}; skipping auto-trim in non-Shipping build", PlatformName, ScriptFile.FullName);
+				return;
+			}
+			if (!ExternalDependencies.Contains(ScriptFile.FullName))
+			{
+				ExternalDependencies.Add(ScriptFile.FullName);
+			}
+
+			// Prefer UE's official bundled Python3 interpreter via EnginePythonLocation (handles Python3/3.13/<Host>!)
+			string ResolvePythonExe()
+			{
+				if (Platform == UnrealTargetPlatform.Wasm)
+				{
+					string? EmsdkPy = Environment.GetEnvironmentVariable("EMSDK_PYTHON");
+					if (!string.IsNullOrWhiteSpace(EmsdkPy) && System.IO.File.Exists(EmsdkPy))
+					{
+						return EmsdkPy;
+					}
+				}
+				try
+				{
+					string? HostPy = EnginePythonLocation.GetHostInterpreter()?.FullName;
+					if (!string.IsNullOrWhiteSpace(HostPy) && System.IO.File.Exists(HostPy))
+					{
+						return HostPy;
+					}
+				}
+				catch
+				{
+					// Fall through to system Python3 fallback.
+				}
+				return OperatingSystem.IsWindows() ? "py" : "python3";
+			}
+
+			try
+			{
+				using System.Diagnostics.Process Proc = new();
+				Proc.StartInfo.FileName = ResolvePythonExe();
+				if (OperatingSystem.IsWindows() && string.Equals(Proc.StartInfo.FileName, "py", StringComparison.OrdinalIgnoreCase))
+				{
+					Proc.StartInfo.ArgumentList.Add("-3");
+				}
+				Proc.StartInfo.ArgumentList.Add(ScriptFile.FullName);
+				Proc.StartInfo.ArgumentList.Add(ProjectFile.FullName);
+				Proc.StartInfo.ArgumentList.Add("--ubt-only");
+				Proc.StartInfo.ArgumentList.Add("--non-interactive");
+				Proc.StartInfo.ArgumentList.Add("--platform");
+				Proc.StartInfo.ArgumentList.Add(PlatformName);
+				Proc.StartInfo.ArgumentList.Add("--base-profile");
+				Proc.StartInfo.ArgumentList.Add(BaseProfile);
+				Proc.StartInfo.UseShellExecute = false;
+				Proc.StartInfo.RedirectStandardOutput = true;
+				Proc.StartInfo.RedirectStandardError = true;
+				Proc.StartInfo.StandardOutputEncoding = System.Text.Encoding.UTF8;
+				Proc.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
+				Proc.StartInfo.CreateNoWindow = true;
+				Proc.Start();
+
+				// Drain stdout & stderr concurrently BEFORE WaitForExit to prevent OS pipe deadlocks and enforce timeout!
+				System.Threading.Tasks.Task<string> StdOutTask = Proc.StandardOutput.ReadToEndAsync();
+				System.Threading.Tasks.Task<string> StdErrTask = Proc.StandardError.ReadToEndAsync();
+				bool bExited = Proc.WaitForExit(60000);
+				if (!bExited)
+				{
+					try { Proc.Kill(entireProcessTree: true); } catch { }
+					throw new BuildException("ApplyAutoTrimProfile ({0}): analyzer timed out after 60s (refusing to silently strip). Set UE_DISABLE_AUTO_TRIM=1 to bypass.", PlatformName);
+				}
+				Proc.WaitForExit();
+				string StdOut = StdOutTask.Wait(2000) ? StdOutTask.Result : string.Empty;
+				string StdErr = StdErrTask.Wait(2000) ? StdErrTask.Result : string.Empty;
+
+				if (Proc.ExitCode == 2)
+				{
+					throw new BuildException("ApplyAutoTrimProfile ({0}): invalid AutoTrim/WebTreeShake configuration: {1}", PlatformName, StdErr.Trim());
+				}
+				if (Proc.ExitCode == 0)
+				{
+					if (!string.IsNullOrWhiteSpace(StdOut))
+					{
+						Logger.LogInformation("{Line}", StdOut.Trim());
+					}
+					if (FileReference.Exists(AutoProfile))
+					{
+						ApplyTrimProfile(AutoProfileName);
+						return;
+					}
+					throw new BuildException("ApplyAutoTrimProfile ({0}): analyzer exited 0 without creating {1}", PlatformName, AutoProfile.FullName);
+				}
+				throw new BuildException("ApplyAutoTrimProfile ({0}): analyzer failed (exit {1}): {2} (refusing to silently strip; set UE_DISABLE_AUTO_TRIM=1 to bypass)",
+					PlatformName, Proc.ExitCode, StdErr.Trim());
+			}
+			catch (BuildException)
+			{
+				throw;
+			}
+			catch (Exception Ex)
+			{
+				throw new BuildException(Ex, "ApplyAutoTrimProfile ({0}): could not launch python analyzer ({1}). Refusing to silently strip; set UE_DISABLE_AUTO_TRIM=1 to bypass.",
+					PlatformName, Ex.Message);
+			}
+		}
+
 		private void ApplyTrimProfileMembers(JsonElement Object, FileReference ProfileFile, bool bUnique)
+		{
+			ApplyTrimProfileMembersOnTarget(this, Object, ProfileFile, bUnique, bRootTarget: true);
+		}
+
+		private void ApplyTrimProfileMembersOnTarget(object TargetObject, JsonElement Object, FileReference ProfileFile, bool bUnique, bool bRootTarget)
 		{
 			foreach (JsonProperty Entry in Object.EnumerateObject())
 			{
 				string Name = Entry.Name;
-				if (Name == "Shipping" || Name == "Platforms" || Name.StartsWith("//", StringComparison.Ordinal) || Name == "Description")
+				if (bRootTarget && (Name == "Debug" || Name == "DebugGame" || Name == "Development" || Name == "Test" || Name == "Shipping"
+					|| Name == "Platforms" || Name.StartsWith("//", StringComparison.Ordinal) || Name == "Description"))
+				{
+					continue;
+				}
+				if (!bRootTarget && Name.StartsWith("//", StringComparison.Ordinal))
 				{
 					continue;
 				}
 				MemberInfo? Member;
 				try
 				{
-					Member = (MemberInfo?)GetType().GetProperty(Name, BindingFlags.Public | BindingFlags.Instance)
-						?? GetType().GetField(Name, BindingFlags.Public | BindingFlags.Instance);
+					Member = (MemberInfo?)TargetObject.GetType().GetProperty(Name, BindingFlags.Public | BindingFlags.Instance)
+						?? TargetObject.GetType().GetField(Name, BindingFlags.Public | BindingFlags.Instance);
 				}
 				catch (AmbiguousMatchException)
 				{
 					// a member re-declared with `new` in a derived class: take the most derived one
-					Member = GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(x => x.Name == Name)
+					Member = TargetObject.GetType().GetProperties(BindingFlags.Public | BindingFlags.Instance).Where(x => x.Name == Name)
 						.OrderByDescending(x => Depth(x.DeclaringType)).FirstOrDefault();
 				}
 				if (Member == null)
 				{
-					throw new BuildException("Trim profile {0}: '{1}' is not a TargetRules member", ProfileFile, Name);
+					throw new BuildException("Trim profile {0}: '{1}' is not a member of {2}", ProfileFile, Name, TargetObject.GetType().Name);
 				}
 				// the link type decides the build environment and the binaries, which is the target's own decision; set it in the Target.cs
-				if (Member.Name == nameof(LinkType))
+				if (bRootTarget && Member.Name == nameof(LinkType))
 				{
 					throw new BuildException("Trim profile {0}: '{1}' cannot be set by a trim profile; set it in the Target.cs", ProfileFile, Name);
 				}
@@ -299,7 +752,7 @@ namespace UnrealBuildTool
 				}
 				try
 				{
-					ApplyTrimProfileMember(Member, Entry, Name, ProfileFile);
+					ApplyTrimProfileMember(TargetObject, Member, Entry, Name, ProfileFile, bUnique);
 				}
 				catch (BuildException)
 				{
@@ -322,11 +775,20 @@ namespace UnrealBuildTool
 			return N;
 		}
 
-		private void ApplyTrimProfileMember(MemberInfo Member, JsonProperty Entry, string Name, FileReference ProfileFile)
+		private void ApplyTrimProfileMember(object TargetObject, MemberInfo Member, JsonProperty Entry, string Name, FileReference ProfileFile, bool bUnique)
 		{
 			{
 				Type MemberType = Member is PropertyInfo Property ? Property.PropertyType : ((FieldInfo)Member).FieldType;
-				object? Current = Member is PropertyInfo P ? P.GetValue(this) : ((FieldInfo)Member).GetValue(this);
+				object? Current = Member is PropertyInfo P ? P.GetValue(TargetObject) : ((FieldInfo)Member).GetValue(TargetObject);
+				if (Entry.Value.ValueKind == JsonValueKind.Object)
+				{
+					if (Current == null)
+					{
+						throw new BuildException("Trim profile {0}: sub-object '{1}' is null", ProfileFile, Name);
+					}
+					ApplyTrimProfileMembersOnTarget(Current, Entry.Value, ProfileFile, bUnique, bRootTarget: false);
+					return;
+				}
 				if (Entry.Value.ValueKind == JsonValueKind.Array)
 				{
 					IEnumerable<string> Items = Entry.Value.EnumerateArray().Select(x => x.GetString() ?? "");
@@ -343,7 +805,7 @@ namespace UnrealBuildTool
 					}
 					if (MemberType == typeof(string[]))
 					{
-						SetTrimMember(Member, ((string[]?)Current ?? []).Concat(Items).Distinct().ToArray());
+						SetTrimMember(TargetObject, Member, ((string[]?)Current ?? []).Concat(Items).Distinct().ToArray());
 						return;
 					}
 					throw new BuildException("Trim profile {0}: '{1}' is not a list", ProfileFile, Name);
@@ -370,11 +832,11 @@ namespace UnrealBuildTool
 				{
 					throw new BuildException("Trim profile {0}: '{1}' has a type the profile cannot set ({2})", ProfileFile, Name, ValueType.Name);
 				}
-				SetTrimMember(Member, Value);
+				SetTrimMember(TargetObject, Member, Value);
 			}
 		}
 
-		private void SetTrimMember(MemberInfo Member, object Value)
+		private void SetTrimMember(object TargetObject, MemberInfo Member, object Value)
 		{
 			if (Member is PropertyInfo Property)
 			{
@@ -382,11 +844,11 @@ namespace UnrealBuildTool
 				{
 					throw new BuildException("Trim profile: '{0}' is read-only", Property.Name);
 				}
-				Property.SetValue(this, Value);
+				Property.SetValue(TargetObject, Value);
 			}
 			else
 			{
-				((FieldInfo)Member).SetValue(this, Value);
+				((FieldInfo)Member).SetValue(TargetObject, Value);
 			}
 		}
 	}
@@ -405,6 +867,13 @@ namespace UnrealBuildTool
 		public IReadOnlyList<string> AppliedTrimProfiles => Inner.AppliedTrimProfiles;
 		public string? UHTTypeDenyListFile => Inner.UHTTypeDenyListFile;
 		public string? UHTFunctionKeepListFile => Inner.UHTFunctionKeepListFile;
+		public bool bCompileSequencer => Inner.bCompileSequencer;
+		public bool bCompileVR => Inner.bCompileVR;
+		public bool bCompileMedia => Inner.bCompileMedia;
+		public bool bCompileHarfBuzz => Inner.bCompileHarfBuzz;
+		public bool bCompileAudio => Inner.bCompileAudio;
+		public bool bCompileNetworking => Inner.bCompileNetworking;
+		public bool bCompileMobileForwardOnlyRenderer => Inner.bCompileMobileForwardOnlyRenderer;
 #pragma warning restore CS1591
 	}
 }

@@ -1311,6 +1311,16 @@ void FWebGPUDynamicRHI::Init()
 		}
 		WGPURequestAdapterOptions Options = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
 		Options.powerPreference = WGPUPowerPreference_HighPerformance;
+#if defined(UE_WEBGPU_COMPAT_MODE) && UE_WEBGPU_COMPAT_MODE
+		Options.featureLevel = WGPUFeatureLevel_Compatibility;
+		GWebGPU.bCompatibilityMode = true;
+#else
+		if (FParse::Param(FCommandLine::Get(), TEXT("WebGPUCompat")))
+		{
+			Options.featureLevel = WGPUFeatureLevel_Compatibility;
+			GWebGPU.bCompatibilityMode = true;
+		}
+#endif
 #if WITH_WEBGPU_DAWN_NATIVE
 		// Dawn's D3D12 backend offers subgroups only when it compiles with DXC (Chrome turns use_dxc on); it loads
 		// dxcompiler.dll and dxil.dll from webgpu_dawn.dll's folder
@@ -1468,6 +1478,8 @@ void FWebGPUDynamicRHI::Init()
 			GWebGPU.bBGRA8Storage = Want(WGPUFeatureName_BGRA8UnormStorage);
 			// The engine's timestamp queries and -WebGPUTimestamps (WebGPUQueries.cpp)
 			GDeviceHasTimestampQuery = Want(WGPUFeatureName_TimestampQuery);
+			// Request shader-f16 when offered by mobile Vulkan/Metal adapters for 2x half-float ALU throughput
+			GWebGPU.bShaderF16 = Want(WGPUFeatureName_ShaderF16);
 			// The desktop tier's shaders use subgroups (wave operations) and clip distances
 			const bool bWantSM5 = WebGPUWantsDesktopTier();
 			if (bWantSM5)
@@ -1589,10 +1601,12 @@ void FWebGPUDynamicRHI::Init()
 					}
 				};
 				// The mobile tier's compute shaders over 8 or 10 carry a gathered variant (ShaderFormatWGSL); LightGridInjectionCS binds 9
-				Need(L.maxStorageBuffersPerShaderStage, 9, TEXT("storage buffers (LightGridInjectionCS)"));
-				Need(L.maxSampledTexturesPerShaderStage, 20, TEXT("sampled textures (mobile base pass of materials with many textures)"));
-				Need(L.maxComputeWorkgroupStorageSize, 32768, TEXT("workgroup storage (Histogram_MainCS)"));
-				Need(L.maxComputeInvocationsPerWorkgroup, 512, TEXT("invocations (ClearCS on large buffers, BitonicSort)"));
+				// In Compatibility Mode or when local lights are disabled, 8 (or 4 in Compat) storage buffers suffice.
+				const uint32 MinStorageBuffers = GWebGPU.bCompatibilityMode ? 4u : 8u;
+				Need(L.maxStorageBuffersPerShaderStage, MinStorageBuffers, TEXT("storage buffers (mobile forward)"));
+				Need(L.maxSampledTexturesPerShaderStage, GWebGPU.bCompatibilityMode ? 16u : 20u, TEXT("sampled textures (mobile base pass)"));
+				Need(L.maxComputeWorkgroupStorageSize, GWebGPU.bCompatibilityMode ? 16384u : 32768u, TEXT("workgroup storage (Histogram_MainCS)"));
+				Need(L.maxComputeInvocationsPerWorkgroup, GWebGPU.bCompatibilityMode ? 256u : 512u, TEXT("invocations (ClearCS, BitonicSort)"));
 				Need(L.maxInterStageShaderVariables, 12, TEXT("inter-stage variables"));
 				Need(L.maxVertexAttributes, 11, TEXT("vertex attributes"));
 				if (!Short.IsEmpty())

@@ -26,6 +26,16 @@ static TAutoConsoleVariable<int32> CVarMeshDrawCommandsParallelPassSetup(
 	TEXT("Whether to setup mesh draw command pass in parallel."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarMeshDrawCommandsParallelPassMinDrawCount(
+	TEXT("r.MeshDrawCommands.ParallelPassMinDrawCount"),
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	64,
+#else
+	16,
+#endif
+	TEXT("Minimum estimated draw count (MaxNumDraws) required to dispatch FMeshDrawCommandPassSetupTask to a worker thread instead of executing inline on the render thread. Set to 0 to always dispatch in parallel when enabled."),
+	ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarMeshSortingMethodWithoutEarlyZ(
 	TEXT("r.MeshSortingMethodWithoutEarlyZ"),
 	0,
@@ -1473,6 +1483,7 @@ void FParallelMeshDrawCommandPass::DispatchPassSetup(
 
 		const bool bExecuteInParallel = FApp::ShouldUseThreadingForPerformance()
 			&& CVarMeshDrawCommandsParallelPassSetup.GetValueOnRenderThread() > 0
+			&& MaxNumDraws >= CVarMeshDrawCommandsParallelPassMinDrawCount.GetValueOnRenderThread()
 			&& GIsThreadedRendering; // Rendering thread is required to safely use rendering resources in parallel.
 
 		if (bExecuteInParallel)

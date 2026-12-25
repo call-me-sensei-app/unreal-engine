@@ -60,12 +60,17 @@ static TAutoConsoleVariable<int32> CVarAllowAsyncComponentTicks(
 static TAutoConsoleVariable<int32> CVarAllowBatchedTicks(
 	TEXT("tick.AllowBatchedTicks"),
 	0,
-	TEXT("If true, tick functions with bAllowTickBatching will be automatically combined into a single tick task."));
+	TEXT("If true, tick functions with bAllowTickBatching will be automatically combined into batched tick tasks."));
+
+static TAutoConsoleVariable<int32> CVarMaxBatchedTickSize(
+	TEXT("tick.MaxBatchedTickSize"),
+	64,
+	TEXT("Maximum number of tick functions combined into a single batched tick task (<= 0 means unlimited)."));
 
 static TAutoConsoleVariable<int32> CVarAllowBatchedTicksUnordered(
 	TEXT("tick.AllowBatchedTicksUnordered"),
 	0,
-	TEXT("If true, tick functions within a batch can be run out of order."));
+	TEXT("Legacy option. Batched ticks preserve in-order execution within each batch and always separate prerequisite tasks into upstream batches."));
 
 static TAutoConsoleVariable<int32> CVarAllowOptimizedPrerequisites(
 	TEXT("tick.AllowOptimizedPrerequisites"),
@@ -363,8 +368,6 @@ struct FTickBatchInfo
 {
 	/** Actual task assigned to this batch */
 	FTickGraphTask* TickTask = nullptr;
-	/** Prerequisites that are important */
-	TArray<FTickFunction*> TickPrerequisites;
 	/** Functions to tick, defaults to a single one */
 	TArray<FTickFunction*> TickFunctions;
 
@@ -372,7 +375,6 @@ struct FTickBatchInfo
 	{
 		TickTask = nullptr;
 		// Maintain sizes because the order will probably be the same next frame
-		TickPrerequisites.Reset();
 		TickFunctions.Reset();
 	}
 
@@ -393,9 +395,17 @@ public:
 	{
 		check(TickBatch);
 	}
+	static FORCEINLINE TStatId GetStatId()
+	{
+		RETURN_QUICK_DECLARE_CYCLE_STAT(FBatchTickFunctionTask, STATGROUP_TaskGraphTasks);
+	}
 	FORCEINLINE ENamedThreads::Type GetDesiredThread()
 	{
 		return Context.Thread;
+	}
+	static FORCEINLINE ESubsequentsMode::Type GetSubsequentsMode()
+	{
+		return ESubsequentsMode::TrackSubsequents;
 	}
 	/**
 	 * Actually execute the tick.
@@ -406,8 +416,15 @@ public:
 	void DoTask(ENamedThreads::Type CurrentThread, const FGraphEventRef& MyCompletionGraphEvent)
 	{
 		check(TickBatch && TickBatch->TickFunctions.Num() > 0);
-		for (FTickFunction* Target : TickBatch->TickFunctions)
+		FTickFunction* const* TickFunctionsData = TickBatch->TickFunctions.GetData();
+		const int32 NumTickFunctions = TickBatch->TickFunctions.Num();
+		for (int32 Index = 0; Index < NumTickFunctions; ++Index)
 		{
+			if (Index + 1 < NumTickFunctions)
+			{
+				FPlatformMisc::Prefetch(TickFunctionsData[Index + 1]);
+			}
+			FTickFunction* Target = TickFunctionsData[Index];
 			if (Context.bLogTick)
 			{
 				Target->LogTickFunction(CurrentThread, Context.bLogTicksShowPrerequistes);
@@ -533,9 +550,69 @@ class FTickTaskSequencer
 		}
 	};
 
-	/** List of batched ticks, these stay allocated between frames but are cleared */
-	TArray< TPair<FTickGroupCondition, TUniquePtr<FTickBatchInfo> > > TickBatches;
+	/** Key for O(1) batch lookup when a tick has a single prerequisite task */
+	struct FSinglePrereqBatchKey
+	{
+		uint32 StartGroup;
+		FTickGraphTask* PrereqTask;
+
+		FORCEINLINE bool operator==(const FSinglePrereqBatchKey& Other) const
+		{
+			return StartGroup == Other.StartGroup && PrereqTask == Other.PrereqTask;
+		}
+
+		FORCEINLINE friend uint32 GetTypeHash(const FSinglePrereqBatchKey& Key)
+		{
+			return HashCombineFast(Key.StartGroup, PointerHash(Key.PrereqTask));
+		}
+	};
+
+	/** Key for O(1) batch lookup when a tick has 2..4 canonicalized (sorted, unique) prerequisite tasks */
+	struct FMultiPrereqBatchKey
+	{
+		static constexpr int32 MaxPrereqTasks = 4;
+		uint32 StartGroup;
+		uint32 NumTasks;
+		FTickGraphTask* Tasks[MaxPrereqTasks];
+
+		FORCEINLINE bool operator==(const FMultiPrereqBatchKey& Other) const
+		{
+			if (StartGroup != Other.StartGroup || NumTasks != Other.NumTasks)
+			{
+				return false;
+			}
+			for (uint32 Index = 0; Index < NumTasks; ++Index)
+			{
+				if (Tasks[Index] != Other.Tasks[Index])
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		FORCEINLINE friend uint32 GetTypeHash(const FMultiPrereqBatchKey& Key)
+		{
+			uint32 Hash = HashCombineFast(Key.StartGroup, Key.NumTasks);
+			for (uint32 Index = 0; Index < Key.NumTasks; ++Index)
+			{
+				Hash = HashCombineFast(Hash, PointerHash(Key.Tasks[Index]));
+			}
+			return Hash;
+		}
+	};
+
+	/** Pool of batched ticks; stays allocated between frames and only active slots [0..TickBatchesNum) are reset */
+	TArray< TUniquePtr<FTickBatchInfo> > TickBatches;
 	int32 TickBatchesNum = 0;
+	int32 MaxBatchedTickSizeForFrame = 64;
+
+	/** O(1) open batch slot per tick group for prerequisite-free ticks */
+	FTickBatchInfo* OpenNoPrereqBatches[TG_MAX] = {};
+
+	/** Reused O(1) lookup tables mapping canonical prerequisite task set -> active TickBatches index */
+	TMap<FSinglePrereqBatchKey, int32> SinglePrereqBatchMap;
+	TMap<FMultiPrereqBatchKey, int32> MultiPrereqBatchMap;
 
 	/** Completion handles for each phase of ticks, this is compatible with FGraphEventArray */
 	TArrayWithThreadsafeAdd<FGraphEventRef, TInlineAllocator<4> > TickCompletionEvents[TG_MAX];
@@ -715,11 +792,43 @@ public:
 		return !Condition.bRunOnAnyThread && !Condition.bHighPriority && Condition.StartGroup == Condition.EndGroup;
 	}
 
+	/** Return true if the batch has reached the per-frame max batch size */
+	FORCEINLINE bool IsBatchFull(const FTickBatchInfo* BatchInfo) const
+	{
+		return MaxBatchedTickSizeForFrame > 0 && BatchInfo->TickFunctions.Num() >= MaxBatchedTickSizeForFrame;
+	}
+
+	/** Allocate or recycle a batch from the persistent pool and create its held task */
+	int32 CreateBatchIndex(const FGraphEventArray* PrerequisiteEvents, FTickGroupCondition Condition, FTickFunction* TickFunction, const FTickContext& TickContext)
+	{
+		check(TickBatchesNum <= TickBatches.Num());
+		if (TickBatchesNum == TickBatches.Num())
+		{
+			TickBatches.Emplace(MakeUnique<FTickBatchInfo>());
+			check(TickBatches.IsValidIndex(TickBatchesNum));
+		}
+
+		const int32 BatchIndex = TickBatchesNum++;
+		FTickBatchInfo* BatchInfo = TickBatches[BatchIndex].Get();
+		check(BatchInfo->TickTask == nullptr);
+
+		FTickContext UseContext = SetupTickContext(TickFunction, TickContext);
+		BatchInfo->TickTask = TGraphTask<FBatchTickFunctionTask>::CreateTask(PrerequisiteEvents, ENamedThreads::GameThread).ConstructAndHold(BatchInfo, &UseContext);
+		AddTickTaskCompletion(Condition.StartGroup, Condition.EndGroup, BatchInfo->TickTask, Condition.bHighPriority);
+		return BatchIndex;
+	}
+
 	/** Call before doing any batched ticks */
 	void SetupBatchedTicks(int32 NumTicks)
 	{
 		// This is cleared at the end of tick
 		ensure(TickBatchesNum == 0);
+	}
+
+	/** Disable batched ticks for the current frame (e.g. when concurrent queuing is enabled) */
+	void DisableBatchedTicksForFrame()
+	{
+		bAllowBatchedTicksForFrame = false;
 	}
 
 	/** Finished batching ticks for the frame */
@@ -747,119 +856,159 @@ public:
 		}
 	}
 
-	/** This will add to an existing batch, create a new batch, or just spawn a single task and return null */
-	FTickBatchInfo* QueueOrBatchTickTask(TArray<FTickFunction*, TInlineAllocator<2>>& Prerequisites, FTickFunction* TickFunction, const FTickContext& TickContext)
+	/** O(1) fast path for ticks with no active prerequisites */
+	FORCEINLINE FTickBatchInfo* QueueOrBatchTickTaskNoPrereqs(FTickFunction* TickFunction, const FTickContext& TickContext)
 	{
-		if (bAllowBatchedTicksForFrame && TickFunction->bAllowTickBatching)
+		if (bAllowBatchedTicksForFrame && TickFunction->bAllowTickBatching && !TickFunction->bDispatchManually)
 		{
-			FTickGroupCondition Condition = FTickGroupCondition(TickFunction);
-
+			const FTickGroupCondition Condition(TickFunction);
 			if (CanBatchCondition(Condition))
 			{
-				// Look for an appropriate batch
-				FTickBatchInfo* BatchInfo = nullptr;
-				for (int32 BatchIndex = 0; BatchIndex < TickBatchesNum; BatchIndex++)
+				const int32 StartGroupIndex = (int32)Condition.StartGroup.GetValue();
+				FTickBatchInfo* BatchInfo = OpenNoPrereqBatches[StartGroupIndex];
+				if (!BatchInfo || IsBatchFull(BatchInfo))
 				{
-					if (Condition == TickBatches[BatchIndex].Key)
-					{
-						FTickBatchInfo* PossibleBatch = TickBatches[BatchIndex].Value.Get();
-						bool bPrerequisitesMatch = true;
-
-						for (FTickFunction* Prereq : Prerequisites)
-						{
-							const bool bBatchRequiresPrerequisite = PossibleBatch->TickPrerequisites.Contains(Prereq);
-							const bool bBatchExecutesPrerequisite = Prereq->GetTaskPointer(FTickFunction::ETickTaskState::HasTask) == PossibleBatch->TickTask;
-
-							if (!bAllowBatchedTicksUnorderedForFrame)
-							{
-								// if batches must execute in-order (default), then we can accept this batch if either the batch
-								// requires the same prerequisite, or if the prerequisite is already in this batch
-								if (!bBatchRequiresPrerequisite && !bBatchExecutesPrerequisite)
-								{
-									bPrerequisitesMatch = false;
-									break;
-								}
-							}
-							else
-							{
-								// if batches may execute their functions out of order, then we can't accept a batch
-								// that itself executes the prerequisite, we can only accept batches that have the prerequisite
-								// as a prerequisite of the batch itself
-								if (!bBatchRequiresPrerequisite)
-								{
-									bPrerequisitesMatch = false;
-									break;
-								}
-							}
-						}
-						if (bPrerequisitesMatch)
-						{
-							BatchInfo = PossibleBatch;
-							break;
-						}
-					}
+					const int32 BatchIndex = CreateBatchIndex(nullptr, Condition, TickFunction, TickContext);
+					BatchInfo = TickBatches[BatchIndex].Get();
+					OpenNoPrereqBatches[StartGroupIndex] = BatchInfo;
 				}
 
-				if (!BatchInfo)
-				{
-					// Create a new batch, resizing array if needed
-					check(TickBatchesNum <= TickBatches.Num());
-					if (TickBatchesNum == TickBatches.Num())
-					{
-						TickBatches.Emplace(FTickGroupCondition(), MakeUnique<FTickBatchInfo>());
-						check(TickBatches.IsValidIndex(TickBatchesNum));
-					}
-				
-					TickBatches[TickBatchesNum].Key = Condition;
-					BatchInfo = TickBatches[TickBatchesNum].Value.Get();
-					TickBatchesNum++;
-
-					check(BatchInfo->TickTask == nullptr);
-					
-					FTickContext UseContext = SetupTickContext(TickFunction, TickContext);
-					if (Prerequisites.Num() > 0)
-					{
-						BatchInfo->TickPrerequisites = Prerequisites;
-						FGraphEventArray PrerequisiteEvents;
-						for (FTickFunction* Prereq : Prerequisites)
-						{
-							PrerequisiteEvents.Add(Prereq->GetCompletionHandle());
-						}
-						BatchInfo->TickTask = TGraphTask<FBatchTickFunctionTask>::CreateTask(&PrerequisiteEvents, ENamedThreads::GameThread).ConstructAndHold(BatchInfo, &UseContext);
-					}
-					else
-					{
-						BatchInfo->TickTask = TGraphTask<FBatchTickFunctionTask>::CreateTask(nullptr, ENamedThreads::GameThread).ConstructAndHold(BatchInfo, &UseContext);
-					}
-					
-
-					AddTickTaskCompletion(Condition.StartGroup, Condition.EndGroup, BatchInfo->TickTask, Condition.bHighPriority);
-				}
-
-				// Add this tick function to batch, which could be the first one
 				BatchInfo->TickFunctions.Add(TickFunction);
 				TickFunction->SetTaskPointer(FTickFunction::ETickTaskState::HasTask, BatchInfo->TickTask);
-
 				return BatchInfo;
 			}
 		}
 
-		// No batching, create a single task
-		if (Prerequisites.Num() > 0)
+		QueueTickTask(nullptr, TickFunction, TickContext);
+		return nullptr;
+	}
+
+	/** This will add to an existing batch in O(1), create a new batch, or just spawn a single task and return null */
+	template<typename PrereqAllocatorType>
+	FTickBatchInfo* QueueOrBatchTickTask(TArray<FTickFunction*, PrereqAllocatorType>& Prerequisites, FTickFunction* TickFunction, const FTickContext& TickContext)
+	{
+		const int32 NumPrereqs = Prerequisites.Num();
+		if (NumPrereqs == 0)
 		{
-			FGraphEventArray PrerequisiteEvents;
+			return QueueOrBatchTickTaskNoPrereqs(TickFunction, TickContext);
+		}
+
+		// Canonicalize and deduplicate prerequisite graph tasks so multiple prerequisites
+		// belonging to the same upstream batch collapse into a single dependency edge.
+		TArray<FTickGraphTask*, TInlineAllocator<4>> UniquePrereqTasks;
+		bool bAllPrereqsAreGraphTasks = true;
+		for (int32 PrereqIndex = 0; PrereqIndex < NumPrereqs; ++PrereqIndex)
+		{
+			FTickGraphTask* PrereqTask = GetGraphTask(Prerequisites[PrereqIndex]);
+			if (PrereqTask == nullptr)
+			{
+				bAllPrereqsAreGraphTasks = false;
+				break;
+			}
+
+			bool bDuplicate = false;
+			for (int32 ExistingIndex = 0; ExistingIndex < UniquePrereqTasks.Num(); ++ExistingIndex)
+			{
+				if (UniquePrereqTasks[ExistingIndex] == PrereqTask)
+				{
+					bDuplicate = true;
+					break;
+				}
+			}
+			if (!bDuplicate)
+			{
+				UniquePrereqTasks.Add(PrereqTask);
+			}
+		}
+
+		if (bAllowBatchedTicksForFrame && bAllPrereqsAreGraphTasks && TickFunction->bAllowTickBatching && !TickFunction->bDispatchManually)
+		{
+			const FTickGroupCondition Condition(TickFunction);
+			if (CanBatchCondition(Condition))
+			{
+				const int32 NumUniqueTasks = UniquePrereqTasks.Num();
+				if (NumUniqueTasks == 1)
+				{
+					const FSinglePrereqBatchKey Key{ (uint32)Condition.StartGroup.GetValue(), UniquePrereqTasks[0] };
+					int32& BatchIndexRef = SinglePrereqBatchMap.FindOrAdd(Key, INDEX_NONE);
+					FTickBatchInfo* BatchInfo = (BatchIndexRef != INDEX_NONE) ? TickBatches[BatchIndexRef].Get() : nullptr;
+					if (!BatchInfo || IsBatchFull(BatchInfo))
+					{
+						FGraphEventArray PrerequisiteEvents;
+						PrerequisiteEvents.Add(UniquePrereqTasks[0]->GetCompletionEvent());
+						BatchIndexRef = CreateBatchIndex(&PrerequisiteEvents, Condition, TickFunction, TickContext);
+						BatchInfo = TickBatches[BatchIndexRef].Get();
+					}
+
+					BatchInfo->TickFunctions.Add(TickFunction);
+					TickFunction->SetTaskPointer(FTickFunction::ETickTaskState::HasTask, BatchInfo->TickTask);
+					return BatchInfo;
+				}
+				else if (NumUniqueTasks <= FMultiPrereqBatchKey::MaxPrereqTasks)
+				{
+					// Sort 2..4 task pointers in-place for canonical key identity
+					for (int32 I = 1; I < NumUniqueTasks; ++I)
+					{
+						FTickGraphTask* KeyTask = UniquePrereqTasks[I];
+						int32 J = I - 1;
+						while (J >= 0 && UniquePrereqTasks[J] > KeyTask)
+						{
+							UniquePrereqTasks[J + 1] = UniquePrereqTasks[J];
+							--J;
+						}
+						UniquePrereqTasks[J + 1] = KeyTask;
+					}
+
+					FMultiPrereqBatchKey Key;
+					Key.StartGroup = (uint32)Condition.StartGroup.GetValue();
+					Key.NumTasks = (uint32)NumUniqueTasks;
+					for (int32 I = 0; I < NumUniqueTasks; ++I)
+					{
+						Key.Tasks[I] = UniquePrereqTasks[I];
+					}
+					for (int32 I = NumUniqueTasks; I < FMultiPrereqBatchKey::MaxPrereqTasks; ++I)
+					{
+						Key.Tasks[I] = nullptr;
+					}
+
+					int32& BatchIndexRef = MultiPrereqBatchMap.FindOrAdd(Key, INDEX_NONE);
+					FTickBatchInfo* BatchInfo = (BatchIndexRef != INDEX_NONE) ? TickBatches[BatchIndexRef].Get() : nullptr;
+					if (!BatchInfo || IsBatchFull(BatchInfo))
+					{
+						FGraphEventArray PrerequisiteEvents;
+						for (int32 I = 0; I < NumUniqueTasks; ++I)
+						{
+							PrerequisiteEvents.Add(UniquePrereqTasks[I]->GetCompletionEvent());
+						}
+						BatchIndexRef = CreateBatchIndex(&PrerequisiteEvents, Condition, TickFunction, TickContext);
+						BatchInfo = TickBatches[BatchIndexRef].Get();
+					}
+
+					BatchInfo->TickFunctions.Add(TickFunction);
+					TickFunction->SetTaskPointer(FTickFunction::ETickTaskState::HasTask, BatchInfo->TickTask);
+					return BatchInfo;
+				}
+			}
+		}
+
+		// No batching, create a single task (still using deduplicated graph tasks when possible)
+		FGraphEventArray PrerequisiteEvents;
+		if (bAllPrereqsAreGraphTasks)
+		{
+			for (FTickGraphTask* PrereqTask : UniquePrereqTasks)
+			{
+				PrerequisiteEvents.Add(PrereqTask->GetCompletionEvent());
+			}
+		}
+		else
+		{
 			for (FTickFunction* Prereq : Prerequisites)
 			{
 				PrerequisiteEvents.Add(Prereq->GetCompletionHandle());
 			}
-
-			QueueTickTask(&PrerequisiteEvents, TickFunction, TickContext);
-		}
-		else
-		{
-			QueueTickTask(nullptr, TickFunction, TickContext);
 		}
 
+		QueueTickTask(&PrerequisiteEvents, TickFunction, TickContext);
 		return nullptr;
 	}
 
@@ -1093,6 +1242,7 @@ public:
 		}
 
 		bAllowBatchedTicksForFrame = !!CVarAllowBatchedTicks.GetValueOnGameThread();
+		MaxBatchedTickSizeForFrame = CVarMaxBatchedTickSize.GetValueOnGameThread();
 		bAllowBatchedTicksUnorderedForFrame = !!CVarAllowBatchedTicksUnordered.GetValueOnGameThread();
 		bAllowOptimizedPrerequisites = !!CVarAllowOptimizedPrerequisites.GetValueOnGameThread();
 
@@ -1122,13 +1272,15 @@ public:
 			UE_LOGF(LogTick, Log, "tick %6llu ---------------------------------------- End Frame",(uint64)GFrameCounter);
 		}
 
-		// Clear out batched tick data but leave allocated for next frame
-		for (TPair<FTickGroupCondition, TUniquePtr<FTickBatchInfo> >& Pair : TickBatches)
+		// Clear out active batched tick data in O(active batches) while leaving pool and lookup tables allocated for next frame
+		for (int32 BatchIndex = 0; BatchIndex < TickBatchesNum; ++BatchIndex)
 		{
-			Pair.Key.IntVersion = 0;
-			Pair.Value->Reset();
+			TickBatches[BatchIndex]->Reset();
 		}
 		TickBatchesNum = 0;
+		FMemory::Memzero(OpenNoPrereqBatches, sizeof(OpenNoPrereqBatches));
+		SinglePrereqBatchMap.Reset();
+		MultiPrereqBatchMap.Reset();
 
 	}
 private:
@@ -1180,9 +1332,15 @@ private:
 			}
 			else
 			{
-				for (int32 Index = 0; Index < TickArray.Num(); Index++)
+				FTickGraphTask* const* TasksData = TickArray.GetData();
+				const int32 NumTasks = TickArray.Num();
+				for (int32 Index = 0; Index < NumTasks; Index++)
 				{
-					TickArray[Index]->Unlock(CurrentThread);
+					if (Index + 1 < NumTasks)
+					{
+						FPlatformMisc::Prefetch(TasksData[Index + 1]);
+					}
+					TasksData[Index]->Unlock(CurrentThread);
 				}
 			}
 			TickArray.Reset();
@@ -1196,9 +1354,15 @@ private:
 			}
 			else
 			{
-				for (int32 Index = 0; Index < TickArray.Num(); Index++)
+				FTickGraphTask* const* TasksData = TickArray.GetData();
+				const int32 NumTasks = TickArray.Num();
+				for (int32 Index = 0; Index < NumTasks; Index++)
 				{
-					TickArray[Index]->Unlock(CurrentThread);
+					if (Index + 1 < NumTasks)
+					{
+						FPlatformMisc::Prefetch(TasksData[Index + 1]);
+					}
+					TasksData[Index]->Unlock(CurrentThread);
 				}
 			}
 			TickArray.Reset();
@@ -1264,6 +1428,11 @@ public:
 			FTickFunction* TickFunction = AllCoolingDownTickFunctions.Head;
 			while (TickFunction)
 			{
+				FTickFunction* NextTickFunction = TickFunction->InternalData->Next;
+				if (NextTickFunction)
+				{
+					FPlatformMisc::Prefetch(NextTickFunction);
+				}
 				if (CumulativeCooldown + TickFunction->InternalData->RelativeTickCooldown >= Context.DeltaSeconds)
 				{
 					TickFunction->InternalData->RelativeTickCooldown -= (Context.DeltaSeconds - CumulativeCooldown);
@@ -1272,7 +1441,7 @@ public:
 				CumulativeCooldown += TickFunction->InternalData->RelativeTickCooldown;
 
 				TickFunction->TickState = FTickFunction::ETickState::Enabled;
-				TickFunction = TickFunction->InternalData->Next;
+				TickFunction = NextTickFunction;
 				++CooldownTicksEnabled;
 			}
 		}
@@ -1397,10 +1566,13 @@ public:
 		{
 			SCOPE_CYCLE_COUNTER(STAT_ScheduleCooldowns);
 
-			TickFunctionsToReschedule.Sort([](const FTickScheduleDetails& A, const FTickScheduleDetails& B)
+			if (TickFunctionsToReschedule.Num() > 1)
 			{
-				return A.Cooldown < B.Cooldown;
-			});
+				TickFunctionsToReschedule.Sort([](const FTickScheduleDetails& A, const FTickScheduleDetails& B)
+				{
+					return A.Cooldown < B.Cooldown;
+				});
+			}
 
 			int32 RescheduleIndex = 0;
 			float CumulativeCooldown = 0.f;
@@ -1493,19 +1665,23 @@ public:
 				RescheduleForInterval(TickFunction, TickFunction->TickInterval);
 			}
 		}
-		int32 EnabledCooldownTicks = 0;
 		float CumulativeCooldown = 0.f;
 		while (FTickFunction* TickFunction = AllCoolingDownTickFunctions.Head)
 		{
 			if (TickFunction->TickState == FTickFunction::ETickState::Enabled)
 			{
+				FTickFunction* NextTickFunction = TickFunction->InternalData->Next;
+				if (NextTickFunction)
+				{
+					FPlatformMisc::Prefetch(NextTickFunction);
+				}
 				CumulativeCooldown += TickFunction->InternalData->RelativeTickCooldown;
 				if (!TTS.HasBeenVisited(TickFunction, CurrentFrameCounter))
 				{
 					TickFunction->QueueTickFunction(TTS, Context);
 				}
 				RescheduleForInterval(TickFunction, TickFunction->TickInterval - (Context.DeltaSeconds - CumulativeCooldown)); // Give credit for any overrun
-				AllCoolingDownTickFunctions.Head = TickFunction->InternalData->Next;
+				AllCoolingDownTickFunctions.Head = NextTickFunction;
 			}
 			else
 			{
@@ -1542,7 +1718,15 @@ public:
 					RescheduleForInterval(TickFunction, TickFunction->TickInterval);
 				}
 			}
-			NewlySpawnedTickFunctions.Empty();
+			// Keep hash-table allocation across steady-state frames while bounding peak spikes (e.g. level streaming)
+			if (NewlySpawnedTickFunctions.GetAllocatedSize() > 4096)
+			{
+				NewlySpawnedTickFunctions.Empty(32);
+			}
+			else
+			{
+				NewlySpawnedTickFunctions.Reset();
+			}
 		}
 		return Num;
 	}
@@ -2058,7 +2242,8 @@ public:
 		}
 		else
 		{
-			ensureMsgf(!CVarAllowBatchedTicks.GetValueOnGameThread(), TEXT("Concurrent queuing is not compatible with batched ticks!"));
+			// Concurrent queuing uses QueueTickTaskParallel and does not use sequential tick batching.
+			TickTaskSequencer.DisableBatchedTicksForFrame();
 
 			for( int32 LevelIndex = 0; LevelIndex < LevelList.Num(); LevelIndex++ )
 			{
@@ -2123,15 +2308,15 @@ public:
 		check(Context.TickGroup == Group); // this should already be at the correct value, but we want to make sure things are happening in the right order
 		check(bTickNewlySpawned); // we should be in the middle of ticking
 
-		TArray<FTickFunction*> TicksToManualDispatch;
+		TicksToManualDispatchScratch.Reset();
 		FTaskSyncManager* SyncManager = FTaskSyncManager::Get();
 
 		if (SyncManager)
 		{
-			SyncManager->StartTickGroup(Context.World, Group, TicksToManualDispatch);
+			SyncManager->StartTickGroup(Context.World, Group, TicksToManualDispatchScratch);
 		}
 
-		TickTaskSequencer.ReleaseTickGroup(Group, bBlockTillComplete, TicksToManualDispatch);
+		TickTaskSequencer.ReleaseTickGroup(Group, bBlockTillComplete, TicksToManualDispatchScratch);
 		Context.TickGroup = ETickingGroup(Context.TickGroup + 1); // new actors go into the next tick group because this one is already gone
 		if (bBlockTillComplete) // we don't deal with newly spawned ticks within the async tick group, they wait until after the async stuff
 		{
@@ -2148,7 +2333,7 @@ public:
 				if (Num && Context.TickGroup == TG_NewlySpawned)
 				{
 					SCOPE_CYCLE_COUNTER(STAT_TG_NewlySpawned);
-					TickTaskSequencer.ReleaseTickGroup(TG_NewlySpawned, true, TicksToManualDispatch);
+					TickTaskSequencer.ReleaseTickGroup(TG_NewlySpawned, true, TicksToManualDispatchScratch);
 				}
 				else
 				{
@@ -2355,6 +2540,8 @@ private:
 
 	/** true during the tick phase, when true, tick function adds also go to the newly spawned list. **/
 	TArray<FTickFunction*> AllTickFunctions;
+	/** Reused scratch array for manual dispatch tick functions per tick group to avoid per-group heap churn. **/
+	TArray<FTickFunction*> TicksToManualDispatchScratch;
 };
 
 
@@ -2632,78 +2819,117 @@ void FTickFunction::QueueTickFunction(FTickTaskSequencer& TTS, const struct FTic
 	InternalData->TickVisitedGFrameCounter.store(CurrentFrameCounter, std::memory_order_relaxed);
 	if (TickState != FTickFunction::ETickState::Disabled)
 	{
-		ETickingGroup MaxStartTickGroup = ETickingGroup(0);
-		ETickingGroup MaxEndTickGroup = ETickingGroup(0);
-
-		TArray<FTickFunction*, TInlineAllocator<2>> RawPrerequisites;
-		for (int32 PrereqIndex = 0; PrereqIndex < Prerequisites.Num(); PrereqIndex++)
+		if (Prerequisites.Num() == 0)
 		{
-			FTickFunction* Prereq = Prerequisites[PrereqIndex].PrerequisiteTickFunction;
-			if (!Prerequisites[PrereqIndex].PrerequisiteObject.IsValid(true))
+			// Fast path for the common case of tick functions with no prerequisites
+			ETickingGroup MyActualTickGroup = FMath::Max<ETickingGroup>(TickGroup.GetValue(), TickContext.TickGroup);
+			if (MyActualTickGroup != TickGroup)
 			{
-				// stale prereq, delete it
-				Prerequisites.RemoveAtSwap(PrereqIndex--);
+				// if the tick was "demoted", make sure it ends up in an ordinary tick group.
+				while (!CanDemoteIntoTickGroup(MyActualTickGroup))
+				{
+					MyActualTickGroup = ETickingGroup(MyActualTickGroup + 1);
+				}
 			}
-			else if (Prereq->IsTickFunctionRegistered())
-			{
-				// If the prerequisite object is valid Prereq can't be null, and if it is registered InternalData can't be null either
-				if (!TTS.HasBeenVisited(Prereq, CurrentFrameCounter))
-				{
-					// If the prerequisite hasn't been visited, queue it now
-					Prereq->QueueTickFunction(TTS, TickContext);
-				}
+			InternalData->ActualStartTickGroup = MyActualTickGroup;
+			InternalData->ActualEndTickGroup = MyActualTickGroup;
 
-				if (Prereq->InternalData->TickQueuedGFrameCounter.load(std::memory_order_relaxed) != CurrentFrameCounter)
+			// Also check to see if the end tick group needs to be extended separately
+			ETickingGroup MyActualEndTickGroup = FMath::Max<ETickingGroup>(EndTickGroup.GetValue(), MyActualTickGroup);
+			if (MyActualEndTickGroup > MyActualTickGroup)
+			{
+				check(MyActualEndTickGroup <= TG_NewlySpawned);
+				ETickingGroup TestTickGroup = ETickingGroup(MyActualTickGroup + 1);
+				while (TestTickGroup <= MyActualEndTickGroup)
 				{
-					// This can only happen if the prerequisite is is partially queued in the current stack
-					UE_LOGF(LogTick, Warning, "While processing prerequisites for %ls, could not use %ls because it would form a cycle.", *DiagnosticMessage(), *Prereq->DiagnosticMessage());
+					if (CanDemoteIntoTickGroup(TestTickGroup))
+					{
+						InternalData->ActualEndTickGroup = TestTickGroup;
+					}
+					TestTickGroup = ETickingGroup(TestTickGroup + 1);
 				}
-				else if (Prereq->InternalData->TaskState == ETickTaskState::NotQueued)
-				{
-					// Ignore disabled dependencies, this means that intermediate scene components will break the automatic dependency setting
-				}
-				else if (TTS.ShouldConsiderPrerequisite(this, Prereq))
-				{
-					MaxStartTickGroup = FMath::Max<ETickingGroup>(MaxStartTickGroup, Prereq->InternalData->ActualStartTickGroup.GetValue());
-					MaxEndTickGroup = FMath::Max<ETickingGroup>(MaxEndTickGroup, Prereq->InternalData->ActualEndTickGroup.GetValue());
-					RawPrerequisites.Add(Prereq);
-				}
+			}
+
+			if (TickState == FTickFunction::ETickState::Enabled)
+			{
+				TTS.QueueOrBatchTickTaskNoPrereqs(this, TickContext);
 			}
 		}
-
-		// tick group is the max of the prerequisites, the current tick group, and the desired tick group
-		ETickingGroup MyActualTickGroup = FMath::Max<ETickingGroup>(MaxStartTickGroup, FMath::Max<ETickingGroup>(TickGroup.GetValue(), TickContext.TickGroup));
-		if (MyActualTickGroup != TickGroup)
+		else
 		{
-			// if the tick was "demoted", make sure it ends up in an ordinary tick group.
-			while (!CanDemoteIntoTickGroup(MyActualTickGroup))
-			{
-				MyActualTickGroup = ETickingGroup(MyActualTickGroup + 1);
-			}
-		}
-		InternalData->ActualStartTickGroup = MyActualTickGroup;
-		InternalData->ActualEndTickGroup = MyActualTickGroup;
+			ETickingGroup MaxStartTickGroup = ETickingGroup(0);
+			ETickingGroup MaxEndTickGroup = ETickingGroup(0);
 
-		// Also check to see if the end tick group needs to be extended separately
-		ETickingGroup MyActualEndTickGroup = FMath::Max<ETickingGroup>(MaxEndTickGroup, FMath::Max<ETickingGroup>(EndTickGroup.GetValue(), MyActualTickGroup));
-
-		if (MyActualEndTickGroup > MyActualTickGroup)
-		{
-			check(MyActualEndTickGroup <= TG_NewlySpawned);
-			ETickingGroup TestTickGroup = ETickingGroup(MyActualTickGroup + 1);
-			while (TestTickGroup <= MyActualEndTickGroup)
+			TArray<FTickFunction*, TInlineAllocator<4>> RawPrerequisites;
+			for (int32 PrereqIndex = 0; PrereqIndex < Prerequisites.Num(); PrereqIndex++)
 			{
-				if (CanDemoteIntoTickGroup(TestTickGroup))
+				FTickFunction* Prereq = Prerequisites[PrereqIndex].PrerequisiteTickFunction;
+				if (!Prerequisites[PrereqIndex].PrerequisiteObject.IsValid(true))
 				{
-					InternalData->ActualEndTickGroup = TestTickGroup;
+					// stale prereq, delete it
+					Prerequisites.RemoveAtSwap(PrereqIndex--);
 				}
-				TestTickGroup = ETickingGroup(TestTickGroup + 1);
-			}
-		}
+				else if (Prereq->IsTickFunctionRegistered())
+				{
+					// If the prerequisite object is valid Prereq can't be null, and if it is registered InternalData can't be null either
+					if (!TTS.HasBeenVisited(Prereq, CurrentFrameCounter))
+					{
+						// If the prerequisite hasn't been visited, queue it now
+						Prereq->QueueTickFunction(TTS, TickContext);
+					}
 
-		if (TickState == FTickFunction::ETickState::Enabled)
-		{
-			TTS.QueueOrBatchTickTask(RawPrerequisites, this, TickContext);
+					if (Prereq->InternalData->TickQueuedGFrameCounter.load(std::memory_order_relaxed) != CurrentFrameCounter)
+					{
+						// This can only happen if the prerequisite is is partially queued in the current stack
+						UE_LOGF(LogTick, Warning, "While processing prerequisites for %ls, could not use %ls because it would form a cycle.", *DiagnosticMessage(), *Prereq->DiagnosticMessage());
+					}
+					else if (Prereq->InternalData->TaskState == ETickTaskState::NotQueued)
+					{
+						// Ignore disabled dependencies, this means that intermediate scene components will break the automatic dependency setting
+					}
+					else if (TTS.ShouldConsiderPrerequisite(this, Prereq))
+					{
+						MaxStartTickGroup = FMath::Max<ETickingGroup>(MaxStartTickGroup, Prereq->InternalData->ActualStartTickGroup.GetValue());
+						MaxEndTickGroup = FMath::Max<ETickingGroup>(MaxEndTickGroup, Prereq->InternalData->ActualEndTickGroup.GetValue());
+						RawPrerequisites.Add(Prereq);
+					}
+				}
+			}
+
+			// tick group is the max of the prerequisites, the current tick group, and the desired tick group
+			ETickingGroup MyActualTickGroup = FMath::Max<ETickingGroup>(MaxStartTickGroup, FMath::Max<ETickingGroup>(TickGroup.GetValue(), TickContext.TickGroup));
+			if (MyActualTickGroup != TickGroup)
+			{
+				// if the tick was "demoted", make sure it ends up in an ordinary tick group.
+				while (!CanDemoteIntoTickGroup(MyActualTickGroup))
+				{
+					MyActualTickGroup = ETickingGroup(MyActualTickGroup + 1);
+				}
+			}
+			InternalData->ActualStartTickGroup = MyActualTickGroup;
+			InternalData->ActualEndTickGroup = MyActualTickGroup;
+
+			// Also check to see if the end tick group needs to be extended separately
+			ETickingGroup MyActualEndTickGroup = FMath::Max<ETickingGroup>(MaxEndTickGroup, FMath::Max<ETickingGroup>(EndTickGroup.GetValue(), MyActualTickGroup));
+
+			if (MyActualEndTickGroup > MyActualTickGroup)
+			{
+				check(MyActualEndTickGroup <= TG_NewlySpawned);
+				ETickingGroup TestTickGroup = ETickingGroup(MyActualTickGroup + 1);
+				while (TestTickGroup <= MyActualEndTickGroup)
+				{
+					if (CanDemoteIntoTickGroup(TestTickGroup))
+					{
+						InternalData->ActualEndTickGroup = TestTickGroup;
+					}
+					TestTickGroup = ETickingGroup(TestTickGroup + 1);
+				}
+			}
+
+			if (TickState == FTickFunction::ETickState::Enabled)
+			{
+				TTS.QueueOrBatchTickTask(RawPrerequisites, this, TickContext);
+			}
 		}
 	}
 

@@ -11,7 +11,7 @@ public class LowSpecBenchTarget : TargetRules
 		Type = TargetType.Game;
 		DefaultBuildSettings = BuildSettingsVersion.V8;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_9;
-		ApplyTrimProfile("AndroidLowSpec2021");
+		ApplyAutoTrimProfile();
 		bWriteSizeReport = true;
 		ExtraModuleNames.Add("LowSpecBench");
 	}

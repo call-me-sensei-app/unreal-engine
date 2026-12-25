@@ -229,6 +229,27 @@ namespace
 			Texture->StorageFormat = Format.Format;
 		}
 		Texture->Usage = TextureDesc.usage;
+		WGPUTextureBindingViewDimension CompatViewDim = WGPU_TEXTURE_BINDING_VIEW_DIMENSION_INIT;
+		if (GWebGPU.bCompatibilityMode)
+		{
+			if (Desc.IsTextureCube())
+			{
+				CompatViewDim.textureBindingViewDimension = Desc.IsTextureArray() ? WGPUTextureViewDimension_CubeArray : WGPUTextureViewDimension_Cube;
+			}
+			else if (Desc.IsTexture3D())
+			{
+				CompatViewDim.textureBindingViewDimension = WGPUTextureViewDimension_3D;
+			}
+			else if (Desc.IsTextureArray())
+			{
+				CompatViewDim.textureBindingViewDimension = WGPUTextureViewDimension_2DArray;
+			}
+			else
+			{
+				CompatViewDim.textureBindingViewDimension = WGPUTextureViewDimension_2D;
+			}
+			TextureDesc.nextInChain = &CompatViewDim.chain;
+		}
 		Texture->Texture = wgpuDeviceCreateTexture(GWebGPU.Device, &TextureDesc);
 		FSubmitStats::Add(EStat::TexturesCreated);
 		if (BufferDumpsEnabled())

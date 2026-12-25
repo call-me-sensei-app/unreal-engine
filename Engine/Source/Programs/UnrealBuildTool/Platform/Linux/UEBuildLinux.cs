@@ -752,6 +752,11 @@ namespace UnrealBuildTool
 				Options |= ClangToolChainOptions.SampleBasedPGO;
 			}
 
+			if (Target.bPGOProfile)
+			{
+				Options |= ClangToolChainOptions.EnablePGOProfile;
+			}
+
 			if (Target.bUseAutoRTFMCompiler)
 			{
 				Options |= ClangToolChainOptions.UseAutoRTFMCompiler;

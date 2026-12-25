@@ -9,6 +9,7 @@
 #include "VulkanMemory.h"
 #include "VulkanRHIPrivate.h"
 #include "VulkanShaderResources.h"
+#include <atomic>
 
 #if (UE_BUILD_SHIPPING || UE_BUILD_TEST)
 #define VULKAN_VALIDATE_DESCRIPTORS_WRITTEN 0
@@ -377,18 +378,27 @@ public:
 
 	inline void SetUsed(bool bInUsed)
 	{
-		bUsed = bInUsed;
-		LastFrameUsed = bUsed ? GFrameNumberRenderThread : LastFrameUsed;
+		if (bInUsed)
+		{
+			LastFrameUsed.store(GFrameNumberRenderThread, std::memory_order_relaxed);
+			bUsed.store(true, std::memory_order_relaxed);
+		}
+		else
+		{
+			// Release barrier publishes PoolSet.Reset() (vkResetDescriptorPool + pool cursor reset)
+			// executed on the interrupt thread before RHI/parallel worker threads can re-acquire or GC it.
+			bUsed.store(false, std::memory_order_release);
+		}
 	}
 
 	inline bool IsUnused() const
 	{
-		return !bUsed;
+		return !bUsed.load(std::memory_order_acquire);
 	}
 
 	inline uint32 GetLastFrameUsed() const
 	{
-		return LastFrameUsed;
+		return LastFrameUsed.load(std::memory_order_relaxed);
 	}
 
 private:
@@ -396,8 +406,8 @@ private:
 
 	TMap<uint32, FVulkanTypedDescriptorPoolSet*> TypedDescriptorPools;
 
-	uint32 LastFrameUsed;
-	bool bUsed;
+	std::atomic<uint32> LastFrameUsed;
+	std::atomic<bool> bUsed;
 };
 
 class FVulkanDescriptorPoolsManager

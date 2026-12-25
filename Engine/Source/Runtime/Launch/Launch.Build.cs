@@ -89,11 +89,22 @@ public class Launch : ModuleRules
 
 		if (Target.Type != TargetType.Server)
 		{
-			PrivateDependencyModuleNames.AddRange(new string[] {
-					"HeadMountedDisplay",
+			PrivateIncludePathModuleNames.AddRange(new string[] {
+				"HeadMountedDisplay",
 				"MediaUtils",
-					"MRMesh",
+				"MRMesh",
 			});
+			if (Target.bCompileVR)
+			{
+				PrivateDependencyModuleNames.AddRange(new string[] {
+					"HeadMountedDisplay",
+					"MRMesh",
+				});
+			}
+			if (Target.bCompileMedia)
+			{
+				PrivateDependencyModuleNames.Add("MediaUtils");
+			}
 
 			if (Target.Platform == UnrealTargetPlatform.Win64)
 			{
@@ -104,9 +115,9 @@ public class Launch : ModuleRules
 
 			bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
 					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
 					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
-			if (!bUseLeanMobileRuntime)
+			if (!bUseLeanMobileRuntime && Target.bCompileAudio)
 			{
 				DynamicallyLoadedModuleNames.AddRange(new string[] {
 					"AudioMixerPlatformAudioLink",
@@ -139,8 +150,11 @@ public class Launch : ModuleRules
 				"SlateRHIRenderer",
 			});
 
+			if (Target.bCompileMedia)
+			{
+				DynamicallyLoadedModuleNames.Add("Media");
+			}
 			DynamicallyLoadedModuleNames.AddRange(new string[] {
-				"Media",
 					"SlateNullRenderer",
 				"SlateRHIRenderer",
 			});
@@ -166,9 +180,13 @@ public class Launch : ModuleRules
 
 			PrivateIncludePathModuleNames.AddRange(new string[] {
 					"MessagingCommon",
+					"SessionServices",
 			});
 
-			PublicDependencyModuleNames.Add("SessionServices");
+			if (Target.bCompileNetworking)
+			{
+				PublicDependencyModuleNames.Add("SessionServices");
+			}
 
 			if (Target.bBuildWithEditorOnlyData)
 			{
@@ -182,14 +200,18 @@ public class Launch : ModuleRules
 			// LaunchEngineLoop.cpp will still attempt to load XMPP but not all projects require it so it will silently fail unless referenced by the project's build.cs file.
 			// DynamicallyLoadedModuleNames.Add("XMPP");
 
-			DynamicallyLoadedModuleNames.AddRange(new string[] {
-				"HTTP",
-				"MediaAssets",
-			});
+			if (Target.bCompileNetworking)
+			{
+				DynamicallyLoadedModuleNames.Add("HTTP");
+			}
+			if (Target.bCompileMedia)
+			{
+				DynamicallyLoadedModuleNames.Add("MediaAssets");
+			}
 
 			bool bUseLeanMobileRuntimeCloth = (Target.Platform == UnrealTargetPlatform.Android
 					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
 					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
 			if (!bUseLeanMobileRuntimeCloth)
 			{
@@ -205,7 +227,7 @@ public class Launch : ModuleRules
 			}
 		}
 
-		bool bLeanMobileLaunch = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+		bool bLeanMobileLaunch = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
 			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
 		if (Target.Configuration != UnrealTargetConfiguration.Shipping && !bLeanMobileLaunch)
 		{

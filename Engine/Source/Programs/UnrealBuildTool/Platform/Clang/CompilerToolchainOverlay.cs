@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -67,6 +68,68 @@ namespace UnrealBuildTool
 				}
 			}
 			return bTargetSetting;
+		}
+
+		/// <summary>
+		/// Resolves effective Clang path-trimming mode from TargetRules and UE_CLANG_TRIM_PATHS (none|macro|object|default).
+		/// Default resolves to Object when bDeterministic is true (Shipping) and Macro otherwise (preserving local debugger DWARF paths).
+		/// </summary>
+		public static ClangTrimPathsMode ResolveClangTrimPathsMode(ClangTrimPathsMode TargetMode, bool bDeterministic)
+		{
+			ClangTrimPathsMode Mode = TargetMode;
+			string? Override = Environment.GetEnvironmentVariable("UE_CLANG_TRIM_PATHS");
+			if (!String.IsNullOrWhiteSpace(Override))
+			{
+				string Trimmed = Override.Trim();
+				if (IsFalsy(Trimmed) || String.Equals(Trimmed, "none", StringComparison.OrdinalIgnoreCase) || String.Equals(Trimmed, "off", StringComparison.OrdinalIgnoreCase))
+				{
+					Mode = ClangTrimPathsMode.None;
+				}
+				else if (String.Equals(Trimmed, "macro", StringComparison.OrdinalIgnoreCase))
+				{
+					Mode = ClangTrimPathsMode.Macro;
+				}
+				else if (String.Equals(Trimmed, "object", StringComparison.OrdinalIgnoreCase) || String.Equals(Trimmed, "all", StringComparison.OrdinalIgnoreCase) || IsTruthy(Trimmed))
+				{
+					Mode = ClangTrimPathsMode.Object;
+				}
+				else if (String.Equals(Trimmed, "default", StringComparison.OrdinalIgnoreCase) || String.Equals(Trimmed, "auto", StringComparison.OrdinalIgnoreCase))
+				{
+					Mode = ClangTrimPathsMode.Default;
+				}
+			}
+
+			if (Mode == ClangTrimPathsMode.Default)
+			{
+				return bDeterministic ? ClangTrimPathsMode.Object : ClangTrimPathsMode.Macro;
+			}
+			return Mode;
+		}
+
+		/// <summary>
+		/// Returns true when lean Development/Test debug info tiering is active via TargetRules.bLeanDevDebugInfo or UE_LEAN_DEV_DEBUG_INFO=1.
+		/// Never affects Debug, DebugGame, or Shipping configurations.
+		/// </summary>
+		public static bool IsLeanDevDebugInfoEnabled(ReadOnlyTargetRules Target)
+		{
+			if (Target.Configuration != UnrealTargetConfiguration.Development && Target.Configuration != UnrealTargetConfiguration.Test)
+			{
+				return false;
+			}
+
+			string? Override = Environment.GetEnvironmentVariable("UE_LEAN_DEV_DEBUG_INFO");
+			if (!String.IsNullOrWhiteSpace(Override))
+			{
+				if (IsFalsy(Override))
+				{
+					return false;
+				}
+				if (IsTruthy(Override))
+				{
+					return true;
+				}
+			}
+			return Target.bLeanDevDebugInfo;
 		}
 
 		/// <summary>
@@ -171,7 +234,152 @@ namespace UnrealBuildTool
 			return IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_ZSTD_DEBUG"));
 		}
 
+		public static bool IsBPCompressionSortDisabled()
+		{
+			return IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_BP_COMPRESSION_SORT"));
+		}
+
+		public static bool IsMfsDisabled()
+		{
+			return IsExplicitlyDisabled() || IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_MFS"));
+		}
+
+		public static bool IsTemporalPgoDisabled()
+		{
+			return IsExplicitlyDisabled() || IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_TEMPORAL_PGO"));
+		}
+
+		/// <summary>
+		/// Opt-in flag (UE_PGO_STARTUP_SORT=1) selecting LLD --bp-startup-sort=function instead of --call-graph-profile-sort=cdsort
+		/// on ELF PGO optimize links (mutually exclusive in LLVM 24 LLD ELF Writer.cpp).
+		/// </summary>
+		public static bool IsPgoStartupSortEnabled()
+		{
+			return !IsExplicitlyDisabled() && !IsTemporalPgoDisabled() && IsTruthy(Environment.GetEnvironmentVariable("UE_PGO_STARTUP_SORT"));
+		}
+
+		private readonly record struct LldCapabilities(
+			bool bSupportsBPCompressionSortSection,
+			bool bSupportsBPStartupSort,
+			bool bSupportsCallGraphProfileSortCdsort);
+
 		private static readonly ConcurrentDictionary<string, bool> ZstdDebugSupportCache = new(StringComparer.Ordinal);
+		private static readonly ConcurrentDictionary<string, LldCapabilities> LldCapabilitiesCache = new(StringComparer.Ordinal);
+
+		private static FileReference? ResolveSiblingLld(FileReference ToolPath)
+		{
+			string FileName = ToolPath.GetFileName();
+			if (FileName.Equals("ld.lld", StringComparison.OrdinalIgnoreCase)
+				|| FileName.Equals("ld.lld.exe", StringComparison.OrdinalIgnoreCase))
+			{
+				return FileReference.Exists(ToolPath) ? ToolPath : null;
+			}
+
+			string Suffix = BuildHostPlatform.Current.BinarySuffix;
+			FileReference WithSuffix = FileReference.Combine(ToolPath.Directory, $"ld.lld{Suffix}");
+			if (FileReference.Exists(WithSuffix))
+			{
+				return WithSuffix;
+			}
+
+			if (!String.IsNullOrEmpty(Suffix))
+			{
+				FileReference Bare = FileReference.Combine(ToolPath.Directory, "ld.lld");
+				if (FileReference.Exists(Bare))
+				{
+					return Bare;
+				}
+			}
+
+			return null;
+		}
+
+		private static LldCapabilities ProbeLldCapabilities(FileReference LldPath)
+		{
+			try
+			{
+				using Process Proc = new();
+				Proc.StartInfo.FileName = LldPath.FullName;
+				Proc.StartInfo.Arguments = "--help";
+				Proc.StartInfo.UseShellExecute = false;
+				Proc.StartInfo.RedirectStandardOutput = true;
+				Proc.StartInfo.RedirectStandardError = true;
+				Proc.StartInfo.CreateNoWindow = true;
+				if (!Proc.Start())
+				{
+					return default;
+				}
+
+				System.Threading.Tasks.Task<string> StdErrTask = Proc.StandardError.ReadToEndAsync();
+				string StdOut = Proc.StandardOutput.ReadToEnd();
+				if (!Proc.WaitForExit(5000))
+				{
+					try
+					{
+						Proc.Kill();
+					}
+					catch
+					{
+					}
+					return default;
+				}
+				StdErrTask.Wait(1000);
+
+				return new LldCapabilities(
+					bSupportsBPCompressionSortSection: StdOut.Contains("--bp-compression-sort-section", StringComparison.Ordinal),
+					bSupportsBPStartupSort: StdOut.Contains("--bp-startup-sort", StringComparison.Ordinal)
+						&& StdOut.Contains("--irpgo-profile", StringComparison.Ordinal),
+					bSupportsCallGraphProfileSortCdsort: StdOut.Contains("--call-graph-profile-sort", StringComparison.Ordinal)
+						&& StdOut.Contains("cdsort", StringComparison.Ordinal));
+			}
+			catch
+			{
+				return default;
+			}
+		}
+
+		private static LldCapabilities GetLldCapabilities(FileReference? ToolPath)
+		{
+			if (ToolPath == null || IsExplicitlyDisabled())
+			{
+				return default;
+			}
+
+			FileReference? LldPath = ResolveSiblingLld(ToolPath);
+			if (LldPath == null)
+			{
+				return default;
+			}
+
+			string CacheKey = GetToolFingerprint(LldPath);
+			return LldCapabilitiesCache.GetOrAdd(CacheKey, _ => ProbeLldCapabilities(LldPath));
+		}
+
+		/// <summary>
+		/// Returns true when the ELF ld.lld sibling of ToolPath supports LLD's --bp-compression-sort-section flag.
+		/// Probed via `ld.lld --help` and cached per ld.lld fingerprint; opt out via UE_DISABLE_BP_COMPRESSION_SORT=1.
+		/// </summary>
+		public static bool SupportsBPCompressionSortSection(FileReference? ToolPath)
+		{
+			return !IsBPCompressionSortDisabled() && GetLldCapabilities(ToolPath).bSupportsBPCompressionSortSection;
+		}
+
+		/// <summary>
+		/// Returns true when the ELF ld.lld sibling of ToolPath supports LLD's Balanced Partitioning startup function ordering
+		/// (--bp-startup-sort=function --irpgo-profile=...). Opt out via UE_DISABLE_TEMPORAL_PGO=1.
+		/// </summary>
+		public static bool SupportsBPStartupSort(FileReference? ToolPath)
+		{
+			return !IsTemporalPgoDisabled() && GetLldCapabilities(ToolPath).bSupportsBPStartupSort;
+		}
+
+		/// <summary>
+		/// Returns true when the ELF ld.lld sibling of ToolPath supports Cache-Directed Sort (--call-graph-profile-sort=cdsort).
+		/// </summary>
+		public static bool SupportsCallGraphProfileSortCdsort(FileReference? ToolPath)
+		{
+			return GetLldCapabilities(ToolPath).bSupportsCallGraphProfileSortCdsort;
+		}
 
 		private static bool ProbeZstdDebugSupport(FileReference ToolPath)
 		{
@@ -655,6 +863,12 @@ namespace UnrealBuildTool
 			Metadata.AppendLine($"CompilerToolchainOverlay.SelectiveThinLTO={Environment.GetEnvironmentVariable("UE_SELECTIVE_THINLTO") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.DisableThinLTOCache={Environment.GetEnvironmentVariable("UE_DISABLE_THINLTO_CACHE") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.DisableZstdDebug={Environment.GetEnvironmentVariable("UE_DISABLE_ZSTD_DEBUG") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.DisableBPCompressionSort={Environment.GetEnvironmentVariable("UE_DISABLE_BP_COMPRESSION_SORT") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.DisableMfs={Environment.GetEnvironmentVariable("UE_DISABLE_MFS") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.DisableTemporalPgo={Environment.GetEnvironmentVariable("UE_DISABLE_TEMPORAL_PGO") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.PgoStartupSort={Environment.GetEnvironmentVariable("UE_PGO_STARTUP_SORT") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.ClangTrimPaths={Environment.GetEnvironmentVariable("UE_CLANG_TRIM_PATHS") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.LeanDevDebugInfo={Environment.GetEnvironmentVariable("UE_LEAN_DEV_DEBUG_INFO") ?? ""}");
 
 			string? ExplicitNdk = Environment.GetEnvironmentVariable("NDKROOT") ?? Environment.GetEnvironmentVariable("ANDROID_NDK_ROOT");
 			string? ActiveNdk = ResolveAndroidNdkOverlay();

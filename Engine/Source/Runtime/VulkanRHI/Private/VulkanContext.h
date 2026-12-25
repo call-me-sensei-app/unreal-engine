@@ -470,6 +470,8 @@ public:
 
 	FVulkanDescriptorPoolSetContainer* CurrentDescriptorPoolSetContainer = nullptr;
 	TMap<uint32, class FVulkanTypedDescriptorPoolSet*> TypedDescriptorPoolSets;
+	uint32 LastTypedDescriptorPoolSetHash = ~0u;
+	class FVulkanTypedDescriptorPoolSet* LastTypedDescriptorPoolSet = nullptr;
 	void AcquirePoolSetContainer();
 
 	inline const TArray<FRHIUniformBuffer*>& GetStaticUniformBuffers() const

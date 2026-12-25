@@ -2874,6 +2874,24 @@ namespace UnrealBuildTool
 				}
 			}
 
+			// UE 5.9 AutoTrim: record ground-truth linked modules & bCompile* switches into monolithic .target receipts
+			// so BuildCookRun's post-cook soundness gate (--verify-cooked) can verify engine modules and subsystem switches accurately.
+			if (TargetType == TargetType.Game || TargetType == TargetType.Client || Rules.AppliedTrimProfiles.Count > 0)
+			{
+				string LinkedModsCsv = String.Join(",", UniqueLinkedModules.Select(m => m.Name).OrderBy(n => n, StringComparer.Ordinal));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.LinkedModules", LinkedModsCsv));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileAudio", Rules.bCompileAudio ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileNetworking", Rules.bCompileNetworking ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileSequencer", Rules.bCompileSequencer ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVR", Rules.bCompileVR ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMedia", Rules.bCompileMedia ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileRecast", Rules.bCompileRecast ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileFreeType", Rules.bCompileFreeType ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHarfBuzz", Rules.bCompileHarfBuzz ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileICU", Rules.bCompileICU ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMobileForwardOnlyRenderer", Rules.bCompileMobileForwardOnlyRenderer ? "true" : "false"));
+			}
+
 			// add the SDK used by the tool chain
 			Receipt.AdditionalProperties.Add(new ReceiptProperty("SDK", ToolChain.GetSDKVersion()));
 
@@ -3096,9 +3114,38 @@ namespace UnrealBuildTool
 			{
 				if (!FileReference.Exists(OptimizeForSizeListFile))
 				{
+					if (Rules.ProjectFile != null && !String.IsNullOrEmpty(Rules.UnityOptimizeForSizeListFile) && !Path.IsPathRooted(Rules.UnityOptimizeForSizeListFile))
+					{
+						FileReference EngineCandidate = FileReference.Combine(Unreal.EngineDirectory, Rules.UnityOptimizeForSizeListFile);
+						throw new BuildException("UnityOptimizeForSizeListFile: neither {0} nor {1} exists", OptimizeForSizeListFile, EngineCandidate);
+					}
 					throw new BuildException("UnityOptimizeForSizeListFile: {0} does not exist", OptimizeForSizeListFile);
 				}
 				Makefile.InternalDependencies.Add(FileItem.GetItemByFileReference(OptimizeForSizeListFile));
+
+				// When a project target falls back to an Engine-relative list file, watch the deepest existing project
+				// directory along the override path so creating a project-local override invalidates the cached makefile.
+				if (Rules.ProjectFile != null && !String.IsNullOrEmpty(Rules.UnityOptimizeForSizeListFile) && !Path.IsPathRooted(Rules.UnityOptimizeForSizeListFile))
+				{
+					FileReference ProjectCandidate = FileReference.Combine(Rules.ProjectFile.Directory, Rules.UnityOptimizeForSizeListFile);
+					if (OptimizeForSizeListFile != ProjectCandidate)
+					{
+						DirectoryReference? WatchDir = ProjectCandidate.Directory;
+						while (WatchDir != null && WatchDir.IsUnderDirectory(Rules.ProjectFile.Directory) && !DirectoryReference.Exists(WatchDir))
+						{
+							WatchDir = WatchDir.ParentDirectory;
+						}
+						if (WatchDir != null && DirectoryReference.Exists(WatchDir))
+						{
+							WatchedFolderRules OverrideWatchRules = new(["Intermediate", "Saved", "Binaries", "Content", "DerivedDataCache", "Build"], [], true, FileAttributes.Hidden);
+							WatchedFolder? Watched = WatchedFolder.List(WatchDir, OverrideWatchRules, 4096, []);
+							if (Watched != null && !Makefile.WatchedFolders.Any(x => String.Equals(x.Root.FullName, Watched.Root.FullName, StringComparison.Ordinal)))
+							{
+								Makefile.WatchedFolders.Add(Watched);
+							}
+						}
+					}
+				}
 			}
 
 			// Get any pre-build targets.
@@ -6813,7 +6860,7 @@ namespace UnrealBuildTool
 			GlobalCompileEnvironment.bMinCpuArchAPX = Rules.bMinCpuArchAPX;
 			GlobalCompileEnvironment.MinArm64CpuTarget = Rules.MinArm64CpuTarget;
 			GlobalCompileEnvironment.AdditionalArguments = Rules.AdditionalCompilerArguments ?? String.Empty;
-			if (Rules.bNoStaticDestructors)
+			if (Rules.bNoStaticDestructors && !(Rules.Platform == UnrealTargetPlatform.Wasm && Rules.WasmPlatform.bNoStaticDestructorsNone))
 			{
 				// TargetRules.bNoStaticDestructors: no exit-time destructors for static objects (Clang only; a module that unloads
 				// would leave its static objects alive, so monolithic targets only). The refusals are build-only (ValidateBuildOnlyOptions)
@@ -6822,6 +6869,7 @@ namespace UnrealBuildTool
 				GlobalCompileEnvironment.AdditionalArguments = (GlobalCompileEnvironment.AdditionalArguments + " " + (bClangCl ? "/clang:" + Flag : Flag)).Trim();
 			}
 			GlobalCompileEnvironment.bDeterministic = Rules.bDeterministic;
+			GlobalCompileEnvironment.ClangTrimPaths = CompilerToolchainOverlay.ResolveClangTrimPathsMode(Rules.ClangTrimPaths, Rules.bDeterministic);
 			GlobalCompileEnvironment.CrashDiagnosticDirectory = Rules.CrashDiagnosticDirectory;
 			GlobalCompileEnvironment.bCodeCoverage = Rules.bCodeCoverage;
 			GlobalCompileEnvironment.bValidateFormatStrings = Rules.bValidateFormatStrings;
@@ -7181,6 +7229,14 @@ namespace UnrealBuildTool
 
 			// Check if server-only code should be compiled out.
 			GlobalCompileEnvironment.Definitions.Add(String.Format("WITH_SERVER_CODE={0}", Rules.bWithServerCode ? 1 : 0));
+
+			// Modular per-game runtime component feature macros (all default 1 / 0 for stock parity)
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_SEQUENCER={0}", Rules.bCompileSequencer ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_VR={0}", Rules.bCompileVR ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_MEDIA={0}", Rules.bCompileMedia ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_AUDIO={0}", Rules.bCompileAudio ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_NETWORKING={0}", Rules.bCompileNetworking ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_MOBILE_FORWARD_ONLY_RENDERER={0}", Rules.bCompileMobileForwardOnlyRenderer ? 1 : 0));
 
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_FNAME_OUTLINE_NUMBER={0}", Rules.bFNameOutlineNumber ? 1 : 0));
 

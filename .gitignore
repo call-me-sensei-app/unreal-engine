@@ -303,3 +303,7 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 /Samples/UnrealEmbedExpo/android/
 /Samples/UnrealEmbedExpo/ios/
 /Samples/UnrealEmbedExpo/.expo/
+
+# Auto-generated cross-platform build-time UBT trim profiles & NanoWeb Python cache
+**/Config/TrimProfiles/Auto*Minimal.json
+/Extras/UnrealNanoWeb/**/__pycache__/

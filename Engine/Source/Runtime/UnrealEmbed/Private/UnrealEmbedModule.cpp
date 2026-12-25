@@ -136,6 +136,8 @@ namespace UnrealEmbedPrivate
 		return TEXT("macos");
 #elif PLATFORM_WINDOWS
 		return TEXT("windows");
+#elif PLATFORM_WASM
+		return TEXT("wasm");
 #else
 		return TEXT("other");
 #endif

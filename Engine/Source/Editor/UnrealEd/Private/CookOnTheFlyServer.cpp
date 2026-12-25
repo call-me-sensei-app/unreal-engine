@@ -227,6 +227,13 @@ static FAutoConsoleVariableRef CVarCookRetryBusyTime(
 	TEXT("Controls the time between retry attempts at save and load when the save and load queues are busy and there is no other work to do.\n"),
 	ECVF_Default);
 
+static int32 GCookNumberToPrecache = 8;
+static FAutoConsoleVariableRef CVarCookNumberToPrecache(
+	TEXT("cook.NumberToPrecache"),
+	GCookNumberToPrecache,
+	TEXT("Maximum number of upcoming SaveQueue packages to precache platform data for while saving (default: 8, automatically bounded on low-RAM hosts and in realtime mode).\n"),
+	ECVF_Default);
+
 float GCookProgressWarnBusyTime = 120.0f;
 static FAutoConsoleVariableRef CVarCookDisplayWarnBusyTime(
 	TEXT("Cook.display.warnbusytime"),
@@ -5355,11 +5362,44 @@ void UCookOnTheFlyServer::PumpRuntimeSaves(UE::Cook::FTickStackData& StackData, 
 		if (!IsCookOnTheFlyMode() && SaveQueue.Num() != 0)
 		{
 			UE_SCOPED_HIERARCHICAL_COOKTIMER(PrecachePlatformDataForNextPackage);
-			const int32 NumberToPrecache = 2;
+			int32 NumberToPrecache = FMath::Clamp(GCookNumberToPrecache, 0, 32);
+			if (IsRealtimeMode() || (StackData.ResultFlags & COSR_RequiresGC))
+			{
+				NumberToPrecache = FMath::Min(NumberToPrecache, 2);
+			}
+			else if (NumberToPrecache > 2)
+			{
+				// Scale by live available physical memory (accounting for MPCook concurrency) so CI containers
+				// and constrained hosts never over-retain precached platform data.
+				int32 ActiveCookProcesses = 1;
+				if (IsCookWorkerMode() || CookDirector.IsValid())
+				{
+					int32 ConfiguredProcesses = 1;
+					if (!FParse::Value(FCommandLine::Get(), TEXT("-CookProcessCount="), ConfiguredProcesses))
+					{
+						GConfig->GetInt(TEXT("CookSettings"), TEXT("CookProcessCount"), ConfiguredProcesses, GEditorIni);
+					}
+					ActiveCookProcesses = FMath::Max(2, ConfiguredProcesses);
+				}
+				const FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
+				const uint64 AvailPerWorker = MemStats.AvailablePhysical / static_cast<uint64>(ActiveCookProcesses);
+				if (AvailPerWorker <= (4ull * 1024ull * 1024ull * 1024ull))
+				{
+					NumberToPrecache = FMath::Min(NumberToPrecache, 2);
+				}
+				else if (AvailPerWorker <= (8ull * 1024ull * 1024ull * 1024ull))
+				{
+					NumberToPrecache = FMath::Min(NumberToPrecache, 4);
+				}
+			}
 			int32 LeftToPrecache = NumberToPrecache;
 			for (FPackageData* NextData : SaveQueue)
 			{
-				if (LeftToPrecache == 0)
+				if (LeftToPrecache <= 0)
+				{
+					break;
+				}
+				if (IsRealtimeMode() && StackData.Timer.IsActionTimeUp())
 				{
 					break;
 				}

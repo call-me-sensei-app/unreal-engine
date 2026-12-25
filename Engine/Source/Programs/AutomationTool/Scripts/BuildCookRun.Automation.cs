@@ -3,6 +3,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Reflection;
 using AutomationTool;
@@ -19,6 +22,9 @@ If no DefaultMap can be found, the command falls back to /Engine/Maps/Entry.")]
 [Help("project=Path", @"Project path (required), i.e: -project=QAGame, -project=Samples\BlackJack\BlackJack.uproject, -project=D:\Projects\MyProject.uproject")]
 [Help("destsample", "Destination Sample name")]
 [Help("foreigndest", "Foreign Destination")]
+[Help("NoAutoTrim", "Disable AutoTrim completely across BOTH UAT and UBT (sets UE_DISABLE_AUTO_TRIM=1)")]
+[Help("NoAutoTrimRefresh", "Skip only the UAT pre-build AutoTrim content/fingerprint refresh")]
+[Help("NoVerifyAutoTrim", "Skip only the UAT post-cook AutoTrim dependency soundness gate")]
 [Help(typeof(ProjectParams))]
 [Help(typeof(UnrealBuild))]
 [Help(typeof(CodeSign))]
@@ -257,8 +263,15 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 			WorkingCL = P4.CreateChange(P4Env.Client, String.Format("{0} build from changelist {1}", Params.ShortProjectName, P4Env.Changelist));
 		}
 
+		if (ParseParam("NoAutoTrim"))
+		{
+			Environment.SetEnvironmentVariable("UE_DISABLE_AUTO_TRIM", "1");
+			Logger.LogInformation("[UE59 AutoTrim] -NoAutoTrim specified — set UE_DISABLE_AUTO_TRIM=1 (disabled for BOTH UAT and UBT).");
+		}
+		RunAutoTrimPreBuildRefresh(Params);
         Project.Build(this, Params, WorkingCL, ProjectBuildTargets.All);
 		Project.Cook(Params);
+		RunAutoTrimPostCookVerify(Params);
 		Project.CopyBuildToStagingDirectory(Params);
 		Project.Package(Params, WorkingCL);
 		Project.Archive(Params);
@@ -272,6 +285,354 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 		{
 			int SubmittedCL;
 			P4.Submit(WorkingCL, out SubmittedCL, true, true);
+		}
+	}
+
+	private static bool IsTruthyAutoTrimEnv(string Val)
+	{
+		if (string.IsNullOrWhiteSpace(Val))
+		{
+			return false;
+		}
+		string T = Val.Trim();
+		return T == "1" || T.Equals("true", StringComparison.OrdinalIgnoreCase) || T.Equals("yes", StringComparison.OrdinalIgnoreCase);
+	}
+
+	private static string ResolveAutoTrimPythonExe(out bool bUsePy3Prefix)
+	{
+		bUsePy3Prefix = false;
+		try
+		{
+			string HostPy = EnginePythonLocation.GetHostInterpreter()?.FullName;
+			if (!string.IsNullOrWhiteSpace(HostPy) && File.Exists(HostPy))
+			{
+				return HostPy;
+			}
+		}
+		catch
+		{
+			// Fall back cleanly below.
+		}
+		if (OperatingSystem.IsWindows())
+		{
+			bUsePy3Prefix = true;
+			return "py";
+		}
+		return "python3";
+	}
+
+	private static string StripCSharpComments(string Source)
+	{
+		// Remove /* ... */ and // ... comments while preserving quoted string literals.
+		return Regex.Replace(Source, @"(""(?:\\.|[^""\\])*""|@""(?:""""|[^""])*"")|//[^\r\n]*|/\*[\s\S]*?\*/",
+			m => m.Groups[1].Success ? m.Groups[1].Value : " ");
+	}
+
+	private bool ProjectUsesAutoTrim(ProjectParams Params, out FileReference ScriptFile, out string ExplicitBaseProfile, out bool bDevModeEnabled)
+	{
+		ScriptFile = FileReference.Combine(new DirectoryReference(CmdEnv.LocalRoot), "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
+		ExplicitBaseProfile = null;
+		bDevModeEnabled = false;
+		if (Params.RawProjectPath == null)
+		{
+			return false;
+		}
+		if (ParseParam("NoAutoTrim")
+			|| IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_DISABLE_AUTO_TRIM"))
+			|| IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_DISABLE_WEB_TREE_SHAKE")))
+		{
+			return false;
+		}
+
+		DirectoryReference ProjDir = Params.RawProjectPath.Directory;
+		bool bCalledInTargetCs = false;
+		DirectoryReference SourceDir = DirectoryReference.Combine(ProjDir, "Source");
+		if (DirectoryReference.Exists(SourceDir))
+		{
+			foreach (FileReference TargetCs in DirectoryReference.EnumerateFiles(SourceDir, "*.Target.cs", SearchOption.AllDirectories))
+			{
+				try
+				{
+					string Clean = StripCSharpComments(File.ReadAllText(TargetCs.FullName));
+					Match M = Regex.Match(Clean, @"\bApplyAuto(?:Web)?TrimProfile\s*\(\s*(?:""([^""]+)"")?");
+					if (M.Success)
+					{
+						bCalledInTargetCs = true;
+						if (M.Groups[1].Success && !string.IsNullOrWhiteSpace(M.Groups[1].Value) && ExplicitBaseProfile == null)
+						{
+							ExplicitBaseProfile = M.Groups[1].Value.Trim();
+						}
+					}
+				}
+				catch
+				{
+					// Ignore unreadable Target.cs here; UBT handles diagnostics.
+				}
+			}
+		}
+
+		FileReference AutoCfg = FileReference.Combine(ProjDir, "Config", "AutoTrim.json");
+		FileReference LegacyCfg = FileReference.Combine(ProjDir, "Config", "WebTreeShake.json");
+		if (FileReference.Exists(AutoCfg) && FileReference.Exists(LegacyCfg))
+		{
+			throw new AutomationException(
+				"[UE59 AutoTrim] Both '{0}' and legacy '{1}' exist! Delete one so settings cannot silently shadow each other.",
+				AutoCfg.FullName, LegacyCfg.FullName);
+		}
+		FileReference CfgFile = FileReference.Exists(AutoCfg) ? AutoCfg : (FileReference.Exists(LegacyCfg) ? LegacyCfg : null);
+
+		// Only activate UAT hooks when Target.cs actually calls ApplyAutoTrimProfile (not merely because an unused config file exists).
+		if (!bCalledInTargetCs)
+		{
+			return false;
+		}
+
+		if (CfgFile != null)
+		{
+			try
+			{
+				using JsonDocument Doc = JsonDocument.Parse(File.ReadAllText(CfgFile.FullName),
+					new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+				JsonElement Root = Doc.RootElement;
+				if (Root.TryGetProperty("Enabled", out JsonElement EnEl) && EnEl.ValueKind == JsonValueKind.False)
+				{
+					Logger.LogInformation("[UE59 AutoTrim] Disabled via '{Cfg}' (Enabled=false) — skipping UAT AutoTrim hooks.", CfgFile.FullName);
+					return false;
+				}
+				if (Root.TryGetProperty("Mode", out JsonElement ModeEl) && ModeEl.ValueKind == JsonValueKind.String
+					&& string.Equals(ModeEl.GetString()?.Trim(), "off", StringComparison.OrdinalIgnoreCase))
+				{
+					Logger.LogInformation("[UE59 AutoTrim] Disabled via '{Cfg}' (Mode=off) — skipping UAT AutoTrim hooks.", CfgFile.FullName);
+					return false;
+				}
+				if (Root.TryGetProperty("DevModeTreeShake", out JsonElement DevEl) && DevEl.ValueKind == JsonValueKind.True)
+				{
+					bDevModeEnabled = true;
+				}
+			}
+			catch (Exception Ex)
+			{
+				throw new AutomationException("[UE59 AutoTrim] Failed to parse '{0}': {1}", CfgFile.FullName, Ex.Message);
+			}
+		}
+
+		if (!FileReference.Exists(ScriptFile))
+		{
+			bool bHasShipping = Params.ClientConfigsToBuild != null && Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Shipping);
+			if (bHasShipping)
+			{
+				throw new AutomationException(
+					"[UE59 AutoTrim] Analyzer script missing at '{0}' for Shipping build. Pass -NoAutoTrim (or UE_DISABLE_AUTO_TRIM=1) to bypass.",
+					ScriptFile.FullName);
+			}
+			Logger.LogWarning("[UE59 AutoTrim] Analyzer script missing at '{Script}'; skipping UAT hooks in non-Shipping build.", ScriptFile.FullName);
+			return false;
+		}
+		return true;
+	}
+
+	private static int RunAutoTrimPython(string PyExe, bool bUsePy3Prefix, IEnumerable<string> ArgList, out string StdOut, out string StdErr)
+	{
+		using System.Diagnostics.Process Proc = new();
+		Proc.StartInfo.FileName = PyExe;
+		if (bUsePy3Prefix)
+		{
+			Proc.StartInfo.ArgumentList.Add("-3");
+		}
+		foreach (string A in ArgList)
+		{
+			Proc.StartInfo.ArgumentList.Add(A);
+		}
+		Proc.StartInfo.UseShellExecute = false;
+		Proc.StartInfo.RedirectStandardOutput = true;
+		Proc.StartInfo.RedirectStandardError = true;
+		Proc.StartInfo.StandardOutputEncoding = System.Text.Encoding.UTF8;
+		Proc.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
+		Proc.StartInfo.CreateNoWindow = true;
+		Proc.Start();
+		var OutTask = Proc.StandardOutput.ReadToEndAsync();
+		var ErrTask = Proc.StandardError.ReadToEndAsync();
+		Proc.WaitForExit();
+		StdOut = OutTask.GetAwaiter().GetResult();
+		StdErr = ErrTask.GetAwaiter().GetResult();
+		return Proc.ExitCode;
+	}
+
+	private void RunAutoTrimPreBuildRefresh(ProjectParams Params)
+	{
+		if (ParseParam("NoAutoTrimRefresh") || !Params.Build || Params.SkipBuildClient)
+		{
+			return;
+		}
+		if (!ProjectUsesAutoTrim(Params, out FileReference ScriptFile, out string ExplicitBaseProfile, out bool bDevModeEnabled))
+		{
+			return;
+		}
+		bool bHasShipping = Params.ClientConfigsToBuild != null && Params.ClientConfigsToBuild.Contains(UnrealTargetConfiguration.Shipping);
+		bool bForce = IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
+			|| IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
+		if (!bHasShipping && !bForce && !bDevModeEnabled)
+		{
+			return;
+		}
+		if (Params.ClientTargetPlatformInstances == null || Params.ClientTargetPlatformInstances.Count == 0)
+		{
+			return;
+		}
+
+		string PyExe = ResolveAutoTrimPythonExe(out bool bUsePy3);
+		HashSet<string> SeenPlats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		foreach (Platform Plat in Params.ClientTargetPlatformInstances)
+		{
+			string PlatName = Plat.PlatformType.ToString();
+			if (!SeenPlats.Add(PlatName))
+			{
+				continue;
+			}
+			List<string> Args = new()
+			{
+				ScriptFile.FullName,
+				Params.RawProjectPath.FullName,
+				"--ubt-only",
+				"--non-interactive",
+				"--platform",
+				PlatName,
+			};
+			if (!string.IsNullOrWhiteSpace(ExplicitBaseProfile))
+			{
+				Args.Add("--base-profile");
+				Args.Add(ExplicitBaseProfile);
+			}
+			Logger.LogInformation("[UE59 AutoTrim] Pre-build content/source fingerprint refresh for {Project} [{Platform}]...", Params.ShortProjectName, PlatName);
+			int ExitCode = RunAutoTrimPython(PyExe, bUsePy3, Args, out string StdOut, out string StdErr);
+			if (!string.IsNullOrWhiteSpace(StdOut))
+			{
+				Logger.LogInformation("{Output}", StdOut.TrimEnd());
+			}
+			if (ExitCode != 0)
+			{
+				if (!string.IsNullOrWhiteSpace(StdErr))
+				{
+					Logger.LogError("{Error}", StdErr.TrimEnd());
+				}
+				string Kind = ExitCode == 2 ? "invalid AutoTrim configuration" : "pre-build analyzer error";
+				throw new AutomationException(
+					"[UE59 AutoTrim] Pre-build refresh failed ({0}, exit {1}) for {2} [{3}]. Fix Config/AutoTrim.json or pass -NoAutoTrim.",
+					Kind, ExitCode, Params.ShortProjectName, PlatName);
+			}
+		}
+	}
+
+	private void RunAutoTrimPostCookVerify(ProjectParams Params)
+	{
+		if (ParseParam("NoVerifyAutoTrim") || (!Params.Cook && !Params.Stage))
+		{
+			return;
+		}
+		if (!ProjectUsesAutoTrim(Params, out FileReference ScriptFile, out _, out bool bDevModeEnabled))
+		{
+			return;
+		}
+		bool bForce = IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
+			|| IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
+		List<UnrealTargetConfiguration> ConfigsToVerify = (Params.ClientConfigsToBuild ?? new List<UnrealTargetConfiguration>())
+			.Where(c => c == UnrealTargetConfiguration.Shipping || bForce || bDevModeEnabled)
+			.Distinct()
+			.ToList();
+		if (ConfigsToVerify.Count == 0 || Params.ClientTargetPlatformInstances == null || Params.ClientTargetPlatformInstances.Count == 0)
+		{
+			return;
+		}
+
+		List<string> Targets = (Params.ClientCookedTargets != null && Params.ClientCookedTargets.Count > 0)
+			? Params.ClientCookedTargets.ToList()
+			: new List<string> { Params.ShortProjectName };
+
+		string PyExe = ResolveAutoTrimPythonExe(out bool bUsePy3);
+		DirectoryReference ProjDir = Params.RawProjectPath.Directory;
+		HashSet<string> SeenChecks = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+		foreach (Platform Plat in Params.ClientTargetPlatformInstances)
+		{
+			string PlatName = Plat.PlatformType.ToString();
+			string CookPlat = Plat.GetCookPlatform(false, Params.Client);
+			DirectoryReference CookedDir = !string.IsNullOrWhiteSpace(Params.CookOutputDir)
+				? new DirectoryReference(Params.CookOutputDir)
+				: DirectoryReference.Combine(ProjDir, "Saved", "Cooked", CookPlat);
+			if (!DirectoryReference.Exists(CookedDir))
+			{
+				throw new AutomationException(
+					"[UE59 AutoTrim] Post-cook soundness gate cannot find cooked directory '{0}' (refusing to fall back silently to raw Content/). " +
+					"Ensure cooking ran or pass -NoVerifyAutoTrim.",
+					CookedDir.FullName);
+			}
+
+			foreach (string TargetName in Targets)
+			{
+				foreach (UnrealTargetConfiguration Config in ConfigsToVerify)
+				{
+					string DedupKey = $"{TargetName}|{PlatName}|{Config}|{CookedDir.FullName}";
+					if (!SeenChecks.Add(DedupKey))
+					{
+						continue;
+					}
+					FileReference ReceiptFile = TargetReceipt.GetDefaultPath(ProjDir, TargetName, Plat.PlatformType, Config, null);
+					if (!FileReference.Exists(ReceiptFile))
+					{
+						// Also check architecture-specific receipts under Binaries/<Plat>/<Target>-<Plat>-<Config>*.target (never Development fallback!).
+						DirectoryReference BinPlatDir = DirectoryReference.Combine(ProjDir, "Binaries", PlatName);
+						string Pattern = Config == UnrealTargetConfiguration.Development
+							? $"{TargetName}.target"
+							: $"{TargetName}-{PlatName}-{Config}*.target";
+						FileReference ArchReceipt = DirectoryReference.Exists(BinPlatDir)
+							? DirectoryReference.EnumerateFiles(BinPlatDir, Pattern, SearchOption.TopDirectoryOnly).FirstOrDefault()
+							: null;
+						if (ArchReceipt != null)
+						{
+							ReceiptFile = ArchReceipt;
+						}
+					}
+					if (!FileReference.Exists(ReceiptFile))
+					{
+						throw new AutomationException(
+							"[UE59 AutoTrim] Post-cook soundness gate failed: expected build receipt '{0}' for {1} [{2} {3}] does not exist. " +
+							"Build the target first or pass -NoVerifyAutoTrim.",
+							ReceiptFile.FullName, TargetName, PlatName, Config);
+					}
+
+					List<string> Args = new()
+					{
+						ScriptFile.FullName,
+						Params.RawProjectPath.FullName,
+						"--verify-cooked",
+						CookedDir.FullName,
+						"--receipt",
+						ReceiptFile.FullName,
+						"--platform",
+						PlatName,
+					};
+					Logger.LogInformation("[UE59 AutoTrim] Post-cook dependency soundness gate for {Target} [{Platform} {Config}]...", TargetName, PlatName, Config);
+					int ExitCode = RunAutoTrimPython(PyExe, bUsePy3, Args, out string StdOut, out string StdErr);
+					if (!string.IsNullOrWhiteSpace(StdOut))
+					{
+						Logger.LogInformation("{Output}", StdOut.TrimEnd());
+					}
+					if (ExitCode != 0)
+					{
+						if (!string.IsNullOrWhiteSpace(StdErr))
+						{
+							Logger.LogError("{Error}", StdErr.TrimEnd());
+						}
+						string Reason = ExitCode == 4
+							? "one or more cooked /Script modules or subsystem switches are missing from the linked binary receipt"
+							: (ExitCode == 2 ? "invalid AutoTrim configuration" : "verifier tool error");
+						throw new AutomationException(
+							"[UE59 AutoTrim] Post-cook dependency soundness gate FAILED for {0} [{1} {2}] (exit {3}: {4}). " +
+							"See the diagnostic & HOW TO FIX instructions above (or pass -NoVerifyAutoTrim / -NoAutoTrim).",
+							TargetName, PlatName, Config, ExitCode, Reason);
+					}
+				}
+			}
 		}
 	}
 

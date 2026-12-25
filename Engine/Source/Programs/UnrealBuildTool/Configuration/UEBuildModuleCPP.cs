@@ -717,6 +717,7 @@ namespace UnrealBuildTool
 
 				LinkInputFiles.AddRange(ModuleOutput.ObjectFiles);
 				CppCompileEnvironment.AdditionalPrerequisites.AddRange(ModuleOutput.CompiledModuleInterfaces);
+				ModuleCompileEnvironment.AdditionalPrerequisites.AddRange(ModuleOutput.CompiledModuleInterfaces);
 			}
 
 			// Configure the precompiled headers for this module
@@ -773,6 +774,10 @@ namespace UnrealBuildTool
 
 			// Write all the definitions to a separate file
 			CreateHeaderForDefinitions(CppCompileEnvironment, IntermediateDirectory, null, Graph);
+
+			// Preserve the pre-shared-rsp environment so generated .gen.cpp compile environments that diverge
+			// (e.g. bDisableDebugInfoForGeneratedCode or bDisableStaticAnalysis) do not inherit stale global flags from Shared.rsp.
+			CppCompileEnvironment PreSharedResponseEnvironment = CppCompileEnvironment;
 
 			// Create shared rsp for the normal cpp files
 			FileReference SharedResponseFile = FileReference.Combine(IntermediateDirectory, $"{Rules.ShortName ?? Name}.Shared{UEToolChain.ResponseExt}");
@@ -866,39 +871,63 @@ namespace UnrealBuildTool
 						}
 					}
 
-					// Create a compile environment for the generated files. We can disable creating debug info here to improve link times.
-					if (GeneratedCPPCompileEnvironment.bCreateDebugInfo && Target.bDisableDebugInfoForGeneratedCode)
+					if (GeneratedFiles.Count > 0)
 					{
-						GeneratedCPPCompileEnvironment = new CppCompileEnvironment(GeneratedCPPCompileEnvironment);
-						GeneratedCPPCompileEnvironment.bCreateDebugInfo = false;
-						bMergeUnityFiles = false;
-					}
-
-					if (Target.StaticAnalyzer != StaticAnalyzer.None && !Target.bStaticAnalyzerIncludeGenerated)
-					{
-						GeneratedCPPCompileEnvironment = new CppCompileEnvironment(GeneratedCPPCompileEnvironment);
-						GeneratedCPPCompileEnvironment.bDisableStaticAnalysis = true;
-						bMergeUnityFiles = false;
-					}
-
-					// Always force include the PCH, even if PCHs are disabled, for generated code. Legacy code can rely on PCHs being included to compile correctly, and this used to be done by UHT manually including it.
-					if (Target.bForceIncludePCHHeadersForGenCppFilesWhenPCHIsDisabled && GeneratedCPPCompileEnvironment.bHasPrecompiledHeader == false && Rules.PrivatePCHHeaderFile != null && Rules.PCHUsage != ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs)
-					{
-						FileItem PrivatePchFileItem = FileItem.GetItemByFileReference(FileReference.Combine(ModuleDirectory, Rules.PrivatePCHHeaderFile));
-						if (!PrivatePchFileItem.Exists)
+						// Create a compile environment for the generated files. We can disable creating debug info here to improve link times.
+						bool bGeneratedEnvDiverged = false;
+						void EnsureDivergedGeneratedEnv()
 						{
-							throw new BuildException("Unable to find private PCH file '{0}', referenced by '{1}'", PrivatePchFileItem.Location, RulesFile);
+							if (!bGeneratedEnvDiverged)
+							{
+								GeneratedCPPCompileEnvironment = new CppCompileEnvironment(PreSharedResponseEnvironment);
+								GeneratedCPPCompileEnvironment.FileInlineSourceMap = new(CppCompileEnvironment.FileInlineSourceMap);
+								bGeneratedEnvDiverged = true;
+								bMergeUnityFiles = false;
+							}
 						}
 
-						GeneratedCPPCompileEnvironment = new CppCompileEnvironment(GeneratedCPPCompileEnvironment);
-						GeneratedCPPCompileEnvironment.ForceIncludeFiles.Add(PrivatePchFileItem);
-						bMergeUnityFiles = false;
-					}
+						// Mirror UEBuildWindows.ValidateTarget: MSVC cannot omit debug info on .gen.cpp while consuming a /Zi or /ZI PCH.
+						bool bCanDisableGenDebugInfo = !(Target.Platform.IsInGroup(UnrealPlatformGroup.Microsoft)
+							&& (Target.bUsePDBFiles || Target.bSupportEditAndContinue)
+							&& Target.bUsePCHFiles);
+						bool bDisableGenDebugInfo = Target.bDisableDebugInfoForGeneratedCode
+							|| (bCanDisableGenDebugInfo && CompilerToolchainOverlay.IsLeanDevDebugInfoEnabled(Target));
+						if (GeneratedCPPCompileEnvironment.bCreateDebugInfo && bDisableGenDebugInfo)
+						{
+							EnsureDivergedGeneratedEnv();
+							GeneratedCPPCompileEnvironment.bCreateDebugInfo = false;
+						}
 
-					// Compile all the generated files
-					foreach (FileItem GeneratedCppFileItem in GeneratedFiles.Values)
-					{
-						GeneratedFileItems.Add(GeneratedCppFileItem);
+						if (Target.StaticAnalyzer != StaticAnalyzer.None && !Target.bStaticAnalyzerIncludeGenerated)
+						{
+							EnsureDivergedGeneratedEnv();
+							GeneratedCPPCompileEnvironment.bDisableStaticAnalysis = true;
+						}
+
+						// Always force include the PCH, even if PCHs are disabled, for generated code. Legacy code can rely on PCHs being included to compile correctly, and this used to be done by UHT manually including it.
+						if (Target.bForceIncludePCHHeadersForGenCppFilesWhenPCHIsDisabled && GeneratedCPPCompileEnvironment.bHasPrecompiledHeader == false && Rules.PrivatePCHHeaderFile != null && Rules.PCHUsage != ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs)
+						{
+							FileItem PrivatePchFileItem = FileItem.GetItemByFileReference(FileReference.Combine(ModuleDirectory, Rules.PrivatePCHHeaderFile));
+							if (!PrivatePchFileItem.Exists)
+							{
+								throw new BuildException("Unable to find private PCH file '{0}', referenced by '{1}'", PrivatePchFileItem.Location, RulesFile);
+							}
+
+							EnsureDivergedGeneratedEnv();
+							GeneratedCPPCompileEnvironment.ForceIncludeFiles.Add(PrivatePchFileItem);
+						}
+
+						if (bGeneratedEnvDiverged && CppCompileEnvironment.bHasSharedResponseFile)
+						{
+							FileReference GenSharedResponseFile = FileReference.Combine(IntermediateDirectory, $"{Rules.ShortName ?? Name}.Gen.Shared{UEToolChain.ResponseExt}");
+							GeneratedCPPCompileEnvironment = ToolChain.CreateSharedResponseFile(GeneratedCPPCompileEnvironment, GenSharedResponseFile, Graph);
+						}
+
+						// Compile all the generated files
+						foreach (FileItem GeneratedCppFileItem in GeneratedFiles.Values)
+						{
+							GeneratedFileItems.Add(GeneratedCppFileItem);
+						}
 					}
 				}
 			}
@@ -1099,23 +1128,129 @@ namespace UnrealBuildTool
 			// Compile CPP files
 			if (CPPFiles.Count > 0)
 			{
-				if (bModuleUsesUnityBuild)
+				List<FileItem> RemainingHeaderFiles = InputFiles.HeaderFiles;
+
+				// On ClangToolChain targets, partition UnityOptimizeForSizeListFile matches into a dedicated -Oz unity bucket
+				// rather than injecting #pragma clang attribute push(minsize) into mixed unity TUs (which would stamp minsize onto
+				// shared header declarations/templates and conflict with __attribute__((optnone)) / #pragma clang optimize off).
+				if (bModuleUsesUnityBuild
+					&& ToolChain is ClangToolChain
+					&& CppCompileEnvironment.bOptimizeCode
+					&& CppCompileEnvironment.OptimizationLevel != OptimizationMode.Size)
 				{
-					Unity.GenerateUnitySource(Target, CPPFiles, InputFiles.HeaderFiles, CppCompileEnvironment, WorkingSet, Rules.ShortName ?? Name, IntermediateDirectory, Graph, SourceFileToUnityFile,
-						out List<FileItem> NormalFiles, out List<FileItem> AdaptiveFiles, NumIncludedBytesPerUnityCPP);
-					ModuleCompileEnvironment.FileInlineSourceMap = new(CppCompileEnvironment.FileInlineSourceMap);
-					LinkInputFiles.AddRange(CompileFilesWithToolChain(Target, ToolChain, CppCompileEnvironment, ModuleCompileEnvironment, NormalFiles, AdaptiveFiles, Graph).ObjectFiles);
-				}
-				else
-				{
-					Unity.GetAdaptiveFiles(Target, CPPFiles, InputFiles.HeaderFiles, CppCompileEnvironment, WorkingSet, IntermediateDirectory, Graph,
-						out List<FileItem> NormalFiles, out List<FileItem> AdaptiveFiles);
-					if (!NormalFiles.Where(file => !file.HasExtension(".gen.cpp") && !GeneratedCPPCompileEnvironment.FileMatchesExtraGeneratedCPPTypes(file.FullName)).Any())
+					HashSet<FileReference>? OptimizeForSizeFiles = Unity.GetOptimizeForSizeFiles(Target);
+					if (OptimizeForSizeFiles != null && OptimizeForSizeFiles.Count > 0)
 					{
-						NormalFiles = CPPFiles;
-						AdaptiveFiles.RemoveAll(new HashSet<FileItem>(NormalFiles).Contains);
+						List<FileItem> SizeOptCPPFiles = [];
+						List<FileItem> RemainingCPPFiles = new(CPPFiles.Count);
+						foreach (FileItem SourceFile in CPPFiles)
+						{
+							if (OptimizeForSizeFiles.Contains(SourceFile.Location))
+							{
+								SizeOptCPPFiles.Add(SourceFile);
+							}
+							else
+							{
+								RemainingCPPFiles.Add(SourceFile);
+							}
+						}
+
+						if (SizeOptCPPFiles.Count > 0)
+						{
+							CPPFiles = RemainingCPPFiles;
+							CppCompileEnvironment SizeModuleCompileEnvironment = new(ModuleCompileEnvironment);
+							SizeModuleCompileEnvironment.OptimizationLevel = OptimizationMode.Size;
+							SizeModuleCompileEnvironment.PrecompiledHeaderAction = PrecompiledHeaderAction.None;
+							if (Target.bUsePCHFiles)
+							{
+								if (Rules.PrivatePCHHeaderFile != null && (Rules.PCHUsage == ModuleRules.PCHUsageMode.NoSharedPCHs || Rules.PCHUsage == ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs))
+								{
+									FileItem PrivatePchFileItem = FileItem.GetItemByFileReference(FileReference.Combine(ModuleDirectory, Rules.PrivatePCHHeaderFile));
+									if (PrivatePchFileItem.Exists)
+									{
+										SizeModuleCompileEnvironment.ForceIncludeFiles.Insert(0, PrivatePchFileItem);
+									}
+								}
+								else if (Rules.PrivatePCHHeaderFile == null
+									&& CppCompileEnvironment.bHasPrecompiledHeader
+									&& CppCompileEnvironment.PCHInstance != null)
+								{
+									// Preserve SharedPCH header visibility for Non-IWYU modules without a PrivatePCHHeaderFile.
+									// Resolve the underlying SharedPCH source header (Template.HeaderFile) rather than the generated
+									// SharedPCH.*.h wrapper so Clang does not see a sibling .gch after -include Definitions.size.h.
+									FileItem? SharedPchSourceHeader = CppCompileEnvironment.SharedPCHs
+										.FirstOrDefault(t => t.Instances.Contains(CppCompileEnvironment.PCHInstance))?.HeaderFile;
+									if (SharedPchSourceHeader != null && SharedPchSourceHeader.Exists)
+									{
+										SizeModuleCompileEnvironment.ForceIncludeFiles.Insert(0, SharedPchSourceHeader);
+									}
+								}
+							}
+							CppCompileEnvironment SizeCompileEnvironment = new(SizeModuleCompileEnvironment);
+							SizeCompileEnvironment.bUseUnity = true;
+							CreateHeaderForDefinitions(SizeCompileEnvironment, IntermediateDirectory, "size", Graph);
+
+							// Partition headers cleanly when both buckets are non-empty so Adaptive Unity header compilation
+							// (bAdaptiveUnityCompilesHeaderFiles) never emits duplicate <Header>.h.cpp actions across both calls.
+							List<FileItem> SizeHeaderFiles;
+							if (RemainingCPPFiles.Count == 0)
+							{
+								SizeHeaderFiles = InputFiles.HeaderFiles;
+								RemainingHeaderFiles = [];
+							}
+							else
+							{
+								HashSet<string> SizeFirstIncludeNames = new(StringComparer.Ordinal);
+								foreach (FileItem SizeCpp in SizeOptCPPFiles)
+								{
+									if (!SizeCpp.Name.EndsWith(".gen.cpp", StringComparison.Ordinal)
+										&& SizeCompileEnvironment.MetadataCache.GetFirstInclude(SizeCpp) is string FirstInclude)
+									{
+										SizeFirstIncludeNames.Add(Path.GetFileName(FirstInclude));
+									}
+								}
+								SizeHeaderFiles = [];
+								RemainingHeaderFiles = new(InputFiles.HeaderFiles.Count);
+								foreach (FileItem HeaderFile in InputFiles.HeaderFiles)
+								{
+									if (SizeFirstIncludeNames.Contains(HeaderFile.Location.GetFileName()))
+									{
+										SizeHeaderFiles.Add(HeaderFile);
+									}
+									else
+									{
+										RemainingHeaderFiles.Add(HeaderFile);
+									}
+								}
+							}
+
+							Unity.GenerateUnitySource(Target, SizeOptCPPFiles, SizeHeaderFiles, SizeCompileEnvironment, WorkingSet, $"{Rules.ShortName ?? Name}.Size", IntermediateDirectory, Graph, SourceFileToUnityFile,
+								out List<FileItem> NormalSizeFiles, out List<FileItem> AdaptiveSizeFiles, NumIncludedBytesPerUnityCPP);
+							LinkInputFiles.AddRange(CompileFilesWithToolChain(Target, ToolChain, SizeCompileEnvironment, SizeModuleCompileEnvironment, NormalSizeFiles, AdaptiveSizeFiles, Graph, "AdaptiveSize").ObjectFiles);
+						}
 					}
-					LinkInputFiles.AddRange(CompileFilesWithToolChain(Target, ToolChain, CppCompileEnvironment, ModuleCompileEnvironment, NormalFiles, AdaptiveFiles, Graph).ObjectFiles);
+				}
+
+				if (CPPFiles.Count > 0)
+				{
+					if (bModuleUsesUnityBuild)
+					{
+						Unity.GenerateUnitySource(Target, CPPFiles, RemainingHeaderFiles, CppCompileEnvironment, WorkingSet, Rules.ShortName ?? Name, IntermediateDirectory, Graph, SourceFileToUnityFile,
+							out List<FileItem> NormalFiles, out List<FileItem> AdaptiveFiles, NumIncludedBytesPerUnityCPP);
+						ModuleCompileEnvironment.FileInlineSourceMap = new(CppCompileEnvironment.FileInlineSourceMap);
+						LinkInputFiles.AddRange(CompileFilesWithToolChain(Target, ToolChain, CppCompileEnvironment, ModuleCompileEnvironment, NormalFiles, AdaptiveFiles, Graph).ObjectFiles);
+					}
+					else
+					{
+						Unity.GetAdaptiveFiles(Target, CPPFiles, RemainingHeaderFiles, CppCompileEnvironment, WorkingSet, IntermediateDirectory, Graph,
+							out List<FileItem> NormalFiles, out List<FileItem> AdaptiveFiles);
+						if (!NormalFiles.Where(file => !file.HasExtension(".gen.cpp") && !GeneratedCPPCompileEnvironment.FileMatchesExtraGeneratedCPPTypes(file.FullName)).Any())
+						{
+							NormalFiles = CPPFiles;
+							AdaptiveFiles.RemoveAll(new HashSet<FileItem>(NormalFiles).Contains);
+						}
+						LinkInputFiles.AddRange(CompileFilesWithToolChain(Target, ToolChain, CppCompileEnvironment, ModuleCompileEnvironment, NormalFiles, AdaptiveFiles, Graph).ObjectFiles);
+					}
 				}
 			}
 
@@ -2121,7 +2256,8 @@ namespace UnrealBuildTool
 			CppCompileEnvironment ModuleCompileEnvironment,
 			List<FileItem> NormalFiles,
 			List<FileItem> AdaptiveFiles,
-			IActionGraphBuilder Graph)
+			IActionGraphBuilder Graph,
+			string AdaptiveDefinitionsSuffix = "Adaptive")
 		{
 			bool isEngine = Rules.File.IsUnderDirectory(Unreal.EngineDirectory) || Rules.bTreatAsEngineModule || Rules.PrivatePCHHeaderFile == null;
 			bool bAdaptiveUnityDisablesPCH = isEngine ? Target.bAdaptiveUnityDisablesPCH : Target.bAdaptiveUnityDisablesPCHForProject;
@@ -2189,15 +2325,15 @@ namespace UnrealBuildTool
 				}
 				else if (CompileEnvironment.PrecompiledHeaderAction == PrecompiledHeaderAction.Include && bAdaptiveUnityDisablesPCH)
 				{
-					AdaptiveOutput = CompileAdaptiveNonUnityFilesWithoutPCH(ToolChain, AdaptiveUnityEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph);
+					AdaptiveOutput = CompileAdaptiveNonUnityFilesWithoutPCH(ToolChain, AdaptiveUnityEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph, AdaptiveDefinitionsSuffix);
 				}
 				else if (AdaptiveUnityEnvironment.bOptimizeCode != CompileEnvironment.bOptimizeCode || AdaptiveUnityEnvironment.bSupportEditAndContinue != CompileEnvironment.bSupportEditAndContinue)
 				{
-					AdaptiveOutput = CompileAdaptiveNonUnityFiles(ToolChain, AdaptiveUnityEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph);
+					AdaptiveOutput = CompileAdaptiveNonUnityFiles(ToolChain, AdaptiveUnityEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph, AdaptiveDefinitionsSuffix);
 				}
 				else
 				{
-					AdaptiveOutput = CompileAdaptiveNonUnityFiles(ToolChain, CompileEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph);
+					AdaptiveOutput = CompileAdaptiveNonUnityFiles(ToolChain, CompileEnvironment, AdaptiveFiles, IntermediateDirectory, Name, Graph, AdaptiveDefinitionsSuffix);
 				}
 
 				// Merge output
@@ -2207,22 +2343,22 @@ namespace UnrealBuildTool
 			return OutputFiles;
 		}
 
-		static CPPOutput CompileAdaptiveNonUnityFiles(UEToolChain ToolChain, CppCompileEnvironment CompileEnvironment, List<FileItem> Files, DirectoryReference IntermediateDirectory, string ModuleName, IActionGraphBuilder Graph)
+		static CPPOutput CompileAdaptiveNonUnityFiles(UEToolChain ToolChain, CppCompileEnvironment CompileEnvironment, List<FileItem> Files, DirectoryReference IntermediateDirectory, string ModuleName, IActionGraphBuilder Graph, string AdaptiveDefinitionsSuffix = "Adaptive")
 		{
 			// Write all the definitions out to a separate file
-			CreateHeaderForDefinitions(CompileEnvironment, IntermediateDirectory, "Adaptive", Graph);
+			CreateHeaderForDefinitions(CompileEnvironment, IntermediateDirectory, AdaptiveDefinitionsSuffix, Graph);
 
 			// Compile the files
 			return ToolChain.CompileAllCPPFiles(CompileEnvironment, Files, IntermediateDirectory, ModuleName, Graph);
 		}
 
-		static CPPOutput CompileAdaptiveNonUnityFilesWithoutPCH(UEToolChain ToolChain, CppCompileEnvironment CompileEnvironment, List<FileItem> Files, DirectoryReference IntermediateDirectory, string ModuleName, IActionGraphBuilder Graph)
+		static CPPOutput CompileAdaptiveNonUnityFilesWithoutPCH(UEToolChain ToolChain, CppCompileEnvironment CompileEnvironment, List<FileItem> Files, DirectoryReference IntermediateDirectory, string ModuleName, IActionGraphBuilder Graph, string AdaptiveDefinitionsSuffix = "Adaptive")
 		{
 			// Disable precompiled headers
 			CompileEnvironment.PrecompiledHeaderAction = PrecompiledHeaderAction.None;
 
 			// Write all the definitions out to a separate file
-			CreateHeaderForDefinitions(CompileEnvironment, IntermediateDirectory, "Adaptive", Graph);
+			CreateHeaderForDefinitions(CompileEnvironment, IntermediateDirectory, AdaptiveDefinitionsSuffix, Graph);
 
 			// Compile the files
 			return ToolChain.CompileAllCPPFiles(CompileEnvironment, Files, IntermediateDirectory, ModuleName, Graph);
@@ -2554,13 +2690,37 @@ namespace UnrealBuildTool
 				Result.bDebugLineTablesOnly = true;
 			}
 
+			DebugInfoMode EffectiveLineTablesOnly = Target.DebugInfoLineTablesOnly;
+			DebugInfoMode EffectiveSimpleTemplateNames = Target.DebugInfoSimpleTemplateNames;
+			if (CompilerToolchainOverlay.IsLeanDevDebugInfoEnabled(Target))
+			{
+				if (EffectiveSimpleTemplateNames == DebugInfoMode.None)
+				{
+					EffectiveSimpleTemplateNames = DebugInfoMode.Full;
+				}
+				if (EffectiveLineTablesOnly == DebugInfoMode.None)
+				{
+					bool bExplicitlyDisabled =
+						((Rules.Plugin != null && Rules.Target.DisableDebugInfoPlugins.Contains(Rules.Plugin.Name))
+							|| Rules.Target.DisableDebugInfoModules.Contains(Name))
+						&& !((Rules.Plugin != null && Rules.Target.EnableDebugInfoPlugins.Contains(Rules.Plugin.Name))
+							|| Rules.Target.EnableDebugInfoModules.Contains(Name));
+					if (!bExplicitlyDisabled)
+					{
+						EffectiveLineTablesOnly = (Target.ProjectFile != null
+							? (DebugInfoMode.Engine | DebugInfoMode.EnginePlugins | DebugInfoMode.ProjectPlugins)
+							: DebugInfoMode.EnginePlugins) & Target.DebugInfo;
+					}
+				}
+			}
+
 			if (Rules.Target.ProjectFile != null && Rules.File.IsUnderDirectory(Rules.Target.ProjectFile.Directory))
 			{
-				if (Target.DebugInfoLineTablesOnly.HasFlag(DebugInfoMode.ProjectPlugins) && Rules.Plugin != null)
+				if (EffectiveLineTablesOnly.HasFlag(DebugInfoMode.ProjectPlugins) && Rules.Plugin != null)
 				{
 					Result.bDebugLineTablesOnly = true;
 				}
-				else if (Target.DebugInfoLineTablesOnly.HasFlag(DebugInfoMode.Project) && Rules.Plugin == null)
+				else if (EffectiveLineTablesOnly.HasFlag(DebugInfoMode.Project) && Rules.Plugin == null)
 				{
 					Result.bDebugLineTablesOnly = true;
 				}
@@ -2574,22 +2734,22 @@ namespace UnrealBuildTool
 					Result.bDebugNoInlineLineTables = true;
 				}
 
-				if (Target.DebugInfoSimpleTemplateNames.HasFlag(DebugInfoMode.ProjectPlugins) && Rules.Plugin != null)
+				if (EffectiveSimpleTemplateNames.HasFlag(DebugInfoMode.ProjectPlugins) && Rules.Plugin != null)
 				{
 					Result.bDebugSimpleTemplateNames = true;
 				}
-				else if (Target.DebugInfoSimpleTemplateNames.HasFlag(DebugInfoMode.Project) && Rules.Plugin == null)
+				else if (EffectiveSimpleTemplateNames.HasFlag(DebugInfoMode.Project) && Rules.Plugin == null)
 				{
 					Result.bDebugSimpleTemplateNames = true;
 				}
 			}
 			else
 			{
-				if (Target.DebugInfoLineTablesOnly.HasFlag(DebugInfoMode.EnginePlugins) && Rules.Plugin != null)
+				if (EffectiveLineTablesOnly.HasFlag(DebugInfoMode.EnginePlugins) && Rules.Plugin != null)
 				{
 					Result.bDebugLineTablesOnly = true;
 				}
-				else if (Target.DebugInfoLineTablesOnly.HasFlag(DebugInfoMode.Engine) && Rules.Plugin == null)
+				else if (EffectiveLineTablesOnly.HasFlag(DebugInfoMode.Engine) && Rules.Plugin == null)
 				{
 					Result.bDebugLineTablesOnly = true;
 				}
@@ -2603,11 +2763,11 @@ namespace UnrealBuildTool
 					Result.bDebugNoInlineLineTables = true;
 				}
 
-				if (Target.DebugInfoSimpleTemplateNames.HasFlag(DebugInfoMode.EnginePlugins) && Rules.Plugin != null)
+				if (EffectiveSimpleTemplateNames.HasFlag(DebugInfoMode.EnginePlugins) && Rules.Plugin != null)
 				{
 					Result.bDebugSimpleTemplateNames = true;
 				}
-				else if (Target.DebugInfoSimpleTemplateNames.HasFlag(DebugInfoMode.Engine) && Rules.Plugin == null)
+				else if (EffectiveSimpleTemplateNames.HasFlag(DebugInfoMode.Engine) && Rules.Plugin == null)
 				{
 					Result.bDebugSimpleTemplateNames = true;
 				}

@@ -154,7 +154,9 @@ typedef FAndroidTypes FPlatformTypes;
 #define PRAGMA_ENABLE_OPTIMIZATION_ACTUAL _Pragma("clang optimize on")
 
 // Disable optimization of a specific function
-#define DISABLE_FUNCTION_OPTIMIZATION	__attribute__((optnone))
+#ifndef DISABLE_FUNCTION_OPTIMIZATION
+	#define DISABLE_FUNCTION_OPTIMIZATION	__attribute__((optnone))
+#endif
 
 #define ABSTRACT abstract
 

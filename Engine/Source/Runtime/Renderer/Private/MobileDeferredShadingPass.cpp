@@ -105,6 +105,25 @@ static TAutoConsoleVariable<bool> CVarMobileDeferredLightingCameraInsideLightDep
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 );
 
+static int32 GMobileDeferredInlineClusteredReflections = 1;
+static FAutoConsoleVariableRef CVarMobileDeferredInlineClusteredReflections(
+	TEXT("r.Mobile.DeferredLighting.InlineClusteredReflections"),
+	GMobileDeferredInlineClusteredReflections,
+	TEXT("When enabled (1), inline clustered reflection captures with the sole directional light + dynamic skylight pass\n")
+	TEXT("(when no custom light function, planar reflection, SSR, DFAO, or DiffuseFromCapture is active) to eliminate the separate\n")
+	TEXT("full-screen ReflectionEnvironmentSkyLighting pass. 0: Off (stock behavior), 1: On (default)."),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GMobileDeferredBatchSimpleLights = 1;
+static FAutoConsoleVariableRef CVarMobileDeferredBatchSimpleLights(
+	TEXT("r.Mobile.DeferredLighting.BatchSimpleLights"),
+	GMobileDeferredBatchSimpleLights,
+	TEXT("When enabled (1), batch non-stereo mobile deferred simple (particle) lights into instanced sphere draw calls (up to 32 lights per draw).\n")
+	TEXT("0: Off (1 draw per simple light), 1: On (default)."),
+	ECVF_RenderThreadSafe
+);
+
 // Read per shader platform, like r.Mobile.ExtendedGBuffer: the light passes ask with the view's platform and the local light material
 // PSO precache with the material's; both are GMaxRHIShaderPlatform in a cooked game (PSO precaching is off in editor builds)
 static bool UseCameraInsideLightDepthTest(const FStaticShaderPlatform ShaderPlatform)
@@ -148,6 +167,7 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 	class FEnableShadingModelSupport	: SHADER_PERMUTATION_BOOL("ENABLE_SHADINGMODEL_SUPPORT_MOBILE_DEFERRED");
 	class FEnableClustredLights			: SHADER_PERMUTATION_BOOL("ENABLE_CLUSTERED_LIGHTS");
 	class FEnableSkyLight				: SHADER_PERMUTATION_BOOL("ENABLE_SKY_LIGHT");
+	class FEnableClusteredReflection	: SHADER_PERMUTATION_BOOL("ENABLE_CLUSTERED_REFLECTION");
 	class FEnableScreenSpaceShadowMask  : SHADER_PERMUTATION_BOOL("ENABLE_SHADOWMASKTEXTURE");
 	class FEnableCSM					: SHADER_PERMUTATION_BOOL("ENABLE_MOBILE_CSM");
 	class FShadowQuality				: SHADER_PERMUTATION_RANGE_INT("MOBILE_SHADOW_QUALITY", 1, 3); // not using Quality=0
@@ -156,6 +176,7 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 		FEnableShadingModelSupport,
 		FEnableClustredLights, 
 		FEnableSkyLight,
+		FEnableClusteredReflection,
 		FEnableScreenSpaceShadowMask,
 		FEnableCSM, 
 		FShadowQuality>;
@@ -203,6 +224,11 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 		{
 			PermutationVector.Set<FEnableClustredLights>(false);
 		}
+
+		if (PermutationVector.Get<FEnableSkyLight>() == false)
+		{
+			PermutationVector.Set<FEnableClusteredReflection>(false);
+		}
 		
 		return PermutationVector;
 	}
@@ -217,6 +243,11 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 		}
 		
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FEnableClusteredReflection>() == true && !Parameters.MaterialParameters.bIsDefaultMaterial)
+		{
+			return false;
+		}
+
 		// Compile out the shader if this permutation gets remapped.
 		if (RemapPermutationVector(PermutationVector, Parameters.Platform) != PermutationVector)
 		{
@@ -229,6 +260,7 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 	static FPermutationDomain BuildPermutationVector(
 		const FViewInfo& View, 
 		bool bInlineReflectionAndSky, 
+		bool bInlineClusteredReflection,
 		bool bShadingModelSupport, 
 		bool bDynamicShadows, 
 		bool bSkyLight, 
@@ -237,12 +269,14 @@ class FMobileDirectionalLightFunctionPS : public FMaterialShader
 		EShaderPlatform ShaderPlatform = View.GetShaderPlatform();
 		bool bUseClusteredLights = UseClusteredDeferredShading(ShaderPlatform);
 		bool bEnableSkyLight = bInlineReflectionAndSky && bSkyLight;
+		bool bEnableClusteredReflection = bEnableSkyLight && bInlineClusteredReflection;
 		int32 ShadowQuality = bDynamicShadows && !bScreenSpaceShadowMask ? (int32)GetShadowQuality() : 0;
 
 		FPermutationDomain PermutationVector;
 		PermutationVector.Set<FEnableShadingModelSupport>(bShadingModelSupport);
 		PermutationVector.Set<FEnableClustredLights>(bUseClusteredLights);
 		PermutationVector.Set<FEnableSkyLight>(bEnableSkyLight);
+		PermutationVector.Set<FEnableClusteredReflection>(bEnableClusteredReflection);
 		PermutationVector.Set<FEnableScreenSpaceShadowMask>(bScreenSpaceShadowMask);
 		PermutationVector.Set<FEnableCSM>(ShadowQuality > 0);
 		PermutationVector.Set<FShadowQuality>(FMath::Clamp(ShadowQuality, 1, 3));
@@ -482,6 +516,56 @@ public:
 };
 
 IMPLEMENT_GLOBAL_SHADER(FMobileSkyLightToSkyPS, "/Engine/Private/MobileDeferredShading.usf", "MobileSkyLightToSkyPS", SF_Pixel);
+
+static constexpr int32 GMaxMobileBatchedSimpleLights = 32;
+
+class FMobileBatchedSimpleLightVS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FMobileBatchedSimpleLightVS);
+	SHADER_USE_PARAMETER_STRUCT(FMobileBatchedSimpleLightVS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_ARRAY(FVector4f, SimpleLightPosAndBoundsRadius, [GMaxMobileBatchedSimpleLights])
+		SHADER_PARAMETER_ARRAY(FVector4f, SimpleLightColorAndFalloff, [GMaxMobileBatchedSimpleLights])
+		SHADER_PARAMETER_ARRAY(FVector4f, SimpleLightInvRadiusAndParams, [GMaxMobileBatchedSimpleLights])
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsMobilePlatform(Parameters.Platform) && IsMobileDeferredShadingEnabled(Parameters.Platform);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FMobileBatchedSimpleLightVS, "/Engine/Private/MobileDeferredShading.usf", "MobileBatchedSimpleLightVS", SF_Vertex);
+
+class FMobileBatchedSimpleLightPS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FMobileBatchedSimpleLightPS);
+	SHADER_USE_PARAMETER_STRUCT(FMobileBatchedSimpleLightPS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_INCLUDE(FViewShaderParameters, View)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsMobilePlatform(Parameters.Platform) && IsMobileDeferredShadingEnabled(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("ENABLE_SHADINGMODEL_SUPPORT_MOBILE_DEFERRED"), 0u);
+		OutEnvironment.SetDefine(TEXT("IS_MOBILE_DEFERREDSHADING_SUBPASS"), 1u);
+		const bool bMobileForceDepthRead = MobileUsesFullDepthPrepass(Parameters.Platform);
+		OutEnvironment.SetDefine(TEXT("FORCE_DEPTH_TEXTURE_READS"), bMobileForceDepthRead ? 1u : 0u);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FMobileBatchedSimpleLightPS, "/Engine/Private/MobileDeferredShading.usf", "MobileBatchedSimpleLightPS", SF_Pixel);
 
 
 constexpr uint32 GetLightingChannel(uint32 LightingChannelMask)
@@ -755,6 +839,7 @@ static void RenderDirectionalLight(
 	const FLightSceneInfo& DirectionalLight, 
 	uint32 LightingChannel, 
 	bool bInlineReflectionAndSky, 
+	bool bInlineClusteredReflection,
 	FRDGTextureRef DynamicBentNormalAOTexture)
 {
 	FString LightNameWithLevel;
@@ -775,16 +860,24 @@ static void RenderDirectionalLight(
 
 	FMobileDirectionalLightFunctionPS::FParameters PassParameters;
 	PassParameters.MobileDirectionalLight = Scene.UniformBuffers.MobileDirectionalLightUniformBuffers[LightingChannel + 1];
-	PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(1.0f, 1.0f, 0.0f, 0.0f);
-	PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = GetCamRelativeLightPosition(View.ViewMatrices, DirectionalLight);
 	PassParameters.ALV = View.AmbientLightingVolumeViewData.UniformParametersStruct;
+	if (LightFunctionMaterialProxy != nullptr)
 	{
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(1.0f, 1.0f, 0.0f, 0.0f);
+		PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = GetCamRelativeLightPosition(View.ViewMatrices, DirectionalLight);
 		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters2 = FVector2f(DirectionalLight.Proxy->GetLightFunctionFadeDistance(), DirectionalLight.Proxy->GetLightFunctionDisabledBrightness());
 		const FVector Scale = DirectionalLight.Proxy->GetLightFunctionScale();
 		// Switch x and z so that z of the user specified scale affects the distance along the light direction
 		const FVector InverseScale = FVector(1.f / Scale.Z, 1.f / Scale.Y, 1.f / Scale.X);
 		const FMatrix WorldToLight = DirectionalLight.Proxy->GetWorldToLight() * FScaleMatrix(FVector(InverseScale));
 		PassParameters.MobileDeferredCommonParameters.TranslatedWorldToLight = FMatrix44f(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation()) * WorldToLight);
+	}
+	else
+	{
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(1.0f, 1.0f, 0.0f, 0.0f);
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters2 = FVector2f::ZeroVector;
+		PassParameters.MobileDeferredCommonParameters.TranslatedWorldToLight = FMatrix44f::Identity;
+		PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = FVector3f::ZeroVector;
 	}
 
 	// DFAO
@@ -838,11 +931,14 @@ static void RenderDirectionalLight(
 	const uint8 LightingChannelStencilValue = GetLightingChannelStencilValue(LightingChannel);
 	SetDirectionalLightDepthStencilState(GraphicsPSOInit, LightingChannel);
 	
+	const bool bUseInlineClusteredReflection = bInlineClusteredReflection && (LightFunctionMaterialProxy == nullptr);
+
 	for (int32 PassIndex = 0; PassIndex < NumPasses; ++PassIndex)
 	{
 		FMobileDirectionalLightFunctionPS::FPermutationDomain PermutationVector = FMobileDirectionalLightFunctionPS::BuildPermutationVector(
 			View,
 			bInlineReflectionAndSky,
+			bUseInlineClusteredReflection,
 			PassEnableShadingModelSupport & (1 << PassIndex),
 			bDynamicShadows,
 			bEnableSkyLight,
@@ -904,12 +1000,28 @@ static int RenderDirectionalLights(
 	bool bClusteredReflection = (View.NumBoxReflectionCaptures + View.NumSphereReflectionCaptures) > 0;
 	bool bSSR = MobileSSRQuality != EMobileSSRQuality::Disabled;
 
+	const bool bDynamicSkyLight = Scene.SkyLight && (!Scene.SkyLight->bHasStaticLighting || !IsStaticLightingAllowed());
+	const bool bSkyLight = Scene.SkyLight && (Scene.SkyLight->ProcessedTexture != nullptr || Scene.SkyLight->bRealTimeCaptureEnabled) && View.Family->EngineShowFlags.SkyLighting;
+	const bool bEnableDynamicSkyLight = bSkyLight && bDynamicSkyLight;
+	const bool bDiffuseFromCapture = CVarMobileDiffuseFromCapture.GetValueOnRenderThread() && IsReflectionCaptureRuntimeModeEnabled();
+	FLightSceneInfo* DirectionalLight0 = Scene.GetMobileDirectionalLightForView(0, View);
+	const bool bDirectionalLight0HasLightFunction = DirectionalLight0 != nullptr && View.Family->EngineShowFlags.LightFunctions && DirectionalLight0->Proxy->GetLightFunctionMaterial() != nullptr;
+	const bool bCanInlineClusteredReflection =
+		bClusteredReflection
+		&& (GMobileDeferredInlineClusteredReflections != 0)
+		&& !View.bUsesLightingChannels
+		&& bEnableDynamicSkyLight
+		&& !bDiffuseFromCapture
+		&& !bDirectionalLight0HasLightFunction;
+
 	bool bInlineReflectionAndSky = 
 		(NumLights == 1) 
 		&& !bPrimitivesUseLightingChannels 
-		&& (Scene.GetMobileDirectionalLightForView(0, View) != nullptr) 
-		&& !(bPlanarReflection || bClusteredReflection || bSSR)
+		&& (DirectionalLight0 != nullptr) 
+		&& !(bPlanarReflection || (bClusteredReflection && !bCanInlineClusteredReflection) || bSSR)
 		&& !(DynamicBentNormalAOTexture && UseDistanceFieldAO() && IsMobileDistanceFieldAOEnabled(View.GetShaderPlatform()));
+
+	const bool bInlineClusteredReflection = bInlineReflectionAndSky && bCanInlineClusteredReflection;
 
 	if (!bInlineReflectionAndSky)
 	{
@@ -921,7 +1033,7 @@ static int RenderDirectionalLights(
 		FLightSceneInfo* DirectionalLight = Scene.GetMobileDirectionalLightForView(ChannelIdx, View);
 		if (DirectionalLight)
 		{
-			RenderDirectionalLight(RHICmdList, Scene, View, DefaultLightMaterial, *DirectionalLight, ChannelIdx, bInlineReflectionAndSky, DynamicBentNormalAOTexture);
+			RenderDirectionalLight(RHICmdList, Scene, View, DefaultLightMaterial, *DirectionalLight, ChannelIdx, bInlineReflectionAndSky, bInlineClusteredReflection, DynamicBentNormalAOTexture);
 		}
 	}
 
@@ -1130,15 +1242,25 @@ static void RenderLocalLight(
 	bShouldCastLocalLightShadow |= LightSceneInfo.IsAValidShadowPointLight(View, VisibleLightInfos, View.GetShaderPlatform());
 
 	PassParameters.Light = GetDeferredLightParameters(View, LightSceneInfo).LightParameters;
-	const float TanOuterAngle = bIsSpotLight ? FMath::Tan(LightSceneInfo.Proxy->GetOuterConeAngle()) : 1.0f;
-	PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(TanOuterAngle, 1.0f /*ShadowFadeFraction*/, bIsSpotLight ? 1.0f : 0.0f, bIsPointLight ? 1.0f : 0.0f);
-	PassParameters.MobileDeferredCommonParameters.LightFunctionParameters2 = FVector2f(LightSceneInfo.Proxy->GetLightFunctionFadeDistance(), LightSceneInfo.Proxy->GetLightFunctionDisabledBrightness());
-	const FVector Scale = LightSceneInfo.Proxy->GetLightFunctionScale();
-	// Switch x and z so that z of the user specified scale affects the distance along the light direction
-	const FVector InverseScale = FVector(1.f / Scale.Z, 1.f / Scale.Y, 1.f / Scale.X);
-	const FMatrix WorldToLight = LightSceneInfo.Proxy->GetWorldToLight() * FScaleMatrix(FVector(InverseScale));
-	PassParameters.MobileDeferredCommonParameters.TranslatedWorldToLight = FMatrix44f(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation()) * WorldToLight);
-	PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = GetCamRelativeLightPosition(View.ViewMatrices, LightSceneInfo);
+	if (LightFunctionMaterialProxy != nullptr)
+	{
+		const float TanOuterAngle = bIsSpotLight ? FMath::Tan(LightSceneInfo.Proxy->GetOuterConeAngle()) : 1.0f;
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(TanOuterAngle, 1.0f /*ShadowFadeFraction*/, bIsSpotLight ? 1.0f : 0.0f, bIsPointLight ? 1.0f : 0.0f);
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters2 = FVector2f(LightSceneInfo.Proxy->GetLightFunctionFadeDistance(), LightSceneInfo.Proxy->GetLightFunctionDisabledBrightness());
+		const FVector Scale = LightSceneInfo.Proxy->GetLightFunctionScale();
+		// Switch x and z so that z of the user specified scale affects the distance along the light direction
+		const FVector InverseScale = FVector(1.f / Scale.Z, 1.f / Scale.Y, 1.f / Scale.X);
+		const FMatrix WorldToLight = LightSceneInfo.Proxy->GetWorldToLight() * FScaleMatrix(FVector(InverseScale));
+		PassParameters.MobileDeferredCommonParameters.TranslatedWorldToLight = FMatrix44f(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation()) * WorldToLight);
+		PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = GetCamRelativeLightPosition(View.ViewMatrices, LightSceneInfo);
+	}
+	else
+	{
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters = FVector4f(1.0f, 1.0f, 0.0f, 0.0f);
+		PassParameters.MobileDeferredCommonParameters.LightFunctionParameters2 = FVector2f::ZeroVector;
+		PassParameters.MobileDeferredCommonParameters.TranslatedWorldToLight = FMatrix44f::Identity;
+		PassParameters.MobileDeferredCommonParameters.CameraRelativeLightPosition = FVector3f::ZeroVector;
+	}
 
 	const bool bCapsuleLight = CVarMobileAllowCapsuleLights.GetValueOnAnyThread() != 0 && !bIsRectLight &&
 								(PassParameters.Light.SourceRadius != 0	|| PassParameters.Light.SoftSourceRadius != 0 || PassParameters.Light.SourceLength != 0);
@@ -1205,12 +1327,88 @@ static void RenderSimpleLights(
 	const FCachedLightMaterial& DefaultMaterial)
 {
 	const FSimpleLightArray& SimpleLights = SortedLightSet.SimpleLights;
-	if (SimpleLights.InstanceData.Num() == 0)
+	const int32 NumSimpleLights = SimpleLights.InstanceData.Num();
+	if (NumSimpleLights == 0)
 	{
 		return;
 	}
 
 	SCOPED_DRAW_EVENT(RHICmdList, SimpleLights);
+
+	if (NumViews > 1)
+	{
+		// set viewports only when we have more than one 
+		// otherwise it is set at the start of the pass
+		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
+	}
+
+	const bool bUseBatchedSimpleLights =
+		(GMobileDeferredBatchSimpleLights != 0)
+		&& (NumSimpleLights > 1)
+		&& !View.bIsMobileMultiViewEnabled
+		&& !View.IsInstancedStereo();
+
+	if (bUseBatchedSimpleLights)
+	{
+		TShaderMapRef<FMobileBatchedSimpleLightVS> VertexShader(View.ShaderMap);
+		TShaderMapRef<FMobileBatchedSimpleLightPS> PixelShader(View.ShaderMap);
+
+		FGraphicsPipelineStateInitializer GraphicsPSOLight;
+		RHICmdList.ApplyCachedRenderTargets(GraphicsPSOLight);
+		// Use additive blending for color
+		GraphicsPSOLight.BlendState = TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_One, BO_Add, BF_One, BF_One>::GetRHI();
+		GraphicsPSOLight.PrimitiveType = PT_TriangleList;
+		GraphicsPSOLight.BoundShaderState.VertexDeclarationRHI = GetVertexDeclarationFVector4();
+		GraphicsPSOLight.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+		GraphicsPSOLight.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+		GraphicsPSOLight.RasterizerState = View.bReverseCulling ? TStaticRasterizerState<FM_Solid, CM_CCW>::GetRHI() : TStaticRasterizerState<FM_Solid, CM_CW>::GetRHI();
+		GraphicsPSOLight.DepthStencilState = TStaticDepthStencilState<
+			false, CF_DepthNearOrEqual,
+			true, CF_NotEqual, SO_Keep, SO_Keep, SO_Keep, // Render where ShadingModel Mask is not zero
+			false, CF_Always, SO_Keep, SO_Keep, SO_Keep,
+			GET_STENCIL_MOBILE_SM_MASK(0xff), 0x00>::GetRHI();
+
+		const uint8 StencilRef = 0;
+		SetGraphicsPipelineState(RHICmdList, GraphicsPSOLight, StencilRef);
+
+		FMobileBatchedSimpleLightPS::FParameters ParametersPS;
+		ParametersPS.View = View.GetShaderParameters();
+		SetShaderParameters(RHICmdList, PixelShader, PixelShader.GetPixelShader(), ParametersPS);
+
+		const FVector PreViewTranslation = View.ViewMatrices.GetPreViewTranslation();
+		for (int32 BatchStart = 0; BatchStart < NumSimpleLights; BatchStart += GMaxMobileBatchedSimpleLights)
+		{
+			const int32 BatchCount = FMath::Min(GMaxMobileBatchedSimpleLights, NumSimpleLights - BatchStart);
+			FMobileBatchedSimpleLightVS::FParameters ParametersVS;
+			ParametersVS.View = GetShaderBinding(View.ViewUniformBuffer);
+
+			for (int32 LocalIdx = 0; LocalIdx < BatchCount; ++LocalIdx)
+			{
+				const int32 LightIndex = BatchStart + LocalIdx;
+				const FSimpleLightEntry& SimpleLight = SimpleLights.InstanceData[LightIndex];
+				const FSimpleLightPerViewEntry& SimpleLightPerViewData = SimpleLights.GetViewDependentData(LightIndex, ViewIndex, NumViews);
+				const FSphere LightBounds(SimpleLightPerViewData.Position, SimpleLight.Radius);
+
+				FVector4f StencilingPosAndBoundsRadius;
+				StencilingGeometry::GStencilSphereVertexBuffer.CalcTransform(StencilingPosAndBoundsRadius, LightBounds, PreViewTranslation);
+				const FLightShaderParameters LightParams = GetSimpleDeferredLightParameters(View, SimpleLight, SimpleLightPerViewData).LightParameters;
+
+				ParametersVS.SimpleLightPosAndBoundsRadius[LocalIdx] = FVector4f(LightParams.TranslatedWorldPosition, StencilingPosAndBoundsRadius.W);
+				ParametersVS.SimpleLightColorAndFalloff[LocalIdx] = FVector4f(LightParams.Color, LightParams.FalloffExponent);
+				ParametersVS.SimpleLightInvRadiusAndParams[LocalIdx] = FVector4f(LightParams.InvRadius, 0.0f, 0.0f, 0.0f);
+			}
+			for (int32 LocalIdx = BatchCount; LocalIdx < GMaxMobileBatchedSimpleLights; ++LocalIdx)
+			{
+				ParametersVS.SimpleLightPosAndBoundsRadius[LocalIdx] = FVector4f::Zero();
+				ParametersVS.SimpleLightColorAndFalloff[LocalIdx] = FVector4f::Zero();
+				ParametersVS.SimpleLightInvRadiusAndParams[LocalIdx] = FVector4f::Zero();
+			}
+
+			SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), ParametersVS);
+			StencilingGeometry::DrawSphere(RHICmdList, static_cast<uint32>(BatchCount));
+		}
+		return;
+	}
 
 	FDeferredLightVS::FPermutationDomain PermutationVectorVS;
 	PermutationVectorVS.Set<FDeferredLightVS::FRadialLight>(true);
@@ -1240,15 +1438,8 @@ static void RenderSimpleLights(
 	GraphicsPSOLight.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
 	const uint8 StencilRef = 0;
 	SetGraphicsPipelineState(RHICmdList, GraphicsPSOLight, StencilRef);
-
-	if (NumViews > 1)
-	{
-		// set viewports only we we have more than one 
-		// otherwise it is set at the start of the pass
-		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
-	}
 	
-	for (int32 LightIndex = 0; LightIndex < SimpleLights.InstanceData.Num(); LightIndex++)
+	for (int32 LightIndex = 0; LightIndex < NumSimpleLights; LightIndex++)
 	{
 		const FSimpleLightEntry& SimpleLight = SimpleLights.InstanceData[LightIndex];
 		const FSimpleLightPerViewEntry& SimpleLightPerViewData = SimpleLights.GetViewDependentData(LightIndex, ViewIndex, NumViews);
@@ -1420,15 +1611,16 @@ void FDeferredMobileLightMaterialPSOCollector::CollectPSOInitializersDirectional
 			const bool bDynamicSkyLight = true;
 			const bool bShadingModelSupport = bSingleShadingModelPass || (PassEnableShadingModelSupport & (1 << PassIndex));
 			const bool bUseClusteredLights = UseClusteredDeferredShading(ShaderPlatform);
-			const bool bClustredReflection = bInlineReflectionAndSky && bHasBoxSphere;
-			const bool bPlanarReflection = false;
 			const bool bEnableSkyLight = bInlineReflectionAndSky && bDynamicSkyLight;
+			const bool bClustredReflection = bEnableSkyLight && bHasBoxSphere && Material.IsDefaultMaterial();
+			const bool bPlanarReflection = false;
 			const int32 LightingChannel = 0;
 						
 			FMobileDirectionalLightFunctionPS::FPermutationDomain PermutationVector;
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableShadingModelSupport>(bShadingModelSupport);
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableClustredLights>(bUseClusteredLights);
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableSkyLight>(bEnableSkyLight);
+			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableClusteredReflection>(bClustredReflection);
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableScreenSpaceShadowMask>(bMobileUsesShadowMaskTexture);
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FEnableCSM>(ShadowQuality > 0);
 			PermutationVector.Set<FMobileDirectionalLightFunctionPS::FShadowQuality>(FMath::Clamp(ShadowQuality, 1, 3));
@@ -1520,14 +1712,27 @@ void FDeferredMobileLightMaterialPSOCollector::CollectPSOInitializersDirectional
 		};
 
 	// int32 PassIndex, bool bInlineReflectionAndSky, bool bOnlyDefaultLitInView, int32 ShadowQuality, bool bHasBoxSphere
-	AddPSOInitializer(0, true, false, 3, true);
-	AddPSOInitializer(1, true, false, 3, true);
+	AddPSOInitializer(0, true, false, 3, false);
+	AddPSOInitializer(1, true, false, 3, false);
+	AddPSOInitializer(0, true, true, 3, false);
 	AddPSOInitializer(0, false, true, 0, false);
 	AddPSOInitializer(0, true, false, 0, false);
 	AddPSOInitializer(1, true, false, 0, false);
 	AddPSOInitializer(0, false, false, 0, false);
 	AddPSOInitializer(1, false, false, 0, false);
 	AddPSOInitializer(0, true, true, 0, false);
+	if (GMobileDeferredInlineClusteredReflections != 0)
+	{
+		AddPSOInitializer(0, true, false, 3, true);
+		AddPSOInitializer(1, true, false, 3, true);
+		AddPSOInitializer(0, true, true, 3, true);
+		AddPSOInitializer(0, true, false, 1, true);
+		AddPSOInitializer(1, true, false, 1, true);
+		AddPSOInitializer(0, true, true, 1, true);
+		AddPSOInitializer(0, true, false, 0, true);
+		AddPSOInitializer(1, true, false, 0, true);
+		AddPSOInitializer(0, true, true, 0, true);
+	}
 }
 
 void FDeferredMobileLightMaterialPSOCollector::CollectPSOInitializersLocal(

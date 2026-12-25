@@ -582,6 +582,32 @@ namespace UnrealBuildTool
 						Arguments.Add("-mno-outline");  // Explicitly disable functions outlining
 					}
 				}
+
+				if (!CompileEnvironment.bAllowLTCG
+					&& !CompileEnvironment.bPGOProfile
+					&& BuildWithSanitizer() == ClangSanitizer.None
+					&& Info.ClangVersion.Major >= 18)
+				{
+					Arguments.Add("-mllvm -enable-ext-tsp-block-placement=1");
+				}
+
+				if (CompileEnvironment.bPGOOptimize
+					&& !Options.HasFlag(ClangToolChainOptions.SampleBasedPGO)
+					&& BuildWithSanitizer() == ClangSanitizer.None
+					&& Info.ClangVersion.Major >= 18
+					&& !CompilerToolchainOverlay.IsMfsDisabled())
+				{
+					// Split cold basic blocks of hot functions into .text.split.<fn> for tighter I-cache packing (IRPGO).
+					Arguments.Add("-fsplit-machine-functions");
+				}
+				else if (CompileEnvironment.bPGOProfile
+					&& !Options.HasFlag(ClangToolChainOptions.SampleBasedPGO)
+					&& Info.ClangVersion.Major >= 18
+					&& !CompilerToolchainOverlay.IsTemporalPgoDisabled())
+				{
+					// Record startup function order timestamps in .profraw/.profdata for LLD --bp-startup-sort=function.
+					Arguments.Add("-mllvm -pgo-temporal-instrumentation");
+				}
 			}
 
 			if (CompileEnvironment.bCreateDebugInfo)
@@ -783,12 +809,108 @@ namespace UnrealBuildTool
 					// Remove visibility settings for android native glue. Since it doesn't decorate with visibility attributes.
 					Arguments.RemoveAll(x => x.StartsWith("-fvisibility", StringComparison.Ordinal));
 				}
-				// remove any PCH includes - mostly for the force-added .c files in Launch as those will attempt to have the PCH used that was made with .cpp language
+				// remove any PCH includes - mostly for the force-added .c files in Launch/Core as those will attempt to have the PCH used that was made with .cpp language
 				Arguments.RemoveAll(x => x.StartsWith("-include-pch", StringComparison.Ordinal));
+				if (SourceFile.AbsolutePath.Equals(GetNativeGluePath(), StringComparison.Ordinal)
+					|| SourceFile.AbsolutePath.Equals(GetCpuFeaturesPath(), StringComparison.Ordinal))
+				{
+					// Standalone NDK C files must never force-include C++ module headers (e.g. CorePrivatePCH.h from -Oz size buckets)
+					Arguments.RemoveAll(x => x.StartsWith("-include ", StringComparison.Ordinal));
+				}
 				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
 			}
 
 			return TargetFile;
+		}
+
+		protected override void GetLinkArguments_Optimizations(LinkEnvironment linkEnvironment, List<string> arguments)
+		{
+			// Validate PGOFile existence and emit base PGO/LTO flags before Android-specific layout/codegen opts.
+			base.GetLinkArguments_Optimizations(linkEnvironment, arguments);
+
+			bool bLTOEnabled = Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization);
+			bool bSPGOEnabled = Options.HasFlag(ClangToolChainOptions.SampleBasedPGO);
+			bool bHasUserCallGraphOrdering = linkEnvironment.AdditionalArguments.Contains("--call-graph-ordering-file", StringComparison.Ordinal);
+			bool bNoSanitizer = BuildWithSanitizer() == ClangSanitizer.None;
+
+			if (linkEnvironment.Configuration == CppConfiguration.Shipping)
+			{
+				arguments.Add("-Wl,-O3");
+				// In LLVM 24 LLD ELF (Writer.cpp), Balanced Partitioning (--bp-compression-sort-section / --bp-startup-sort)
+				// and --call-graph-profile-sort=cdsort are strictly mutually exclusive; also skip on throwaway PGI builds
+				// and when a user supplies --call-graph-ordering-file.
+				if (!linkEnvironment.bPGOOptimize
+					&& !linkEnvironment.bPGOProfile
+					&& !DisableFunctionDataSections()
+					&& !bHasUserCallGraphOrdering
+					&& CompilerToolchainOverlay.SupportsBPCompressionSortSection(Info.Clang))
+				{
+					arguments.Add("-Wl,--bp-compression-sort-section=.text.*");
+				}
+			}
+
+			if (bLTOEnabled)
+			{
+				// LLD defaults to --lto-O2 and --lto-CGO2 even when compiling with -O3; upgrade LTO codegen to O3 when optimizing for speed.
+				bool bOptimizeForSpeed = TargetRules == null
+					|| (TargetRules.OptimizationLevel != OptimizationMode.Size && TargetRules.OptimizationLevel != OptimizationMode.SizeAndSpeed);
+				if (bOptimizeForSpeed && !linkEnvironment.bPGOProfile && !linkEnvironment.bPGOOptimize)
+				{
+					arguments.Add("-Wl,--lto-O3");
+					arguments.Add("-Wl,--lto-CGO3");
+				}
+				if (!linkEnvironment.bPGOProfile && bNoSanitizer && Info.ClangVersion.Major >= 18)
+				{
+					arguments.Add("-Wl,-mllvm,-enable-ext-tsp-block-placement=1");
+				}
+			}
+
+			if (linkEnvironment.bPGOOptimize)
+			{
+				bool bEnableMfs = !bSPGOEnabled
+					&& bNoSanitizer
+					&& Info.ClangVersion.Major >= 18
+					&& !CompilerToolchainOverlay.IsMfsDisabled();
+				if (bEnableMfs)
+				{
+					if (bLTOEnabled)
+					{
+						// Clang driver translates -fsplit-machine-functions into -plugin-opt=-function-splitting=all for LLD LTO.
+						arguments.Add("-fsplit-machine-functions");
+					}
+					// Keep .text.hot, .text, .text.split, and .text.unlikely as distinct output sections so MFS cold blocks
+					// never get folded back into .text alongside hot functions.
+					arguments.Add("-Wl,-z,keep-text-section-prefix");
+				}
+
+				if (!bHasUserCallGraphOrdering)
+				{
+					bool bUseStartupSort = !bSPGOEnabled
+						&& CompilerToolchainOverlay.IsPgoStartupSortEnabled()
+						&& !String.IsNullOrEmpty(linkEnvironment.PGODirectory)
+						&& !String.IsNullOrEmpty(linkEnvironment.PGOFilenamePrefix)
+						&& CompilerToolchainOverlay.SupportsBPStartupSort(Info.Clang);
+					if (bUseStartupSort)
+					{
+						DirectoryReference PGODir = new(linkEnvironment.PGODirectory!);
+						string NormalizedPgo = NormalizeCommandLinePath(DirectoryReference.Combine(PGODir, linkEnvironment.PGOFilenamePrefix!), linkEnvironment.RootPaths);
+						arguments.Add("-Wl,--bp-startup-sort=function");
+						arguments.Add($"-Xlinker \"--irpgo-profile={NormalizedPgo}\"");
+					}
+					else if (CompilerToolchainOverlay.SupportsCallGraphProfileSortCdsort(Info.Clang))
+					{
+						arguments.Add("-Wl,--call-graph-profile-sort=cdsort");
+					}
+				}
+			}
+			else if (linkEnvironment.bPGOProfile
+				&& bLTOEnabled
+				&& !bSPGOEnabled
+				&& Info.ClangVersion.Major >= 18
+				&& !CompilerToolchainOverlay.IsTemporalPgoDisabled())
+			{
+				arguments.Add("-Wl,-mllvm,-pgo-temporal-instrumentation");
+			}
 		}
 
 		protected override void GetLinkArguments_Sanitizers(LinkEnvironment linkEnvironment, List<string> arguments)
@@ -847,23 +969,6 @@ namespace UnrealBuildTool
 			if (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug)
 			{
 				Result += " -Wl,--icf=safe";
-			}
-
-			if (LinkEnvironment.Configuration == CppConfiguration.Shipping)
-			{
-				Result += " -Wl,-O3";
-			}
-
-			if (LinkEnvironment.bAllowLTCG)
-			{
-				// LLD defaults to --lto-O2 and --lto-CGO2 even when compiling with -O3; upgrade LTO codegen to O3 when optimizing for speed.
-				bool bOptimizeForSpeed = TargetRules == null
-					|| (TargetRules.OptimizationLevel != OptimizationMode.Size && TargetRules.OptimizationLevel != OptimizationMode.SizeAndSpeed);
-				if (bOptimizeForSpeed && !LinkEnvironment.bPGOOptimize && !LinkEnvironment.bPGOProfile)
-				{
-					Result += " -Wl,--lto-O3 -Wl,--lto-CGO3";
-				}
-				Result += " -Wl,-mllvm,-enable-ext-tsp-block-placement=1";
 			}
 
 			Result += " -Wl,-no-pie";
@@ -1290,6 +1395,16 @@ namespace UnrealBuildTool
 
 			// Get link arguments.
 			LinkAction.CommandArguments = LinkEnvironment.bIsBuildingLibrary ? GetArArguments() : GetLinkArguments(LinkEnvironment, Arch, Graph);
+
+			// Add profdata as a prerequisite for PGO optimize (validated inside GetLinkArguments_Optimizations).
+			if (!LinkEnvironment.bIsBuildingLibrary
+				&& LinkEnvironment.bPGOOptimize
+				&& !String.IsNullOrEmpty(LinkEnvironment.PGODirectory)
+				&& !String.IsNullOrEmpty(LinkEnvironment.PGOFilenamePrefix))
+			{
+				DirectoryReference PGODir = new(LinkEnvironment.PGODirectory);
+				LinkAction.PrerequisiteItems.Add(FileItem.GetItemByFileReference(FileReference.Combine(PGODir, LinkEnvironment.PGOFilenamePrefix)));
+			}
 
 			// Add the output file as a production of the link action.
 			FileItem OutputFile;

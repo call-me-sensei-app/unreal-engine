@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://call-me-sensei.local/schemas/ue59-autotrim.schema.json",
+  "title": "UE 5.9 Build-Time AutoTrim Configuration (Config/AutoTrim.json)",
+  "description": "Developer override contract for ue59_auto_trim.py (Tier 1 Tree-Growing + Tier 2 Full-UE Tree-Shaking across Web, Android, iOS, Mac, Win64, Linux, and Quest 3). JSONC comments and trailing commas are supported by the parser.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor validation."
+    },
+    "Enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Set to false to disable all AutoTrim steps in UBT and BuildCookRun (stock engine defaults active)."
+    },
+    "Mode": {
+      "type": "string",
+      "enum": ["standalone", "shared-core", "off"],
+      "default": "standalone",
+      "description": "standalone = grow per-game minimal core; shared-core = pin core gates for cross-game HTTP caching; off = disable trimming."
+    },
+    "ForceInclude": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Capabilities pinned ON regardless of static analysis (e.g. dynamic LoadObject or future remote DLC).",
+      "items": {
+        "type": "string",
+        "enum": [
+          "SKINNING",
+          "LOD_MANAGER",
+          "SHADOWS",
+          "PLANAR_REFL",
+          "BLOOM",
+          "EMBED_BRIDGE",
+          "CHAOS_PHYSICS",
+          "NIAGARA_VFX",
+          "NETWORKING",
+          "AUDIO",
+          "SECONDARY_MOTION",
+          "UI_UMG",
+          "SEQUENCER",
+          "NAVMESH",
+          "LANDSCAPE",
+          "MEDIA",
+          "VR_XR",
+          "I18N_ICU"
+        ]
+      }
+    },
+    "ForceStrip": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Capabilities forced OFF (0 B). Also disables owning plugins via DisablePlugins in Tier 2. Core gates cannot be ForceStripped in shared-core mode.",
+      "items": {
+        "type": "string",
+        "enum": [
+          "SKINNING",
+          "LOD_MANAGER",
+          "SHADOWS",
+          "PLANAR_REFL",
+          "BLOOM",
+          "EMBED_BRIDGE",
+          "CHAOS_PHYSICS",
+          "NIAGARA_VFX",
+          "NETWORKING",
+          "AUDIO",
+          "SECONDARY_MOTION",
+          "UI_UMG",
+          "SEQUENCER",
+          "NAVMESH",
+          "LANDSCAPE",
+          "MEDIA",
+          "VR_XR",
+          "I18N_ICU"
+        ]
+      }
+    },
+    "ForceIncludePlugins": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Exact Engine/Project plugin names to enable (with transitive runtime dependencies) when no dedicated capability key exists (e.g. ProceduralMeshComponent, CableComponent, ControlRig).",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+$"
+      }
+    },
+    "ForceStripPlugins": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Exact plugin names to force-disable via DisablePlugins in Tier 2 Auto<Platform>Minimal.json.",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+$"
+      }
+    },
+    "DevModeTreeShake": {
+      "type": "boolean",
+      "default": false,
+      "description": "Keep false for fast incremental Development/DebugGame builds (reuses fresh Auto<Platform>Minimal.json)."
+    },
+    "StrictRuntimeChecks": {
+      "type": "boolean",
+      "default": true,
+      "description": "Emits JS UnrealNanoGuard stubs (Web) and UE59_REQUIRE_CAP(...) macros (Native) on stripped Tier 1 capabilities."
+    },
+    "AllowTier1Nano": {
+      "type": "boolean",
+      "default": false,
+      "description": "Explicit opt-in required to compile a standalone Tier 1 UnrealNano runtime when zero UE C++/BP blockers exist."
+    },
+    "Tier1ShowcaseOverride": {
+      "type": "boolean",
+      "default": false,
+      "description": "Allows Tier 1 standalone showcase builds even when the project contains UE C++/BP modules."
+    },
+    "ExtraAndroidPermissions": {
+      "type": "array",
+      "default": [],
+      "uniqueItems": true,
+      "description": "Additional Android <uses-permission> names to append to generated AndroidManifest.xml.",
+      "items": {
+        "type": "string"
+      }
+    },
+    "TrackABaseProfile": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+$",
+      "description": "Legacy Wasm base TrimProfile override (prefer BaseProfiles)."
+    },
+    "BaseProfiles": {
+      "type": "object",
+      "description": "Per-platform Tier 2 base TrimProfile names under Config/TrimProfiles/ or Engine/Config/TrimProfiles/.",
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.-]+$"
+      },
+      "properties": {
+        "Wasm": { "type": "string", "default": "WebLowSpecAndroid" },
+        "Android": { "type": "string", "default": "AndroidLowSpec2021" },
+        "IOS": { "type": "string", "default": "MobileHighEnd" },
+        "Mac": { "type": "string", "default": "DesktopMinimal" },
+        "Win64": { "type": "string", "default": "DesktopMinimal" },
+        "Linux": { "type": "string", "default": "DesktopMinimal" }
+      }
+    }
+  }
+}

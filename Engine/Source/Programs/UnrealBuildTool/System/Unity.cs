@@ -28,8 +28,9 @@ namespace UnrealBuildTool
 		public const long PlaceholderFileSize = 4 * 1024;
 
 		/// <summary>
-		/// The file named by TargetRules.UnityOptimizeForSizeListFile, absolute or relative to the project directory (the engine
-		/// directory for a target without a project); null when the target names none.
+		/// The file named by TargetRules.UnityOptimizeForSizeListFile, absolute or relative to the project directory
+		/// (falling back to the engine directory when not present in the project directory, matching TrimProfile resolution);
+		/// null when the target names none.
 		/// </summary>
 		internal static FileReference? GetOptimizeForSizeListFile(ReadOnlyTargetRules Target)
 		{
@@ -37,29 +38,48 @@ namespace UnrealBuildTool
 			{
 				return null;
 			}
-			return FileReference.Combine(Target.ProjectFile?.Directory ?? Unreal.EngineDirectory, Target.UnityOptimizeForSizeListFile);
+			if (Path.IsPathRooted(Target.UnityOptimizeForSizeListFile))
+			{
+				return FileReference.FromString(Target.UnityOptimizeForSizeListFile);
+			}
+			if (Target.ProjectFile != null)
+			{
+				FileReference ProjectCandidate = FileReference.Combine(Target.ProjectFile.Directory, Target.UnityOptimizeForSizeListFile);
+				if (FileReference.Exists(ProjectCandidate))
+				{
+					return ProjectCandidate;
+				}
+				FileReference EngineCandidate = FileReference.Combine(Unreal.EngineDirectory, Target.UnityOptimizeForSizeListFile);
+				if (FileReference.Exists(EngineCandidate))
+				{
+					return EngineCandidate;
+				}
+				return ProjectCandidate;
+			}
+			return FileReference.Combine(Unreal.EngineDirectory, Target.UnityOptimizeForSizeListFile);
 		}
 
 		/// <summary>
-		/// Lists read by GetOptimizeForSizeFiles, with the write time they were read at
+		/// Lists read by GetOptimizeForSizeFiles, keyed by (list file, project directory) with the write time they were read at
 		/// </summary>
-		private static readonly Dictionary<FileReference, (DateTime LastWriteTimeUtc, HashSet<FileReference> Files)> OptimizeForSizeFileCache = [];
+		private static readonly Dictionary<(FileReference ListFile, DirectoryReference? ProjectDir), (DateTime LastWriteTimeUtc, HashSet<FileReference> Files)> OptimizeForSizeFileCache = [];
 
 		/// <summary>
 		/// The source files the target compiles favouring size (TargetRules.UnityOptimizeForSizeListFile), or null when it names
 		/// no list. Relative entries are tried under the root directory and under the project directory.
 		/// </summary>
-		private static HashSet<FileReference>? GetOptimizeForSizeFiles(ReadOnlyTargetRules Target)
+		internal static HashSet<FileReference>? GetOptimizeForSizeFiles(ReadOnlyTargetRules Target)
 		{
 			FileReference? ListFile = GetOptimizeForSizeListFile(Target);
 			if (ListFile == null)
 			{
 				return null;
 			}
+			(FileReference ListFile, DirectoryReference? ProjectDir) CacheKey = (ListFile, Target.ProjectFile?.Directory);
 			lock (OptimizeForSizeFileCache)
 			{
 				DateTime LastWriteTimeUtc = FileReference.GetLastWriteTimeUtc(ListFile);
-				if (!OptimizeForSizeFileCache.TryGetValue(ListFile, out (DateTime LastWriteTimeUtc, HashSet<FileReference> Files) Cached) || Cached.LastWriteTimeUtc != LastWriteTimeUtc)
+				if (!OptimizeForSizeFileCache.TryGetValue(CacheKey, out (DateTime LastWriteTimeUtc, HashSet<FileReference> Files) Cached) || Cached.LastWriteTimeUtc != LastWriteTimeUtc)
 				{
 					HashSet<FileReference> Files = [];
 					foreach (string Line in FileReference.ReadAllLines(ListFile))
@@ -77,7 +97,7 @@ namespace UnrealBuildTool
 						}
 					}
 					Cached = (LastWriteTimeUtc, Files);
-					OptimizeForSizeFileCache[ListFile] = Cached;
+					OptimizeForSizeFileCache[CacheKey] = Cached;
 				}
 				return Cached.Files;
 			}
@@ -379,8 +399,9 @@ namespace UnrealBuildTool
 					{
 						SourceFileString = SourceFile.Location.MakeRelativeTo(Unreal.EngineSourceDirectory);
 					}
-					// A file the target compiles favouring size; C4426 (optimization flags changed after including a header) is the pragma's intent
-					bool bOptimizeForSize = OptimizeForSizeFiles != null && OptimizeForSizeFiles.Contains(SourceFile.Location);
+					// A file the target compiles favouring size; C4426 (optimization flags changed after including a header) is the pragma's intent.
+					// On ClangToolChain, UEBuildModuleCPP partitions listed files into a separate -Oz unity bucket instead of using pragmas.
+					bool bOptimizeForSize = CompileEnvironment.bOptimizeCode && OptimizeForSizeFiles != null && OptimizeForSizeFiles.Contains(SourceFile.Location);
 					if (bOptimizeForSize)
 					{
 						OutputUnitySourceWriter.WriteLine("#if defined(_MSC_VER) && !defined(__clang__)");

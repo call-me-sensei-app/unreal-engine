@@ -512,6 +512,10 @@ public:
 				ViewExtension->BeginRenderViewFamily(*ViewFamily);
 			}
 
+#if UE_MOBILE_FORWARD_ONLY_RENDERER
+			checkf(ShadingPath == EShadingPath::Mobile, TEXT("Deferred shading renderer is compiled out (UE_MOBILE_FORWARD_ONLY_RENDERER=1)."));
+			OutRenderers.Add(new FMobileSceneRenderer(ViewFamily, HitProxyConsumer));
+#else
 			if (ShadingPath == EShadingPath::Deferred)
 			{
 				OutRenderers.Add(new FDeferredShadingSceneRenderer(ViewFamily, HitProxyConsumer));
@@ -521,6 +525,7 @@ public:
 				check(ShadingPath == EShadingPath::Mobile);
 				OutRenderers.Add(new FMobileSceneRenderer(ViewFamily, HitProxyConsumer));
 			}
+#endif
 
 			for (auto& ViewExtension : ViewFamily->ViewExtensions)
 			{

@@ -1274,7 +1274,7 @@ namespace UnrealBuildTool
 
 					if (CompileEnvironment.bDebugSimpleTemplateNames)
 					{
-						Arguments.Add("-Xclang -gsimple-template-names");
+						Arguments.Add("-Xclang -gsimple-template-names=simple");
 					}
 
 					// https://clang.llvm.org/docs/UsersManual.html#cmdoption-feliminate-unused-debug-types

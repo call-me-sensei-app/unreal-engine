@@ -209,6 +209,34 @@ namespace UnrealBuildTool
 	}
 
 	/// <summary>
+	/// Controls Clang source-path sanitization (-fmacro-prefix-map / -ffile-prefix-map / -fdebug-compilation-dir)
+	/// for privacy, smaller string/debug tables, and deterministic ThinLTO/object caches.
+	/// </summary>
+	public enum ClangTrimPathsMode
+	{
+		/// <summary>
+		/// Automatic: Object (-ffile-prefix-map + -fdebug-compilation-dir=.) when bDeterministic is true (Shipping by default),
+		/// Macro (-fmacro-prefix-map only, preserving local debugger DWARF paths) otherwise.
+		/// </summary>
+		Default,
+
+		/// <summary>
+		/// Do not emit Clang prefix-map flags.
+		/// </summary>
+		None,
+
+		/// <summary>
+		/// Sanitize __FILE__ / __builtin_FILE() / __PRETTY_FUNCTION__ paths via -fmacro-prefix-map while keeping local DWARF paths untouched.
+		/// </summary>
+		Macro,
+
+		/// <summary>
+		/// Sanitize both macro and DWARF debug paths via -ffile-prefix-map and -fdebug-compilation-dir=. for leak-free, reproducible builds.
+		/// </summary>
+		Object,
+	}
+
+	/// <summary>
 	/// The optimization level that may be compilation targets for C# files.
 	/// </summary>
 	enum CSharpTargetConfiguration
@@ -825,6 +853,11 @@ namespace UnrealBuildTool
 		public bool bDeterministic;
 
 		/// <summary>
+		/// Controls Clang source-path sanitization (-fmacro-prefix-map / -ffile-prefix-map / -fdebug-compilation-dir).
+		/// </summary>
+		public ClangTrimPathsMode ClangTrimPaths = ClangTrimPathsMode.Default;
+
+		/// <summary>
 		/// Emits compilation errors for incorrect UE_LOG format strings.
 		/// </summary>
 		public bool bValidateFormatStrings = true;
@@ -992,6 +1025,7 @@ namespace UnrealBuildTool
 			bEnableCoroutines = Other.bEnableCoroutines;
 			IncludeOrderVersion = Other.IncludeOrderVersion;
 			bDeterministic = Other.bDeterministic;
+			ClangTrimPaths = Other.ClangTrimPaths;
 			CrashDiagnosticDirectory = Other.CrashDiagnosticDirectory;
 			bValidateFormatStrings = Other.bValidateFormatStrings;
 			bValidateInternalApi = Other.bValidateInternalApi;

@@ -366,6 +366,8 @@ struct FWebGPUDeviceState
 	bool bSubgroups = false;
 	bool bClipDistances = false;
 	bool bTier2Formats = false;   // texture-formats-tier2: read-write storage in the tier-1 formats and rgba16float/rgba8...
+	bool bShaderF16 = false;      // shader-f16: 16-bit half-float arithmetic on mobile GPUs
+	bool bCompatibilityMode = false; // WebGPU Compatibility Mode (GLES 3.1 Android 11/12 fallback via featureLevel:compatibility)
 	uint32 SubgroupMinSize = 0;
 	uint32 SubgroupMaxSize = 0;
 	/** Uniform bindings of one stage that take dynamic offsets (WebGPUBindGroups.cpp): half the count the RHI requests

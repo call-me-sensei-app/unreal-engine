@@ -756,6 +756,13 @@ namespace UnrealBuildTool
 
 			Target.bCheckSystemHeadersForModification = false;
 
+			if (Target.Platform == UnrealTargetPlatform.IOS
+				&& !Target.Architectures.Contains(UnrealArch.IOSSimulator)
+				&& !Target.Architectures.Contains(UnrealArch.TVOSSimulator))
+			{
+				Target.bCompileISPC = true;
+			}
+
 			if (Target.StaticAllocator == StaticAllocatorType.None)
 			{
 				// Prefer MB2 as MB3 requires extended virtual address space entitlement

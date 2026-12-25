@@ -204,19 +204,29 @@ namespace UnrealBuildTool
 			Environment.SetEnvironmentVariable("PATH", String.Join(Path.PathSeparator, PathAdds) + Path.PathSeparator + CurrentPath);
 		}
 
+		static string? CachedEmscriptenCFlagsKey;
+
 		/// <summary>
-		/// The target, sysroot and defines em++ itself would pass to clang (`em++ --cflags -pthread`), read once per run.
+		/// The target, sysroot and defines em++ itself would pass to clang (`em++ --cflags [-pthread] -m64`), read once per mode.
 		/// </summary>
 		List<string> GetEmscriptenCFlags()
 		{
+			bool bNoPthread = Target.WasmPlatform.bNoPthread;
+			bool bNoLongjmp = Target.WasmPlatform.bNoLongjmp;
+			string CacheKey = $"{bNoPthread}:{bNoLongjmp}";
 			lock (CFlagsLock)
 			{
-				if (CachedEmscriptenCFlags != null)
+				if (CachedEmscriptenCFlags != null && CachedEmscriptenCFlagsKey == CacheKey)
 				{
 					return CachedEmscriptenCFlags;
 				}
 				SetEnvironmentVariables();
-				string Output = Utils.RunLocalProcessAndReturnStdOut(GetEmxx().FullName, "--cflags -pthread -m64", Logger);
+				string QueryArgs = bNoPthread ? "--cflags -m64" : "--cflags -pthread -m64";
+				if (bNoLongjmp)
+				{
+					QueryArgs += " -sSUPPORT_LONGJMP=0";
+				}
+				string Output = Utils.RunLocalProcessAndReturnStdOut(GetEmxx().FullName, QueryArgs, Logger);
 				List<string> Flags = [];
 				// Only the flags line (it names the target); any other output is diagnostics
 				string FlagsLine = Output.Split('\n').FirstOrDefault(x => x.Contains("-target", StringComparison.Ordinal)) ?? Output;
@@ -236,6 +246,7 @@ namespace UnrealBuildTool
 					throw new BuildException($"em++ --cflags gave no sysroot: {Output}");
 				}
 				CachedEmscriptenCFlags = Flags;
+				CachedEmscriptenCFlagsKey = CacheKey;
 				return Flags;
 			}
 		}
@@ -564,13 +575,26 @@ namespace UnrealBuildTool
 			{
 				Arguments.Add(Quote(ToToolPath(Flag)));
 			}
-			Arguments.Add("-pthread");
+			if (!Target.WasmPlatform.bNoPthread)
+			{
+				Arguments.Add("-pthread");
+			}
 			Arguments.Add("-mbulk-memory");
 			Arguments.Add("-mnontrapping-fptoint");
 			Arguments.Add("-msign-ext");
 			if (Target.WasmPlatform.bSimd128)
 			{
 				Arguments.Add("-msimd128");
+			}
+			if (Target.WasmPlatform.bModernWasmISA)
+			{
+				Arguments.Add("-mextended-const");
+				Arguments.Add("-mtail-call");
+				Arguments.Add("-mmultivalue");
+				if (Target.WasmPlatform.bSimd128)
+				{
+					Arguments.Add("-mrelaxed-simd");
+				}
 			}
 			if (Target.WasmPlatform.bSseEmulation && Target.WasmPlatform.bSimd128)
 			{
@@ -584,6 +608,14 @@ namespace UnrealBuildTool
 			Arguments.Add("-m64");
 			Arguments.Add("-fno-math-errno");
 			Arguments.Add("-fvisibility=hidden");
+			if (Target.WasmPlatform.bHonorSizeOptimization || Target.WasmPlatform.bAggressiveBinaryenSize)
+			{
+				Arguments.Add("-fvisibility-inlines-hidden");
+			}
+			if (Target.WasmPlatform.bNoStaticDestructorsNone)
+			{
+				Arguments.Add("-fc++-static-destructors=none");
+			}
 			Arguments.Add(GetRTTIFlag(CompileEnvironment));
 			Arguments.Add("-DUSE_DEBUG_LOGGING=0");
 			Arguments.Add("-DUSE_EVENT_LOGGING=0");
@@ -629,6 +661,11 @@ namespace UnrealBuildTool
 			}
 
 			base.GetCompileArguments_Global(CompileEnvironment, Arguments);
+		}
+
+		// WasmToolChain manages its own /Engine, /Project, /emsdk prefix maps and -WasmKeepSourcePaths policy above.
+		protected override void GetCompileArguments_TrimPaths(CppCompileEnvironment CompileEnvironment, List<string> Arguments)
+		{
 		}
 
 		protected override void GetCompileArguments_WarningsAndErrors(CppCompileEnvironment CompileEnvironment, List<string> Arguments)
@@ -680,6 +717,18 @@ namespace UnrealBuildTool
 			else
 			{
 				Arguments.Add("-O2");
+			}
+
+			// Emit whole-program devirtualization flags under the exact same LTO guard as ClangToolChain (-flto).
+			if (Target.WasmPlatform.bWholeProgramVTables
+				&& Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization)
+				&& CompileEnvironment.bAllowLTCG)
+			{
+				Arguments.Add("-fwhole-program-vtables");
+				if (!Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+				{
+					Arguments.Add("-fvirtual-function-elimination");
+				}
 			}
 		}
 
@@ -956,45 +1005,76 @@ namespace UnrealBuildTool
 		{
 			ReadOnlyWasmTargetRules Rules = Target.WasmPlatform;
 			bool bShipping = LinkEnvironment.Configuration == CppConfiguration.Shipping;
-			List<string> Arguments =
+			List<string> Arguments = [];
+			if (!Rules.bNoPthread)
+			{
+				Arguments.Add("-pthread");
+				Arguments.Add("-sPROXY_TO_PTHREAD");
+				Arguments.Add($"-sPTHREAD_POOL_SIZE={QuoteForResponseFile(Rules.PthreadPoolSize)}");
+				Arguments.Add($"-sDEFAULT_PTHREAD_STACK_SIZE={Rules.DefaultPthreadStackKB}KB");
+				// 1: the WebGPU executor runs on the main thread and logs through UE's output devices, whose locks it may find held by
+				// another thread; with 0 Emscripten aborted those short waits
+				Arguments.Add("-sALLOW_BLOCKING_ON_MAIN_THREAD=1");
+			}
+			Arguments.AddRange(
 			[
-				"-pthread",
-				"-sPROXY_TO_PTHREAD",
-				$"-sPTHREAD_POOL_SIZE={QuoteForResponseFile(Rules.PthreadPoolSize)}",
 				"-sALLOW_MEMORY_GROWTH=1",
 				$"-sINITIAL_MEMORY={Rules.InitialMemoryMB}MB",
 				$"-sMAXIMUM_MEMORY={Rules.MaximumMemoryMB}MB",
 				$"-sSTACK_SIZE={Rules.StackSizeKB}KB",
-				$"-sDEFAULT_PTHREAD_STACK_SIZE={Rules.DefaultPthreadStackKB}KB",
 				$"-sMALLOC={Rules.Malloc}",
-				"-sWASMFS=1",
-				"-sFORCE_FILESYSTEM=1",
-				"-sEXPORTED_RUNTIME_METHODS=['callMain','FS','UTF8ToString','stringToUTF8']",
-				// 1: the WebGPU executor runs on the main thread and logs through UE's output devices, whose locks it may find held by
-				// another thread; with 0 Emscripten aborted those short waits
-				"-sALLOW_BLOCKING_ON_MAIN_THREAD=1",
 				"-sABORTING_MALLOC=0",
-				// $stringToNewUTF8: used by EM_JS helpers in Core (WasmStartup.cpp); $ueCrashStackHook: wasm_crash.js's Worker hook
-				"-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$ueCrashStackHook",
 				// Every unresolved symbol in one link (a sweep reads them all at once)
 				"-Wl,--error-limit=0",
-				// WasmFS's fetch backend with the 1-2 MiB file read fix and one ranged GET instead of HEAD + GET
-				// (Build/Link/wasmfs_fetch.js; a later --js-library entry replaces the system one)
-				$"--js-library={QuoteForResponseFile(ToToolPath(WasmFsFetchLibrary.FullName))}",
-				// The crash report's pthread hook (Build/Link/wasm_crash.js, Docs/CrashReporting.md)
-				$"--js-library={QuoteForResponseFile(ToToolPath(WasmCrashLibrary.FullName))}",
 				// 2 GB heap addressing (emscripten's CAN_ADDRESS_2GB) for a link lowered to 32-bit memory whose maximum heap is over 2 GB;
-				// the port decides from the link's final settings (Build/Link/unsigned_heap_offsets.port.py). Quoted and relative to the
-				// link's working directory, so the engine's path is not in it: em++ splits its response file as a POSIX shell does and
-				// reads a ':' after a port path's second character as the start of the port's options
+				// the port decides from the link's final settings (Build/Link/unsigned_heap_offsets.port.py).
 				$"--use-port={QuoteForResponseFile(ToToolPath(UnsignedHeapOffsetsPort.MakeRelativeTo(LinkWorkingDirectory)))}",
-				// Emscripten's default list plus mainScriptUrlOrBlob, so the page can hand the Workers
-				// the glue it already holds as a Blob, and wasmMemory, so a page's device profile can give a fixed memory
-				// (Build/Template/wasm-profile.js; without one the glue makes its own, as before)
 				"-sINCOMING_MODULE_JS_API=ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,locateFile,"
 					+ "monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,print,"
 					+ "printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,mainScriptUrlOrBlob,wasmMemory",
-			];
+			]);
+			if (Rules.bMinimalFileSystem)
+			{
+				Arguments.Add("-sFILESYSTEM=0");
+				Arguments.Add("-sEXPORTED_RUNTIME_METHODS=['callMain','UTF8ToString','stringToUTF8']");
+			}
+			else
+			{
+				Arguments.Add("-sWASMFS=1");
+				Arguments.Add("-sFORCE_FILESYSTEM=1");
+				Arguments.Add("-sEXPORTED_RUNTIME_METHODS=['callMain','FS','UTF8ToString','stringToUTF8']");
+				// WasmFS's fetch backend with the 1-2 MiB file read fix and one ranged GET instead of HEAD + GET
+				Arguments.Add($"--js-library={QuoteForResponseFile(ToToolPath(WasmFsFetchLibrary.FullName))}");
+			}
+			if (!Rules.bNoPthread)
+			{
+				// $stringToNewUTF8: used by EM_JS helpers in Core (WasmStartup.cpp); $ueCrashStackHook: wasm_crash.js's Worker hook
+				Arguments.Add("-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8,$ueCrashStackHook");
+				// The crash report's pthread hook (Build/Link/wasm_crash.js, Docs/CrashReporting.md)
+				Arguments.Add($"--js-library={QuoteForResponseFile(ToToolPath(WasmCrashLibrary.FullName))}");
+			}
+			else
+			{
+				Arguments.Add("-sDEFAULT_LIBRARY_FUNCS_TO_INCLUDE=$stringToNewUTF8");
+			}
+			if (Rules.bNoLongjmp)
+			{
+				Arguments.Add("-sSUPPORT_LONGJMP=0");
+			}
+			if (Rules.bEvalCtors)
+			{
+				Arguments.Add("-sEVAL_CTORS");
+			}
+			if (Rules.bModernWasmISA)
+			{
+				Arguments.Add("-mextended-const");
+				Arguments.Add("-mtail-call");
+				Arguments.Add("-mmultivalue");
+				if (Rules.bSimd128)
+				{
+					Arguments.Add("-mrelaxed-simd");
+				}
+			}
 			if (Rules.bNodeSmoke)
 			{
 				Arguments.Add("-sENVIRONMENT=node,web,worker");
@@ -1023,7 +1103,16 @@ namespace UnrealBuildTool
 			// Only the Wasm LTO option adds -flto at link (a target's bAllowLTCG keeps the default link)
 			if (!String.IsNullOrEmpty(Rules.LTO))
 			{
-				Arguments.Add(String.Equals(Rules.LTO, "thin", StringComparison.OrdinalIgnoreCase) ? "-flto=thin" : "-flto");
+				bool bFullLTO = String.Equals(Rules.LTO, "full", StringComparison.OrdinalIgnoreCase);
+				Arguments.Add(bFullLTO ? "-flto" : "-flto=thin");
+				if (Rules.bWholeProgramVTables)
+				{
+					Arguments.Add("-fwhole-program-vtables");
+					if (bFullLTO)
+					{
+						Arguments.Add("-fvirtual-function-elimination");
+					}
+				}
 			}
 			// The symbol map (<Game>.js.symbols, function index to name) in every configuration: crash reports name their wasm frames
 			// with it offline (Build/Tools/deploy/symbolize.py); a binary without a name section has no other names. UAT stages it
@@ -1032,6 +1121,17 @@ namespace UnrealBuildTool
 			if (bShipping)
 			{
 				Arguments.Add(String.IsNullOrEmpty(LinkOpt) ? "-O3" : LinkOpt);
+				if (Rules.bAggressiveBinaryenSize)
+				{
+					Arguments.Add("-sASSERTIONS=0");
+					Arguments.Add("-sSTACK_OVERFLOW_CHECK=0");
+					Arguments.Add("-sBINARYEN_EXTRA_PASSES=--merge-similar-functions,--duplicate-function-elimination,--low-memory-unused,--strip-producers,--strip-target-features");
+				}
+				if (Rules.bClosureCompiler)
+				{
+					Arguments.Add("--closure");
+					Arguments.Add("1");
+				}
 			}
 			else
 			{

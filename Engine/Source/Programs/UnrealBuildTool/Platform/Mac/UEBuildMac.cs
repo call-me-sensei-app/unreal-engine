@@ -292,6 +292,8 @@ namespace UnrealBuildTool
 				Target.DisablePlugins.AddRange(Array.Empty<string>());
 			}
 
+			Target.bCompileISPC = true;
+
 			if (Target.StaticAllocator == StaticAllocatorType.None)
 			{
 				Target.StaticAllocator = StaticAllocatorType.Binned3;

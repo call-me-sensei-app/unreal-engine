@@ -47,7 +47,14 @@ public class SlateCore : ModuleRules
 				AddEngineThirdPartyPrivateStaticDependencies(Target, "ICU");
 			}
 
-			AddEngineThirdPartyPrivateStaticDependencies(Target, "HarfBuzz");
+			if (Target.bCompileHarfBuzz && Target.bCompileFreeType)
+			{
+				AddEngineThirdPartyPrivateStaticDependencies(Target, "HarfBuzz");
+			}
+			else
+			{
+				PublicDefinitions.Add("WITH_HARFBUZZ=0");
+			}
 			AddEngineThirdPartyPrivateStaticDependencies(Target, "Nanosvg");
 		}
 		else

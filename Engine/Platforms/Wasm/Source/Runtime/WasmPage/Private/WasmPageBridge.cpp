@@ -28,6 +28,7 @@
 #include "Engine/GameEngine.h"
 #include "Framework/Application/SlateApplication.h"
 #include "UnrealEngine.h"
+#include "UnrealEmbedModule.h"
 #include "Widgets/SWindow.h"
 #endif
 
@@ -40,6 +41,7 @@
 #include "RenderUtils.h"
 #include "WasmSkyRecapture.h"
 #include "WebGPUPipelinePrewarm.h"
+#include <emscripten.h>
 #include <emscripten/em_asm.h>
 #include <emscripten/em_js.h>
 #include <emscripten/html5.h>
@@ -89,6 +91,70 @@ EM_JS(void, WasmPage_InstallExec, (double BufferOffset, double FlagOffset, int S
 	globalThis.ueExec = function(Command) { Queue.push(String(Command)); Drain(); return "queued: " + Command; };
 	setInterval(Drain, 50);
 	console.log("PAGE ueExec ready: window.ueExec(\"<console command>\")");
+});
+#endif
+
+#if PLATFORM_WASM
+/** Exported entry point for host app / Android WebView / React Native WebView JS -> UnrealEmbed bridge.
+ *  Accepts double-encoded pointers (matching WasmClipboard/WasmPlatformTextField) because wasm64 maps const char*
+ *  to i64/BigInt while JS stringToNewUTF8 returns a Number, and frees the buffers in C++ (no JS _free dependency). */
+extern "C" EMSCRIPTEN_KEEPALIVE void WasmUnrealEmbed_DispatchHostMessage(double TargetAddr, double MethodAddr, double PayloadAddr)
+{
+	char* TargetUtf8 = reinterpret_cast<char*>(static_cast<UPTRINT>(TargetAddr));
+	char* MethodUtf8 = reinterpret_cast<char*>(static_cast<UPTRINT>(MethodAddr));
+	char* PayloadUtf8 = reinterpret_cast<char*>(static_cast<UPTRINT>(PayloadAddr));
+	FUnrealEmbedBridge::DispatchHostMessage(
+		TargetUtf8 ? UTF8_TO_TCHAR(TargetUtf8) : FString(),
+		MethodUtf8 ? UTF8_TO_TCHAR(MethodUtf8) : FString(),
+		PayloadUtf8 ? UTF8_TO_TCHAR(PayloadUtf8) : FString());
+	if (TargetUtf8) { free(TargetUtf8); }
+	if (MethodUtf8) { free(MethodUtf8); }
+	if (PayloadUtf8) { free(PayloadUtf8); }
+}
+
+/** Main thread: installs window.UnrealEmbed JS bridge for in-app Android/iOS WebView & React Native WebView parity */
+EM_JS(void, WasmUnrealEmbed_InstallBridge, (), {
+	if (typeof globalThis === "undefined") { return; }
+	globalThis["UnrealEmbed"] = {
+		sendMessage: function(target, method, payload) {
+			var t = stringToNewUTF8(String(target || ""));
+			var m = stringToNewUTF8(String(method || ""));
+			var p = stringToNewUTF8(String(payload || ""));
+			_WasmUnrealEmbed_DispatchHostMessage(Number(t), Number(m), Number(p));
+		},
+		ping: function() { globalThis["UnrealEmbed"].sendMessage("__embed", "ping", ""); },
+		getMetrics: function() { globalThis["UnrealEmbed"].sendMessage("__embed", "getMetrics", ""); },
+		trimMemory: function() { globalThis["UnrealEmbed"].sendMessage("__embed", "trimMemory", ""); },
+		setPause: function(paused) { globalThis["UnrealEmbed"].sendMessage("__embed", "setPause", paused ? "true" : "false"); }
+	};
+});
+
+EM_JS(int, WasmUnrealEmbed_DetectEmbeddedHost, (), {
+	if (typeof globalThis === "undefined") { return 0; }
+	if (globalThis["ReactNativeWebView"] || globalThis["AndroidUnrealEmbed"]) { return 1; }
+	try {
+		if (typeof location !== "undefined" && /[?&]embedded=1(?:&|$)/.test(location.search)) { return 1; }
+	} catch (_) {}
+	return 0;
+});
+
+/** Main thread: forwards Unreal -> Host messages to ReactNativeWebView, Android JavascriptInterface, and DOM events */
+EM_JS(void, WasmUnrealEmbed_EmitToHost, (const char* TargetUtf8, const char* MethodUtf8, const char* PayloadUtf8), {
+	var target = TargetUtf8 ? UTF8ToString(Number(TargetUtf8)) : "";
+	var method = MethodUtf8 ? UTF8ToString(Number(MethodUtf8)) : "";
+	var payload = PayloadUtf8 ? UTF8ToString(Number(PayloadUtf8)) : "";
+	var msg = JSON.stringify({ target: target, method: method, payload: payload });
+	try {
+		if (typeof globalThis !== "undefined" && globalThis["ReactNativeWebView"] && typeof globalThis["ReactNativeWebView"].postMessage === "function") {
+			globalThis["ReactNativeWebView"].postMessage(msg);
+		}
+		if (typeof globalThis !== "undefined" && globalThis["AndroidUnrealEmbed"] && typeof globalThis["AndroidUnrealEmbed"].onMessage === "function") {
+			globalThis["AndroidUnrealEmbed"].onMessage(target, method, payload);
+		}
+		if (typeof window !== "undefined" && window.dispatchEvent) {
+			window.dispatchEvent(new CustomEvent("ue-embed-message", { detail: { target: target, method: method, payload: payload } }));
+		}
+	} catch (e) { console.error("UnrealEmbed emit failed:", e); }
 });
 #endif
 
@@ -923,9 +989,58 @@ namespace UE::WasmPage
 				StoreStartWindowMode(Metrics);
 			}
 #endif
+#if PLATFORM_WASM
+			// Wire UnrealEmbed bidirectional JS <-> C++ host bridge for in-app WebViews
+			const bool bEmbeddedHost = FParse::Param(FCommandLine::Get(), TEXT("Embedded")) || (WasmUnrealEmbed_DetectEmbeddedHost() != 0);
+			if (bEmbeddedHost)
+			{
+				FUnrealEmbedBridge::SetEmbeddedMode(true);
+			}
+			FUnrealEmbedBridge::RegisterHostMessageSender([](const FString& Target, const FString& Method, const FString& Payload)
+			{
+				struct FEmbedMsg { TArray<ANSICHAR> T, M, P; };
+				FEmbedMsg* Msg = new FEmbedMsg();
+				FTCHARToUTF8 TU(*Target); Msg->T.Append(TU.Get(), TU.Length() + 1);
+				FTCHARToUTF8 MU(*Method); Msg->M.Append(MU.Get(), MU.Length() + 1);
+				FTCHARToUTF8 PU(*Payload); Msg->P.Append(PU.Get(), PU.Length() + 1);
+				auto Emit = [](void* Arg)
+				{
+					FEmbedMsg* Local = static_cast<FEmbedMsg*>(Arg);
+					WasmUnrealEmbed_EmitToHost(Local->T.GetData(), Local->M.GetData(), Local->P.GetData());
+					delete Local;
+				};
+#if defined(__EMSCRIPTEN_PTHREADS__)
+				if (!emscripten_is_main_runtime_thread())
+				{
+					if (!emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), Emit, Msg))
+					{
+						delete Msg;
+					}
+				}
+				else
+#endif
+				{
+					Emit(Msg);
+				}
+			});
+			FUnrealEmbedBridge::RegisterHostReadyCallback([]()
+			{
+				FWasmPageBridge::DispatchEvent("ue-embed-ready");
+			});
+#if defined(__EMSCRIPTEN_PTHREADS__)
+			emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+				[](void*) { WasmUnrealEmbed_InstallBridge(); }, nullptr);
+#else
+			WasmUnrealEmbed_InstallBridge();
+#endif
+#endif
 #if UE_WASMPAGE_EXEC
+#if defined(__EMSCRIPTEN_PTHREADS__)
 			emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 				[](void*) { WasmPage_InstallExec(double(UPTRINT(GExecBuffer)), double(UPTRINT(&GExecFull)), ExecBufferSize); }, nullptr);
+#else
+			WasmPage_InstallExec(double(UPTRINT(GExecBuffer)), double(UPTRINT(&GExecFull)), ExecBufferSize);
+#endif
 #endif
 #if PLATFORM_WASM && !UE_BUILD_SHIPPING
 			// Testers share tabs and screenshots: the renderer in the tab title says which build and tier they ran

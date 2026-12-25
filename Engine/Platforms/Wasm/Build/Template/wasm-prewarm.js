@@ -123,7 +123,7 @@
   const FEATURES = ['float32-filterable', 'float32-blendable', 'texture-formats-tier1', 'unorm16-texture-formats',
     'texture-compression-bc', 'texture-compression-bc-sliced-3d', 'texture-compression-astc', 'depth32float-stencil8',
     'rg11b10ufloat-renderable', 'depth-clip-control', 'indirect-first-instance', 'primitive-index', 'bgra8unorm-storage',
-    'timestamp-query'];
+    'timestamp-query', 'shader-f16'];
   const DESKTOP_FEATURES = ['subgroups', 'clip-distances', 'texture-formats-tier2', 'dual-source-blending'];
   // The limits the RHI raises to the adapter's values: on every tier, then the desktop tier's
   const LIMITS = ['maxSampledTexturesPerShaderStage', 'maxStorageBuffersPerShaderStage', 'maxColorAttachments', 'maxBufferSize',

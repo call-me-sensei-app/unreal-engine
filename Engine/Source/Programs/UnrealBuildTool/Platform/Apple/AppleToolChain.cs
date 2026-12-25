@@ -597,6 +597,15 @@ namespace UnrealBuildTool
 				{
 					Arguments.Add("-O3");
 				}
+
+				if (!CompileEnvironment.bAllowLTCG
+					&& !CompileEnvironment.bPGOProfile
+					&& !Options.HasFlag(ClangToolChainOptions.EnableAddressSanitizer)
+					&& !Options.HasFlag(ClangToolChainOptions.EnableThreadSanitizer)
+					&& CompilerVersionGreaterOrEqual(16, 0, 0))
+				{
+					Arguments.Add("-mllvm -enable-ext-tsp-block-placement=1");
+				}
 			}
 			else
 			{

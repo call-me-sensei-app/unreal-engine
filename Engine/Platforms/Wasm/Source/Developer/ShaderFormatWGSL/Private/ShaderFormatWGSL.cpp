@@ -4326,6 +4326,18 @@ static int32 CompileWGSLShaderFrom(const FShaderCompilerInput& Input, FString So
 		}
 	}
 
+	// Fork optimization: run libAngeloSpirvOpt mobile SPIR-V optimization passes BEFORE Tint translates SPIR-V -> WGSL
+	// (LocalImageRedundancy, LateShader, InsertExtractElim, VectorDCE, RegisterPressureScheduling, CompactIds).
+	// Shrinks generated WGSL text, cuts browser GPU-process Tint parse stalls, reduces Vulkan SPIR-V footprint inside
+	// Chrome Android's 2 MiB WebGPU pipeline cache, and lowers Adreno 610 / Mali-G5x register pressure.
+	// Disable with UE_ANGELO_SPIRV_OPT=0 for controlled A/B baselines.
+	if (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_ANGELO_SPIRV_OPT")) != TEXT("0")
+		&& CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() != 0)
+	{
+		// Preserve interface variables & decorations so Tint emits exact WGSL group/binding/location signatures.
+		Compiler.OptimizeSpirvAngeloMobile(Spirv, /*TargetEnv=*/0, /*Mode=*/2, /*bPreserveInterface=*/true, /*bValidate=*/true);
+	}
+
 	if (SamplerAlias.Num() > 0)
 	{
 		// OpLoad (61): [opcode, result type, result id, pointer, ...]: loads of an aliased sampler read the kept one
@@ -4879,12 +4891,16 @@ static int32 CompileWGSLShaderFrom(const FShaderCompilerInput& Input, FString So
 }
 
 /** WGSL bytes above which a shader with [unroll] loops is compiled again with them kept as loops (WEBGPU_LOOP_THRESHOLD; 0 = off).
- *  The variable is read in each process and hashed into the format version: set it only for local shader compiles, since a
- *  remote worker without it reports another version and refuses the job. */
-static int32 LoopThresholdBytes()
+ *  Mobile forward (SF_WEBGPU_ES3_1) defaults to 32 KiB so shaders fit comfortably in Chrome Android's 2 MiB WebGPU pipeline cache
+ *  and avoid multi-second GPU main-thread WGSL parse stalls on low-spec mobile CPUs. Desktop/deferred keeps 256 KiB. */
+static int32 LoopThresholdBytes(FName ShaderFormat = NAME_None)
 {
 	const FString Value = FPlatformMisc::GetEnvironmentVariable(TEXT("WEBGPU_LOOP_THRESHOLD"));
-	return Value.IsEmpty() ? 256 * 1024 : FCString::Atoi(*Value);
+	if (!Value.IsEmpty())
+	{
+		return FCString::Atoi(*Value);
+	}
+	return (ShaderFormat == NAME_SF_WEBGPU_ES3_1) ? (32 * 1024) : (256 * 1024);
 }
 
 void CompileWGSLShader(const FShaderCompilerInput& Input, const FShaderPreprocessOutput& PreprocessOutput, FShaderCompilerOutput& Output)
@@ -4914,7 +4930,7 @@ void CompileWGSLShader(const FShaderCompilerInput& Input, const FShaderPreproces
 	// for seconds. Over the threshold the shader compiles again with its loops kept; the looped
 	// variant replaces it when it translates and is smaller. Loops whose index must be constant (offsets, resource arrays)
 	// make that variant fail, so those shaders keep the unrolled code.
-	const int32 Threshold = LoopThresholdBytes();
+	const int32 Threshold = LoopThresholdBytes(Input.ShaderFormat);
 	if (Threshold > 0 && Bytes > Threshold && Source.Contains(TEXT("[unroll]"), ESearchCase::IgnoreCase))
 	{
 		FString Looped = Source;
@@ -4951,9 +4967,11 @@ public:
 	virtual uint32 GetVersion(FName Format) const override
 	{
 		check(WGSL::FindFormatRow(Format));
-		// The loop threshold changes the code, so it is part of the version (and of the shaders' derived-data keys)
-		const uint32 Version = HashCombine(HashCombine(HashCombine(GetTypeHash(UE_SHADER_WGSL_VER), GetTypeHash(ShaderConductorVersionHash)), GetTypeHash(LoopThresholdBytes())),
-			GetTypeHash(WGSL::MinifyEnabled()));
+		// The loop threshold and Angelo SPIR-V optimizer version change the emitted WGSL, so hash both into derived-data keys
+		const uint32 AngeloVer = (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_ANGELO_SPIRV_OPT")) != TEXT("0"))
+			? CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() : 0u;
+		const uint32 Version = HashCombine(HashCombine(HashCombine(HashCombine(GetTypeHash(UE_SHADER_WGSL_VER), GetTypeHash(ShaderConductorVersionHash)), GetTypeHash(LoopThresholdBytes(Format))),
+			GetTypeHash(WGSL::MinifyEnabled())), GetTypeHash(AngeloVer));
 		if (Format != NAME_SF_WEBGPU_SM5)
 		{
 			// The in-process Tint's version, like the SM5 tier's below: new library sources recompile every ES3_1 shader

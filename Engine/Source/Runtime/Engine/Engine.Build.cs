@@ -54,7 +54,7 @@ public class Engine : ModuleRules
 			}
 		);
 
-		bool bUseLeanMobileRuntimeEngine = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+		bool bUseLeanMobileRuntimeEngine = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
 			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
 
 		if ((Target.Configuration != UnrealTargetConfiguration.Shipping && !bUseLeanMobileRuntimeEngine) || Target.bCompileAgainstEditor)
@@ -199,23 +199,26 @@ public class Engine : ModuleRules
 		}
 
 		// Cross platform Audio Codecs: (we build here, but don't depend on them directly)
-		DynamicallyLoadedModuleNames.Add("BinkAudioDecoder");
-		DynamicallyLoadedModuleNames.Add("AdpcmAudioDecoder");
-		bool bIsMobilePlatform = Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS;
+		bool bIsMobilePlatform = Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm;
 		bool bUseLeanMobileAudioDecoders = (Target.Platform == UnrealTargetPlatform.Android
 				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1"))
 			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_AUDIO_DECODERS=1"));
-		if (!bUseLeanMobileAudioDecoders)
+		if (Target.bCompileAudio)
 		{
-			DynamicallyLoadedModuleNames.Add("RadAudioDecoder");
-			DynamicallyLoadedModuleNames.Add("VorbisAudioDecoder");
-			DynamicallyLoadedModuleNames.Add("OpusAudioDecoder");
+			DynamicallyLoadedModuleNames.Add("BinkAudioDecoder");
+			DynamicallyLoadedModuleNames.Add("AdpcmAudioDecoder");
+			if (!bUseLeanMobileAudioDecoders)
+			{
+				DynamicallyLoadedModuleNames.Add("RadAudioDecoder");
+				DynamicallyLoadedModuleNames.Add("VorbisAudioDecoder");
+				DynamicallyLoadedModuleNames.Add("OpusAudioDecoder");
+			}
 		}
 		
 		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
 				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
 			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
-		if (!bUseLeanMobileRuntime)
+		if (!bUseLeanMobileRuntime && Target.bCompileVR)
 		{
 			DynamicallyLoadedModuleNames.Add("EyeTracker");
 		}
@@ -290,20 +293,31 @@ public class Engine : ModuleRules
 		// and needs to be listed in an always-included module in order to be compiled into standalone games
 		DynamicallyLoadedModuleNames.Add("AnimGraphRuntime");
 
-		DynamicallyLoadedModuleNames.AddRange(
-			new string[]
-			{
-				"MovieScene",
-				"MovieSceneTracks",
-				"LevelSequence",
-				"HeadMountedDisplay",
-				"MRMesh",
-				"StreamingPauseRendering",
-			}
-		);
-		if (!bUseLeanMobileRuntime)
+		DynamicallyLoadedModuleNames.Add("StreamingPauseRendering");
+		if (Target.bCompileSequencer)
 		{
-			DynamicallyLoadedModuleNames.Add("MovieSceneCapture");
+			DynamicallyLoadedModuleNames.AddRange(
+				new string[]
+				{
+					"MovieScene",
+					"MovieSceneTracks",
+					"LevelSequence",
+				}
+			);
+			if (!bUseLeanMobileRuntime)
+			{
+				DynamicallyLoadedModuleNames.Add("MovieSceneCapture");
+			}
+		}
+		if (Target.bCompileVR)
+		{
+			DynamicallyLoadedModuleNames.AddRange(
+				new string[]
+				{
+					"HeadMountedDisplay",
+					"MRMesh",
+				}
+			);
 		}
 
 		if (Target.Type != TargetType.Server)
@@ -316,9 +330,12 @@ public class Engine : ModuleRules
 				}
 			);
 
+			if (Target.bCompileMedia)
+			{
+				DynamicallyLoadedModuleNames.Add("Media");
+			}
 			DynamicallyLoadedModuleNames.AddRange(
 				new string[] {
-					"Media",
 					"SlateNullRenderer",
 					"SlateRHIRenderer"
 				}
@@ -392,7 +409,7 @@ public class Engine : ModuleRules
 			}
 		}
 
-		if (!bUseLeanMobileRuntime)
+		if (!bUseLeanMobileRuntime && Target.bCompileNetworking)
 		{
 			DynamicallyLoadedModuleNames.AddRange(
 				new string[] {

@@ -708,6 +708,8 @@ void FVulkanCommandListContext::Finalize(TArray<FVulkanPayload*>& OutPayloads)
 		GetPayload(EPhase::Signal).DescriptorPoolSetContainers.Add(CurrentDescriptorPoolSetContainer);
 		CurrentDescriptorPoolSetContainer = nullptr;
 		TypedDescriptorPoolSets.Reset();
+		LastTypedDescriptorPoolSet = nullptr;
+		LastTypedDescriptorPoolSetHash = ~0u;
 	}
 	else
 	{
@@ -765,12 +767,22 @@ bool FVulkanCommandListContext::AcquirePoolSetAndDescriptorsIfNeeded(const FVulk
 	AcquirePoolSetContainer();
 
 	const uint32 Hash = VULKAN_HASH_POOLS_WITH_TYPES_USAGE_ID ? Layout.GetTypesUsageID() : GetTypeHash(Layout);
-	FVulkanTypedDescriptorPoolSet*& FoundTypedSet = TypedDescriptorPoolSets.FindOrAdd(Hash);
-
-	if (!FoundTypedSet)
+	FVulkanTypedDescriptorPoolSet* FoundTypedSet = nullptr;
+	if (LastTypedDescriptorPoolSet && LastTypedDescriptorPoolSetHash == Hash)
 	{
-		FoundTypedSet = CurrentDescriptorPoolSetContainer->AcquireTypedPoolSet(Layout);
-		bNeedDescriptors = true;
+		FoundTypedSet = LastTypedDescriptorPoolSet;
+	}
+	else
+	{
+		FVulkanTypedDescriptorPoolSet*& Entry = TypedDescriptorPoolSets.FindOrAdd(Hash);
+		if (!Entry)
+		{
+			Entry = CurrentDescriptorPoolSetContainer->AcquireTypedPoolSet(Layout);
+			bNeedDescriptors = true;
+		}
+		FoundTypedSet = Entry;
+		LastTypedDescriptorPoolSetHash = Hash;
+		LastTypedDescriptorPoolSet = FoundTypedSet;
 	}
 
 	if (bNeedDescriptors)

@@ -117,7 +117,11 @@ namespace UnrealBuildTool.Tests
 			}
 
 			// The web settings that change how engine modules compile, and only those
-			HashSet<string> expectedUnique = ["Malloc", "bSimd128", "bSseEmulation", "bHonorSizeOptimization", "LTO", "ExtraCompileArgs", "bICU", "bPsymLines"];
+			HashSet<string> expectedUnique = [
+				"Malloc", "bSimd128", "bSseEmulation", "bHonorSizeOptimization", "LTO", "ExtraCompileArgs", "bICU", "bPsymLines",
+				"bModernWasmISA", "bWholeProgramVTables", "bAggressiveBinaryenSize", "bNoLongjmp",
+				"bNoStaticDestructorsNone", "bNoPthread", "bMinimalFileSystem", "bWebGPUCompatMode",
+			];
 
 			DirectoryReference testStubsDirectory = TestDirs.Stubs;
 

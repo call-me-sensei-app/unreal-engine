@@ -187,9 +187,11 @@ def run_device_session(app_url, device_name, os_version, duration_sec, out_dir, 
     bench_lines = []
     engine_lines = []
     for line in log_text.splitlines():
-        if "UE_LOWSPEC_BENCH" in line:
+        if "UE_LOWSPEC_BENCH" in line or "UE59_NANO_BENCH" in line:
             bench_lines.append(line.strip())
         elif any(tok in line for tok in [
+            "UE59Nano",
+            "UE59PBR",
             "Selected Device Profile:",
             "Active Device Profile",
             "Initializing OpenGL RHI",

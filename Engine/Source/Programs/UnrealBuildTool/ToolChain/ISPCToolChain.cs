@@ -639,11 +639,12 @@ namespace UnrealBuildTool
 				GlobalArguments.Add($"--cpu={CpuTarget}");
 			}
 
-			// PIC is needed for modular builds except on Microsoft platforms, and for android
-			if ((CompileEnvironment.bIsBuildingDLL ||
+			// PIC is needed for modular builds except on Microsoft platforms, and for Android/Apple (Darwin arm64 requires PIC)
+			if (((CompileEnvironment.bIsBuildingDLL ||
 				CompileEnvironment.bIsBuildingLibrary) &&
-				!UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Microsoft) ||
-				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Android))
+				!UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Microsoft)) ||
+				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Android) ||
+				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Apple))
 			{
 				GlobalArguments.Add("--pic");
 			}
@@ -856,11 +857,12 @@ namespace UnrealBuildTool
 			}
 			GlobalArguments.AddRange(CommonArgs);
 
-			// PIC is needed for modular builds except on Microsoft platforms, and for android
-			if ((CompileEnvironment.bIsBuildingDLL ||
+			// PIC is needed for modular builds except on Microsoft platforms, and for Android/Apple (Darwin arm64 requires PIC)
+			if (((CompileEnvironment.bIsBuildingDLL ||
 				CompileEnvironment.bIsBuildingLibrary) &&
-				!UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Microsoft) ||
-				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Android))
+				!UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Microsoft)) ||
+				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Android) ||
+				UEBuildPlatform.IsPlatformInGroup(CompileEnvironment.Platform, UnrealPlatformGroup.Apple))
 			{
 				GlobalArguments.Add("--pic");
 			}

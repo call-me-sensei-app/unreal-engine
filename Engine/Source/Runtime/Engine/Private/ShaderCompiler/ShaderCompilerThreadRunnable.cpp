@@ -24,6 +24,23 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/QueuedThreadPoolWrapper.h"
 
+#if PLATFORM_MAC
+#include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+extern "C" int proc_pid_rusage(int pid, int flavor, rusage_info_t* buffer);
+#elif PLATFORM_LINUX
+#include <sys/inotify.h>
+#include <poll.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#endif
+
 
 float GShaderCompilerTooLongIOThresholdSeconds = 0.3f;
 static FAutoConsoleVariableRef CVarShaderCompilerTooLongIOThresholdSeconds(
@@ -95,6 +112,38 @@ static FAutoConsoleVariableRef CVarShaderCompilerWorkerScaleUpApproach(
 	TEXT("  0: Scale up when memory is below half the limit") \
 	TEXT("  1: Scale up when there is enough memory for two more workers, based on the average current worker memory use") \
 	TEXT("Only affects behavior when r.ShaderCompiler.MemoryLimit is non-zero"),
+	ECVF_Default);
+
+static float GShaderCompilerResultPollMaxSleepMs = 8.0f;
+static FAutoConsoleVariableRef CVarShaderCompilerResultPollMaxSleepMs(
+	TEXT("r.ShaderCompiler.ResultPollMaxSleepMs"),
+	GShaderCompilerResultPollMaxSleepMs,
+	TEXT("Maximum sleep / OS-event fallback timeout in milliseconds while waiting for active ShaderCompileWorker results (default: 8 ms)."),
+	ECVF_Default);
+
+static float GShaderCompilerMemoryUsagePollIntervalSeconds = 1.0f;
+static FAutoConsoleVariableRef CVarShaderCompilerMemoryUsagePollIntervalSeconds(
+	TEXT("r.ShaderCompiler.MemoryUsagePollIntervalSeconds"),
+	GShaderCompilerMemoryUsagePollIntervalSeconds,
+	TEXT("Minimum interval in seconds between per-worker memory usage queries (default: 1.0 s)."),
+	ECVF_Default);
+
+static int32 GShaderCompilerHighPriorityMaxBatchSize = 4;
+static FAutoConsoleVariableRef CVarShaderCompilerHighPriorityMaxBatchSize(
+	TEXT("r.ShaderCompiler.HighPriorityMaxBatchSize"),
+	GShaderCompilerHighPriorityMaxBatchSize,
+	TEXT("Maximum number of High-priority shader jobs batched per worker when >= 4 High-priority jobs are pending (default: 4; ExtraHigh/ForceLocal stay 1 for minimum latency)."),
+	ECVF_Default);
+
+#if PLATFORM_MAC || PLATFORM_LINUX
+static int32 GShaderCompilerParallelizeIO = -1;
+#else
+static int32 GShaderCompilerParallelizeIO = 0;
+#endif
+static FAutoConsoleVariableRef CVarShaderCompilerParallelizeIO(
+	TEXT("r.ShaderCompiler.ParallelizeIO"),
+	GShaderCompilerParallelizeIO,
+	TEXT("Controls parallel SCW task file I/O (-1: auto-enable when >= 4 workers [default on Mac/Linux], 0: lazy threshold only [default on Windows], 1: always enabled)."),
 	ECVF_Default);
 
 extern bool GShaderCompilerDumpWorkerDiagnostics;
@@ -330,10 +379,291 @@ FShaderCompileThreadRunnable::FShaderCompileThreadRunnable(FShaderCompilingManag
 	bDynamicSCWBudgetEnabled = GConfig->GetBoolOrDefault(TEXT("AssetCompilation"), TEXT("DynamicSCWBudget"), false, GEngineIni);
 	DynamicSCWBudgetReserveInMiB = GConfig->GetIntOrDefault(TEXT("AssetCompilation"), TEXT("DynamicSCWBudgetReserveInMiB"), 512, GEngineIni);
 	DynamicSCWBudgetGranularityInMiB = FMath::Max(GConfig->GetIntOrDefault(TEXT("AssetCompilation"), TEXT("DynamicSCWBudgetGranularityInMiB"), 256, GEngineIni), 1);	//	Enforce at least 1 to prevent a divide by zero
+
+	if (GShaderCompilerParallelizeIO > 0)
+	{
+		bParallelizeIO = true;
+	}
+	else if (GShaderCompilerParallelizeIO < 0)
+	{
+		bParallelizeIO = (Manager->NumShaderCompilingThreads >= 4);
+	}
+}
+
+namespace
+{
+	struct FShaderRunnablePollState
+	{
+		float IdleSleepSeconds = 0.0005f;
+		float ActiveWaitSleepSeconds = 0.0005f;
+
+#if PLATFORM_MAC
+		int KqueueFd = -1;
+		TMap<FString, int> WatchedDirFds;
+		static constexpr int32 MaxWatchedDirs = 64;
+#elif PLATFORM_LINUX
+		int InotifyFd = -1;
+		TMap<FString, int> WatchedDirDescs;
+		TMap<int, FString> WatchDescToDir;
+		static constexpr int32 MaxWatchedDirs = 128;
+#endif
+
+		~FShaderRunnablePollState()
+		{
+			CloseWatcher();
+		}
+
+		void CloseWatcher()
+		{
+#if PLATFORM_MAC
+			for (const TPair<FString, int>& Pair : WatchedDirFds)
+			{
+				if (Pair.Value >= 0)
+				{
+					close(Pair.Value);
+				}
+			}
+			WatchedDirFds.Reset();
+			if (KqueueFd >= 0)
+			{
+				close(KqueueFd);
+				KqueueFd = -1;
+			}
+#elif PLATFORM_LINUX
+			WatchedDirDescs.Reset();
+			WatchDescToDir.Reset();
+			if (InotifyFd >= 0)
+			{
+				close(InotifyFd);
+				InotifyFd = -1;
+			}
+#endif
+		}
+
+#if PLATFORM_MAC || PLATFORM_LINUX
+		bool EnsureWatchingDir(const FString& DirPath)
+		{
+#if PLATFORM_MAC
+			if (WatchedDirFds.Contains(DirPath))
+			{
+				return true;
+			}
+			if (WatchedDirFds.Num() >= MaxWatchedDirs)
+			{
+				return false;
+			}
+			if (KqueueFd < 0)
+			{
+				KqueueFd = kqueue();
+				if (KqueueFd < 0)
+				{
+					return false;
+				}
+				fcntl(KqueueFd, F_SETFD, FD_CLOEXEC);
+			}
+			FTCHARToUTF8 DirUtf8(*DirPath);
+#ifdef O_EVTONLY
+			const int OpenFlags = O_EVTONLY | O_CLOEXEC;
+#else
+			const int OpenFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+#endif
+			const int DirFd = open(DirUtf8.Get(), OpenFlags);
+			if (DirFd < 0)
+			{
+				return false;
+			}
+			struct kevent Change;
+			EV_SET(&Change, DirFd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+				NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_LINK | NOTE_RENAME | NOTE_DELETE, 0, nullptr);
+			if (kevent(KqueueFd, &Change, 1, nullptr, 0, nullptr) < 0)
+			{
+				close(DirFd);
+				return false;
+			}
+			WatchedDirFds.Add(DirPath, DirFd);
+			return true;
+#elif PLATFORM_LINUX
+			if (WatchedDirDescs.Contains(DirPath))
+			{
+				return true;
+			}
+			if (WatchedDirDescs.Num() >= MaxWatchedDirs)
+			{
+				return false;
+			}
+			if (InotifyFd < 0)
+			{
+				InotifyFd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+				if (InotifyFd < 0)
+				{
+					return false;
+				}
+			}
+			FTCHARToUTF8 DirUtf8(*DirPath);
+			const int Wd = inotify_add_watch(InotifyFd, DirUtf8.Get(),
+				IN_MOVED_TO | IN_CREATE | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF);
+			if (Wd < 0)
+			{
+				return false;
+			}
+			WatchedDirDescs.Add(DirPath, Wd);
+			WatchDescToDir.Add(Wd, DirPath);
+			return true;
+#endif
+		}
+
+		void DrainEvents()
+		{
+#if PLATFORM_MAC
+			if (KqueueFd < 0 || WatchedDirFds.IsEmpty())
+			{
+				return;
+			}
+			struct timespec ZeroTimeout{ 0, 0 };
+			struct kevent Events[16];
+			for (;;)
+			{
+				const int NumEvents = kevent(KqueueFd, nullptr, 0, Events, UE_ARRAY_COUNT(Events), &ZeroTimeout);
+				if (NumEvents <= 0)
+				{
+					break;
+				}
+				for (int Idx = 0; Idx < NumEvents; ++Idx)
+				{
+					if ((Events[Idx].fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0)
+					{
+						const int DeadFd = static_cast<int>(Events[Idx].ident);
+						for (auto It = WatchedDirFds.CreateIterator(); It; ++It)
+						{
+							if (It.Value() == DeadFd)
+							{
+								close(DeadFd);
+								It.RemoveCurrent();
+								break;
+							}
+						}
+					}
+				}
+				if (NumEvents < static_cast<int>(UE_ARRAY_COUNT(Events)))
+				{
+					break;
+				}
+			}
+#elif PLATFORM_LINUX
+			if (InotifyFd < 0)
+			{
+				return;
+			}
+			alignas(struct inotify_event) uint8 Buffer[2048];
+			for (;;)
+			{
+				const ssize_t BytesRead = read(InotifyFd, Buffer, sizeof(Buffer));
+				if (BytesRead <= 0)
+				{
+					if (BytesRead < 0 && errno == EINTR)
+					{
+						continue;
+					}
+					break;
+				}
+				ssize_t Offset = 0;
+				while (Offset + static_cast<ssize_t>(sizeof(struct inotify_event)) <= BytesRead)
+				{
+					const struct inotify_event* Event = reinterpret_cast<const struct inotify_event*>(Buffer + Offset);
+					if ((Event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) != 0)
+					{
+						if ((Event->mask & IN_IGNORED) == 0)
+						{
+							inotify_rm_watch(InotifyFd, Event->wd);
+						}
+						if (FString* PathPtr = WatchDescToDir.Find(Event->wd))
+						{
+							WatchedDirDescs.Remove(*PathPtr);
+							WatchDescToDir.Remove(Event->wd);
+						}
+					}
+					Offset += static_cast<ssize_t>(sizeof(struct inotify_event)) + static_cast<ssize_t>(Event->len);
+				}
+			}
+#endif
+		}
+
+		bool WaitForEvents(int32 TimeoutMs)
+		{
+#if PLATFORM_MAC
+			if (KqueueFd < 0 || WatchedDirFds.IsEmpty())
+			{
+				return false;
+			}
+			struct timespec Timeout;
+			Timeout.tv_sec = TimeoutMs / 1000;
+			Timeout.tv_nsec = (TimeoutMs % 1000) * 1000000L;
+			struct kevent Events[16];
+			const int NumEvents = kevent(KqueueFd, nullptr, 0, Events, UE_ARRAY_COUNT(Events), &Timeout);
+			if (NumEvents > 0)
+			{
+				for (int Idx = 0; Idx < NumEvents; ++Idx)
+				{
+					if ((Events[Idx].fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)) != 0)
+					{
+						const int DeadFd = static_cast<int>(Events[Idx].ident);
+						for (auto It = WatchedDirFds.CreateIterator(); It; ++It)
+						{
+							if (It.Value() == DeadFd)
+							{
+								close(DeadFd);
+								It.RemoveCurrent();
+								break;
+							}
+						}
+					}
+				}
+			}
+			return NumEvents >= 0 || errno == EINTR;
+#elif PLATFORM_LINUX
+			if (InotifyFd < 0 || WatchedDirDescs.IsEmpty())
+			{
+				return false;
+			}
+			struct pollfd Pfd;
+			Pfd.fd = InotifyFd;
+			Pfd.events = POLLIN;
+			Pfd.revents = 0;
+			const int Rc = poll(&Pfd, 1, TimeoutMs);
+			if (Rc > 0)
+			{
+				DrainEvents();
+			}
+			return Rc >= 0 || errno == EINTR;
+#endif
+		}
+#endif
+	};
+
+	FCriticalSection GShaderRunnablePollStatesLock;
+	TMap<const FShaderCompileThreadRunnable*, TUniquePtr<FShaderRunnablePollState>> GShaderRunnablePollStates;
+
+	FShaderRunnablePollState& GetOrCreatePollState(const FShaderCompileThreadRunnable* Runnable)
+	{
+		FScopeLock Lock(&GShaderRunnablePollStatesLock);
+		TUniquePtr<FShaderRunnablePollState>& State = GShaderRunnablePollStates.FindOrAdd(Runnable);
+		if (!State.IsValid())
+		{
+			State = MakeUnique<FShaderRunnablePollState>();
+		}
+		return *State;
+	}
+
+	void DestroyPollState(const FShaderCompileThreadRunnable* Runnable)
+	{
+		FScopeLock Lock(&GShaderRunnablePollStatesLock);
+		GShaderRunnablePollStates.Remove(Runnable);
+	}
 }
 
 FShaderCompileThreadRunnable::~FShaderCompileThreadRunnable()
 {
+	DestroyPollState(this);
 	FScopeLock WorkerScopeLock(&WorkerInfosLock);
 	WorkerInfos.Empty();
 }
@@ -565,10 +895,16 @@ int32 FShaderCompileThreadRunnable::PullTasksFromQueue()
 						UE_LOGF(LogShaderCompilers, Verbose, "Worker (%d/%d): shaders left to compile %i", WorkerIndex + 1, WorkerInfos.Num(), NumPendingJobs);
 
 						int32 MaxNumJobs = 1;
-						// high priority jobs go in 1 per "batch", unless the engine is still starting up
 						if (PriorityIndex < (int32)EShaderCompileJobPriority::High || Manager->IgnoreAllThrottling())
 						{
 							MaxNumJobs = FMath::Min3(NumJobsPerWorker, NumPendingJobs, Manager->MaxShaderJobBatchSize);
+						}
+						else if (JobPriority == EShaderCompileJobPriority::High && NumPendingJobs >= 4 && NumJobsPerWorker > 1)
+						{
+							// Batch large High-priority bursts (up to 4 per worker) to amortize SCW IPC while keeping
+							// ExtraHigh/ForceLocal and small queues at 1-job batching for minimal first-result latency.
+							const int32 HighPriorityCap = FMath::Max(1, FMath::Min(Manager->MaxShaderJobBatchSize, GShaderCompilerHighPriorityMaxBatchSize));
+							MaxNumJobs = FMath::Min3(NumJobsPerWorker, NumPendingJobs, HighPriorityCap);
 						}
 
 						NumJobsStarted[PriorityIndex] += Manager->AllJobs.GetPendingJobs(EShaderCompilerWorkerType::LocalThread, JobPriority, 1, MaxNumJobs, CurrentWorkerInfo.QueuedJobs);
@@ -641,18 +977,17 @@ void FShaderCompileThreadRunnable::WriteNewTasks()
 	FScopeLock WorkerScopeLock(&WorkerInfosLock);
 
 	// first, a quick check if anything is needed just to avoid hammering the task graph
-	bool bHasTasksToWrite = false;
+	int32 NumWorkersToWrite = 0;
 	for (int32 WorkerIndex = 0, NumWorkers = WorkerInfos.Num(); WorkerIndex < NumWorkers; ++WorkerIndex)
 	{
 		FShaderCompileWorkerInfo& CurrentWorkerInfo = *WorkerInfos[WorkerIndex];
 		if (!CurrentWorkerInfo.bIssuedTasksToWorker && CurrentWorkerInfo.QueuedJobs.Num() > 0)
 		{
-			bHasTasksToWrite = true;
-			break;
+			++NumWorkersToWrite;
 		}
 	}
 
-	if (!bHasTasksToWrite)
+	if (NumWorkersToWrite == 0)
 	{
 		return;
 	}
@@ -748,7 +1083,7 @@ void FShaderCompileThreadRunnable::WriteNewTasks()
 		}
 	};
 
-	if (bParallelizeIO)
+	if (bParallelizeIO && NumWorkersToWrite >= 2)
 	{
 		ParallelFor( TEXT("ShaderCompiler.WriteNewTasks.PF"), WorkerInfos.Num(),1, LoopBody, EParallelForFlags::Unbalanced);
 	}
@@ -863,17 +1198,16 @@ int32 FShaderCompileThreadRunnable::ReadAvailableResults()
 	FScopeLock WorkerScopeLock(&WorkerInfosLock);
 
 	// first, a quick check if anything is needed just to avoid hammering the task graph
-	bool bHasQueuedJobs = false;
+	int32 NumWorkersWithJobs = 0;
 	for (int32 WorkerIndex = 0, NumWorkers = WorkerInfos.Num(); WorkerIndex < NumWorkers; ++WorkerIndex)
 	{
 		if (WorkerInfos[WorkerIndex]->QueuedJobs.Num() > 0)
 		{
-			bHasQueuedJobs = true;
-			break;
+			++NumWorkersWithJobs;
 		}
 	}
 
-	if (!bHasQueuedJobs)
+	if (NumWorkersWithJobs == 0)
 	{
 		return NumProcessed;
 	}
@@ -935,7 +1269,7 @@ int32 FShaderCompileThreadRunnable::ReadAvailableResults()
 		}
 	};
 
-	if (bParallelizeIO)
+	if (bParallelizeIO && NumWorkersWithJobs >= 2)
 	{
 		ParallelFor( TEXT("ShaderCompiler.ReadAvailableResults.PF"),WorkerInfos.Num(),1, LoopBody, EParallelForFlags::Unbalanced);
 	}
@@ -1067,6 +1401,7 @@ int32 FShaderCompileThreadRunnable::SuspendWorkersAndBacklogJobs(int32 NumWorker
 	int32 NumBackloggedJobs = 0;
 
 	// Before suspending workers, we need to know how many workers are available to ensure there is always at least one worker available
+	TArray<int32, TInlineAllocator<64>> SuspendedWorkerIndices;
 	if (NumWorkersToSuspend > 0)
 	{
 		FScopeLock WorkerScopeLock(&WorkerInfosLock);
@@ -1085,6 +1420,7 @@ int32 FShaderCompileThreadRunnable::SuspendWorkersAndBacklogJobs(int32 NumWorker
 					CurrentWorkerInfo.bAvailable = false;
 					CurrentWorkerInfo.TerminateWorkerProcess();
 					DiscardWorkerOutputFile(WorkerIndex);
+					SuspendedWorkerIndices.Add(WorkerIndex);
 
 					// Move its jobs into the backlog queue
 					BackloggedJobs.Reserve(BackloggedJobs.Num() + CurrentWorkerInfo.QueuedJobs.Num());
@@ -1102,6 +1438,19 @@ int32 FShaderCompileThreadRunnable::SuspendWorkersAndBacklogJobs(int32 NumWorker
 						break;
 					}
 				}
+			}
+		}
+	}
+
+	if (SuspendedWorkerIndices.Num() > 0)
+	{
+		FScopeLock PerWorkerMemScopeLock(&PerWorkerMemUsageLock);
+		for (int32 WorkerIndex : SuspendedWorkerIndices)
+		{
+			if (PerWorkerMemoryUsage.IsValidIndex(WorkerIndex))
+			{
+				PerWorkerMemoryUsage[WorkerIndex].VirtualMemory = 0;
+				PerWorkerMemoryUsage[WorkerIndex].PhysicalMemory = 0;
 			}
 		}
 	}
@@ -1392,7 +1741,13 @@ void FShaderCompileThreadRunnable::CachePerWorkerMemoryUsage()
 	TRACE_CPUPROFILER_EVENT_SCOPE(FShaderCompileThreadRunnable::CachePerWorkerMemoryUsage);
 
 	const double CurrentTime = FPlatformTime::Seconds();
-	const bool bCheckPerworkerMemoryUsage = (CurrentTime - LastCheckForWorkersMemoryUsageTime > .1f);
+	const bool bMemoryLimitActive = (GShaderCompilerCurrentMemoryLimitInMiB > 0 || bDynamicSCWBudgetEnabled);
+	// When a memory limit or dynamic SCW budget is active, refresh at the 0.1s CheckMemoryLimitViolation cadence
+	// so worker suspend/resume decisions never act on stale snapshots; otherwise throttle to the configured interval.
+	const double PollInterval = bMemoryLimitActive
+		? 0.1
+		: FMath::Max(0.1, static_cast<double>(GShaderCompilerMemoryUsagePollIntervalSeconds));
+	const bool bCheckPerworkerMemoryUsage = (CurrentTime - LastCheckForWorkersMemoryUsageTime > PollInterval);
 	if (!bCheckPerworkerMemoryUsage)
 	{
 		return;
@@ -1408,6 +1763,99 @@ void FShaderCompileThreadRunnable::CachePerWorkerMemoryUsage()
 
 	PerWorkerMemoryUsage.Empty(WorkerInfos.Num());
 
+#if PLATFORM_MAC
+	int32 WorkerIndex = 0;
+	for (const TUniquePtr<FShaderCompileWorkerInfo>& WorkerInfo : WorkerInfos)
+	{
+		uint64 VirtualMemory = 0;
+		uint64 PhysicalMemory = 0;
+		if (WorkerInfo->WorkerProcess.IsValid() && WorkerInfo->WorkerProcessId != 0)
+		{
+			struct rusage_info_v2 RUsageInfo;
+			FMemory::Memzero(&RUsageInfo, sizeof(RUsageInfo));
+			if (proc_pid_rusage(static_cast<int>(WorkerInfo->WorkerProcessId), RUSAGE_INFO_V2, reinterpret_cast<rusage_info_t*>(&RUsageInfo)) == 0)
+			{
+				// ri_phys_footprint matches committed/dirty memory (equivalent to Windows PagefileUsage),
+				// avoiding false memory-limit violations from large macOS virtual address reservations.
+				VirtualMemory = RUsageInfo.ri_phys_footprint;
+				PhysicalMemory = RUsageInfo.ri_resident_size;
+			}
+		}
+
+		PerWorkerMemoryUsage.Add(
+			{
+				.WorkerIndex = WorkerIndex,
+				.VirtualMemory = VirtualMemory,
+				.PhysicalMemory = PhysicalMemory
+			});
+		++WorkerIndex;
+	}
+#elif PLATFORM_LINUX
+	static const uint64 PageSize = []() -> uint64
+	{
+		const long PageSizeSigned = sysconf(_SC_PAGESIZE);
+		return PageSizeSigned > 0 ? static_cast<uint64>(PageSizeSigned) : 4096ull;
+	}();
+
+	int32 WorkerIndex = 0;
+	for (const TUniquePtr<FShaderCompileWorkerInfo>& WorkerInfo : WorkerInfos)
+	{
+		uint64 VirtualMemory = 0;
+		uint64 PhysicalMemory = 0;
+		if (WorkerInfo->WorkerProcess.IsValid() && WorkerInfo->WorkerProcessId != 0)
+		{
+			char StatmPath[64];
+			FCStringAnsi::Snprintf(StatmPath, UE_ARRAY_COUNT(StatmPath), "/proc/%u/statm", WorkerInfo->WorkerProcessId);
+			const int Fd = open(StatmPath, O_RDONLY | O_CLOEXEC);
+			if (Fd >= 0)
+			{
+				char Buf[128];
+				const ssize_t BytesRead = read(Fd, Buf, sizeof(Buf) - 1);
+				close(Fd);
+				if (BytesRead > 0)
+				{
+					Buf[BytesRead] = '\0';
+					const char* Ptr = Buf;
+					// Skip 1st field (total VmSize pages), parse 2nd (resident RSS) and 3rd (shared file-backed pages)
+					// so shared DXC/format .so mappings are not double-counted across concurrent workers.
+					while (*Ptr == ' ' || *Ptr == '\t') { ++Ptr; }
+					while (*Ptr >= '0' && *Ptr <= '9') { ++Ptr; }
+					while (*Ptr == ' ' || *Ptr == '\t') { ++Ptr; }
+					uint64 ResidentPages = 0;
+					bool bParsed = false;
+					while (*Ptr >= '0' && *Ptr <= '9')
+					{
+						ResidentPages = ResidentPages * 10ull + static_cast<uint64>(*Ptr - '0');
+						bParsed = true;
+						++Ptr;
+					}
+					while (*Ptr == ' ' || *Ptr == '\t') { ++Ptr; }
+					uint64 SharedPages = 0;
+					while (*Ptr >= '0' && *Ptr <= '9')
+					{
+						SharedPages = SharedPages * 10ull + static_cast<uint64>(*Ptr - '0');
+						++Ptr;
+					}
+					if (bParsed)
+					{
+						const uint64 PrivatePages = (ResidentPages > SharedPages) ? (ResidentPages - SharedPages) : 0ull;
+						const uint64 PrivateBytes = PrivatePages * PageSize;
+						VirtualMemory = PrivateBytes;
+						PhysicalMemory = PrivateBytes;
+					}
+				}
+			}
+		}
+
+		PerWorkerMemoryUsage.Add(
+			{
+				.WorkerIndex = WorkerIndex,
+				.VirtualMemory = VirtualMemory,
+				.PhysicalMemory = PhysicalMemory
+			});
+		++WorkerIndex;
+	}
+#else
 	FResourceProcessTreeMemory ProcessTreeMemory;
 	ProcessTreeMemory.CacheSystemProcessIds();
 
@@ -1445,6 +1893,7 @@ void FShaderCompileThreadRunnable::CachePerWorkerMemoryUsage()
 
 		++WorkerIndex;
 	}
+#endif
 
 	check(PerWorkerMemoryUsage.Num() == WorkerInfos.Num());
 }
@@ -1588,12 +2037,18 @@ int32 FShaderCompileThreadRunnable::CompilingLoop()
 	// Grab more shader compile jobs from the input queue
 	const int32 NumActiveThreads = PullTasksFromQueue();
 
+	FShaderRunnablePollState& PollState = GetOrCreatePollState(this);
 	if (NumActiveThreads == 0 && Manager->bAllowAsynchronousShaderCompiling)
 	{
-		// Yield while there's nothing to do
-		// Note: sleep-looping is bad threading practice, wait on an event instead!
-		// The shader worker thread does it because it needs to communicate with other processes through the file system
-		FPlatformProcess::Sleep(.010f);
+		// Adaptive idle backoff (1ms -> 2ms -> 4ms -> ... -> 50ms): fast burst pickup right after active work,
+		// settling to low-CPU 50ms polling during sustained idle.
+		PollState.ActiveWaitSleepSeconds = 0.0005f;
+		FPlatformProcess::Sleep(PollState.IdleSleepSeconds);
+		PollState.IdleSleepSeconds = FMath::Min(PollState.IdleSleepSeconds * 2.0f, 0.050f);
+	}
+	else if (NumActiveThreads > 0)
+	{
+		PollState.IdleSleepSeconds = 0.001f;
 	}
 
 	if (Manager->bAllowCompilingThroughWorkers)
@@ -1636,14 +2091,49 @@ int32 FShaderCompileThreadRunnable::CompilingLoop()
 				Manager->NumSingleThreadedRunsBeforeRetry *= GSingleThreadedRunsIncreaseFactor;
 			}
 		}
-		else
+		else if (NumActiveThreads > 0)
 		{
+#if PLATFORM_MAC || PLATFORM_LINUX
+			// Register active worker directories and drain stale events BEFORE polling for output files,
+			// guaranteeing any concurrent worker output rename wakes WaitForEvents with zero lost wakeups.
+			bool bAllActiveDirsWatched = true;
+			{
+				FScopeLock WorkerScopeLock(&WorkerInfosLock);
+				for (int32 WorkerIndex = 0, NumWorkers = WorkerInfos.Num(); WorkerIndex < NumWorkers; ++WorkerIndex)
+				{
+					if (WorkerInfos[WorkerIndex]->QueuedJobs.Num() > 0)
+					{
+						if (!PollState.EnsureWatchingDir(GetWorkingDirectoryForWorker(WorkerIndex)))
+						{
+							bAllActiveDirsWatched = false;
+						}
+					}
+				}
+			}
+			PollState.DrainEvents();
+#endif
 			// Read files which are outputs from the shader compile workers
 			int32 NumProcessedResults = ReadAvailableResults();
-			if (NumProcessedResults == 0)
+			if (NumProcessedResults > 0)
 			{
-				// Reduce filesystem query rate while actively waiting for results.
-				FPlatformProcess::Sleep(0.1f);
+				PollState.ActiveWaitSleepSeconds = 0.0005f;
+			}
+			else
+			{
+				const float MaxSleepMs = FMath::Clamp(GShaderCompilerResultPollMaxSleepMs, 0.5f, 100.0f);
+#if PLATFORM_MAC || PLATFORM_LINUX
+				if (bAllActiveDirsWatched && PollState.WaitForEvents(FMath::Clamp(FMath::RoundToInt(MaxSleepMs), 1, 100)))
+				{
+					PollState.ActiveWaitSleepSeconds = 0.0005f;
+				}
+				else
+#endif
+				{
+					// Adaptive exponential backoff fallback (0.5ms -> 1ms -> 2ms -> 4ms -> MaxSleepMs)
+					const float MaxSleepSeconds = MaxSleepMs * 0.001f;
+					FPlatformProcess::Sleep(FMath::Min(PollState.ActiveWaitSleepSeconds, MaxSleepSeconds));
+					PollState.ActiveWaitSleepSeconds = FMath::Min(PollState.ActiveWaitSleepSeconds * 2.0f, MaxSleepSeconds);
+				}
 			}
 		}
 	}

@@ -1050,12 +1050,50 @@
 //	void UE_COLD HandleError();
 //	auto ErrorHandler = []() UE_COLD { abort(); };
 #if !defined(UE_COLD)
-	#if defined(_MSC_VER)
-		#define UE_COLD __declspec(noinline)
-	#elif defined(__GNUC__) || defined(__clang__) || defined(__llvm__)
+	#if defined(__clang__) || defined(__GNUC__) || defined(__llvm__)
 		#define UE_COLD __attribute__((cold))
+	#elif defined(_MSC_VER)
+		#define UE_COLD __declspec(noinline)
 	#else
 		#define UE_COLD
+	#endif
+#endif
+
+// Mark a function as both cold and non-inlined without duplicating __declspec(noinline) on MSVC (which triggers error C4141).
+#if !defined(UE_COLD_NOINLINE)
+	#if defined(__clang__) || defined(__GNUC__) || defined(__llvm__)
+		#define UE_COLD_NOINLINE __attribute__((cold, noinline))
+	#elif defined(_MSC_VER)
+		#define UE_COLD_NOINLINE __declspec(noinline)
+	#else
+		#define UE_COLD_NOINLINE FORCENOINLINE
+	#endif
+#endif
+
+// Optimize a specific function aggressively for minimum code size (-Oz) without marking call sites as cold/unlikely.
+#if !defined(UE_MINSIZE)
+	#if defined(__clang__)
+		#define UE_MINSIZE __attribute__((minsize))
+	#else
+		#define UE_MINSIZE
+	#endif
+#endif
+
+// Hint to the compiler that a function is executed frequently and should be placed in hot text sections.
+#if !defined(UE_HOT)
+	#if defined(__clang__) || defined(__GNUC__) || defined(__llvm__)
+		#define UE_HOT __attribute__((hot))
+	#else
+		#define UE_HOT
+	#endif
+#endif
+
+// Disable optimizations on a single function (analogous to #[optimize(none)]) without affecting legacy DISABLE_FUNCTION_OPTIMIZATION callers.
+#if !defined(UE_OPTNONE)
+	#if defined(__clang__)
+		#define UE_OPTNONE __attribute__((optnone))
+	#else
+		#define UE_OPTNONE
 	#endif
 #endif
 

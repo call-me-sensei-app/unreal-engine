@@ -1,0 +1,11 @@
+{
+  "//": "Developer configuration for UE 5.9 Web Auto-Tree-Shaking (Track A UBT + Track B UnrealNanoWeb). See docs/WEB_AUTO_TREE_SHAKING.md.",
+  "Enabled": true,
+  "Mode": "standalone",
+  "ForceInclude": [],
+  "ForceStrip": [],
+  "DevModeTreeShake": false,
+  "StrictRuntimeChecks": true,
+  "ExtraAndroidPermissions": [],
+  "TrackABaseProfile": "WebLowSpecAndroid"
+}

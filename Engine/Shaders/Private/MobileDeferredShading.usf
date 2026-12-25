@@ -3,6 +3,37 @@
 
 #define MOBILE_DEFERRED_LIGHTING 1
 
+#define MAX_MOBILE_BATCHED_SIMPLE_LIGHTS 32
+
+#if VERTEXSHADER
+
+#include "Common.ush"
+
+float4 SimpleLightPosAndBoundsRadius[MAX_MOBILE_BATCHED_SIMPLE_LIGHTS];
+float4 SimpleLightColorAndFalloff[MAX_MOBILE_BATCHED_SIMPLE_LIGHTS];
+float4 SimpleLightInvRadiusAndParams[MAX_MOBILE_BATCHED_SIMPLE_LIGHTS];
+
+void MobileBatchedSimpleLightVS(
+	in float3 InPosition : ATTRIBUTE0,
+	in uint InstanceId : SV_InstanceID,
+	out float4 OutScreenPosition : TEXCOORD0,
+	nointerpolation out float4 OutLightPosAndInvRadius : TEXCOORD1,
+	nointerpolation out float4 OutLightColorAndFalloff : TEXCOORD2,
+	out float4 OutPosition : SV_POSITION
+)
+{
+	const float4 PosAndBoundsRadius = SimpleLightPosAndBoundsRadius[InstanceId];
+	const float4 ColorAndFalloff = SimpleLightColorAndFalloff[InstanceId];
+	const float4 InvRadiusAndParams = SimpleLightInvRadiusAndParams[InstanceId];
+
+	const float3 TranslatedWorldPosition = InPosition * PosAndBoundsRadius.w + PosAndBoundsRadius.xyz;
+	OutScreenPosition = OutPosition = mul(float4(TranslatedWorldPosition, 1.0f), View.TranslatedWorldToClip);
+	OutLightPosAndInvRadius = float4(PosAndBoundsRadius.xyz, InvRadiusAndParams.x);
+	OutLightColorAndFalloff = ColorAndFalloff;
+}
+
+#else // !VERTEXSHADER
+
 // ENABLE_SKY_LIGHT means a skylight is present and must take part in the reflection composite
 // ENABLE_DYNAMIC_SKY_LIGHT additionally means its diffuse is not baked into lightmaps
 #ifndef ENABLE_SKY_LIGHT
@@ -11,6 +42,14 @@
 
 #ifndef ENABLE_DYNAMIC_SKY_LIGHT
 #define ENABLE_DYNAMIC_SKY_LIGHT ENABLE_SKY_LIGHT
+#endif
+
+#ifndef ENABLE_CLUSTERED_LIGHTS
+#define ENABLE_CLUSTERED_LIGHTS 0
+#endif
+
+#ifndef ENABLE_CLUSTERED_REFLECTION
+#define ENABLE_CLUSTERED_REFLECTION 0
 #endif
 
 #include "Common.ush"
@@ -222,9 +261,6 @@ void MobileDirectionalLightPS(
 	float3 TranslatedWorldPosition = mul(float4(GetScreenPositionForProjectionType(ScreenPos, GBuffer.Depth), GBuffer.Depth, 1), ResolvedView.ScreenToTranslatedWorld).xyz;
 
 	float3 CameraVector = normalize(TranslatedWorldPosition);
-	half3 V = -CameraVector;
-	half NoV = dot(GBuffer.WorldNormal, V);
-	half3 ReflectionVector = GBuffer.WorldNormal * (NoV * 2.0) - V;
 
 	FLightAccumulator DirectLighting = (FLightAccumulator)0;
 
@@ -236,7 +272,7 @@ void MobileDirectionalLightPS(
 	#if ALLOW_STATIC_LIGHTING
 		GatheredAmbientOcclusion = lerp(1.0, GatheredAmbientOcclusion, MobileBasePass.AmbientOcclusionStaticFraction);
 	#endif
-	#if ENABLE_SKY_LIGHT
+	#if ENABLE_SKY_LIGHT && !ENABLE_CLUSTERED_REFLECTION
 		GBuffer.GBufferAO *= GatheredAmbientOcclusion;
 	#endif
 #endif
@@ -246,11 +282,18 @@ void MobileDirectionalLightPS(
 	float DirectionalLightShadow = 1.0f;
 	const float Dither = InterleavedGradientNoise(SvPosition.xy, View.StateFrameIndexMod8);
 	AccumulateDirectionalLighting(GBuffer, TranslatedWorldPosition, CameraVector, ScreenPosition, DynamicShadowFactors, Dither, DirectionalLightShadow, DirectLighting);
+#if USE_LIGHT_FUNCTION
 	// LightFunction should only affect direct lighting result
 	DirectLighting.TotalLight *= ComputeLightFunctionMultiplier(TranslatedWorldPosition);
+#endif
 
-	float2 LocalPosition = SvPosition.xy - View.ViewRectMin.xy;
-	uint GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), GBuffer.Depth, EyeIndex);
+	uint GridIndex = 0;
+#if ENABLE_CLUSTERED_LIGHTS || ENABLE_CLUSTERED_REFLECTION
+	{
+		float2 LocalPosition = SvPosition.xy - View.ViewRectMin.xy;
+		GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), GBuffer.Depth, EyeIndex);
+	}
+#endif
 	// Local lights
 #if ENABLE_CLUSTERED_LIGHTS
 	{
@@ -261,7 +304,19 @@ void MobileDirectionalLightPS(
 #endif
 
 #if ENABLE_SKY_LIGHT
-	// If we have a single directional light, apply relfection and sky contrubution here
+	// When inlining clustered reflections (replacing the separate reflection pass), apply gathered AO after direct lighting
+	// and clamp NoV to match MobileReflectionEnvironmentSkyLightingPS; otherwise match the stock inline path exactly.
+#if ENABLE_AMBIENT_OCCLUSION && ENABLE_CLUSTERED_REFLECTION
+	GBuffer.GBufferAO *= GatheredAmbientOcclusion;
+#endif
+	half3 V = -half3(CameraVector);
+#if ENABLE_CLUSTERED_REFLECTION
+	half NoV = max(0, dot(GBuffer.WorldNormal, V));
+#else
+	half NoV = dot(GBuffer.WorldNormal, V);
+#endif
+	half3 ReflectionVector = GBuffer.WorldNormal * (NoV * 2.0) - V;
+	// If we have a single directional light, apply reflection and sky contribution here
 	ReflectionEnvironmentSkyLighting(GBuffer, SvPosition, CameraVector, TranslatedWorldPosition, ReflectionVector, GridIndex, GatheredAmbientOcclusion, DirectLighting);
 #endif
 
@@ -356,18 +411,19 @@ void MobileRadialLightPS(
 #endif
 
 
-	float2 ScreenUV = InScreenPosition.xy / InScreenPosition.w * View.ScreenPositionScaleBias.xy + View.ScreenPositionScaleBias.wz;
+	const float2 ScreenPositionNDC = InScreenPosition.xy / InScreenPosition.w;
+	float2 ScreenUV = ScreenPositionNDC * View.ScreenPositionScaleBias.xy + View.ScreenPositionScaleBias.wz;
 	FGBufferData GBuffer = MobileFetchAndDecodeGBuffer(ScreenUV, SVPos.xy);
 	// With a perspective projection, the clip space position is NDC * Clip.w
 	// With an orthographic projection, clip space is the same as NDC
-	float2 ClipPosition = GetScreenPositionForProjectionType(InScreenPosition.xy / InScreenPosition.w, GBuffer.Depth);
+	float2 ClipPosition = GetScreenPositionForProjectionType(ScreenPositionNDC, GBuffer.Depth);
 	float3 TranslatedWorldPosition = mul(float4(ClipPosition, GBuffer.Depth, 1), ResolvedView.ScreenToTranslatedWorld).xyz;
 	half3 CameraVector = normalize(TranslatedWorldPosition);
 			
 	FLightAccumulator DirectLighting = (FLightAccumulator)0;
 	FDeferredLightData LightData = InitDeferredLightFromLightParameters(GetRootLightShaderParameters(), RADIAL_LIGHT_TYPE);
 
-#if !SIMPLE_LIGHT
+#if !SIMPLE_LIGHT && USE_IES_PROFILE
 	// Affect the light color by any other shadow/transmittance before the lighting is evaluated
 	half Attenuation = ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
 	LightData.Color *= Attenuation;
@@ -435,7 +491,11 @@ void MobileRadialLightPS(
 	float SurfaceShadow = 0;
 	const float Dither = InterleavedGradientNoise(SVPos.xy, View.StateFrameIndexMod8);
 	DirectLighting = AccumulateDynamicLighting(TranslatedWorldPosition, CameraVector, GBuffer, 1, LightData, LightAttenuation, Dither, uint2(0, 0), SurfaceShadow);
+#if USE_LIGHT_FUNCTION
 	half3 Color = DirectLighting.TotalLight * ComputeLightFunctionMultiplier(TranslatedWorldPosition);
+#else
+	half3 Color = DirectLighting.TotalLight;
+#endif
 #endif
 
 	// MobileHDR applies PreExposure in tonemapper
@@ -481,8 +541,13 @@ void MobileReflectionEnvironmentSkyLightingPS(
 	half NoV = max(0, dot(GBuffer.WorldNormal, V));
 	half3 ReflectionVector = GBuffer.WorldNormal * (NoV * 2.0) - V;
 
-	float2 LocalPosition = SvPosition.xy - View.ViewRectMin.xy;
-	uint GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), GBuffer.Depth, EyeIndex);
+	uint GridIndex = 0;
+#if ENABLE_CLUSTERED_REFLECTION
+	{
+		float2 LocalPosition = SvPosition.xy - View.ViewRectMin.xy;
+		GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), GBuffer.Depth, EyeIndex);
+	}
+#endif
 
 	half GatheredAmbientOcclusion = 1;
 #if ENABLE_AMBIENT_OCCLUSION
@@ -540,3 +605,54 @@ void MobileSkyLightToSkyPS(
 	OutColor.a = 1;
 #endif
 }
+
+void MobileBatchedSimpleLightPS(
+	float4 InScreenPosition : TEXCOORD0,
+	nointerpolation float4 InLightPosAndInvRadius : TEXCOORD1,
+	nointerpolation float4 InLightColorAndFalloff : TEXCOORD2,
+	float4 SVPos : SV_POSITION,
+#if USE_GLES_FBF_DEFERRED
+	out HALF4_TYPE OutProxyAdditive : SV_Target0,
+	out HALF4_TYPE OutGBufferA : SV_Target1,
+	out HALF4_TYPE OutGBufferB : SV_Target2,
+	out HALF4_TYPE OutGBufferC : SV_Target3
+#else
+	out HALF4_TYPE OutColor : SV_Target0
+#endif
+)
+{
+	ResolvedView = ResolveView();
+
+	const float2 ScreenPositionNDC = InScreenPosition.xy / InScreenPosition.w;
+	float2 ScreenUV = ScreenPositionNDC * View.ScreenPositionScaleBias.xy + View.ScreenPositionScaleBias.wz;
+	FGBufferData GBuffer = MobileFetchAndDecodeGBuffer(ScreenUV, SVPos.xy);
+	float2 ClipPosition = GetScreenPositionForProjectionType(ScreenPositionNDC, GBuffer.Depth);
+	float3 TranslatedWorldPosition = mul(float4(ClipPosition, GBuffer.Depth, 1), ResolvedView.ScreenToTranslatedWorld).xyz;
+	half3 CameraVector = normalize(TranslatedWorldPosition);
+
+	FSimpleDeferredLightData SimpleLightData = (FSimpleDeferredLightData)0;
+	SimpleLightData.TranslatedWorldPosition = InLightPosAndInvRadius.xyz;
+	SimpleLightData.InvRadius = InLightPosAndInvRadius.w;
+	SimpleLightData.Color = InLightColorAndFalloff.xyz;
+	SimpleLightData.FalloffExponent = InLightColorAndFalloff.w;
+	SimpleLightData.bInverseSquared = InLightColorAndFalloff.w == 0;
+
+	// Matches MobileRadialLightPS (SIMPLE_LIGHT=1, MOBILE_SHADING_PATH_SUPPORT_CAPSULE_LIGHT=0), where MobileOverrideDeferredLightParameters sets DiffuseScale=1, SpecularScale=1
+	half3 Color = GetSimpleDynamicLighting(TranslatedWorldPosition, CameraVector, GBuffer.WorldNormal, 1.0,
+		GBuffer.DiffuseColor,
+		GBuffer.SpecularColor,
+		GBuffer.Roughness, SimpleLightData);
+
+	// MobileHDR applies PreExposure in tonemapper
+	Color *= View.PreExposure;
+	Color = SafeGetOutColor(Color);
+
+#if USE_GLES_FBF_DEFERRED
+	OutProxyAdditive.rgb = Color;
+#else
+	OutColor.rgb = Color;
+	OutColor.a = 1;
+#endif
+}
+
+#endif // !VERTEXSHADER

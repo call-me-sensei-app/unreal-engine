@@ -236,7 +236,10 @@ namespace UnrealBuildTool
 				}
 			}
 
-			Target.bCompileRecast = true;
+			if (Target.AppliedTrimProfiles.Count == 0)
+			{
+				Target.bCompileRecast = true;
+			}
 			Target.bCompileISPC = true;
 
 			// disable plugins by architecture (if we are compiling for multiple architectures, we still need to disable the plugin for all architectures)

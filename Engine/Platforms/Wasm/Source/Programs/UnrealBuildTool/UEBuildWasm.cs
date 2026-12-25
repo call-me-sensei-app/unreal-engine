@@ -329,6 +329,12 @@ namespace UnrealBuildTool
 
 			// One binary: Emscripten links a single .wasm
 			Target.LinkType = TargetLinkType.Monolithic;
+
+			// WasmPlatform.LTO ("thin" or "full") implies compile-time bitcode emission (bAllowLTCG) so ClangToolChain emits -flto[=thin].
+			if (!String.IsNullOrEmpty(Target.WasmPlatform.LTO))
+			{
+				Target.bAllowLTCG = true;
+			}
 		}
 
 		/// <summary>The AutoSDK line of UBT's SDK error: skipped, not "not found", while WASM_EMSDK_ROOT or EMSDK names the emsdk</summary>
@@ -450,6 +456,14 @@ namespace UnrealBuildTool
 			// Core's fetch backend subclasses WasmFS's backend classes (WasmFetchBackend.cpp includes "wasmfs/backend.h")
 			if (ModuleName == "Core")
 			{
+				if (Target.WasmPlatform.bNoPthread)
+				{
+					throw new BuildException("-WasmNoPthread (WasmPlatform.bNoPthread) is reserved for future single-threaded UE Wasm runtime support; UE's Emscripten main loop currently requires pthreads. For zero-pthread / zero-COOP-COEP sub-1 MB mobile WebView builds, use Track B UnrealNanoWeb (Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py).");
+				}
+				if (Target.WasmPlatform.bMinimalFileSystem)
+				{
+					throw new BuildException("-WasmMinimalFS (WasmPlatform.bMinimalFileSystem) is reserved until WasmFetchBackend.cpp is decoupled from WasmFS headers. For zero-WasmFS sub-1 MB builds, use Track B UnrealNanoWeb (Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py).");
+				}
 				Rules.PrivateIncludePaths.Add(DirectoryReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "system", "lib").FullName);
 				// Staging reads this from the receipt (WasmPlatform.Automation.cs): a build without ICU uses only the invariant culture
 				Rules.AdditionalPropertiesForReceipt.Add(WasmICUReceiptProperty, Target.bCompileICU ? "true" : "false");
@@ -483,6 +497,9 @@ namespace UnrealBuildTool
 			CompileEnvironment.Definitions.Add("UE_TRACEAUX_VFS_PATHS=0");
 			CompileEnvironment.Definitions.Add("WASM_SSE_EMULATION=" + (Target.WasmPlatform.bSseEmulation && Target.WasmPlatform.bSimd128 ? "1" : "0"));
 			CompileEnvironment.Definitions.Add("WITH_CHAOS_VISUAL_DEBUGGER=0");
+			CompileEnvironment.Definitions.Add("UE_WASM_NO_PTHREAD=" + (Target.WasmPlatform.bNoPthread ? "1" : "0"));
+			CompileEnvironment.Definitions.Add("UE_WASM_MINIMAL_FS=" + (Target.WasmPlatform.bMinimalFileSystem ? "1" : "0"));
+			CompileEnvironment.Definitions.Add("UE_WEBGPU_COMPAT_MODE=" + (Target.WasmPlatform.bWebGPUCompatMode ? "1" : "0"));
 			// A bare token (C++ stringifies it): string defines do not survive response-file quoting reliably
 			CompileEnvironment.Definitions.Add("UE_WASM_PROJECT_NAME=" + (Target.ProjectFile?.GetFileNameWithoutExtension() ?? Target.Name));
 		}

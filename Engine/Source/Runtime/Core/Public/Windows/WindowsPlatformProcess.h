@@ -215,6 +215,10 @@ public:
 	static CORE_API bool DeleteInterprocessSynchObject(FSemaphore * Object);
 	static CORE_API bool Daemonize();
 	static CORE_API void SetupGameThread();
+	static CORE_API void ApplyRealtimeGameThreadHints();
+	static CORE_API void TeardownGameThread();
+	static CORE_API void SetupRenderThread();
+	static CORE_API void TeardownRenderThread();
 	static CORE_API void SetupAudioThread();
 	static CORE_API void TeardownAudioThread();
 	static CORE_API bool IsFirstInstance();

@@ -5,10 +5,16 @@
 #include "Containers/StringConv.h"
 #include "Containers/UnrealString.h"
 #include "CoreGlobals.h"
+#include "HAL/IConsoleManager.h"
 #include "Logging/LogMacros.h"
+#include "Math/UnrealMathUtility.h"
+#include "Misc/CommandLine.h"
+#include "Misc/CoreMisc.h"
 #include "Misc/Paths.h"
 #include "Misc/Parse.h"
 #include "HAL/FileManager.h"
+
+#include <sys/prctl.h>
 
 const TCHAR* FLinuxPlatformProcess::BaseDir()
 {
@@ -107,4 +113,49 @@ FGenericPlatformProcess::EWaitAndForkResult FLinuxPlatformProcess::WaitAndFork()
 	}
 
 	return RetVal;
+}
+
+namespace LinuxPlatformProcessImpl
+{
+	static TAutoConsoleVariable<int32> CVarLinuxThreadQoSEnable(
+		TEXT("r.Linux.ThreadQoS.Enable"),
+		1,
+		TEXT("Enable tight timer-slack scheduling (PR_SET_TIMERSLACK) on GameThread & RenderThread in non-Editor Game/Client builds (default 1)."),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarLinuxThreadTimerSlackNs(
+		TEXT("r.Linux.ThreadQoS.TimerSlackNs"),
+		1000,
+		TEXT("Timer slack in nanoseconds passed to prctl(PR_SET_TIMERSLACK) for GameThread & RenderThread when r.Linux.ThreadQoS.Enable=1 (default 1000 = 1us)."),
+		ECVF_Default);
+
+	static void ApplyLinuxRealtimeThreadHints()
+	{
+		if (GIsEditor || IsRunningCommandlet() || IsRunningDedicatedServer())
+		{
+			return;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("NoLinuxThreadQoS")))
+		{
+			return;
+		}
+		if (CVarLinuxThreadQoSEnable.GetValueOnAnyThread() == 0)
+		{
+			return;
+		}
+#if defined(PR_SET_TIMERSLACK)
+		const unsigned long SlackNs = static_cast<unsigned long>(FMath::Clamp(CVarLinuxThreadTimerSlackNs.GetValueOnAnyThread(), 1, 500000));
+		(void)prctl(PR_SET_TIMERSLACK, SlackNs, 0, 0, 0);
+#endif
+	}
+}
+
+void FLinuxPlatformProcess::ApplyRealtimeGameThreadHints()
+{
+	LinuxPlatformProcessImpl::ApplyLinuxRealtimeThreadHints();
+}
+
+void FLinuxPlatformProcess::SetupRenderThread()
+{
+	LinuxPlatformProcessImpl::ApplyLinuxRealtimeThreadHints();
 }

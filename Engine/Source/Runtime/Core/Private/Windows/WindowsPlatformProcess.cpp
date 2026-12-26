@@ -13,11 +13,13 @@
 #include "HAL/PlatformAffinity.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/UnrealMemory.h"
 #include "Internationalization/Internationalization.h"
 #include "Logging/LogMacros.h"
 #include "Misc/AssertionMacros.h"
 #include "Misc/CommandLine.h"
+#include "Misc/CoreMisc.h"
 #include "Misc/AgentMode.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
@@ -2957,9 +2959,155 @@ FString FWindowsPlatformProcess::FProcEnumInfo::GetFullPath() const
 	return GetApplicationName(GetPID());
 }
 
+namespace WindowsPlatformProcessImpl
+{
+	static TAutoConsoleVariable<int32> CVarWindowsThreadQoSEnable(
+		TEXT("r.Windows.ThreadQoS.Enable"),
+		1,
+		TEXT("Enable Windows 11 EcoQoS opt-out and MMCSS 'Games' scheduling on GameThread & RenderThread in non-Editor Game/Client builds (default 1)."),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarWindowsThreadQoSUseMMCSS(
+		TEXT("r.Windows.ThreadQoS.UseMMCSS"),
+		1,
+		TEXT("Register GameThread & RenderThread with Windows MMCSS ('Games' profile) via avrt.dll when r.Windows.ThreadQoS.Enable=1 (default 1)."),
+		ECVF_Default);
+
+	static bool ShouldApplyWindowsRealtimeThreadHints()
+	{
+		if (GIsEditor || IsRunningCommandlet() || IsRunningDedicatedServer())
+		{
+			return false;
+		}
+		if (FParse::Param(FCommandLine::Get(), TEXT("NoWindowsThreadQoS")))
+		{
+			return false;
+		}
+		return CVarWindowsThreadQoSEnable.GetValueOnAnyThread() != 0;
+	}
+
+	using FAvRevertFn = BOOL(WINAPI*)(HANDLE);
+
+	struct FThreadMMCSSState
+	{
+		HANDLE AvrtHandle = nullptr;
+		FAvRevertFn RevertFn = nullptr;
+	};
+
+	// Explicit teardown only — never invoke AvRevertMmThreadCharacteristics from a thread_local
+	// destructor inside DllMain(DLL_THREAD_DETACH) where the Windows Loader Lock is held.
+	static FThreadMMCSSState& GetThreadMMCSSState()
+	{
+		thread_local FThreadMMCSSState State;
+		return State;
+	}
+
+	static void ApplyWindowsRealtimeThreadHints(bool bIsGameThread)
+	{
+		if (!ShouldApplyWindowsRealtimeThreadHints())
+		{
+			return;
+		}
+
+		// 1. Explicitly opt GameThread & RenderThread OUT of Windows 11 Hybrid P/E-core EcoQoS parking
+		//    (ControlMask = EXECUTION_SPEED, StateMask = 0 => high-performance QoS on Intel/AMD hybrid CPUs).
+#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION) && defined(THREAD_POWER_THROTTLING_EXECUTION_SPEED)
+		{
+			THREAD_POWER_THROTTLING_STATE ThreadThrottling;
+			FMemory::Memzero(&ThreadThrottling, sizeof(ThreadThrottling));
+			ThreadThrottling.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+			ThreadThrottling.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+			ThreadThrottling.StateMask = 0;
+			(void)::SetThreadInformation(::GetCurrentThread(), ThreadPowerThrottling, &ThreadThrottling, sizeof(ThreadThrottling));
+		}
+#endif
+
+		// 2. Keep 1ms timer resolution requests honored on Windows 11 even across brief focus transitions.
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION)
+		if (bIsGameThread)
+		{
+			PROCESS_POWER_THROTTLING_STATE ProcThrottling;
+			FMemory::Memzero(&ProcThrottling, sizeof(ProcThrottling));
+			ProcThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+			ProcThrottling.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+			ProcThrottling.StateMask = 0;
+			(void)::SetProcessInformation(::GetCurrentProcess(), ProcessPowerThrottling, &ProcThrottling, sizeof(ProcThrottling));
+		}
+#endif
+
+		// 3. Register with Windows Multimedia Class Scheduler Service ("Games") via System32-pinned avrt.dll
+		//    so GameThread/RenderThread receive protected multimedia scheduling without hard-linking avrt.lib.
+		if (CVarWindowsThreadQoSUseMMCSS.GetValueOnAnyThread() != 0)
+		{
+			FThreadMMCSSState& State = GetThreadMMCSSState();
+			if (!State.AvrtHandle)
+			{
+				using FAvSetCharacteristicsWFn = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+				using FAvSetPriorityFn = BOOL(WINAPI*)(HANDLE, int32);
+				static HMODULE AvrtDll = ::LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+				if (AvrtDll)
+				{
+					PRAGMA_DISABLE_CAST_FUNCTION_TYPE_MISMATCH_WARNINGS
+					static FAvSetCharacteristicsWFn SetCharacteristicsFn = (FAvSetCharacteristicsWFn)::GetProcAddress(AvrtDll, "AvSetMmThreadCharacteristicsW");
+					static FAvSetPriorityFn SetPriorityFn = (FAvSetPriorityFn)::GetProcAddress(AvrtDll, "AvSetMmThreadPriority");
+					static FAvRevertFn RevertFn = (FAvRevertFn)::GetProcAddress(AvrtDll, "AvRevertMmThreadCharacteristics");
+					PRAGMA_ENABLE_CAST_FUNCTION_TYPE_MISMATCH_WARNINGS
+
+					if (SetCharacteristicsFn && RevertFn)
+					{
+						DWORD TaskIndex = 0;
+						HANDLE Handle = SetCharacteristicsFn(L"Games", &TaskIndex);
+						if (Handle)
+						{
+							if (SetPriorityFn)
+							{
+								// AVRT_PRIORITY_HIGH = 1 for both GameThread and RenderThread
+								(void)SetPriorityFn(Handle, 1);
+							}
+							State.AvrtHandle = Handle;
+							State.RevertFn = RevertFn;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	static void RevertWindowsRealtimeThreadHints()
+	{
+		FThreadMMCSSState& State = GetThreadMMCSSState();
+		if (State.AvrtHandle && State.RevertFn)
+		{
+			State.RevertFn(State.AvrtHandle);
+			State.AvrtHandle = nullptr;
+			State.RevertFn = nullptr;
+		}
+	}
+}
+
 void FWindowsPlatformProcess::SetupGameThread()
 {
 	SetThreadName(TEXT("GameThread"));
+}
+
+void FWindowsPlatformProcess::ApplyRealtimeGameThreadHints()
+{
+	WindowsPlatformProcessImpl::ApplyWindowsRealtimeThreadHints(/*bIsGameThread=*/true);
+}
+
+void FWindowsPlatformProcess::TeardownGameThread()
+{
+	WindowsPlatformProcessImpl::RevertWindowsRealtimeThreadHints();
+}
+
+void FWindowsPlatformProcess::SetupRenderThread()
+{
+	WindowsPlatformProcessImpl::ApplyWindowsRealtimeThreadHints(/*bIsGameThread=*/false);
+}
+
+void FWindowsPlatformProcess::TeardownRenderThread()
+{
+	WindowsPlatformProcessImpl::RevertWindowsRealtimeThreadHints();
 }
 
 bool FWindowsPlatformProcess::IsFirstInstance()

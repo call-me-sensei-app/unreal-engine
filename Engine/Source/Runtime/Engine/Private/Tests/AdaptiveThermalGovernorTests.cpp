@@ -100,6 +100,21 @@ bool FAdaptiveThermalGovernorTransitionsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("t=41.0 cool GPU starts cooldown"), SM.Update(DriftSample, 41.0, DriftConfig), EThermalGovernorLevel::EarlyHeadroom);
 	TestEqual(TEXT("t=57.0 cool GPU completes cooldown -> Nominal"), SM.Update(DriftSample, 57.0, DriftConfig), EThermalGovernorLevel::Nominal);
 
+	// 9. Linux sysfs millidegree-Celsius headroom conversion & sensor/battery filtering
+	TestTrue(TEXT("Cool 45C -> 0.0 headroom"), FMath::IsNearlyEqual(FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(45000, 95000), 0.0f, 1e-4f));
+	TestTrue(TEXT("Warm 70C / 95C -> 0.5 headroom"), FMath::IsNearlyEqual(FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(70000, 95000), 0.5f, 1e-4f));
+	TestTrue(TEXT("Hot 95C / 95C -> 1.0 headroom"), FMath::IsNearlyEqual(FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(95000, 95000), 1.0f, 1e-4f));
+	TestTrue(TEXT("Invalid sensor reading returns -1"), FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(0, 95000) < 0.0f);
+	TestTrue(TEXT("Invalid trip point returns -1"), FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(70000, 40000) < 0.0f);
+	TestTrue(TEXT("x86_pkg_temp is eligible"), FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(TEXT("x86_pkg_temp")));
+	TestTrue(TEXT("amdgpu is eligible"), FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(TEXT("amdgpu")));
+	TestFalse(TEXT("iwlwifi_1 is excluded"), FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(TEXT("iwlwifi_1")));
+	TestFalse(TEXT("nvme sensor is excluded"), FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(TEXT("nvme-composite")));
+	TestTrue(TEXT("System battery accepted"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Battery"), TEXT("System")));
+	TestTrue(TEXT("Battery without scope file accepted"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Battery"), TEXT("")));
+	TestFalse(TEXT("Wireless peripheral battery excluded"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Battery"), TEXT("Device")));
+	TestFalse(TEXT("Mains supply excluded"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Mains"), TEXT("System")));
+
 	return true;
 }
 

@@ -5016,6 +5016,11 @@ int32 FEngineLoop::Init()
 	FAdaptiveThermalGovernor::Get().Init();
 	FHardwareCapabilityProbe::Get().InitAndRunIfNeeded();
 #endif
+#if PLATFORM_WINDOWS
+	FWindowsPlatformProcess::ApplyRealtimeGameThreadHints();
+#elif PLATFORM_LINUX
+	FLinuxPlatformProcess::ApplyRealtimeGameThreadHints();
+#endif
 
 	// Call init callbacks
 	{
@@ -5209,6 +5214,8 @@ void FEngineLoop::Exit()
 #endif
 #if PLATFORM_ANDROID
 	FAndroidPlatformPerformanceHint::Shutdown();
+#elif PLATFORM_WINDOWS
+	FWindowsPlatformProcess::TeardownGameThread();
 #endif
 
 	// shutdown visual logger and flush all data

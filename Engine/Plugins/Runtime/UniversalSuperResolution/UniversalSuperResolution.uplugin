@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Universal Super Resolution",
+	"Description": "Cross-platform hardware-aware spatial (1-pass SGSR-class & 2-pass edge-directed EASU+RCAS) and motion-guided temporal upscaler for Android, Linux, Windows, macOS, iOS, and consoles.",
+	"Category": "Rendering",
+	"CreatedBy": "Hyperbond Studio / call-me-sensei-app",
+	"CreatedByURL": "https://github.com/call-me-sensei-app/unreal-engine",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "UniversalSuperResolution",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	]
+}

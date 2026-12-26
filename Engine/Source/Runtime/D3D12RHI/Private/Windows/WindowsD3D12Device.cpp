@@ -21,6 +21,7 @@
 #include "IHeadMountedDisplayModule.h"
 #endif // WITH_ENGINE
 #include "GenericPlatform/GenericPlatformDriver.h"			// FGPUDriverInfo
+#include "RHIHardwareProbeCache.h"
 #include "RHIValidation.h"
 #include "RHIUtilities.h"
 
@@ -1499,12 +1500,69 @@ void FD3D12DynamicRHI::Init()
 
 	UE_LOGF(LogD3D12RHI, Log, "    GPU DeviceId: 0x%x (for the marketing name, search the web for \"GPU Device Id\")", AdapterDesc.DeviceId);
 
+	// Publish canonical per-(GPU, Driver, OS) fingerprint and load cached hardware micro-probe verdict
+	// BEFORE Adapter->InitializeDevices() so fail-closed verdicts apply consistently across device init.
+	bool bProbeFailedDriverCrash = false;
+	bool bProbeDisablesAsyncCompute = false;
+	{
+		const FString DriverToken = GRHIAdapterInternalDriverVersion.IsEmpty()
+			? (GRHIGlobals.GpuInfo.AdapterUserDriverVersion.IsEmpty() ? TEXT("0") : GRHIGlobals.GpuInfo.AdapterUserDriverVersion)
+			: GRHIAdapterInternalDriverVersion;
+		const FString Fingerprint = FRHIHardwareProbeCache::BuildCanonicalFingerprint(
+			GetName(),
+			GRHIAdapterName,
+			AdapterDesc.VendorId,
+			AdapterDesc.DeviceId,
+			DriverToken,
+			FPlatformMisc::GetOSVersion(),
+			static_cast<int32>(GMaxRHIShaderPlatform),
+			FPlatformMisc::NumberOfCores());
+		FRHIHardwareProbeCache::SetCanonicalFingerprint(Fingerprint);
+
+		FRHIHardwareProbeResult CachedProbeResult;
+		if (FRHIHardwareProbeCache::LoadForFingerprint(Fingerprint, CachedProbeResult))
+		{
+			FRHIHardwareProbeCache::SetActiveSessionResult(CachedProbeResult);
+			if (CachedProbeResult.Status == ERHIHardwareProbeStatus::FailedDriverCrash)
+			{
+				bProbeFailedDriverCrash = true;
+				bProbeDisablesAsyncCompute = true;
+				GSupportsEfficientAsyncCompute = false;
+				GRHIGlobals.SupportsAsyncComputeTransientAliasing = false;
+				UE_LOGF(LogD3D12RHI, Warning, "D3D12RHI: Previous hardware probe crashed for [%ls]; disabling async compute & transient aliasing (fail-closed).", *Fingerprint);
+			}
+			else if (CachedProbeResult.Status == ERHIHardwareProbeStatus::Passed)
+			{
+				if (!CachedProbeResult.bAsyncComputeBeneficial)
+				{
+					bProbeDisablesAsyncCompute = true;
+					GSupportsEfficientAsyncCompute = false;
+				}
+				UE_LOGF(LogD3D12RHI, Log, "D3D12RHI: Loaded HardwareProbeCache [%ls] (AsyncOverlap=%.1f%% [%ls], ParallelRecord=%.2fx, FP16=%.2fx).",
+					*Fingerprint,
+					CachedProbeResult.AsyncOverlapSpeedupPct,
+					CachedProbeResult.bAsyncComputeBeneficial ? TEXT("enabled") : TEXT("disabled"),
+					CachedProbeResult.ParallelRecordSpeedup,
+					CachedProbeResult.FP16SpeedupRatio);
+			}
+		}
+	}
+
 	// Create a device chain for the adapter we have chosen. This could be a single discrete card,
 	// a set discrete cards linked together (i.e. SLI/Crossfire) an Integrated device or any combination of the above
 	if (FD3D12Adapter* const Adapter = ChosenAdapter.Get())
 	{
 		check(Adapter->GetDesc().IsValid());
 		Adapter->InitializeDevices();
+	}
+
+	if (bProbeDisablesAsyncCompute)
+	{
+		GSupportsEfficientAsyncCompute = false;
+	}
+	if (bProbeFailedDriverCrash)
+	{
+		GRHIGlobals.SupportsAsyncComputeTransientAliasing = false;
 	}
 
 	if (GDevDisableD3DRuntimeBackgroundThreads)
@@ -2097,6 +2155,17 @@ void FD3D12DynamicRHI::Init()
 #if WITH_ENGINE
 	FHardwareInfo::RegisterHardwareInfo(NAME_RHI, TEXT("D3D12"));
 #endif
+
+	{
+		const float VramBudgetPct = (LocalVideoMemoryInfo.Budget > 0)
+			? (100.0f * static_cast<float>(LocalVideoMemoryInfo.CurrentUsage) / static_cast<float>(LocalVideoMemoryInfo.Budget))
+			: 0.0f;
+		UE_LOGF(LogD3D12RHI, Log, "D3D12RHI: Local VRAM usage=%.1f%% (%llu / %llu MB, UMA=%d)",
+			VramBudgetPct,
+			LocalVideoMemoryInfo.CurrentUsage / (1024ull * 1024ull),
+			LocalVideoMemoryInfo.Budget / (1024ull * 1024ull),
+			bIsUMA ? 1 : 0);
+	}
 
 	GRHISupportsTextureStreaming = true;
 	GRHISupportsFirstInstance = true;

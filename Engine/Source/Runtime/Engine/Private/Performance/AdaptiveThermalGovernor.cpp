@@ -28,6 +28,20 @@
 #include "Android/AndroidPlatformThermal.h"
 #endif
 
+#if PLATFORM_WINDOWS
+#include "Windows/WindowsPlatformMisc.h"
+#endif
+
+#if PLATFORM_LINUX
+#include "Async/Async.h"
+#include "Containers/StringConv.h"
+#include "HAL/PlatformProcess.h"
+#include <atomic>
+#include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogThermalGovernor, Log, All);
 
 namespace
@@ -309,8 +323,11 @@ EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::Update(
 		&& Sample.TargetFrameBudgetMs > 0.0f
 		&& Sample.GpuFrameTimeMs > 0.0f)
 	{
+		const float EffectiveDriftRatio = Sample.bBatteryMode
+			? FMath::Max(1.02f, Config.GpuDriftRatioThreshold - Config.BatteryModeHeadroomBias)
+			: Config.GpuDriftRatioThreshold;
 		const float Ratio = Sample.GpuFrameTimeMs / Sample.TargetFrameBudgetMs;
-		if (Ratio >= Config.GpuDriftRatioThreshold)
+		if (Ratio >= EffectiveDriftRatio)
 		{
 			if (GpuDriftStartTime < 0.0)
 			{
@@ -408,6 +425,249 @@ const TCHAR* FAdaptiveThermalGovernor::LexToString(EThermalGovernorLevel Level)
 	}
 }
 
+float FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(int32 CurrentMilliC, int32 TripMilliC, int32 AmbientBaselineMilliC)
+{
+	// Reject bogus/uninitialized sysfs readings (e.g. 0 mC, negative, or > 150C sensor faults)
+	if (CurrentMilliC <= 0 || CurrentMilliC > 150000 || TripMilliC <= AmbientBaselineMilliC + 10000 || TripMilliC > 150000)
+	{
+		return -1.0f;
+	}
+	const float Span = static_cast<float>(TripMilliC - AmbientBaselineMilliC);
+	const float Normalized = static_cast<float>(CurrentMilliC - AmbientBaselineMilliC) / Span;
+	return FMath::Clamp(Normalized, 0.0f, 1.25f);
+}
+
+bool FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(const FString& ZoneType)
+{
+	const FString Lower = ZoneType.TrimStartAndEnd().ToLower();
+	if (Lower.IsEmpty())
+	{
+		return false;
+	}
+	// Explicitly exclude non-SoC peripherals & noisy board/Wi-Fi/NVMe/skin sensors
+	if (Lower.Contains(TEXT("wifi")) || Lower.Contains(TEXT("iwl")) || Lower.Contains(TEXT("nvme"))
+		|| Lower.Contains(TEXT("battery")) || Lower.Contains(TEXT("charger")) || Lower.Contains(TEXT("skin"))
+		|| Lower.Contains(TEXT("ambient")) || Lower.Contains(TEXT("pch")) || Lower.Contains(TEXT("b0d4")))
+	{
+		return false;
+	}
+	return Lower.Contains(TEXT("x86_pkg")) || Lower.Contains(TEXT("coretemp")) || Lower.Contains(TEXT("k10temp"))
+		|| Lower.Contains(TEXT("zenpower")) || Lower.Contains(TEXT("amdgpu")) || Lower.Contains(TEXT("radeon"))
+		|| Lower.Contains(TEXT("nouveau")) || Lower.Contains(TEXT("cpu")) || Lower.Contains(TEXT("gpu"))
+		|| Lower.Contains(TEXT("soc")) || Lower.Contains(TEXT("apu")) || Lower.Contains(TEXT("tdie"))
+		|| Lower.Contains(TEXT("tctl")) || Lower.Contains(TEXT("tsens"));
+}
+
+bool FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(const FString& SupplyType, const FString& Scope)
+{
+	if (!SupplyType.TrimStartAndEnd().Equals(TEXT("Battery"), ESearchCase::IgnoreCase))
+	{
+		return false;
+	}
+	const FString TrimmedScope = Scope.TrimStartAndEnd();
+	// Exclude wireless mice/controllers/headsets (scope == "Device"); accept empty or "System"
+	return TrimmedScope.IsEmpty() || TrimmedScope.Equals(TEXT("System"), ESearchCase::IgnoreCase);
+}
+
+#if PLATFORM_LINUX
+namespace LinuxThermalAsync
+{
+	struct FCachedLinuxThermalZone
+	{
+		FString TempPath;
+		int32 TripMilliC = 95000;
+	};
+
+	static TArray<FCachedLinuxThermalZone> GCachedZones;
+	static TArray<FString> GCachedSystemBatteryStatusPaths;
+	static std::atomic<bool> GLinuxDiscoveryDone{ false };
+	static std::atomic<bool> GLinuxPollInFlight{ false };
+	static std::atomic<bool> GLinuxShutdown{ false };
+	static std::atomic<float> GLinuxCachedHeadroom{ -1.0f };
+	static std::atomic<bool> GLinuxCachedBattery{ false };
+
+	// Linux /sys/ pseudo-files report st_size == PAGE_SIZE (4096) via fstat() while returning only
+	// a few bytes from read(). UE's FFileHelper::LoadFileToString treats short reads vs cached st_size
+	// as errors and logs ReadFile warnings; read sysfs directly with POSIX open/read like UnixPlatformMisc.
+	static bool ReadLinuxSysfsSmallFile(const FString& Path, FString& OutText)
+	{
+		OutText.Reset();
+		FTCHARToUTF8 PathUtf8(*Path);
+		const int Fd = ::open(PathUtf8.Get(), O_RDONLY | O_CLOEXEC);
+		if (Fd < 0)
+		{
+			return false;
+		}
+		char Buffer[256];
+		const ssize_t BytesRead = ::read(Fd, Buffer, sizeof(Buffer) - 1);
+		::close(Fd);
+		if (BytesRead <= 0)
+		{
+			return false;
+		}
+		Buffer[BytesRead] = '\0';
+		OutText = FString(UTF8_TO_TCHAR(Buffer));
+		OutText.TrimStartAndEndInline();
+		return !OutText.IsEmpty();
+	}
+
+	static void ListLinuxSysfsDirectoryEntries(const char* DirPath, const char* PrefixFilter, TArray<FString>& OutNames)
+	{
+		OutNames.Reset();
+		DIR* Dir = ::opendir(DirPath);
+		if (!Dir)
+		{
+			return;
+		}
+		const size_t PrefixLen = PrefixFilter ? FCStringAnsi::Strlen(PrefixFilter) : 0;
+		while (struct dirent* Entry = ::readdir(Dir))
+		{
+			if (!Entry->d_name[0] || Entry->d_name[0] == '.')
+			{
+				continue;
+			}
+			if (PrefixLen > 0 && FCStringAnsi::Strncmp(Entry->d_name, PrefixFilter, PrefixLen) != 0)
+			{
+				continue;
+			}
+			OutNames.Add(FString(UTF8_TO_TCHAR(Entry->d_name)));
+		}
+		::closedir(Dir);
+	}
+
+	static void DiscoverLinuxSysfsOnce()
+	{
+		if (GLinuxDiscoveryDone.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+		GCachedZones.Reset();
+		GCachedSystemBatteryStatusPaths.Reset();
+
+		TArray<FString> Zones;
+		ListLinuxSysfsDirectoryEntries("/sys/class/thermal", "thermal_zone", Zones);
+		for (const FString& ZoneName : Zones)
+		{
+			const FString ZoneDir = FString::Printf(TEXT("/sys/class/thermal/%s"), *ZoneName);
+			FString ZoneType;
+			if (!ReadLinuxSysfsSmallFile(ZoneDir + TEXT("/type"), ZoneType)
+				|| !FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(ZoneType))
+			{
+				continue;
+			}
+
+			int32 HighestPassiveTrip = 0;
+			int32 LowestCriticalTrip = 0;
+			for (int32 TripIdx = 0; TripIdx < 8; ++TripIdx)
+			{
+				FString TripType;
+				FString TripTempStr;
+				if (!ReadLinuxSysfsSmallFile(FString::Printf(TEXT("%s/trip_point_%d_type"), *ZoneDir, TripIdx), TripType)
+					|| !ReadLinuxSysfsSmallFile(FString::Printf(TEXT("%s/trip_point_%d_temp"), *ZoneDir, TripIdx), TripTempStr))
+				{
+					continue;
+				}
+				const int32 TripMilliC = FCString::Atoi(*TripTempStr);
+				// Ignore low fan-ramp trip points (< 75C) so normal desktop temps never trigger false Emergency throttling
+				if (TripMilliC < 75000 || TripMilliC > 125000)
+				{
+					continue;
+				}
+				if (TripType.Equals(TEXT("passive"), ESearchCase::IgnoreCase))
+				{
+					HighestPassiveTrip = FMath::Max(HighestPassiveTrip, TripMilliC);
+				}
+				else if (TripType.Equals(TEXT("critical"), ESearchCase::IgnoreCase) || TripType.Equals(TEXT("hot"), ESearchCase::IgnoreCase))
+				{
+					LowestCriticalTrip = (LowestCriticalTrip == 0) ? TripMilliC : FMath::Min(LowestCriticalTrip, TripMilliC);
+				}
+			}
+
+			const int32 SelectedTrip = (HighestPassiveTrip > 0) ? HighestPassiveTrip
+				: ((LowestCriticalTrip > 0) ? LowestCriticalTrip : 95000);
+			GCachedZones.Add({ ZoneDir + TEXT("/temp"), SelectedTrip });
+		}
+
+		TArray<FString> Supplies;
+		ListLinuxSysfsDirectoryEntries("/sys/class/power_supply", nullptr, Supplies);
+		for (const FString& SupplyName : Supplies)
+		{
+			const FString SupplyDir = FString::Printf(TEXT("/sys/class/power_supply/%s"), *SupplyName);
+			FString TypeStr;
+			if (!ReadLinuxSysfsSmallFile(SupplyDir + TEXT("/type"), TypeStr))
+			{
+				continue;
+			}
+			FString ScopeStr;
+			ReadLinuxSysfsSmallFile(SupplyDir + TEXT("/scope"), ScopeStr);
+			if (FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TypeStr, ScopeStr))
+			{
+				GCachedSystemBatteryStatusPaths.Add(SupplyDir + TEXT("/status"));
+			}
+		}
+	}
+
+	static void KickAsyncPoll()
+	{
+		if (GLinuxShutdown.load(std::memory_order_acquire) || GLinuxPollInFlight.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, []()
+		{
+			DiscoverLinuxSysfsOnce();
+			if (!GLinuxShutdown.load(std::memory_order_acquire))
+			{
+				float WorstHeadroom = -1.0f;
+				for (const FCachedLinuxThermalZone& Zone : GCachedZones)
+				{
+					FString TempStr;
+					if (!ReadLinuxSysfsSmallFile(Zone.TempPath, TempStr))
+					{
+						continue;
+					}
+					const int32 MilliC = FCString::Atoi(*TempStr);
+					const float ZoneHeadroom = FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(MilliC, Zone.TripMilliC);
+					if (ZoneHeadroom > WorstHeadroom)
+					{
+						WorstHeadroom = ZoneHeadroom;
+					}
+				}
+				GLinuxCachedHeadroom.store(WorstHeadroom, std::memory_order_release);
+
+				bool bDischarging = false;
+				for (const FString& StatusPath : GCachedSystemBatteryStatusPaths)
+				{
+					FString StatusStr;
+					if (ReadLinuxSysfsSmallFile(StatusPath, StatusStr)
+						&& StatusStr.Equals(TEXT("Discharging"), ESearchCase::IgnoreCase))
+					{
+						bDischarging = true;
+						break;
+					}
+				}
+				GLinuxCachedBattery.store(bDischarging, std::memory_order_release);
+			}
+			GLinuxPollInFlight.store(false, std::memory_order_release);
+		});
+	}
+
+	static void ShutdownAsyncPoll()
+	{
+		GLinuxShutdown.store(true, std::memory_order_release);
+		while (GLinuxPollInFlight.load(std::memory_order_acquire))
+		{
+			FPlatformProcess::SleepNoStats(0.001f);
+		}
+		GCachedZones.Reset();
+		GCachedSystemBatteryStatusPaths.Reset();
+		GLinuxDiscoveryDone.store(false, std::memory_order_release);
+		GLinuxCachedHeadroom.store(-1.0f, std::memory_order_release);
+		GLinuxCachedBattery.store(false, std::memory_order_release);
+	}
+}
+#endif
+
 void FAdaptiveThermalGovernor::Init()
 {
 	if (bInitialized)
@@ -441,6 +701,13 @@ void FAdaptiveThermalGovernor::Init()
 		}
 	});
 #endif
+#if PLATFORM_LINUX
+	LinuxThermalAsync::GLinuxShutdown.store(false, std::memory_order_release);
+	if (ShouldGovernCurrentSession())
+	{
+		LinuxThermalAsync::KickAsyncPoll();
+	}
+#endif
 }
 
 void FAdaptiveThermalGovernor::Shutdown()
@@ -449,6 +716,10 @@ void FAdaptiveThermalGovernor::Shutdown()
 	{
 		return;
 	}
+
+#if PLATFORM_LINUX
+	LinuxThermalAsync::ShutdownAsyncPoll();
+#endif
 
 	if (PreLoadMapHandle.IsValid())
 	{
@@ -512,6 +783,13 @@ FThermalGovernorSample FAdaptiveThermalGovernor::CollectSample() const
 	Sample.ThresholdSevere = FMath::Min(Thresholds.Severe, 0.95f);
 
 	Sample.bBatteryMode = (FAndroidPlatformPerformanceHint::GetGameMode() == FAndroidPlatformPerformanceHint::EGameMode::Battery);
+#elif PLATFORM_WINDOWS
+	Sample.bBatteryMode = FPlatformMisc::IsRunningOnBattery() || FWindowsPlatformMisc::IsUsingBatterySaver();
+#elif PLATFORM_LINUX
+	Sample.HeadroomForecast = LinuxThermalAsync::GLinuxCachedHeadroom.load(std::memory_order_acquire);
+	Sample.bBatteryMode = LinuxThermalAsync::GLinuxCachedBattery.load(std::memory_order_acquire);
+	// Refresh cached sysfs sensors asynchronously on a background thread (zero GameThread ACPI stall).
+	LinuxThermalAsync::KickAsyncPoll();
 #endif
 
 	const uint32 GpuCycles = RHIGetGPUFrameCycles();

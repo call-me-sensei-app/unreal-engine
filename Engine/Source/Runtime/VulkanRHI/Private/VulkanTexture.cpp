@@ -237,7 +237,61 @@ void FVulkanTexture::ErrorInvalidViewType() const
 }
 
 
-static VkImageUsageFlags GetUsageFlagsFromCreateFlags(FVulkanDevice& InDevice, const ETextureCreateFlags& UEFlags)
+struct FHostTransferFormatCacheKey
+{
+	VkPhysicalDevice PhysicalDevice;
+	VkFormat Format;
+	VkImageTiling Tiling;
+
+	bool operator==(const FHostTransferFormatCacheKey& Other) const
+	{
+		return PhysicalDevice == Other.PhysicalDevice && Format == Other.Format && Tiling == Other.Tiling;
+	}
+
+	friend uint32 GetTypeHash(const FHostTransferFormatCacheKey& Key)
+	{
+		return HashCombine(HashCombine(GetTypeHash(Key.PhysicalDevice), GetTypeHash(static_cast<uint32>(Key.Format))), GetTypeHash(static_cast<uint32>(Key.Tiling)));
+	}
+};
+
+static bool FormatSupportsHostImageTransfer(FVulkanDevice& InDevice, VkFormat Format, VkImageTiling Tiling)
+{
+	if (Format == VK_FORMAT_UNDEFINED || InDevice.GetDeviceProperties().apiVersion < VK_API_VERSION_1_3)
+	{
+		return false;
+	}
+
+	static FRWLock GHostTransferFormatCacheLock;
+	static TMap<FHostTransferFormatCacheKey, bool> GHostTransferFormatCache;
+	const FHostTransferFormatCacheKey CacheKey{ InDevice.GetPhysicalHandle(), Format, Tiling };
+
+	{
+		FRWScopeLock ReadLock(GHostTransferFormatCacheLock, SLT_ReadOnly);
+		if (const bool* Cached = GHostTransferFormatCache.Find(CacheKey))
+		{
+			return *Cached;
+		}
+	}
+
+	VkFormatProperties3 FormatProps3;
+	ZeroVulkanStruct(FormatProps3, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+	VkFormatProperties2 FormatProps2;
+	ZeroVulkanStruct(FormatProps2, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2);
+	FormatProps2.pNext = &FormatProps3;
+	VulkanRHI::vkGetPhysicalDeviceFormatProperties2(InDevice.GetPhysicalHandle(), Format, &FormatProps2);
+	const VkFormatFeatureFlags2 Features = (Tiling == VK_IMAGE_TILING_LINEAR)
+		? FormatProps3.linearTilingFeatures
+		: FormatProps3.optimalTilingFeatures;
+	const bool bSupported = VKHasAllFlags(Features, VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+
+	{
+		FRWScopeLock WriteLock(GHostTransferFormatCacheLock, SLT_Write);
+		GHostTransferFormatCache.Add(CacheKey, bSupported);
+	}
+	return bSupported;
+}
+
+static VkImageUsageFlags GetUsageFlagsFromCreateFlags(FVulkanDevice& InDevice, const ETextureCreateFlags& UEFlags, VkFormat Format = VK_FORMAT_UNDEFINED, VkImageTiling Tiling = VK_IMAGE_TILING_OPTIMAL, uint8 NumSamples = 1)
 {
 	VkImageUsageFlags UsageFlags = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
 
@@ -267,9 +321,12 @@ static VkImageUsageFlags GetUsageFlagsFromCreateFlags(FVulkanDevice& InDevice, c
 	{
 		UsageFlags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	}
-	else if (InDevice.GetOptionalExtensions().HasEXTHostImageCopy)
+	else if (InDevice.GetOptionalExtensions().HasEXTHostImageCopy
+		&& (NumSamples <= 1)
+		&& !EnumHasAnyFlags(UEFlags, TexCreate_External | TexCreate_ReservedResource)
+		&& FormatSupportsHostImageTransfer(InDevice, Format, Tiling))
 	{
-		// non-targets can be initialized using host transfers
+		// non-targets can be initialized using host transfers when the format advertises VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT
 		UsageFlags |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
 	}
 
@@ -460,7 +517,7 @@ void FVulkanTexture::GenerateImageCreateInfo(
 		ImageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 	}
 
-	ImageCreateInfo.usage = GetUsageFlagsFromCreateFlags(InDevice, UEFlags);
+	ImageCreateInfo.usage = GetUsageFlagsFromCreateFlags(InDevice, UEFlags, ImageCreateInfo.format, ImageCreateInfo.tiling, InDesc.NumSamples);
 
 	if (EnumHasAnyFlags(UEFlags, TexCreate_External))
 	{
@@ -1447,6 +1504,8 @@ void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, cons
 		for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; MipIndex++)
 		{
 			VkMemoryToImageCopy& Region = Regions[MipIndex];
+			Region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
+			Region.pNext = nullptr;
 
 			check(MipOffset < BulkDataSize);
 
@@ -1481,16 +1540,20 @@ void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, cons
 	};
 	VERIFYVULKANRESULT(VulkanRHI::vkCopyMemoryToImageEXT(Device->GetHandle(), &CopyMemoryToImageInfo));
 
-	// Now queue up a barrier to execute on the GPU to bring it back to a read-only layout
-	{
-		FVulkanUploadContext& Context = FVulkanUploadContext::Get(RHICmdList);
-		FVulkanCommandBuffer& CommandBuffer = Context.GetCommandBuffer();
-		ensure(CommandBuffer.IsOutsideRenderPass());
+	// Queue up a barrier on the RHI execution thread (never mutating CmdList->UploadContext on the recording thread)
+	// and use Sync2-aware Barrier.Execute(&CommandBuffer).
+	TRefCountPtr<FVulkanTexture> KeepAlive(this);
+	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::HostUploadInitialDataBarrier"),
+		[KeepAlive = MoveTemp(KeepAlive), FullSubresourceRange](FRHICommandListBase& ExecutingCmdList)
+		{
+			FVulkanUploadContext& Context = FVulkanUploadContext::Get(ExecutingCmdList);
+			FVulkanCommandBuffer& CommandBuffer = Context.GetCommandBuffer();
+			ensure(CommandBuffer.IsOutsideRenderPass());
 
-		FVulkanPipelineBarrier Barrier;
-		Barrier.AddImageLayoutTransition(Image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, FullSubresourceRange);
-		Barrier.Execute(CommandBuffer.GetHandle());
-	}
+			FVulkanPipelineBarrier Barrier;
+			Barrier.AddImageLayoutTransition(KeepAlive->Image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, FullSubresourceRange);
+			Barrier.Execute(&CommandBuffer);
+		});
 }
 
 
@@ -1538,6 +1601,10 @@ FRHITextureInitializer FVulkanDynamicRHI::RHICreateTextureInitializer(FRHIComman
 		if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 		{
 			checkf(CreateDesc.BulkData, TEXT("InitAction was BulkData, but none was specified!"));
+			// Hold an owning ref across HostUploadInitialData so the RHI barrier lambda's KeepAlive
+			// (including synchronous RHICmdList.Bypass() execution) never drops refcount 1 -> 0 before
+			// FDefaultTextureInitializer takes ownership.
+			TRefCountPtr<FVulkanTexture> TextureRef(Texture);
 			Texture->HostUploadInitialData(RHICmdList, reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()), CreateDesc.BulkData->GetResourceBulkDataSize());
 
 			// Discard the bulk data's contents.

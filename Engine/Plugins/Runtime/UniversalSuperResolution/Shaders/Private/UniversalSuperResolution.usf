@@ -1,0 +1,535 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+// ============================================================================
+// Common HDR perceptual tone-compression & color-space helpers
+// ============================================================================
+
+float USRLuma(float3 Color)
+{
+	return dot(Color, float3(0.299f, 0.587f, 0.114f));
+}
+
+float3 USRSanitizeColor(float3 Color)
+{
+	return (any(isnan(Color)) || any(isinf(Color))) ? float3(0.0f, 0.0f, 0.0f) : max(Color, 0.0f);
+}
+
+float3 USRCompressHDR(float3 Color)
+{
+	float3 Safe = USRSanitizeColor(Color);
+	float Peak = max(Safe.r, max(Safe.g, Safe.b));
+	return Safe * rcp(1.0f + Peak);
+}
+
+float3 USRDecompressHDR(float3 Color)
+{
+	float3 Safe = clamp(USRSanitizeColor(Color), 0.0f, 0.9995f);
+	float Peak = max(Safe.r, max(Safe.g, Safe.b));
+	return Safe * rcp(max(1.0f - Peak, 1e-4f));
+}
+
+float3 USRRGBToYCoCg(float3 RGB)
+{
+	float Y  =  0.25f * RGB.r + 0.50f * RGB.g + 0.25f * RGB.b;
+	float Co =  0.50f * RGB.r                 - 0.50f * RGB.b;
+	float Cg = -0.25f * RGB.r + 0.50f * RGB.g - 0.25f * RGB.b;
+	return float3(Y, Co, Cg);
+}
+
+float3 USRYCoCgToRGB(float3 YCoCg)
+{
+	float T = YCoCg.x - YCoCg.z;
+	return float3(T + YCoCg.y, YCoCg.x + YCoCg.z, T - YCoCg.y);
+}
+
+float3 USRClipAABB(float3 BoxMin, float3 BoxMax, float3 History)
+{
+	float3 Center = 0.5f * (BoxMax + BoxMin);
+	float3 Extents = max(0.5f * (BoxMax - BoxMin), 1e-5f);
+	float3 Offset = History - Center;
+	float3 Units = abs(Offset / Extents);
+	float MaxUnit = max(Units.x, max(Units.y, Units.z));
+	return (MaxUnit > 1.0f) ? (Center + Offset / MaxUnit) : History;
+}
+
+float USRWindowedLanczos2(float DistSq, float Lob)
+{
+	// Fast rational approximation to Lanczos-2 (a = 2):
+	// ((2/5)*d^2 - 1)^2 * (25/16) - 9/16, windowed by (1 - w*d^2)^2
+	float B = 0.4f * DistSq - 1.0f;
+	float A = max(1.0f - Lob * DistSq, 0.0f);
+	B = B * B;
+	A = A * A;
+	B = (25.0f / 16.0f) * B - (9.0f / 16.0f);
+	return B * A;
+}
+
+// ============================================================================
+// Pass A: USRFastSpatialCS (1-Pass Mobile/TBDR Edge-Directed + Inline Sharpen)
+// ============================================================================
+
+Texture2D<float4> InputTexture;
+
+int2 InputViewRectMin;
+int2 InputViewRectMax;
+int2 OutputViewRectMin;
+int2 OutputViewSize;
+float2 InputViewSize;
+float2 InvInputViewSize;
+float2 InvOutputViewSize;
+float2 InputTextureInvExtent;
+float Sharpness;
+
+RWTexture2D<float4> OutColorTexture;
+
+float3 LoadClampedInput(int2 Coord)
+{
+	int2 Clamped = clamp(Coord, InputViewRectMin, InputViewRectMax - int2(1, 1));
+	return max(InputTexture.Load(int3(Clamped, 0)).rgb, 0.0f);
+}
+
+[numthreads(8, 8, 1)]
+void USRFastSpatialCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (int(DispatchThreadId.x) >= OutputViewSize.x || int(DispatchThreadId.y) >= OutputViewSize.y)
+	{
+		return;
+	}
+
+	const float2 OutUV = (float2(DispatchThreadId.xy) + 0.5f) * InvOutputViewSize;
+	const float2 SrcPos = float2(InputViewRectMin) + OutUV * InputViewSize - 0.5f;
+	const int2 Base = int2(floor(SrcPos));
+	const float2 Frac = saturate(SrcPos - float2(Base));
+
+	// Core 2x2 quad in perceptual HDR space
+	const float3 C00 = USRCompressHDR(LoadClampedInput(Base + int2(0, 0)));
+	const float3 C10 = USRCompressHDR(LoadClampedInput(Base + int2(1, 0)));
+	const float3 C01 = USRCompressHDR(LoadClampedInput(Base + int2(0, 1)));
+	const float3 C11 = USRCompressHDR(LoadClampedInput(Base + int2(1, 1)));
+
+	const float L00 = USRLuma(C00);
+	const float L10 = USRLuma(C10);
+	const float L01 = USRLuma(C01);
+	const float L11 = USRLuma(C11);
+
+	// Directional edge-adaptive interpolation (SGSR-inspired fast single-pass weight modulation)
+	const float EdgeDiagA = abs(L00 - L11);
+	const float EdgeDiagB = abs(L10 - L01);
+	const float EdgeDiff = EdgeDiagA - EdgeDiagB;
+	const float EdgeStrength = saturate(abs(EdgeDiff) * 4.0f);
+
+	// Smooth S-curve sharpening on fractional coordinates along high-contrast edges
+	const float2 SmoothFrac = Frac * Frac * (3.0f - 2.0f * Frac);
+	const float2 SteepFrac = lerp(Frac, SmoothFrac, 0.35f + 0.45f * EdgeStrength);
+
+	float W00 = (1.0f - SteepFrac.x) * (1.0f - SteepFrac.y);
+	float W10 = SteepFrac.x * (1.0f - SteepFrac.y);
+	float W01 = (1.0f - SteepFrac.x) * SteepFrac.y;
+	float W11 = SteepFrac.x * SteepFrac.y;
+
+	// Suppress cross-edge bleeding along strong diagonals
+	if (EdgeDiff > 0.0f)
+	{
+		// Stronger contrast across (00)-(11) => edge runs along (10)-(01)
+		const float Bias = 1.0f + 0.35f * EdgeStrength;
+		W10 *= Bias;
+		W01 *= Bias;
+	}
+	else if (EdgeDiff < 0.0f)
+	{
+		const float Bias = 1.0f + 0.35f * EdgeStrength;
+		W00 *= Bias;
+		W11 *= Bias;
+	}
+
+	const float InvWSum = rcp(max(W00 + W10 + W01 + W11, 1e-5f));
+	float3 Recon = (C00 * W00 + C10 * W10 + C01 * W01 + C11 * W11) * InvWSum;
+
+	// Inline contrast-adaptive sharpening against the 4 outer cardinal neighbors
+	const float Sharp = saturate(Sharpness);
+	if (Sharp > 1e-3f)
+	{
+		const int2 Nearest = int2(floor(SrcPos + 0.5f));
+		const float3 N = USRCompressHDR(LoadClampedInput(Nearest + int2(0, -1)));
+		const float3 S = USRCompressHDR(LoadClampedInput(Nearest + int2(0,  1)));
+		const float3 W = USRCompressHDR(LoadClampedInput(Nearest + int2(-1, 0)));
+		const float3 E = USRCompressHDR(LoadClampedInput(Nearest + int2( 1, 0)));
+
+		const float3 MinC = min(Recon, min(min(N, S), min(W, E)));
+		const float3 MaxC = max(Recon, max(max(N, S), max(W, E)));
+
+		const float MaxL = USRLuma(MaxC);
+		const float MinL = USRLuma(MinC);
+		const float Amp = saturate(min(MinL, 1.0f - MaxL) * rcp(max(MaxL, 1e-4f)));
+		const float Weight = -0.1875f * Sharp * sqrt(Amp);
+
+		const float3 CardinalAvg = 0.25f * (N + S + W + E);
+		Recon = clamp((Recon + 4.0f * Weight * CardinalAvg) * rcp(1.0f + 4.0f * Weight), MinC, MaxC);
+	}
+
+	// Preserve source alpha from nearest texel
+	const int2 AlphaCoord = clamp(int2(floor(SrcPos + 0.5f)), InputViewRectMin, InputViewRectMax - int2(1, 1));
+	const float Alpha = InputTexture.Load(int3(AlphaCoord, 0)).a;
+
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(Recon), Alpha);
+}
+
+// ============================================================================
+// Pass B1: USRSpatialEASUCS (12-Tap Directional Edge-Adaptive Spatial Upscale)
+// ============================================================================
+
+void AccumulateEdgeDirection(
+	inout float2 Dir,
+	inout float Len,
+	float Weight,
+	float LumaA, float LumaB, float LumaC, float LumaD, float LumaE)
+{
+	// 5-tap cross centered on C: B=top, A=left, D=right, E=bottom
+	float Dc = LumaD - LumaC;
+	float Cb = LumaC - LumaA;
+	float LenX = max(abs(Dc), abs(Cb));
+	LenX = (LenX > 1e-5f) ? rcp(LenX) : 0.0f;
+	float DirX = LumaD - LumaA;
+	Dir.x += DirX * Weight;
+	LenX = saturate(abs(DirX) * LenX);
+	LenX *= LenX;
+	Len += LenX * Weight;
+
+	float Ec = LumaE - LumaC;
+	float Ca = LumaC - LumaB;
+	float LenY = max(abs(Ec), abs(Ca));
+	LenY = (LenY > 1e-5f) ? rcp(LenY) : 0.0f;
+	float DirY = LumaE - LumaB;
+	Dir.y += DirY * Weight;
+	LenY = saturate(abs(DirY) * LenY);
+	LenY *= LenY;
+	Len += LenY * Weight;
+}
+
+void AccumulateTap(
+	inout float3 ColorAcc,
+	inout float WeightAcc,
+	float2 Offset,
+	float2 Dir,
+	float2 Scale,
+	float Lob,
+	float ClipRadius,
+	float3 TapColor)
+{
+	// Rotate offset into edge-aligned coordinate frame and scale elliptically
+	float RotX = Offset.x * Dir.x + Offset.y * Dir.y;
+	float RotY = Offset.x * (-Dir.y) + Offset.y * Dir.x;
+	RotX *= Scale.x;
+	RotY *= Scale.y;
+	float DistSq = min(RotX * RotX + RotY * RotY, ClipRadius);
+	float W = USRWindowedLanczos2(DistSq, Lob);
+	ColorAcc += TapColor * W;
+	WeightAcc += W;
+}
+
+[numthreads(8, 8, 1)]
+void USRSpatialEASUCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (int(DispatchThreadId.x) >= OutputViewSize.x || int(DispatchThreadId.y) >= OutputViewSize.y)
+	{
+		return;
+	}
+
+	const float2 OutUV = (float2(DispatchThreadId.xy) + 0.5f) * InvOutputViewSize;
+	const float2 SrcPos = float2(InputViewRectMin) + OutUV * InputViewSize - 0.5f;
+	const int2 Base = int2(floor(SrcPos));
+	const float2 F = saturate(SrcPos - float2(Base));
+
+	// 12-tap cross layout around core quad (f, g, j, k):
+	//       b c
+	//     e f g h
+	//     i j k l
+	//       n o
+	const float3 B = USRCompressHDR(LoadClampedInput(Base + int2( 0, -1)));
+	const float3 C = USRCompressHDR(LoadClampedInput(Base + int2( 1, -1)));
+	const float3 E = USRCompressHDR(LoadClampedInput(Base + int2(-1,  0)));
+	const float3 F0 = USRCompressHDR(LoadClampedInput(Base + int2( 0,  0)));
+	const float3 G = USRCompressHDR(LoadClampedInput(Base + int2( 1,  0)));
+	const float3 H = USRCompressHDR(LoadClampedInput(Base + int2( 2,  0)));
+	const float3 I = USRCompressHDR(LoadClampedInput(Base + int2(-1,  1)));
+	const float3 J = USRCompressHDR(LoadClampedInput(Base + int2( 0,  1)));
+	const float3 K = USRCompressHDR(LoadClampedInput(Base + int2( 1,  1)));
+	const float3 L = USRCompressHDR(LoadClampedInput(Base + int2( 2,  1)));
+	const float3 N = USRCompressHDR(LoadClampedInput(Base + int2( 0,  2)));
+	const float3 O = USRCompressHDR(LoadClampedInput(Base + int2( 1,  2)));
+
+	const float LB = USRLuma(B); const float LC = USRLuma(C);
+	const float LE = USRLuma(E); const float LF = USRLuma(F0); const float LG = USRLuma(G); const float LH = USRLuma(H);
+	const float LI = USRLuma(I); const float LJ = USRLuma(J);  const float LK = USRLuma(K); const float LL = USRLuma(L);
+	const float LN = USRLuma(N); const float LO = USRLuma(O);
+
+	float2 Dir = float2(0.0f, 0.0f);
+	float Len = 0.0f;
+	AccumulateEdgeDirection(Dir, Len, (1.0f - F.x) * (1.0f - F.y), LE, LB, LF, LG, LJ);
+	AccumulateEdgeDirection(Dir, Len, F.x * (1.0f - F.y),          LF, LC, LG, LH, LK);
+	AccumulateEdgeDirection(Dir, Len, (1.0f - F.x) * F.y,          LI, LF, LJ, LK, LN);
+	AccumulateEdgeDirection(Dir, Len, F.x * F.y,                   LJ, LG, LK, LL, LO);
+
+	float DirLenSq = dot(Dir, Dir);
+	bool bZeroDir = (DirLenSq < 1e-6f);
+	Dir = bZeroDir ? float2(1.0f, 0.0f) : (Dir * rsqrt(DirLenSq));
+
+	Len = Len * 0.5f;
+	Len *= Len;
+
+	// Stretch elliptical kernel along edge while narrowing across edge
+	float Stretch = rcp(max(abs(Dir.x), abs(Dir.y)));
+	float2 Scale = float2(
+		1.0f + (Stretch - 1.0f) * Len,
+		1.0f - 0.5f * Len);
+
+	float Lob = 0.5f + ((1.0f / 4.0f - 0.04f) - 0.5f) * Len;
+	float ClipRadius = rcp(Lob);
+
+	float3 ColorAcc = float3(0.0f, 0.0f, 0.0f);
+	float WeightAcc = 0.0f;
+	AccumulateTap(ColorAcc, WeightAcc, float2( 0.0f, -1.0f) - F, Dir, Scale, Lob, ClipRadius, B);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 1.0f, -1.0f) - F, Dir, Scale, Lob, ClipRadius, C);
+	AccumulateTap(ColorAcc, WeightAcc, float2(-1.0f,  0.0f) - F, Dir, Scale, Lob, ClipRadius, E);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 0.0f,  0.0f) - F, Dir, Scale, Lob, ClipRadius, F0);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 1.0f,  0.0f) - F, Dir, Scale, Lob, ClipRadius, G);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 2.0f,  0.0f) - F, Dir, Scale, Lob, ClipRadius, H);
+	AccumulateTap(ColorAcc, WeightAcc, float2(-1.0f,  1.0f) - F, Dir, Scale, Lob, ClipRadius, I);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 0.0f,  1.0f) - F, Dir, Scale, Lob, ClipRadius, J);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 1.0f,  1.0f) - F, Dir, Scale, Lob, ClipRadius, K);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 2.0f,  1.0f) - F, Dir, Scale, Lob, ClipRadius, L);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 0.0f,  2.0f) - F, Dir, Scale, Lob, ClipRadius, N);
+	AccumulateTap(ColorAcc, WeightAcc, float2( 1.0f,  2.0f) - F, Dir, Scale, Lob, ClipRadius, O);
+
+	// Anti-ringing clamp to exact 4-corner local gamut
+	const float3 Min4 = min(min(F0, G), min(J, K));
+	const float3 Max4 = max(max(F0, G), max(J, K));
+	float3 FinalColor = clamp(ColorAcc * rcp(max(WeightAcc, 1e-5f)), Min4, Max4);
+
+	const int2 AlphaCoord = clamp(int2(floor(SrcPos + 0.5f)), InputViewRectMin, InputViewRectMax - int2(1, 1));
+	const float Alpha = InputTexture.Load(int3(AlphaCoord, 0)).a;
+
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(FinalColor), Alpha);
+}
+
+// ============================================================================
+// Pass B2: USRSpatialRCASCS (5-Tap Robust Contrast-Adaptive Sharpening)
+// ============================================================================
+
+[numthreads(8, 8, 1)]
+void USRSpatialRCASCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (int(DispatchThreadId.x) >= OutputViewSize.x || int(DispatchThreadId.y) >= OutputViewSize.y)
+	{
+		return;
+	}
+
+	const int2 BaseCoord = InputViewRectMin + int2(DispatchThreadId.xy);
+	const float4 CenterSample = InputTexture.Load(int3(clamp(BaseCoord, InputViewRectMin, InputViewRectMax - int2(1, 1)), 0));
+	const float Sharp = saturate(Sharpness);
+
+	if (Sharp <= 1e-3f)
+	{
+		OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = CenterSample;
+		return;
+	}
+
+	const float3 E = USRCompressHDR(CenterSample.rgb);
+	const float3 B = USRCompressHDR(LoadClampedInput(BaseCoord + int2( 0, -1)));
+	const float3 D = USRCompressHDR(LoadClampedInput(BaseCoord + int2(-1,  0)));
+	const float3 F = USRCompressHDR(LoadClampedInput(BaseCoord + int2( 1,  0)));
+	const float3 H = USRCompressHDR(LoadClampedInput(BaseCoord + int2( 0,  1)));
+
+	const float LB = USRLuma(B);
+	const float LD = USRLuma(D);
+	const float LE = USRLuma(E);
+	const float LF = USRLuma(F);
+	const float LH = USRLuma(H);
+
+	// Noise attenuation: reduce sharpening on high-frequency salt-and-pepper noise
+	const float NeighborAvgL = 0.25f * (LB + LD + LF + LH);
+	const float NoiseRange = max(abs(NeighborAvgL - LE), 1e-4f);
+	const float MaxRange = max(max(max(LB, LD), max(LF, LH)), LE) - min(min(min(LB, LD), min(LF, LH)), LE);
+	const float NoiseAtten = saturate(1.0f - 0.5f * saturate(NoiseRange * rcp(max(MaxRange, 1e-4f))));
+
+	const float3 Min4 = min(min(B, D), min(F, H));
+	const float3 Max4 = max(max(B, D), max(F, H));
+
+	const float3 Min5 = min(Min4, E);
+	const float3 Max5 = max(Max4, E);
+
+	// Bound upper sharpening headroom in Reinhard-compressed HDR space so high-luminance specular
+	// peaks (e.g. 100.0f sun glints at Max5~0.99) never approach the decompression asymptote at 1.0.
+	const float3 UpperCap = lerp(Max5, float3(1.0f, 1.0f, 1.0f), 0.20f);
+	const float3 HitMin = Min5 * rcp(max(4.0f * Max4, 1e-4f));
+	const float3 HitMax = (UpperCap - Max5) * rcp(min(4.0f * Min4 - 4.0f * UpperCap, -1e-4f));
+	const float3 LobeRGB = max(-HitMin, HitMax);
+	const float Lobe = max(-0.1875f, min(max(LobeRGB.r, max(LobeRGB.g, LobeRGB.b)), 0.0f)) * Sharp * NoiseAtten;
+
+	const float3 Sharpened = (Lobe * (B + D + F + H) + E) * rcp(1.0f + 4.0f * Lobe);
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(Sharpened), CenterSample.a);
+}
+
+// ============================================================================
+// Pass C: USRTemporalAccumCS (Motion-Guided Lightweight Temporal Upscaling)
+// ============================================================================
+
+Texture2D<float4> SceneColorTexture;
+Texture2D<float> SceneDepthTexture;
+Texture2D<ENCODED_VELOCITY_TYPE> SceneVelocityTexture;
+Texture2D<float4> HistoryColorTexture;
+SamplerState LinearClampSampler;
+
+int2 DepthViewRectMin;
+int2 VelocityViewRectMin;
+float2 TemporalJitterPixels;
+float2 HistoryInvSize;
+float ExposureScale;
+float BaseBlendWeight;
+uint bHasVelocityTexture;
+uint bResetHistory;
+
+RWTexture2D<float4> OutHistoryTexture;
+
+float3 SampleHistoryCatmullRom(float2 UV)
+{
+	// 5-tap optimized Catmull-Rom history fetch to prevent temporal blur
+	const float2 TexSize = float2(OutputViewSize);
+	const float2 SamplePos = UV * TexSize;
+	const float2 TexPos1 = floor(SamplePos - 0.5f) + 0.5f;
+	const float2 F = SamplePos - TexPos1;
+
+	const float2 W0 = F * (-0.5f + F * (1.0f - 0.5f * F));
+	const float2 W1 = 1.0f + F * F * (-2.5f + 1.5f * F);
+	const float2 W2 = F * (0.5f + F * (2.0f - 1.5f * F));
+	const float2 W3 = F * F * (-0.5f + 0.5f * F);
+
+	const float2 W12 = W1 + W2;
+	const float2 Offset12 = W2 / max(W12, 1e-5f);
+
+	const float2 TexPos0 = (TexPos1 - 1.0f) * HistoryInvSize;
+	const float2 TexPos3 = (TexPos1 + 2.0f) * HistoryInvSize;
+	const float2 TexPos12 = (TexPos1 + Offset12) * HistoryInvSize;
+
+	float3 Result = float3(0.0f, 0.0f, 0.0f);
+	float WeightSum = 0.0f;
+
+	float w;
+	w = W12.x * W0.y;  Result += HistoryColorTexture.SampleLevel(LinearClampSampler, float2(TexPos12.x, TexPos0.y), 0).rgb * w;  WeightSum += w;
+	w = W0.x  * W12.y; Result += HistoryColorTexture.SampleLevel(LinearClampSampler, float2(TexPos0.x,  TexPos12.y), 0).rgb * w; WeightSum += w;
+	w = W12.x * W12.y; Result += HistoryColorTexture.SampleLevel(LinearClampSampler, float2(TexPos12.x, TexPos12.y), 0).rgb * w; WeightSum += w;
+	w = W3.x  * W12.y; Result += HistoryColorTexture.SampleLevel(LinearClampSampler, float2(TexPos3.x,  TexPos12.y), 0).rgb * w; WeightSum += w;
+	w = W12.x * W3.y;  Result += HistoryColorTexture.SampleLevel(LinearClampSampler, float2(TexPos12.x, TexPos3.y), 0).rgb * w;  WeightSum += w;
+
+	return max(Result * rcp(max(WeightSum, 1e-5f)), 0.0f);
+}
+
+[numthreads(8, 8, 1)]
+void USRTemporalAccumCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (int(DispatchThreadId.x) >= OutputViewSize.x || int(DispatchThreadId.y) >= OutputViewSize.y)
+	{
+		return;
+	}
+
+	const float2 OutUV = (float2(DispatchThreadId.xy) + 0.5f) * InvOutputViewSize;
+
+	// Account for subpixel temporal jitter when mapping output UV into low-res input space
+	// (matches SceneVisibility ViewToClip projection jitter and TemporalAA.usf sign convention).
+	const float2 SrcPosF = float2(InputViewRectMin) + OutUV * InputViewSize - 0.5f + TemporalJitterPixels;
+	const int2 CenterCoord = clamp(int2(floor(SrcPosF + 0.5f)), InputViewRectMin, InputViewRectMax - int2(1, 1));
+
+	// Current spatial estimate via edge-clamped bilinear sample inside InputViewRect
+	const float2 ClampedSrcPos = clamp(SrcPosF, float2(InputViewRectMin), float2(InputViewRectMax - int2(1, 1)));
+	const float2 SampleUV = (ClampedSrcPos + 0.5f) * InputTextureInvExtent;
+	const float4 CurrentSample = SceneColorTexture.SampleLevel(LinearClampSampler, SampleUV, 0);
+	const float3 CurrentComp = USRCompressHDR(CurrentSample.rgb);
+
+	// 3x3 neighborhood YCoCg variance bounds + closest-depth velocity dilation (reversed-Z: max DeviceZ = closest)
+	float3 M1 = float3(0.0f, 0.0f, 0.0f);
+	float3 M2 = float3(0.0f, 0.0f, 0.0f);
+	float3 MinYCoCg = float3(1e6f, 1e6f, 1e6f);
+	float3 MaxYCoCg = float3(-1e6f, -1e6f, -1e6f);
+
+	float BestDepth = -1.0f;
+	int2 BestOffset = int2(0, 0);
+
+	[unroll]
+	for (int dy = -1; dy <= 1; ++dy)
+	{
+		[unroll]
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			const int2 TapCoord = clamp(CenterCoord + int2(dx, dy), InputViewRectMin, InputViewRectMax - int2(1, 1));
+			const float3 TapComp = USRCompressHDR(SceneColorTexture.Load(int3(TapCoord, 0)).rgb);
+			const float3 YCC = USRRGBToYCoCg(TapComp);
+			M1 += YCC;
+			M2 += YCC * YCC;
+			MinYCoCg = min(MinYCoCg, YCC);
+			MaxYCoCg = max(MaxYCoCg, YCC);
+
+			const int2 LocalTap = TapCoord - InputViewRectMin;
+			const float TapZ = SceneDepthTexture.Load(int3(DepthViewRectMin + LocalTap, 0));
+			if (TapZ > BestDepth)
+			{
+				BestDepth = TapZ;
+				BestOffset = LocalTap;
+			}
+		}
+	}
+
+	const float3 Mean = M1 * (1.0f / 9.0f);
+	const float3 Variance = max(M2 * (1.0f / 9.0f) - Mean * Mean, 0.0f);
+	const float3 StdDev = sqrt(Variance);
+
+	float3 FinalComp = CurrentComp;
+	if (bResetHistory == 0u)
+	{
+		// Compute reprojected previous UV from dilated closest depth + dynamic object velocity
+		const float2 DilatedUV = (float2(BestOffset) + 0.5f) * InvInputViewSize;
+		const float2 ScreenPos = ViewportUVToScreenPos(DilatedUV);
+		const float4 ThisClip = float4(ScreenPos, max(BestDepth, 0.0f), 1.0f);
+		const float4 PrevClip = mul(ThisClip, View.ClipToPrevClip);
+		const float2 PrevScreenPos = (abs(PrevClip.w) > 1e-6f) ? (PrevClip.xy / PrevClip.w) : ScreenPos;
+		float2 VelocityScreenPos = AdjustClipToPrevClipForProjectionType(ScreenPos - PrevScreenPos, max(BestDepth, 0.0f));
+
+		if (bHasVelocityTexture != 0u)
+		{
+			const ENCODED_VELOCITY_TYPE EncodedVel = SceneVelocityTexture.Load(int3(VelocityViewRectMin + BestOffset, 0));
+			if (EncodedVel.x > 0)
+			{
+				VelocityScreenPos = DecodeVelocityFromTexture(EncodedVel).xy;
+			}
+		}
+
+		// ScreenPos (+X right, +Y up) -> UV (+X right, +Y down)
+		const float2 MotionUV = float2(-0.5f * VelocityScreenPos.x, 0.5f * VelocityScreenPos.y);
+		const float2 PrevUV = OutUV + MotionUV;
+
+		const bool bValidPrevUV = all(PrevUV >= 0.0f) && all(PrevUV <= 1.0f);
+		if (bValidPrevUV)
+		{
+			const float3 RawHistory = SampleHistoryCatmullRom(PrevUV) * ExposureScale;
+			const float3 HistoryYCC = USRRGBToYCoCg(USRCompressHDR(RawHistory));
+
+			// Tighten variance clipping under rapid motion to prevent ghosting while keeping static edges crisp
+			const float MotionPixels = length(MotionUV * float2(OutputViewSize));
+			const float Gamma = lerp(1.25f, 0.85f, saturate(MotionPixels * 0.15f));
+			const float3 BoxMin = max(MinYCoCg, Mean - Gamma * StdDev);
+			const float3 BoxMax = min(MaxYCoCg, Mean + Gamma * StdDev);
+			const float3 ClippedHistoryComp = max(USRYCoCgToRGB(USRClipAABB(BoxMin, BoxMax, HistoryYCC)), 0.0f);
+
+			const float Alpha = clamp(BaseBlendWeight + 0.14f * saturate(MotionPixels * 0.10f), 0.04f, 0.50f);
+			FinalComp = lerp(ClippedHistoryComp, CurrentComp, Alpha);
+		}
+	}
+
+	const float3 FinalLinear = USRSanitizeColor(USRDecompressHDR(FinalComp));
+	const float SafeAlpha = (isnan(CurrentSample.a) || isinf(CurrentSample.a)) ? 1.0f : CurrentSample.a;
+	const float4 OutputValue = float4(FinalLinear, SafeAlpha);
+	OutHistoryTexture[DispatchThreadId.xy] = OutputValue;
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = OutputValue;
+}

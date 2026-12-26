@@ -357,6 +357,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		FMemory::ClearAndDisableTLSCachesOnCurrentThread();
 #if PLATFORM_ANDROID
 		FAndroidPlatformPerformanceHint::UnregisterThread(FAndroidPlatformPerformanceHint::EThreadRole::RenderThread);
+#elif PLATFORM_WINDOWS
+		FWindowsPlatformProcess::TeardownRenderThread();
 #endif
 		return 0;
 	}

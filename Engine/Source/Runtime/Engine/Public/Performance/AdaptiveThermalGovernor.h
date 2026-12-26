@@ -152,6 +152,18 @@ public:
 	/** Returns human-readable name for a governor level. */
 	static const TCHAR* LexToString(EThermalGovernorLevel Level);
 
+	/**
+	 * Pure deterministic converter from Linux sysfs millidegree-Celsius sensor readings
+	 * into normalized [0.0, 1.0+] thermal headroom forecast (returns -1.0f if invalid).
+	 */
+	static float ComputeThermalHeadroomFromMilliC(int32 CurrentMilliC, int32 TripMilliC, int32 AmbientBaselineMilliC = 45000);
+
+	/** Returns true if a Linux /sys/class/thermal/thermal_zoneN/type string represents a CPU/GPU/SoC package sensor. */
+	static bool IsEligibleLinuxThermalZoneType(const FString& ZoneType);
+
+	/** Returns true if a Linux /sys/class/power_supply/<name> entry represents a system battery (excluding wireless peripherals). */
+	static bool IsSystemBatteryPowerSupply(const FString& SupplyType, const FString& Scope);
+
 	/** Fires on GameThread whenever the active thermal level changes. */
 	FOnThermalGovernorLevelChanged OnLevelChanged;
 

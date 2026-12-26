@@ -317,10 +317,37 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 
 	DeviceInfo.pEnabledFeatures = &PhysicalDeviceFeatures.Core_1_0;
 
+	bool bArmedDeviceInitSentinel = false;
+	FString ArmedSentinelFingerprint;
+	if (OptionalDeviceExtensions.HasEXTHostImageCopy)
+	{
+		IConsoleVariable* HostImageCopyVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Vulkan.AllowHostImageCopy"));
+		const bool bHostImageCopyAutoProbe = (HostImageCopyVar != nullptr && HostImageCopyVar->GetInt() < 0);
+		const FRHIHardwareProbeResult ActiveProbe = FRHIHardwareProbeCache::GetActiveSessionResult();
+		if (bHostImageCopyAutoProbe && ActiveProbe.Status == ERHIHardwareProbeStatus::NotRun)
+		{
+			// Fail-closed: arm the device-init watchdog BEFORE enabling VK_EXT_host_image_copy in VkDeviceCreateInfo.
+			if (FRHIHardwareProbeCache::ShouldAutoProbeEarly())
+			{
+				ArmedSentinelFingerprint = FRHIHardwareProbeCache::GetCanonicalFingerprint();
+				bArmedDeviceInitSentinel = FRHIHardwareProbeCache::BeginDeviceInitSentinel(ArmedSentinelFingerprint);
+			}
+			if (!bArmedDeviceInitSentinel)
+			{
+				OptionalDeviceExtensions.HasEXTHostImageCopy = false;
+			}
+		}
+	}
+
 	for (TUniquePtr<FVulkanDeviceExtension>& UEExtension : UEExtensions)
 	{
 		if (UEExtension->InUse())
 		{
+			if (!OptionalDeviceExtensions.HasEXTHostImageCopy
+				&& FCStringAnsi::Strcmp(UEExtension->GetExtensionName(), VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME) == 0)
+			{
+				continue;
+			}
 			DeviceExtensions.Add(UEExtension->GetExtensionName());
 			UEExtension->PreCreateDevice(DeviceInfo);
 		}
@@ -337,8 +364,6 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 	int32 GfxQueueFamilyIndex = -1;
 	int32 ComputeQueueFamilyIndex = -1;
 	int32 TransferQueueFamilyIndex = -1;
-	bool bArmedDeviceInitSentinel = false;
-	FString ArmedSentinelFingerprint;
 	UE_LOGF(LogVulkanRHI, Display, "Found %d Queue Families", QueueFamilyProps.Num());
 	uint32 NumPriorities = 0;
 	for (int32 FamilyIndex = 0; FamilyIndex < QueueFamilyProps.Num(); ++FamilyIndex)
@@ -391,7 +416,7 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 				OptionalDeviceExtensions.HasKHRMaintenance9)
 			{
 				bool bAllowThisComputeQueue = true;
-				if (bLaunch1ProbeCandidate)
+				if (bLaunch1ProbeCandidate && !bArmedDeviceInitSentinel)
 				{
 					// Fail-closed: arm a dedicated device-init watchdog sentinel before vkCreateDevice with a second queue family.
 					// If we cannot durably persist the sentinel, do NOT risk an unprotected Launch-1 dual-queue device creation.

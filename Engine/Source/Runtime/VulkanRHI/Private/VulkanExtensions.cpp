@@ -11,6 +11,7 @@
 
 #include "RHICore.h"
 #include "RHICoreNvidiaAftermath.h"
+#include "RHIHardwareProbeCache.h"
 
 // ADDING A NEW EXTENSION:
 // 
@@ -119,9 +120,10 @@ TAutoConsoleVariable<int32> GVulkanAllowGraphicPipelineLibraryCVar(
 TAutoConsoleVariable<int32> GVulkanAllowHostImageCopyCVar(
 	TEXT("r.Vulkan.AllowHostImageCopy"),
 	0,
-	TEXT("Enables the use of VK_EXT_host_image_copy to avoid an extra copy on unified memory devices. \n")
-	TEXT("0: Do not enable support for Host Image Copy (default)\n")
-	TEXT("1: Enable Host Image Copy"),
+	TEXT("Enables the use of VK_EXT_host_image_copy to avoid an extra staging copy on unified memory devices.\n")
+	TEXT("-1: Opt-in auto-enable on Unified Memory GPUs (Android UMA / Linux integrated APU) with clean HardwareProbeCache\n")
+	TEXT("0: Do not enable support for Host Image Copy (safe default until physical Vulkan 1.4 device soak)\n")
+	TEXT("1: Force enable Host Image Copy when supported"),
 	ECVF_ReadOnly
 );
 
@@ -2557,10 +2559,25 @@ class FVulkanEXTHostImageCopyExtension : public FVulkanDeviceExtension
 {
 public:
 
-	FVulkanEXTHostImageCopyExtension(FVulkanDevice* InDevice)
+	FVulkanEXTHostImageCopyExtension(FVulkanDevice* InDevice, uint32 InInstanceApiVersion)
 		: FVulkanDeviceExtension(InDevice, VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME, VULKAN_EXTENSION_ENABLED, VK_API_VERSION_1_4)
 	{
-		bEnabledInCode = bEnabledInCode && (GVulkanAllowHostImageCopyCVar.GetValueOnAnyThread() != 0);
+		// VK_EXT_host_image_copy depends on VK_KHR_format_feature_flags2 and VK_KHR_copy_commands2 (both core in Vulkan 1.3).
+		// Require Vulkan 1.3+ on both instance and physical device so VkFormatProperties3 and host-image-copy satisfy spec VUIDs.
+		const bool bVulkan13Available = (InInstanceApiVersion >= VK_API_VERSION_1_3)
+			&& (InDevice != nullptr)
+			&& (InDevice->GetDeviceProperties().apiVersion >= VK_API_VERSION_1_3);
+		const int32 HostImageCopyMode = GVulkanAllowHostImageCopyCVar.GetValueOnAnyThread();
+		bool bAllowedByCVar = (HostImageCopyMode > 0);
+		if (HostImageCopyMode < 0 && InDevice && FRHIHardwareProbeCache::ShouldAutoProbeEarly())
+		{
+			const bool bIsUnifiedOrIntegrated = FVulkanPlatform::HasUnifiedMemory()
+				|| (InDevice->GetDeviceProperties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+			const FRHIHardwareProbeResult ActiveProbe = FRHIHardwareProbeCache::GetActiveSessionResult();
+			const bool bNotBlacklistedByCrash = (ActiveProbe.Status != ERHIHardwareProbeStatus::FailedDriverCrash);
+			bAllowedByCVar = bIsUnifiedOrIntegrated && bNotBlacklistedByCrash;
+		}
+		bEnabledInCode = bEnabledInCode && bVulkan13Available && bAllowedByCVar;
 	}
 
 	virtual void PrePhysicalDeviceFeatures(VkPhysicalDeviceFeatures2KHR& PhysicalDeviceFeatures2) override final
@@ -2585,7 +2602,8 @@ public:
 
 	virtual void PostPhysicalDeviceProperties(FOptionalVulkanDeviceExtensions& ExtensionFlags) override final
 	{
-		bRequirementsPassed = bRequirementsPassed && (HostImageCopyProperties.identicalMemoryTypeRequirements == VK_TRUE);
+		const bool bHasEntryPoints = (VulkanDynamicAPI::vkCopyMemoryToImageEXT != nullptr) && (VulkanDynamicAPI::vkTransitionImageLayoutEXT != nullptr);
+		bRequirementsPassed = bRequirementsPassed && bHasEntryPoints && (HostImageCopyProperties.identicalMemoryTypeRequirements == VK_TRUE);
 		ExtensionFlags.HasEXTHostImageCopy = bRequirementsPassed;
 		if (bRequirementsPassed)
 		{
@@ -2889,7 +2907,7 @@ FVulkanDeviceExtensionArray FVulkanDeviceExtension::GetUESupportedDeviceExtensio
 	ADD_CUSTOM_EXTENSION(FVulkanEXTExtendedDynamicState3Extension);
 	ADD_CUSTOM_EXTENSION(FVulkanEXTVertexInputDynamicStateExtension);
 	ADD_CUSTOM_EXTENSION(FVulkanEXTShaderObjectExtension);
-	ADD_CUSTOM_EXTENSION(FVulkanEXTHostImageCopyExtension);
+	OutUEDeviceExtensions.Add(MakeUnique<FVulkanEXTHostImageCopyExtension>(InDevice, ApiVersion));
 	ADD_CUSTOM_EXTENSION(FVulkanEXTDeviceGeneratedCommandsExtension);
 	ADD_CUSTOM_EXTENSION(FVulkanEXTRobustness2Extension);
 	ADD_CUSTOM_EXTENSION(FVulkanKHRShaderUntypedPointersExtension);

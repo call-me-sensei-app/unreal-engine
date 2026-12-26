@@ -950,19 +950,41 @@ void FMetalSurface::SafeRelease(MTLTexturePtr InTexture)
 	}
 }
 
-MTL::Buffer* FMetalSurface::AllocSurface(const FRHILockTextureArgs& Arguments, uint32 MipBytes, uint32 DestStride)
+MTL::Buffer* FMetalSurface::AllocSurface(const FRHILockTextureArgs& Arguments, uint32 MipBytes, uint32& DestStride)
 {
 	check(IsInRenderingThread());
+
+	if (MipBytes == 0)
+	{
+		return nullptr;
+	}
 
 	// allocate some temporary memory
 	// This should really be pooled and texture transfers should be their own pool
 	MTL::Device* MTLDevice = Device.GetDevice();
-    MTL::Buffer* Buffer = MTLDevice->newBuffer(MipBytes, MTL::ResourceStorageModeShared);
+	const uint64 MaxMetalBufferLength = static_cast<uint64>(MTLDevice->maxBufferLength());
+	if (MaxMetalBufferLength > 0 && static_cast<uint64>(MipBytes) > MaxMetalBufferLength)
+	{
+		UE_LOG(LogMetal, Error, TEXT("FMetalSurface::AllocSurface: Mip size %u exceeds Metal maxBufferLength %llu; rejecting lock."), MipBytes, MaxMetalBufferLength);
+		return nullptr;
+	}
+
+	MTL::Buffer* Buffer = MTLDevice->newBuffer(MipBytes, MTL::ResourceStorageModeShared);
+	if (!Buffer || !Buffer->contents())
+	{
+		UE_LOG(LogMetal, Error, TEXT("FMetalSurface::AllocSurface: Failed to allocate %u-byte Metal staging buffer; rejecting lock."), MipBytes);
+		if (Buffer)
+		{
+			Buffer->release();
+		}
+		return nullptr;
+	}
+
 	Buffer->setLabel(NS::String::string("Temporary Surface Backing", NS::UTF8StringEncoding));
-	
+
 	// Note: while the lock is active, this map owns the backing store.
 	GRHILockTracker.Lock(Arguments, Buffer, false);
-	
+
 #if PLATFORM_MAC
 	// Expand R8_sRGB into RGBA8_sRGB for non Apple Silicon Mac.
 	if (GetDesc().Format == PF_G8 
@@ -974,9 +996,7 @@ MTL::Buffer* FMetalSurface::AllocSurface(const FRHILockTextureArgs& Arguments, u
 		DestStride = FMath::Max<uint32>(GetDesc().Extent.X >> Arguments.MipIndex, 1);
 	}
 #endif
-	
-	check(Buffer);
-	
+
 	return Buffer;
 }
 
@@ -1019,26 +1039,45 @@ void FMetalSurface::UpdateSurfaceAndDestroySourceBuffer(FMetalRHICommandContext*
 	{
 		check(GetDesc().Dimension == ETextureDimension::Texture2D || GetDesc().Dimension == ETextureDimension::Texture3D);
 		
-		TArray<uint8> Data;
 		uint8* ExpandedMem = (uint8*) SourceBuffer->contents();
 		check(ExpandedMem);
-		Data.Append(ExpandedMem, BytesPerImage);
-		uint32 SrcStride = FMath::Max<uint32>(GetDesc().Extent.X >> MipIndex, 1);
-		
-		for(uint z = 0; z < FMath::Max<uint32>(GetDesc().Depth >> MipIndex, 1); z++)
+		const uint32 MipWidth = FMath::Max<uint32>(GetDesc().Extent.X >> MipIndex, 1u);
+		const uint32 MipHeight = FMath::Max<uint32>(GetDesc().Extent.Y >> MipIndex, 1u);
+		const uint32 MipDepth = GetDesc().IsTexture3D() ? FMath::Max<uint32>(GetDesc().Depth >> MipIndex, 1u) : 1u;
+		const uint64 LogicalSliceBytes = static_cast<uint64>(MipWidth) * static_cast<uint64>(MipHeight);
+		const uint64 LogicalTotalBytes = LogicalSliceBytes * static_cast<uint64>(MipDepth);
+		const uint64 BufferLen = static_cast<uint64>(SourceBuffer->length());
+		const uint64 CopyLogicalBytes = FMath::Min<uint64>(LogicalTotalBytes, BufferLen);
+		TArray<uint8> Data;
+		Data.SetNumZeroed(static_cast<int32>(FMath::Min<uint64>(LogicalTotalBytes, static_cast<uint64>(MAX_int32))));
+		if (CopyLogicalBytes > 0 && static_cast<uint64>(Data.Num()) >= CopyLogicalBytes)
 		{
-			uint32_t DepthOffset = z * (GetDesc().Extent.X * GetDesc().Extent.Y);
-			for(uint y = 0; y < FMath::Max<uint32>(GetDesc().Extent.Y >> MipIndex, 1); y++)
+			FMemory::Memcpy(Data.GetData(), ExpandedMem, CopyLogicalBytes);
+		}
+		const uint64 SrcStride = static_cast<uint64>(MipWidth);
+		uint8* const BufferEnd = ExpandedMem + BufferLen;
+		for (uint32 z = 0; z < MipDepth; z++)
+		{
+			const uint64 DepthOffset = static_cast<uint64>(z) * LogicalSliceBytes;
+			for (uint32 y = 0; y < MipHeight; y++)
 			{
-				uint8* RowDest = ExpandedMem;
-				for(uint x = 0; x < FMath::Max<uint32>(GetDesc().Extent.X >> MipIndex, 1); x++)
+				const uint64 RowByteNeed = static_cast<uint64>(MipWidth) * 4ull;
+				if (ExpandedMem > BufferEnd || static_cast<uint64>(BufferEnd - ExpandedMem) < RowByteNeed)
 				{
-					*(RowDest++) = Data[(y * SrcStride) + DepthOffset + x];
-					*(RowDest++) = Data[(y * SrcStride) + DepthOffset + x];
-					*(RowDest++) = Data[(y * SrcStride) + DepthOffset + x];
-					*(RowDest++) = Data[(y * SrcStride) + DepthOffset + x];
+					break;
 				}
-				ExpandedMem = (ExpandedMem + Stride);
+				uint8* RowDest = ExpandedMem;
+				const uint64 SrcRowBase = DepthOffset + static_cast<uint64>(y) * SrcStride;
+				for (uint32 x = 0; x < MipWidth; x++)
+				{
+					const uint64 SrcIdx = SrcRowBase + static_cast<uint64>(x);
+					const uint8 Val = (SrcIdx < static_cast<uint64>(Data.Num())) ? Data[static_cast<int32>(SrcIdx)] : 0u;
+					*(RowDest++) = Val;
+					*(RowDest++) = Val;
+					*(RowDest++) = Val;
+					*(RowDest++) = Val;
+				}
+				ExpandedMem += Stride;
 			}
 		}
 	}
@@ -1090,10 +1129,24 @@ FRHILockTextureResult FMetalSurface::Lock(const FRHILockTextureArgs& Arguments, 
 
 	// get size and stride
 	uint32 MipBytes = GetMipSize(Arguments.MipIndex, &Result.Stride, bSingleLayer);
+	if (MipBytes == 0)
+	{
+		Result.Data = nullptr;
+		Result.Stride = 0;
+		Result.ByteCount = 0;
+		return Result;
+	}
 	Result.ByteCount = MipBytes;
 
 	// allocate some temporary memory
 	MTL::Buffer* SourceData = AllocSurface(Arguments, MipBytes, Result.Stride);
+	if (!SourceData || !SourceData->contents())
+	{
+		Result.Data = nullptr;
+		Result.Stride = 0;
+		Result.ByteCount = 0;
+		return Result;
+	}
 
 	switch(Arguments.LockMode)
 	{
@@ -1221,8 +1274,25 @@ void FMetalSurface::Unlock(const FRHILockTextureArgs& Arguments)
 {
 	check(IsInRenderingThread());
 
-	FRHILockTracker::FTextureLockParams Params = GRHILockTracker.Unlock(Arguments);
+	FRHILockTracker::FTextureLockParams Params;
+	if (!GRHILockTracker.TryUnlock(Arguments, Params))
+	{
+		UE_LOG(LogMetal, Error, TEXT("FMetalSurface::Unlock: Unmatched unlock (Mip=%u, Array=%u); ignoring."), Arguments.MipIndex, Arguments.ArrayIndex);
+		return;
+	}
 	MTL::Buffer* SourceData = reinterpret_cast<MTL::Buffer*>(Params.Data);
+	if (!SourceData)
+	{
+		return;
+	}
+
+	if (Params.LockMode == RLM_ReadOnly)
+	{
+		// Read-only lock: release staging buffer without uploading back over the GPU texture.
+		FMetalBufferPtr ReadbackSource = FMetalBufferPtr(new FMetalBuffer(SourceData, FMetalBuffer::FreePolicy::Owner));
+		FMetalDynamicRHI::Get().DeferredDelete(ReadbackSource);
+		return;
+	}
 
 	const uint32 ResourceIndex = UE::RHICore::GetLockArrayIndex(GetDesc(), Arguments);
 
@@ -1248,9 +1318,6 @@ FRHILockTextureResult FMetalSurface::AsyncLock(FRHICommandListBase& RHICmdList, 
     }
     
 	const FRHILockTextureResult Result = Lock(Arguments, false);
-	
-	check(Result.Data);
-	
 	return Result;
 }
 
@@ -1272,33 +1339,76 @@ uint32 FMetalSurface::GetMipSize(uint32 MipIndex, uint32* Stride, bool bSingleLa
 	const uint32 MipSizeY = (bPixelFormatASTC) ? AlignArbitrary(UnalignedMipSizeY, BlockSizeY) : UnalignedMipSizeY;
 	
 	const uint32 MipSizeZ = bSingleLayer ? 1 : FMath::Max<uint32>(GetDesc().Depth >> MipIndex, 1u);
-	uint32 NumBlocksX = (MipSizeX + BlockSizeX - 1) / BlockSizeX;
-	uint32 NumBlocksY = (MipSizeY + BlockSizeY - 1) / BlockSizeY;
+	uint64 NumBlocksX = (static_cast<uint64>(MipSizeX) + BlockSizeX - 1ull) / BlockSizeX;
+	uint64 NumBlocksY = (static_cast<uint64>(MipSizeY) + BlockSizeY - 1ull) / BlockSizeY;
 	if (PixelFormat == PF_PVRTC2 || PixelFormat == PF_PVRTC4)
 	{
 		// PVRTC has minimum 2 blocks width and height
-		NumBlocksX = FMath::Max<uint32>(NumBlocksX, 2);
-		NumBlocksY = FMath::Max<uint32>(NumBlocksY, 2);
+		NumBlocksX = FMath::Max<uint64>(NumBlocksX, 2ull);
+		NumBlocksY = FMath::Max<uint64>(NumBlocksY, 2ull);
 	}
 #if PLATFORM_MAC
 	else if (PixelFormat == PF_G8 && EnumHasAnyFlags(GetDesc().Flags, TexCreate_SRGB) && Texture->pixelFormat() == MTL::PixelFormatRGBA8Unorm_sRGB)
 	{
 		// RGBA_sRGB is the closest match - so expand the data.
-		NumBlocksX *= 4;
+		if (NumBlocksX > (MAX_uint64 / 4ull))
+		{
+			if (Stride)
+			{
+				*Stride = 0;
+			}
+			return 0;
+		}
+		NumBlocksX *= 4ull;
 	}
 #endif
-	
-	const uint32 MipStride = NumBlocksX * BlockBytes;
-	const uint32 AlignedStride = ((MipStride - 1) & ~(Alignment - 1)) + Alignment;
-	
-	const uint32 MipBytes = AlignedStride * NumBlocksY * MipSizeZ;
-	
+
+	if (BlockBytes == 0 || NumBlocksX > (MAX_uint64 / static_cast<uint64>(BlockBytes)))
+	{
+		if (Stride)
+		{
+			*Stride = 0;
+		}
+		return 0;
+	}
+	const uint64 MipStride64 = NumBlocksX * static_cast<uint64>(BlockBytes);
+	const uint64 AlignedStride64 = (MipStride64 > 0) ? (((MipStride64 - 1ull) & ~static_cast<uint64>(Alignment - 1u)) + static_cast<uint64>(Alignment)) : 0ull;
+	if (AlignedStride64 == 0
+		|| AlignedStride64 > static_cast<uint64>(MAX_uint32)
+		|| (NumBlocksY > 0 && AlignedStride64 > (MAX_uint64 / NumBlocksY)))
+	{
+		if (Stride)
+		{
+			*Stride = 0;
+		}
+		return 0;
+	}
+	const uint64 SliceBytes64 = AlignedStride64 * NumBlocksY;
+	if (MipSizeZ > 0 && SliceBytes64 > (MAX_uint64 / static_cast<uint64>(MipSizeZ)))
+	{
+		if (Stride)
+		{
+			*Stride = 0;
+		}
+		return 0;
+	}
+	const uint64 MipBytes64 = SliceBytes64 * static_cast<uint64>(MipSizeZ);
+	if (MipBytes64 > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogMetal, Error, TEXT("FMetalSurface::GetMipSize: Physical mip size %llu exceeds uint32 range on mip %u."), MipBytes64, MipIndex);
+		if (Stride)
+		{
+			*Stride = 0;
+		}
+		return 0;
+	}
+
 	if (Stride)
 	{
-		*Stride = AlignedStride;
+		*Stride = static_cast<uint32>(AlignedStride64);
 	}
-	
-	return MipBytes;
+
+	return static_cast<uint32>(MipBytes64);
 }
 
 uint32 FMetalSurface::GetMemorySize()
@@ -1476,24 +1586,289 @@ static bool IsMetalTextureInitializingPVRTC(MTL::Texture* Texture)
 #endif
 }
 
-static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitializer(FRHICommandListBase& RHICmdList, FMetalSurface* Texture, const FRHITextureCreateDesc& CreateDesc)
+static bool IsPVRTCFormat(EPixelFormat Format)
 {
-	const uint64 WritableMemorySize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
-	
-	MTL::Buffer* WritableBuffer = Texture->Device.GetDevice()->newBuffer(WritableMemorySize, MTL::ResourceStorageModeShared);
-	WritableBuffer->setLabel(NS::String::string("Texture Initializer Scratch", NS::UTF8StringEncoding));
+	return (Format == PF_PVRTC2 || Format == PF_PVRTC4);
+}
 
-	return UE::RHICore::FDefaultLayoutTextureInitializer(RHICmdList, Texture, WritableBuffer->contents(), WritableMemorySize,
-		[Texture = TRefCountPtr<FMetalSurface>(Texture), WritableBuffer = FMetalInitializerMemory(WritableBuffer), WritableMemorySize](FRHICommandListBase& RHICmdList) mutable
+// Computes checked Metal initializer mip layout, honoring PVRTC's minimum 2x2 encoded block rule
+// (32 bytes minimum per 2D mip) consistently across allocation, BulkData copy, subresource access, and blit.
+static bool CalculateCheckedMetalInitializerMipSize(const FRHITextureDesc& Desc, uint32 MipIndex, uint64& OutStride, uint64& OutSize)
+{
+	if (!IsPVRTCFormat(Desc.Format))
+	{
+		return UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, MipIndex, OutStride, OutSize);
+	}
+
+	OutStride = 0;
+	OutSize = 0;
+	if (Desc.Format == PF_Unknown || static_cast<int32>(Desc.Format) >= PF_MAX)
+	{
+		return false;
+	}
+	const FPixelFormatInfo& PixelFormat = GPixelFormats[Desc.Format];
+	if (PixelFormat.BlockSizeX <= 0 || PixelFormat.BlockSizeY <= 0 || PixelFormat.BlockSizeZ <= 0 || PixelFormat.BlockBytes <= 0)
+	{
+		return false;
+	}
+	if (Desc.Extent.X <= 0 || Desc.Extent.Y <= 0 || Desc.Depth == 0 || Desc.NumMips == 0 || Desc.NumMips > 32u || MipIndex >= Desc.NumMips)
+	{
+		return false;
+	}
+
+	const FUintVector3 BlockCounts = UE::RHITextureUtils::CalculateMipBlockCounts(Desc, MipIndex, PixelFormat);
+	const uint64 BlocksX = static_cast<uint64>(FMath::Max<uint32>(BlockCounts.X, 2u));
+	const uint64 BlocksY = static_cast<uint64>(FMath::Max<uint32>(BlockCounts.Y, 2u));
+	const uint64 BlocksZ = static_cast<uint64>(BlockCounts.Z);
+	const uint64 BlockBytes = static_cast<uint64>(PixelFormat.BlockBytes);
+	if (BlocksX > (MAX_uint64 / BlockBytes))
+	{
+		return false;
+	}
+	const uint64 MipStride = BlocksX * BlockBytes;
+	if (BlocksY > 0 && MipStride > (MAX_uint64 / BlocksY))
+	{
+		return false;
+	}
+	const uint64 SliceSize = MipStride * BlocksY;
+	if (BlocksZ > 0 && SliceSize > (MAX_uint64 / BlocksZ))
+	{
+		return false;
+	}
+	OutStride = MipStride;
+	OutSize = SliceSize * BlocksZ;
+	return true;
+}
+
+static bool CalculateCheckedMetalInitializerTotalSize(const FRHITextureDesc& Desc, uint64& OutSize)
+{
+	if (!IsPVRTCFormat(Desc.Format))
+	{
+		return UE::RHITextureUtils::CalculateCheckedTextureSize(Desc, OutSize);
+	}
+
+	OutSize = 0;
+	if (Desc.NumMips == 0 || Desc.NumMips > 32u || Desc.ArraySize == 0)
+	{
+		return false;
+	}
+	uint64 PlaneSize = 0;
+	for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; ++MipIndex)
+	{
+		uint64 MipStride = 0;
+		uint64 MipSize = 0;
+		if (!CalculateCheckedMetalInitializerMipSize(Desc, MipIndex, MipStride, MipSize) || MipSize > (MAX_uint64 - PlaneSize))
 		{
+			return false;
+		}
+		PlaneSize += MipSize;
+	}
+	const uint64 FaceCount = Desc.IsTextureCube() ? 6ull : 1ull;
+	const uint64 PlaneCount = static_cast<uint64>(Desc.ArraySize) * FaceCount;
+	if (PlaneCount > 0 && PlaneSize > (MAX_uint64 / PlaneCount))
+	{
+		return false;
+	}
+	OutSize = PlaneSize * PlaneCount;
+	return true;
+}
+
+static bool CalculateCheckedMetalInitializerSubresourceOffset(const FRHITextureDesc& Desc, int32 FaceIndex, int32 ArrayIndex, int32 MipIndex, uint64& OutOffset, uint64& OutStride, uint64& OutSize)
+{
+	if (!IsPVRTCFormat(Desc.Format))
+	{
+		return UE::RHITextureUtils::CalculateCheckedSubresourceOffset(Desc, FaceIndex, ArrayIndex, MipIndex, OutOffset, OutStride, OutSize);
+	}
+
+	OutOffset = 0;
+	OutStride = 0;
+	OutSize = 0;
+	const int32 FaceCount = Desc.IsTextureCube() ? 6 : 1;
+	if (FaceIndex < 0 || FaceIndex >= FaceCount
+		|| ArrayIndex < 0 || ArrayIndex >= static_cast<int32>(Desc.ArraySize)
+		|| MipIndex < 0 || MipIndex >= static_cast<int32>(Desc.NumMips)
+		|| Desc.NumMips == 0 || Desc.NumMips > 32u)
+	{
+		return false;
+	}
+
+	const uint64 PlaneIndex = static_cast<uint64>(FaceIndex) + static_cast<uint64>(ArrayIndex) * static_cast<uint64>(FaceCount);
+	uint64 PlaneOffset = 0;
+	if (PlaneIndex > 0)
+	{
+		uint64 PlaneSize = 0;
+		for (uint32 Idx = 0; Idx < Desc.NumMips; ++Idx)
+		{
+			uint64 TempStride = 0;
+			uint64 TempSize = 0;
+			if (!CalculateCheckedMetalInitializerMipSize(Desc, Idx, TempStride, TempSize) || TempSize > (MAX_uint64 - PlaneSize))
+			{
+				return false;
+			}
+			PlaneSize += TempSize;
+		}
+		if (PlaneSize > (MAX_uint64 / PlaneIndex))
+		{
+			return false;
+		}
+		PlaneOffset = PlaneIndex * PlaneSize;
+	}
+
+	uint64 MipOffset = 0;
+	for (int32 Index = 0; Index <= MipIndex; ++Index)
+	{
+		uint64 MipStride = 0;
+		uint64 MipSize = 0;
+		if (!CalculateCheckedMetalInitializerMipSize(Desc, static_cast<uint32>(Index), MipStride, MipSize))
+		{
+			return false;
+		}
+		if (Index == MipIndex)
+		{
+			if (MipOffset > (MAX_uint64 - PlaneOffset))
+			{
+				return false;
+			}
+			OutOffset = PlaneOffset + MipOffset;
+			OutStride = MipStride;
+			OutSize = MipSize;
+			return true;
+		}
+		if (MipSize > (MAX_uint64 - MipOffset))
+		{
+			return false;
+		}
+		MipOffset += MipSize;
+	}
+	return false;
+}
+
+static bool CalculateCheckedMetalPhysicalMipLayout(const FRHITextureDesc& Desc, uint32 MipIndex, bool bExpandG8SrgbToRGBA8, uint64& OutStride, uint64& OutSliceBytes, uint64& OutTotalBytes)
+{
+	OutStride = 0;
+	OutSliceBytes = 0;
+	OutTotalBytes = 0;
+	if (MipIndex >= 32u || Desc.Format == PF_Unknown || static_cast<int32>(Desc.Format) >= PF_MAX)
+	{
+		return false;
+	}
+
+	const FPixelFormatInfo& FormatInfo = GPixelFormats[Desc.Format];
+	const uint64 BlockSizeX = static_cast<uint64>(FormatInfo.BlockSizeX);
+	const uint64 BlockSizeY = static_cast<uint64>(FormatInfo.BlockSizeY);
+	const uint64 BlockBytes = static_cast<uint64>(FormatInfo.BlockBytes);
+	if (BlockSizeX == 0 || BlockSizeY == 0 || BlockBytes == 0)
+	{
+		return false;
+	}
+
+	const FUintVector3 Extents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+	uint64 BlocksX = (static_cast<uint64>(Extents.X) + BlockSizeX - 1ull) / BlockSizeX;
+	uint64 BlocksY = (static_cast<uint64>(Extents.Y) + BlockSizeY - 1ull) / BlockSizeY;
+	const uint64 Depth = Desc.IsTexture3D() ? static_cast<uint64>(FMath::Max<uint32>(Extents.Z, 1u)) : 1ull;
+	if (IsPVRTCFormat(Desc.Format))
+	{
+		BlocksX = FMath::Max<uint64>(BlocksX, 2ull);
+		BlocksY = FMath::Max<uint64>(BlocksY, 2ull);
+	}
+	else if (bExpandG8SrgbToRGBA8)
+	{
+		if (BlocksX > (MAX_uint64 / 4ull))
+		{
+			return false;
+		}
+		BlocksX *= 4ull;
+	}
+
+	if (BlocksX == 0 || BlocksY == 0 || BlocksX > (MAX_uint64 / BlockBytes))
+	{
+		return false;
+	}
+	const uint64 Stride = BlocksX * BlockBytes;
+	if (Stride > (MAX_uint64 / BlocksY))
+	{
+		return false;
+	}
+	const uint64 SliceBytes = Stride * BlocksY;
+	if (Depth > 0 && SliceBytes > (MAX_uint64 / Depth))
+	{
+		return false;
+	}
+	const uint64 TotalBytes = SliceBytes * Depth;
+
+	OutStride = Stride;
+	OutSliceBytes = Desc.IsTexture3D() ? SliceBytes : 0ull;
+	OutTotalBytes = TotalBytes;
+	return true;
+}
+
+static UE::RHICore::FBaseTextureInitializerImplementation CreateWritableTextureInitializer(FRHICommandListBase& RHICmdList, FMetalSurface* Texture, const FRHITextureCreateDesc& CreateDesc, bool bZeroInitialize = true)
+{
+	uint64 WritableMemorySize = 0;
+	MTL::Buffer* WritableBuffer = nullptr;
+	if (CalculateCheckedMetalInitializerTotalSize(CreateDesc, WritableMemorySize) && WritableMemorySize > 0)
+	{
+		const uint64 MaxMetalBufferLength = static_cast<uint64>(Texture->Device.GetDevice()->maxBufferLength());
+		if (MaxMetalBufferLength > 0 && WritableMemorySize > MaxMetalBufferLength)
+		{
+			UE_LOG(LogMetal, Error, TEXT("MetalRHI TextureInitializer: Aggregate buffer size %llu exceeds Metal maxBufferLength %llu; aborting upload."),
+				WritableMemorySize, MaxMetalBufferLength);
+			WritableMemorySize = 0;
+		}
+		else
+		{
+			WritableBuffer = Texture->Device.GetDevice()->newBuffer(WritableMemorySize, MTL::ResourceStorageModeShared);
+			if (WritableBuffer && WritableBuffer->contents())
+			{
+				WritableBuffer->setLabel(NS::String::string("Texture Initializer Scratch", NS::UTF8StringEncoding));
+				if (bZeroInitialize)
+				{
+					FMemory::Memzero(WritableBuffer->contents(), WritableMemorySize);
+				}
+			}
+			else
+			{
+				if (WritableBuffer)
+				{
+					WritableBuffer->release();
+					WritableBuffer = nullptr;
+				}
+				WritableMemorySize = 0;
+			}
+		}
+	}
+
+	void* const WritableContents = WritableBuffer ? WritableBuffer->contents() : nullptr;
+	TSharedPtr<UE::RHICore::FDiscardScratchPool> DiscardScratch;
+	if (!WritableContents || WritableMemorySize == 0)
+	{
+		DiscardScratch = MakeShared<UE::RHICore::FDiscardScratchPool>();
+	}
+
+	return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, WritableContents, WritableMemorySize,
+		[Texture = TRefCountPtr<FMetalSurface>(Texture), WritableBuffer = FMetalInitializerMemory(WritableBuffer), WritableMemorySize, DiscardScratch](FRHICommandListBase& RHICmdList) mutable
+		{
+			if (DiscardScratch)
+			{
+				DiscardScratch->ReleaseAll();
+			}
 			Texture->Initialize(RHICmdList);
 
 			RHICmdList.EnqueueLambda(
 				[Texture, WritableBuffer = MoveTemp(WritableBuffer), WritableMemorySize](FRHICommandListBase& RHICmdList) mutable
 				{
+					if (!WritableBuffer.Memory || !WritableBuffer.Memory->contents() || WritableMemorySize == 0)
+					{
+						return;
+					}
+
 					FMetalRHICommandContext& Context = FMetalRHICommandContext::Get(RHICmdList);
 
 					MTL::Texture* const MetalTexture = Texture->Texture.get();
+					if (!MetalTexture)
+					{
+						return;
+					}
 
 					const bool bPrivateStorage = MetalTexture->storageMode() == MTL::StorageModePrivate;
 					const bool bPVRTC = IsMetalTextureInitializingPVRTC(MetalTexture);
@@ -1503,6 +1878,13 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 
 					const FRHITextureDesc& TextureDesc = Texture->GetDesc();
 					const uint32 FaceCount = TextureDesc.IsTextureCube() ? 6 : 1;
+#if PLATFORM_MAC
+					const bool bExpandG8SrgbToRGBA8 = (TextureDesc.Format == PF_G8)
+						&& EnumHasAnyFlags(TextureDesc.Flags, TexCreate_SRGB)
+						&& (MetalTexture->pixelFormat() == MTL::PixelFormatRGBA8Unorm_sRGB);
+#else
+					const bool bExpandG8SrgbToRGBA8 = false;
+#endif
 
 					for (uint32 FaceIndex = 0; FaceIndex < FaceCount; FaceIndex++)
 					{
@@ -1510,30 +1892,116 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 						{
 							for (uint32 MipIndex = 0; MipIndex < TextureDesc.NumMips; MipIndex++)
 							{
+								uint64 Offset = 0;
 								uint64 SubresourceStride = 0;
 								uint64 SubresourceSize = 0;
-								const uint64 Offset = UE::RHITextureUtils::CalculateSubresourceOffset(TextureDesc, FaceIndex, ArrayIndex, MipIndex, SubresourceStride, SubresourceSize);
-
-								// The number of bytes between each 2D image of a 3D texture. This should be 0 for 2D textures.
-								uint64 SourceBytesPerImage = 0;
-								if (TextureDesc.IsTexture3D())
+								if (!CalculateCheckedMetalInitializerSubresourceOffset(TextureDesc, FaceIndex, ArrayIndex, MipIndex, Offset, SubresourceStride, SubresourceSize)
+									|| SubresourceSize > WritableMemorySize
+									|| Offset > (WritableMemorySize - SubresourceSize))
 								{
-									SourceBytesPerImage = Texture->GetMipSize(MipIndex, nullptr, true);
+									UE_LOG(LogMetal, Error, TEXT("MetalRHI TextureInitializer: Subresource(Face=%u,Array=%u,Mip=%u) out of bounds (Offset=%llu, Size=%llu, Capacity=%llu); skipping."),
+										FaceIndex, ArrayIndex, MipIndex, Offset, SubresourceSize, WritableMemorySize);
+									continue;
 								}
 
-								check((Offset + SubresourceSize) <= WritableMemorySize);
-
 								const uint32 FullArrayIndex = FaceIndex + ArrayIndex * FaceCount;
-
 								const FUintVector3 Extents = UE::RHITextureUtils::CalculateMipExtents(TextureDesc, MipIndex);
 								const MTL::Region Region = MTL::Region(0, 0, 0, Extents.X, Extents.Y, Extents.Z);
 
+								uint64 PhysicalStride = 0;
+								uint64 PhysicalSliceBytes = 0;
+								uint64 PhysicalMipBytes = 0;
+								if (!CalculateCheckedMetalPhysicalMipLayout(TextureDesc, MipIndex, bExpandG8SrgbToRGBA8, PhysicalStride, PhysicalSliceBytes, PhysicalMipBytes))
+								{
+									UE_LOG(LogMetal, Error, TEXT("MetalRHI TextureInitializer: Physical mip footprint overflow on subresource (Face=%u,Array=%u,Mip=%u); skipping."),
+										FaceIndex, ArrayIndex, MipIndex);
+									continue;
+								}
+
+								// Handle Metal physical storage requirements that differ from logical RHITextureUtils footprints:
+								// 1. Non-Apple-Silicon Mac PF_G8 sRGB expanded to RGBA8_sRGB (4x stride/bytes)
+								// 2. Any remaining physical mip enlargement beyond SubresourceSize
+								if (bExpandG8SrgbToRGBA8 || (bPVRTC && PhysicalMipBytes > SubresourceSize))
+								{
+									const uint64 MaxMetalBufferLength = static_cast<uint64>(Texture->Device.GetDevice()->maxBufferLength());
+									if (PhysicalMipBytes == 0 || (MaxMetalBufferLength > 0 && PhysicalMipBytes > MaxMetalBufferLength))
+									{
+										UE_LOG(LogMetal, Error, TEXT("MetalRHI TextureInitializer: Physical mip buffer size %llu exceeds Metal maxBufferLength %llu on mip %u; skipping."),
+											PhysicalMipBytes, MaxMetalBufferLength, MipIndex);
+										continue;
+									}
+									MTL::Buffer* TempMTLBuffer = Texture->Device.GetDevice()->newBuffer(PhysicalMipBytes, MTL::ResourceStorageModeShared);
+									if (!TempMTLBuffer || !TempMTLBuffer->contents())
+									{
+										if (TempMTLBuffer)
+										{
+											TempMTLBuffer->release();
+										}
+										continue;
+									}
+									FMemory::Memzero(TempMTLBuffer->contents(), PhysicalMipBytes);
+									const uint8* SrcBytes = static_cast<const uint8*>(SourceBuffer->Contents()) + Offset;
+									uint8* DstBytes = static_cast<uint8*>(TempMTLBuffer->contents());
+
+									if (bExpandG8SrgbToRGBA8)
+									{
+										const uint64 PixelCount = FMath::Min<uint64>(SubresourceSize, PhysicalMipBytes / 4ull);
+										for (uint64 PixelIdx = 0; PixelIdx < PixelCount; ++PixelIdx)
+										{
+											const uint8 Val = SrcBytes[PixelIdx];
+											DstBytes[PixelIdx * 4 + 0] = Val;
+											DstBytes[PixelIdx * 4 + 1] = Val;
+											DstBytes[PixelIdx * 4 + 2] = Val;
+											DstBytes[PixelIdx * 4 + 3] = Val;
+										}
+									}
+									else
+									{
+										FMemory::Memcpy(DstBytes, SrcBytes, FMath::Min<uint64>(SubresourceSize, PhysicalMipBytes));
+									}
+
+									FMetalBufferPtr TempSourceBuffer = FMetalBufferPtr(new FMetalBuffer(TempMTLBuffer, FMetalBuffer::FreePolicy::Owner));
+									const uint64 UploadStride = bPVRTC ? 0ull : PhysicalStride;
+									const uint64 UploadSliceBytes = bPVRTC ? 0ull : PhysicalSliceBytes;
+									if (bPrivateStorage)
+									{
+										Context.CopyFromBufferToTexture(
+											TempSourceBuffer,
+											0,
+											bPVRTC ? PhysicalStride : UploadStride,
+											PhysicalSliceBytes,
+											Region.size,
+											MetalTexture,
+											FullArrayIndex,
+											MipIndex,
+											Region.origin,
+											CopyOptions
+										);
+										FMetalDynamicRHI::Get().DeferredDelete(TempSourceBuffer);
+									}
+									else
+									{
+										MetalTexture->replaceRegion(
+											Region,
+											MipIndex,
+											FullArrayIndex,
+											TempSourceBuffer->Contents(),
+											UploadStride,
+											UploadSliceBytes
+										);
+										FMetalDynamicRHI::Get().DeferredDelete(TempSourceBuffer);
+									}
+									continue;
+								}
+
+								// Standard matching-footprint upload (including PVRTC where 2x2 min-block layout already matches Metal)
+								const uint64 SourceBytesPerImage = PhysicalSliceBytes;
 								if (bPrivateStorage)
 								{
 									Context.CopyFromBufferToTexture(
 										SourceBuffer,
 										Offset,
-										SubresourceStride,
+										bPVRTC ? PhysicalStride : SubresourceStride,
 										SourceBytesPerImage,
 										Region.size,
 										MetalTexture,
@@ -1562,19 +2030,54 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 						}
 					}
 
-					if (bPrivateStorage)
-					{
-						FMetalDynamicRHI::Get().DeferredDelete(SourceBuffer);
-					}
-					else
-					{
-						// replaceRegion() copies synchronously on CPU into the Shared texture; release scratch buffer immediately.
-						SourceBuffer.Reset();
-					}
+					// Always release FreePolicy::Owner buffers via DeferredDelete so bMarkedDeleted is set
+					// cleanly before FMetalBuffer::Release() checks ownership invariants (MetalBuffer.cpp:158).
+					FMetalDynamicRHI::Get().DeferredDelete(SourceBuffer);
 				}
 			);
 
 			return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
+		},
+		[Texture = TRefCountPtr<FMetalSurface>(Texture), WritableContents, WritableMemorySize, DiscardScratch](FRHITextureInitializer::FSubresourceIndex SubresourceIndex)
+		{
+			FRHITextureSubresourceInitializer Result{};
+			uint64 Offset = 0;
+			uint64 SubresourceStride = 0;
+			uint64 SubresourceSize = 0;
+			if (!CalculateCheckedMetalInitializerSubresourceOffset(Texture->GetDesc(), SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, Offset, SubresourceStride, SubresourceSize)
+				|| SubresourceSize == 0)
+			{
+				return Result;
+			}
+			if (!WritableContents || WritableMemorySize == 0)
+			{
+				// Safe per-subresource CPU discard scratch when Metal aggregate allocation was rejected/exceeded maxBufferLength
+				// so direct Subresource.Data writers never dereference nullptr in Development or Shipping.
+				if (DiscardScratch)
+				{
+					const uint64 SubKey = (static_cast<uint64>(SubresourceIndex.FaceIndex) << 40)
+						| (static_cast<uint64>(SubresourceIndex.ArrayIndex) << 16)
+						| static_cast<uint64>(SubresourceIndex.MipIndex);
+					if (void* ScratchPtr = DiscardScratch->GetOrAllocate(SubKey, SubresourceSize))
+					{
+						Result.Data = ScratchPtr;
+						Result.Stride = SubresourceStride;
+						Result.Size = SubresourceSize;
+					}
+				}
+				return Result;
+			}
+			if (SubresourceSize > WritableMemorySize
+				|| Offset > (WritableMemorySize - SubresourceSize))
+			{
+				UE_LOG(LogMetal, Error, TEXT("MetalRHI TextureInitializer: Subresource(Face=%d,Array=%d,Mip=%d) out of bounds (Offset=%llu, Size=%llu, Capacity=%llu)."),
+					SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, Offset, SubresourceSize, WritableMemorySize);
+				return Result;
+			}
+			Result.Data = reinterpret_cast<uint8*>(WritableContents) + Offset;
+			Result.Stride = SubresourceStride;
+			Result.Size = SubresourceSize;
+			return Result;
 		}
 	);
 }
@@ -1601,14 +2104,17 @@ FRHITextureInitializer FMetalDynamicRHI::RHICreateTextureInitializer(FRHICommand
 
 	if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 	{
-		check(CreateDesc.BulkData);
+		UE::RHICore::FBaseTextureInitializerImplementation Initializer = CreateWritableTextureInitializer(RHICmdList, Texture, CreateDesc, /*bZeroInitialize=*/false);
+		UE::RHICore::CopyBulkDataToWritableMemoryChecked(
+			Initializer.GetWritableData(),
+			Initializer.GetWritableSize(),
+			CreateDesc.BulkData,
+			TEXT("MetalRHI::RHICreateTextureInitializer"));
 
-		UE::RHICore::FDefaultLayoutTextureInitializer Initializer = CreateWritableTextureInitializer(RHICmdList, Texture, CreateDesc);
-		check(CreateDesc.BulkData->GetResourceBulkDataSize() <= Initializer.GetWritableSize());
-
-		FMemory::Memcpy(Initializer.GetWritableData(), CreateDesc.BulkData->GetResourceBulkData(), CreateDesc.BulkData->GetResourceBulkDataSize());
-
-		CreateDesc.BulkData->Discard();
+		if (CreateDesc.BulkData)
+		{
+			CreateDesc.BulkData->Discard();
+		}
 
 		return MoveTemp(Initializer);
 	}

@@ -30,7 +30,12 @@ struct FRHITextureSubresourceInitializer
 {
 	void WriteData(const void* InSource, size_t InSize)
 	{
-		FMemory::Memcpy(Data, InSource, InSize);
+		if (!Data || !InSource || InSize == 0 || Size == 0)
+		{
+			return;
+		}
+		const size_t CopySize = (static_cast<uint64>(InSize) <= Size) ? InSize : static_cast<size_t>(Size);
+		FMemory::Memcpy(Data, InSource, CopySize);
 	}
 
 	void WriteColor(FColor InColor)

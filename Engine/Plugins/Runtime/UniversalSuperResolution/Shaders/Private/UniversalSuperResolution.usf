@@ -3,6 +3,24 @@
 
 #include "/Engine/Private/Common.ush"
 
+// Storage image format agreement (Vulkan SPIR-V & GLES 3.1 GLSL):
+//   - USR_STORAGE_FORMAT == 0 (PF_FloatRGBA): min16float4 emits OpTypeImage Rgba16f / layout(rgba16f)
+//   - USR_STORAGE_FORMAT == 1 (PF_A32B32G32R32F): float4 emits OpTypeImage Rgba32f / layout(rgba32f)
+//   - D3D11/D3D12/Metal are formatless UAVs and always compile the single float4 permutation.
+#ifndef USR_STORAGE_FORMAT
+#define USR_STORAGE_FORMAT 0
+#endif
+
+#if (COMPILER_VULKAN || COMPILER_GLSL || COMPILER_GLSL_ES3_1) && (USR_STORAGE_FORMAT == 0)
+	#define USR_UAV_FLOAT4 min16float4
+	#define USR_CLAMP_OUTPUT_RGB(Color) min(USRSanitizeColor(Color), float3(65000.0f, 65000.0f, 65000.0f))
+	#define USR_CLAMP_OUTPUT_ALPHA(Alpha) clamp(USRSanitizeAlpha(Alpha), -65000.0f, 65000.0f)
+#else
+	#define USR_UAV_FLOAT4 float4
+	#define USR_CLAMP_OUTPUT_RGB(Color) USRSanitizeColor(Color)
+	#define USR_CLAMP_OUTPUT_ALPHA(Alpha) USRSanitizeAlpha(Alpha)
+#endif
+
 // ============================================================================
 // Common HDR perceptual tone-compression & color-space helpers
 // ============================================================================
@@ -14,7 +32,12 @@ float USRLuma(float3 Color)
 
 float3 USRSanitizeColor(float3 Color)
 {
-	return (any(isnan(Color)) || any(isinf(Color))) ? float3(0.0f, 0.0f, 0.0f) : max(Color, 0.0f);
+	return MakePositiveFinite(Color);
+}
+
+float USRSanitizeAlpha(float Alpha)
+{
+	return IsFinite(Alpha) ? Alpha : 1.0f;
 }
 
 float3 USRCompressHDR(float3 Color)
@@ -26,9 +49,9 @@ float3 USRCompressHDR(float3 Color)
 
 float3 USRDecompressHDR(float3 Color)
 {
-	float3 Safe = clamp(USRSanitizeColor(Color), 0.0f, 0.9995f);
+	float3 Safe = clamp(USRSanitizeColor(Color), 0.0f, 0.99995f);
 	float Peak = max(Safe.r, max(Safe.g, Safe.b));
-	return Safe * rcp(max(1.0f - Peak, 1e-4f));
+	return Safe * rcp(max(1.0f - Peak, 5e-5f));
 }
 
 float3 USRRGBToYCoCg(float3 RGB)
@@ -83,12 +106,12 @@ float2 InvOutputViewSize;
 float2 InputTextureInvExtent;
 float Sharpness;
 
-RWTexture2D<float4> OutColorTexture;
+RWTexture2D<USR_UAV_FLOAT4> OutColorTexture;
 
 float3 LoadClampedInput(int2 Coord)
 {
 	int2 Clamped = clamp(Coord, InputViewRectMin, InputViewRectMax - int2(1, 1));
-	return max(InputTexture.Load(int3(Clamped, 0)).rgb, 0.0f);
+	return USRSanitizeColor(InputTexture.Load(int3(Clamped, 0)).rgb);
 }
 
 [numthreads(8, 8, 1)]
@@ -172,9 +195,9 @@ void USRFastSpatialCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	// Preserve source alpha from nearest texel
 	const int2 AlphaCoord = clamp(int2(floor(SrcPos + 0.5f)), InputViewRectMin, InputViewRectMax - int2(1, 1));
-	const float Alpha = InputTexture.Load(int3(AlphaCoord, 0)).a;
+	const float Alpha = USR_CLAMP_OUTPUT_ALPHA(InputTexture.Load(int3(AlphaCoord, 0)).a);
 
-	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(Recon), Alpha);
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = USR_UAV_FLOAT4(USR_CLAMP_OUTPUT_RGB(USRDecompressHDR(Recon)), Alpha);
 }
 
 // ============================================================================
@@ -310,9 +333,9 @@ void USRSpatialEASUCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	float3 FinalColor = clamp(ColorAcc * rcp(max(WeightAcc, 1e-5f)), Min4, Max4);
 
 	const int2 AlphaCoord = clamp(int2(floor(SrcPos + 0.5f)), InputViewRectMin, InputViewRectMax - int2(1, 1));
-	const float Alpha = InputTexture.Load(int3(AlphaCoord, 0)).a;
+	const float Alpha = USR_CLAMP_OUTPUT_ALPHA(InputTexture.Load(int3(AlphaCoord, 0)).a);
 
-	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(FinalColor), Alpha);
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = USR_UAV_FLOAT4(USR_CLAMP_OUTPUT_RGB(USRDecompressHDR(FinalColor)), Alpha);
 }
 
 // ============================================================================
@@ -333,7 +356,7 @@ void USRSpatialRCASCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 	if (Sharp <= 1e-3f)
 	{
-		OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = CenterSample;
+		OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = USR_UAV_FLOAT4(USR_CLAMP_OUTPUT_RGB(CenterSample.rgb), USR_CLAMP_OUTPUT_ALPHA(CenterSample.a));
 		return;
 	}
 
@@ -370,7 +393,7 @@ void USRSpatialRCASCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const float Lobe = max(-0.1875f, min(max(LobeRGB.r, max(LobeRGB.g, LobeRGB.b)), 0.0f)) * Sharp * NoiseAtten;
 
 	const float3 Sharpened = (Lobe * (B + D + F + H) + E) * rcp(1.0f + 4.0f * Lobe);
-	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = float4(USRDecompressHDR(Sharpened), CenterSample.a);
+	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = USR_UAV_FLOAT4(USR_CLAMP_OUTPUT_RGB(USRDecompressHDR(Sharpened)), USR_CLAMP_OUTPUT_ALPHA(CenterSample.a));
 }
 
 // ============================================================================
@@ -392,7 +415,7 @@ float BaseBlendWeight;
 uint bHasVelocityTexture;
 uint bResetHistory;
 
-RWTexture2D<float4> OutHistoryTexture;
+RWTexture2D<USR_UAV_FLOAT4> OutHistoryTexture;
 
 float3 SampleHistoryCatmullRom(float2 UV)
 {
@@ -448,11 +471,13 @@ void USRTemporalAccumCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 	const float4 CurrentSample = SceneColorTexture.SampleLevel(LinearClampSampler, SampleUV, 0);
 	const float3 CurrentComp = USRCompressHDR(CurrentSample.rgb);
 
-	// 3x3 neighborhood YCoCg variance bounds + closest-depth velocity dilation (reversed-Z: max DeviceZ = closest)
+	// 3x3 neighborhood YCoCg variance bounds + compressed-RGB envelope + closest-depth velocity dilation (reversed-Z: max DeviceZ = closest)
 	float3 M1 = float3(0.0f, 0.0f, 0.0f);
 	float3 M2 = float3(0.0f, 0.0f, 0.0f);
 	float3 MinYCoCg = float3(1e6f, 1e6f, 1e6f);
 	float3 MaxYCoCg = float3(-1e6f, -1e6f, -1e6f);
+	float3 MinCompRGB = CurrentComp;
+	float3 MaxCompRGB = CurrentComp;
 
 	float BestDepth = -1.0f;
 	int2 BestOffset = int2(0, 0);
@@ -470,6 +495,8 @@ void USRTemporalAccumCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			M2 += YCC * YCC;
 			MinYCoCg = min(MinYCoCg, YCC);
 			MaxYCoCg = max(MaxYCoCg, YCC);
+			MinCompRGB = min(MinCompRGB, TapComp);
+			MaxCompRGB = max(MaxCompRGB, TapComp);
 
 			const int2 LocalTap = TapCoord - InputViewRectMin;
 			const float TapZ = SceneDepthTexture.Load(int3(DepthViewRectMin + LocalTap, 0));
@@ -520,16 +547,18 @@ void USRTemporalAccumCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 			const float Gamma = lerp(1.25f, 0.85f, saturate(MotionPixels * 0.15f));
 			const float3 BoxMin = max(MinYCoCg, Mean - Gamma * StdDev);
 			const float3 BoxMax = min(MaxYCoCg, Mean + Gamma * StdDev);
-			const float3 ClippedHistoryComp = max(USRYCoCgToRGB(USRClipAABB(BoxMin, BoxMax, HistoryYCC)), 0.0f);
+			// Clamp reconstructed RGB back inside the 3x3 compressed-RGB envelope so YCoCg box corners
+			// can never exceed the local HDR peak or approach the Reinhard decompression singularity at 1.0.
+			const float3 ClippedHistoryComp = clamp(USRYCoCgToRGB(USRClipAABB(BoxMin, BoxMax, HistoryYCC)), MinCompRGB, MaxCompRGB);
 
 			const float Alpha = clamp(BaseBlendWeight + 0.14f * saturate(MotionPixels * 0.10f), 0.04f, 0.50f);
 			FinalComp = lerp(ClippedHistoryComp, CurrentComp, Alpha);
 		}
 	}
 
-	const float3 FinalLinear = USRSanitizeColor(USRDecompressHDR(FinalComp));
-	const float SafeAlpha = (isnan(CurrentSample.a) || isinf(CurrentSample.a)) ? 1.0f : CurrentSample.a;
-	const float4 OutputValue = float4(FinalLinear, SafeAlpha);
+	const float3 FinalLinear = USR_CLAMP_OUTPUT_RGB(USRDecompressHDR(FinalComp));
+	const float SafeAlpha = USR_CLAMP_OUTPUT_ALPHA(CurrentSample.a);
+	const USR_UAV_FLOAT4 OutputValue = USR_UAV_FLOAT4(FinalLinear, SafeAlpha);
 	OutHistoryTexture[DispatchThreadId.xy] = OutputValue;
 	OutColorTexture[OutputViewRectMin + int2(DispatchThreadId.xy)] = OutputValue;
 }

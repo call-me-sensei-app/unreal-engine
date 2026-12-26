@@ -406,20 +406,31 @@ public:
 			OutstandingLocks.Add(FLockParams(RHIBuffer, Buffer, ArrayIndex, MipIndex, Stride, SizeRHI, LockMode));
 		}
 
-		FORCEINLINE_DEBUGGABLE FLockParams Unlock(void* RHIBuffer, uint32 ArrayIndex, uint32 MipIndex)
+		FORCEINLINE_DEBUGGABLE bool TryUnlock(void* RHIBuffer, uint32 ArrayIndex, uint32 MipIndex, FLockParams& OutParams)
 		{
 			for (int32 Index = 0; Index < OutstandingLocks.Num(); Index++)
 			{
 				FLockParams& CurrentLock = OutstandingLocks[Index];
 				if (CurrentLock.RHIBuffer == RHIBuffer && CurrentLock.MipIndex == MipIndex && CurrentLock.ArrayIndex == ArrayIndex)
 				{
-					FLockParams Result = OutstandingLocks[Index];
+					OutParams = OutstandingLocks[Index];
 					OutstandingLocks.RemoveAtSwap(Index, EAllowShrinking::No);
-					return Result;
+					return true;
 				}
 			}
+			OutParams = FLockParams(nullptr, nullptr, 0, 0, 0, 0, RLM_WriteOnly);
+			return false;
+		}
+
+		FORCEINLINE_DEBUGGABLE FLockParams Unlock(void* RHIBuffer, uint32 ArrayIndex, uint32 MipIndex)
+		{
+			FLockParams Result(nullptr, nullptr, 0, 0, 0, 0, RLM_WriteOnly);
+			if (TryUnlock(RHIBuffer, ArrayIndex, MipIndex, Result))
+			{
+				return Result;
+			}
 			check(!"Mismatched RHI buffer locks.");
-			return FLockParams(nullptr, nullptr, 0, 0, 0, 0, RLM_WriteOnly);
+			return Result;
 		}
 	};
 

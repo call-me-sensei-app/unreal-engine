@@ -247,14 +247,19 @@ void FHardwareCapabilityProbe::InitAndRunIfNeeded()
 	if (FRHIHardwareProbeCache::LoadForFingerprint(Fingerprint, Cached))
 	{
 		FRHIHardwareProbeCache::SetActiveSessionResult(Cached);
+		const bool bHasEngineBenchmarkData = Cached.bParallelProbeExecuted || Cached.bAsyncProbeExecuted || Cached.bFP16ProbeExecuted;
 		UE_LOG(LogHardwareProbe, Log,
-			TEXT("HardwareProbe: Cache hit [%s] Status=%s AsyncCompute=%d (exec=%d %.1f%%) ParallelRecord=%d (%.2fx) FP16Telemetry=%d (%.2fx)"),
+			TEXT("HardwareProbe: Cache hit [%s] Status=%s AsyncCompute=%d (exec=%d %.1f%%) ParallelRecord=%d (%.2fx) FP16Telemetry=%d (%.2fx) HostImageCopy=%d"),
 			*Fingerprint,
 			FRHIHardwareProbeCache::LexToString(Cached.Status),
 			Cached.bAsyncComputeBeneficial ? 1 : 0, Cached.bAsyncProbeExecuted ? 1 : 0, Cached.AsyncOverlapSpeedupPct,
 			Cached.bParallelRecordingBeneficial ? 1 : 0, Cached.ParallelRecordSpeedup,
-			Cached.bFP16RealTypesVerified ? 1 : 0, Cached.FP16SpeedupRatio);
-		if (!FParse::Param(FCommandLine::Get(), TEXT("RunHardwareProbe")))
+			Cached.bFP16RealTypesVerified ? 1 : 0, Cached.FP16SpeedupRatio,
+			Cached.bHostImageCopyVerified ? 1 : 0);
+		// If the cache entry only captured early device-init verification (e.g. Vulkan host-image-copy)
+		// and this session can run the full engine benchmark suite, continue on to populate full metrics.
+		const bool bNeedsInitialEngineBenchmark = (Cached.Status == ERHIHardwareProbeStatus::Passed) && !bHasEngineBenchmarkData;
+		if (!bNeedsInitialEngineBenchmark && !FParse::Param(FCommandLine::Get(), TEXT("RunHardwareProbe")))
 		{
 			return;
 		}
@@ -581,13 +586,22 @@ FRHIHardwareProbeResult FHardwareCapabilityProbe::RunProbeNow(bool bIgnoreCache)
 	}
 
 	const FString Fingerprint = GetCurrentDeviceFingerprint();
-	if (!bIgnoreCache)
+	FRHIHardwareProbeResult PreviousValidResult;
+	bool bHadPreviousValidResult = false;
 	{
 		FRHIHardwareProbeResult Existing;
 		if (FRHIHardwareProbeCache::LoadForFingerprint(Fingerprint, Existing))
 		{
-			FRHIHardwareProbeCache::SetActiveSessionResult(Existing);
-			return Existing;
+			if (!bIgnoreCache)
+			{
+				FRHIHardwareProbeCache::SetActiveSessionResult(Existing);
+				return Existing;
+			}
+			if (Existing.Status == ERHIHardwareProbeStatus::Passed)
+			{
+				PreviousValidResult = MoveTemp(Existing);
+				bHadPreviousValidResult = true;
+			}
 		}
 	}
 
@@ -607,6 +621,7 @@ FRHIHardwareProbeResult FHardwareCapabilityProbe::RunProbeNow(bool bIgnoreCache)
 	FRHIHardwareProbeResult Result;
 	Result.Fingerprint = Fingerprint;
 	Result.NumCores = FPlatformMisc::NumberOfCores();
+	Result.bHostImageCopyVerified = FRHIHardwareProbeCache::IsHostImageCopyDeviceVerified();
 
 	RunParallelRecordingProbe(Result);
 	if (CanSafelyExecuteGpuProbe())
@@ -621,7 +636,25 @@ FRHIHardwareProbeResult FHardwareCapabilityProbe::RunProbeNow(bool bIgnoreCache)
 	Result.TotalProbeDurationMs = static_cast<float>((FPlatformTime::Seconds() - ProbeStartSec) * 1000.0);
 
 	FRHIHardwareProbeCache::EvaluatePolicy(Result, FRHIHardwareProbeCache::ReadThresholds());
-	FRHIHardwareProbeCache::CommitResult(Result);
+	if (!FRHIHardwareProbeCache::CommitResult(Result))
+	{
+		// Benchmark completed without crashing, but final cache persistence failed.
+		// Restore the previous valid record if one existed, or clear the InProgress sentinel so
+		// the next launch never falsely blacklists this healthy GPU as FailedDriverCrash.
+		bool bRecovered = false;
+		if (bHadPreviousValidResult)
+		{
+			bRecovered = FRHIHardwareProbeCache::CommitResult(PreviousValidResult);
+		}
+		if (!bRecovered)
+		{
+			const bool bSentinelCleared = FRHIHardwareProbeCache::ClearInProgressSentinel(Fingerprint);
+			UE_LOG(LogHardwareProbe, Warning,
+				TEXT("HardwareProbe: Final cache commit failed for [%s]; in-progress sentinel cleanup %s."),
+				*Fingerprint,
+				bSentinelCleared ? TEXT("succeeded") : TEXT("failed"));
+		}
+	}
 
 	UE_LOG(LogHardwareProbe, Display,
 		TEXT("HardwareProbe completed in %.1f ms [%s] Status=%s: AsyncCompute=%d (exec=%d overlap=%.1f%%) ParallelRecord=%d (%.2fx) FP16Telemetry=%d (%.2fx, maxErr=%.5f)"),

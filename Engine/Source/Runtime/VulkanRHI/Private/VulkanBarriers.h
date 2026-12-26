@@ -35,6 +35,8 @@ struct FVulkanPipelineBarrier
 	// Predetermined layouts for given RHIAccess
 	static VkImageLayout GetDefaultLayout(const FVulkanTexture& VulkanTexture, ERHIAccess DesiredAccess);
 	static VkImageLayout GetDepthOrStencilLayout(ERHIAccess Access);
+	static VkImageLayout GetLayoutForRHIAccess(const FVulkanTexture& VulkanTexture, ERHIAccess Access);
+	static VkImageAspectFlags GetPhysicalBarrierAspectMask(const FVulkanTexture& VulkanTexture);
 };
 
 struct FVulkanTransitionData

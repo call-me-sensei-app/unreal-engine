@@ -54,14 +54,17 @@ void FGlintShadingLUTsStateData::Init(FRDGBuilder& GraphBuilder, FViewInfo& View
 
 				uint32 SrcStride = SrcBytesPerPixel * LutMipWidth;
 
-				uint32 DstStride;
+				uint32 DstStride = 0;
 				uint8* Dst = (uint8*)GraphBuilder.RHICmdList.LockTexture2DArray(GlintShadingLUTsDataOverride.GlintShadingLUTs->GetRHI()->GetTexture2DArray(), LutArrayIndex, LutMipLevel, RLM_WriteOnly, DstStride, false);
-
-				const uint8* Src = SrcData +LutArrayIndex * SrcStride;
-
-				FMemory::Memcpy(Dst, Src, SrcStride);
-
-				GraphBuilder.RHICmdList.UnlockTexture2DArray(GlintShadingLUTsDataOverride.GlintShadingLUTs->GetRHI()->GetTexture2DArray(), LutArrayIndex, LutMipLevel, false);
+				if (Dst)
+				{
+					if (DstStride >= SrcStride)
+					{
+						const uint8* Src = SrcData + LutArrayIndex * SrcStride;
+						FMemory::Memcpy(Dst, Src, SrcStride);
+					}
+					GraphBuilder.RHICmdList.UnlockTexture2DArray(GlintShadingLUTsDataOverride.GlintShadingLUTs->GetRHI()->GetTexture2DArray(), LutArrayIndex, LutMipLevel, false);
+				}
 			};
 
 			const uint32 GlintLut1DArraySize = GlintLut1DArrayMip0Height;

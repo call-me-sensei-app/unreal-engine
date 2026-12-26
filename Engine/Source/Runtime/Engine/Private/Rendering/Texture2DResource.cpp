@@ -165,8 +165,11 @@ void FTexture2DResource::CreateTexture(FRHICommandListBase& RHICmdList)
 				void* TheMipData = RHICmdList.GetAsImmediate().LockTexture2D(TextureRHI, RHIMipIdx, RLM_WriteOnly, DestPitch, false /* bLockWithinMiptail */, true /* bFlushRHIThread */, &Size);
 				//check(Size != ~0ULL);
 
-				GetData( ResourceMipIdx, TheMipData, DestPitch, Size );
-				RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, RHIMipIdx, false );
+				if (TheMipData)
+				{
+					GetData( ResourceMipIdx, TheMipData, DestPitch, Size );
+					RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, RHIMipIdx, false );
+				}
 			}
 		}
 	}
@@ -204,8 +207,11 @@ void FTexture2DResource::CreatePartiallyResidentTexture(FRHICommandListBase& RHI
 			void* TheMipData = RHICmdList.GetAsImmediate().LockTexture2D(TextureRHI, MipIndex, RLM_WriteOnly, DestPitch, false /* bLockWithinMiptail */, true /* bFlushRHIThread */, &Size);
 			//check(Size != ~0ULL);
 
-			GetData( MipIndex, TheMipData, DestPitch, Size);
-			RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, MipIndex, false);
+			if (TheMipData)
+			{
+				GetData( MipIndex, TheMipData, DestPitch, Size);
+				RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, MipIndex, false);
+			}
 		}
 	}
 }

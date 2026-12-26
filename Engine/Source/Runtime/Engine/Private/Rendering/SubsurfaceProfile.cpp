@@ -516,14 +516,26 @@ void FSubsurfaceProfileTexture::CreateTexture(FRHICommandListImmediate& RHICmdLi
 	FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::Create2DDesc(FIntPoint(Width, FMath::Max(Height, (uint32)64)), PF_B8G8R8A8, FClearValueBinding::None, TexCreate_None, TexCreate_ShaderResource, false));
 	if (b16Bit)
 	{
-		Desc.Format = PF_A16B16G16R16;
+		// When PF_A16B16G16R16 aliases PF_FloatRGBA (e.g. Android mobile without RGBA16_UNORM), create
+		// directly as PF_FloatRGBA so the half-float encoding written below matches the logical format
+		// and never triggers UNORM16->SFLOAT16 conversion in RHI upload paths.
+		const bool bUseRGBA16F = (GPixelFormats[PF_A16B16G16R16].PlatformFormat == GPixelFormats[PF_FloatRGBA].PlatformFormat);
+		Desc.Format = bUseRGBA16F ? PF_FloatRGBA : PF_A16B16G16R16;
 	}
 	
 	GRenderTargetPool.FindFreeElement(RHICmdList, Desc, GSSProfiles, TEXT("SSProfiles"));
 
 	// Write the contents of the texture.
-	uint32 DestStride;
+	uint32 DestStride = 0;
 	uint8* DestBuffer = (uint8*)RHICmdList.LockTexture2D(GSSProfiles->GetRHI(), 0, RLM_WriteOnly, DestStride, false);
+	if (!DestBuffer || DestStride < Width * (b16Bit ? 8u : 4u))
+	{
+		if (DestBuffer)
+		{
+			RHICmdList.UnlockTexture2D(GSSProfiles->GetRHI(), 0, false);
+		}
+		return;
+	}
 
 	FLinearColor TextureRow[Width];
 	FMemory::Memzero(TextureRow);

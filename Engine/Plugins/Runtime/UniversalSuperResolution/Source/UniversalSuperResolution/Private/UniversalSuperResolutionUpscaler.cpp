@@ -3,6 +3,7 @@
 
 #include "UniversalSuperResolutionUpscaler.h"
 
+#include "CommonRenderResources.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "HAL/IConsoleManager.h"
 #include "PixelFormat.h"
@@ -111,18 +112,92 @@ namespace UniversalSuperResolution
 			float PrevPreExposure = 1.0f;
 		};
 
-		static EPixelFormat SelectComputeSafeOutputFormat(EPixelFormat InputFormat)
+		static EUSRStorageFormat SelectStorageFormatPermutation(EPixelFormat OutputFormat, EShaderPlatform ShaderPlatform, ERHIFeatureLevel::Type FeatureLevel)
 		{
-			auto IsSupportedUAVFormat = [](EPixelFormat Fmt) -> bool
+			if (IsVulkanPlatform(ShaderPlatform)
+				&& FeatureLevel >= ERHIFeatureLevel::SM5
+				&& OutputFormat == PF_A32B32G32R32F)
 			{
-				return Fmt != PF_Unknown
-					&& UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::UAV)
-					&& UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::TextureSample);
+				return EUSRStorageFormat::RGBA32F;
+			}
+			return EUSRStorageFormat::RGBA16F;
+		}
+
+		static bool IsFormatLinearFilterable(EPixelFormat Fmt, EShaderPlatform ShaderPlatform)
+		{
+			if (Fmt == PF_Unknown || !UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::TextureSample))
+			{
+				return false;
+			}
+			// Vulkan and OpenGL/GLES explicitly populate EPixelFormatCapabilities::TextureFilterable per format.
+			if (IsVulkanPlatform(ShaderPlatform) || IsOpenGLPlatform(ShaderPlatform))
+			{
+				return UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::TextureFilterable);
+			}
+			// MetalRHI does not set EPixelFormatCapabilities::TextureFilterable on standard hardware-filterable
+			// color formats (PF_FloatRGBA, PF_R8G8B8A8, PF_B8G8R8A8, PF_FloatR11G11B10, PF_A2B10G10R10),
+			// while 32-bit float filtering is device-dependent (requires explicit TextureFilterable).
+			if (IsMetalPlatform(ShaderPlatform))
+			{
+				switch (Fmt)
+				{
+				case PF_FloatRGBA:
+				case PF_FloatRGB:
+				case PF_FloatR11G11B10:
+				case PF_B8G8R8A8:
+				case PF_R8G8B8A8:
+				case PF_A2B10G10R10:
+					return true;
+				case PF_A32B32G32R32F:
+					return UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::TextureFilterable);
+				default:
+					return UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::TextureFilterable);
+				}
+			}
+			// D3D11/D3D12/Console: standard uncompressed color formats support bilinear filtering when TextureSample is set.
+			return true;
+		}
+
+		static EPixelFormat SelectComputeSafeOutputFormat(
+			EPixelFormat InputFormat,
+			EShaderPlatform ShaderPlatform,
+			ERHIFeatureLevel::Type FeatureLevel,
+			bool bRequiresLinearFiltering)
+		{
+			auto IsSupportedUAVFormat = [ShaderPlatform, bRequiresLinearFiltering](EPixelFormat Fmt) -> bool
+			{
+				constexpr EPixelFormatCapabilities RequiredBaseCaps =
+					EPixelFormatCapabilities::UAV
+					| EPixelFormatCapabilities::TextureStore
+					| EPixelFormatCapabilities::TextureSample
+					| EPixelFormatCapabilities::RenderTarget;
+				if (Fmt == PF_Unknown || !UE::PixelFormat::HasCapabilities(Fmt, RequiredBaseCaps))
+				{
+					return false;
+				}
+				return !bRequiresLinearFiltering || IsFormatLinearFilterable(Fmt, ShaderPlatform);
 			};
+
+			// Vulkan SPIR-V and OpenGL/GLES 3.1 emit explicit storage image formats (Rgba16f / Rgba32f);
+			// strictly select formats whose runtime VkFormat / GL internalformat matches the shader's declared format.
+			if (IsVulkanPlatform(ShaderPlatform))
+			{
+				if (InputFormat == PF_A32B32G32R32F && FeatureLevel >= ERHIFeatureLevel::SM5 && IsSupportedUAVFormat(PF_A32B32G32R32F))
+				{
+					return PF_A32B32G32R32F;
+				}
+				return IsSupportedUAVFormat(PF_FloatRGBA) ? PF_FloatRGBA : PF_Unknown;
+			}
+
+			if (IsOpenGLPlatform(ShaderPlatform))
+			{
+				return GSupportsRenderTargetFormat_PF_FloatRGBA && IsSupportedUAVFormat(PF_FloatRGBA) ? PF_FloatRGBA : PF_Unknown;
+			}
 
 			switch (InputFormat)
 			{
 			case PF_FloatRGBA:
+			case PF_FloatRGB:
 			case PF_FloatR11G11B10:
 			case PF_B8G8R8A8:
 			case PF_R8G8B8A8:
@@ -148,6 +223,71 @@ namespace UniversalSuperResolution
 			return PF_Unknown;
 		}
 
+		static bool IsFallbackRenderTargetFormatSupported(EPixelFormat Fmt, EShaderPlatform ShaderPlatform, bool bRequiresComputeUAV = false)
+		{
+			if (Fmt == PF_Unknown || !UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::RenderTarget | EPixelFormatCapabilities::TextureSample))
+			{
+				return false;
+			}
+			if (bRequiresComputeUAV && !UE::PixelFormat::HasCapabilities(Fmt, EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TextureStore))
+			{
+				return false;
+			}
+			if (IsOpenGLPlatform(ShaderPlatform))
+			{
+				if (Fmt == PF_FloatRGBA && !GSupportsRenderTargetFormat_PF_FloatRGBA)
+				{
+					return false;
+				}
+				// OpenGLDevice advertises GL_RGBA32F/GL_R32F renderability unconditionally even on GLES devices
+				// lacking GL_EXT_color_buffer_float (GSupportsRenderTargetFormat_PF_FloatRGBA only proves half-float).
+				if (!IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM5)
+					&& (Fmt == PF_A32B32G32R32F || Fmt == PF_R32_FLOAT || Fmt == PF_G32R32F))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
+		static EPixelFormat SelectFallbackRenderTargetFormat(EPixelFormat PreferredFormat, EShaderPlatform ShaderPlatform, bool bRequiresComputeUAV = false)
+		{
+			const EPixelFormat Candidates[] = { PreferredFormat, PF_FloatRGBA, PF_B8G8R8A8, PF_R8G8B8A8 };
+			for (EPixelFormat Candidate : Candidates)
+			{
+				if (IsFallbackRenderTargetFormatSupported(Candidate, ShaderPlatform, bRequiresComputeUAV))
+				{
+					return Candidate;
+				}
+			}
+			return PF_Unknown;
+		}
+
+		// Stock PostProcessUpscale.usf declares `RWTexture2D<float4> RWOutputTexture`, which DXC emits on Vulkan
+		// as SPIR-V `OpTypeImage %float 2D ... Rgba32f`. Require PF_A32B32G32R32F on Vulkan so storage-image
+		// format compatibility is strictly satisfied (VUID-vkCmdDispatch-OpTypeImage-07027).
+		static bool IsStockComputeUpscaleFormatCompatible(EPixelFormat Fmt, EShaderPlatform ShaderPlatform)
+		{
+			if (!IsFallbackRenderTargetFormatSupported(Fmt, ShaderPlatform, /*bRequiresComputeUAV=*/true))
+			{
+				return false;
+			}
+			if (IsVulkanPlatform(ShaderPlatform))
+			{
+				return Fmt == PF_A32B32G32R32F;
+			}
+			return true;
+		}
+
+		static EPixelFormat SelectStockComputeUpscaleFormat(EPixelFormat PreferredFormat, EShaderPlatform ShaderPlatform)
+		{
+			if (IsVulkanPlatform(ShaderPlatform))
+			{
+				return IsStockComputeUpscaleFormatCompatible(PF_A32B32G32R32F, ShaderPlatform) ? PF_A32B32G32R32F : PF_Unknown;
+			}
+			return SelectFallbackRenderTargetFormat(PreferredFormat, ShaderPlatform, /*bRequiresComputeUAV=*/true);
+		}
+
 		static UE::Renderer::Private::ITemporalUpscaler::FOutputs AddTemporalFallbackPass(
 			FRDGBuilder& GraphBuilder,
 			const FSceneView& View,
@@ -158,10 +298,18 @@ namespace UniversalSuperResolution
 				FMath::Max(1, OutputViewRect.Max.X),
 				FMath::Max(1, OutputViewRect.Max.Y));
 
-			const EPixelFormat FallbackFormat =
-				(Inputs.SceneColor.IsValid() && Inputs.SceneColor.Texture->Desc.Format != PF_Unknown)
+			const EShaderPlatform ShaderPlatform = View.GetShaderPlatform();
+			const EPixelFormat PreferredFormat = Inputs.SceneColor.IsValid()
 				? Inputs.SceneColor.Texture->Desc.Format
 				: PF_FloatRGBA;
+			const EPixelFormat FallbackFormat = SelectFallbackRenderTargetFormat(PreferredFormat, ShaderPlatform);
+			if (FallbackFormat == PF_Unknown)
+			{
+				UE::Renderer::Private::ITemporalUpscaler::FOutputs Out;
+				Out.FullRes = Inputs.SceneColor;
+				Out.NewHistory = new FUSRTemporalHistory();
+				return Out;
+			}
 
 			FRDGTextureRef FallbackOutput = GraphBuilder.CreateTexture(
 				FRDGTextureDesc::Create2D(
@@ -172,21 +320,27 @@ namespace UniversalSuperResolution
 				TEXT("USR.TemporalFallbackOutput"));
 
 			if (Inputs.SceneColor.IsValid()
+				&& Inputs.SceneColor.Texture->Desc.Dimension == ETextureDimension::Texture2D
+				&& Inputs.SceneColor.Texture->Desc.NumSamples == 1
 				&& Inputs.SceneColor.ViewRect.Size().X > 0
 				&& Inputs.SceneColor.ViewRect.Size().Y > 0
 				&& OutputViewRect.Size().X > 0
 				&& OutputViewRect.Size().Y > 0)
 			{
-				AddDrawTexturePass(
-					GraphBuilder,
-					FScreenPassViewInfo(View),
-					Inputs.SceneColor.Texture,
-					FallbackOutput,
-					Inputs.SceneColor.ViewRect.Min,
-					Inputs.SceneColor.ViewRect.Size(),
-					OutputViewRect.Min,
-					OutputViewRect.Size(),
-					TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI());
+				// Respect format linear-filterability even on fallback upscaling so Vulkan never
+				// binds SF_Bilinear to an unfilterable format (e.g. RGBA32F without float32 filtering, VUID-04553).
+				// Use explicit FCopyRectPS raster draw (never AddCopyTexturePass) so sRGB/format semantics stay exact.
+				FRHISamplerState* FallbackSampler = IsFormatLinearFilterable(Inputs.SceneColor.Texture->Desc.Format, ShaderPlatform)
+					? TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI()
+					: TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+				const FScreenPassTextureViewport InputViewport(Inputs.SceneColor.Texture->Desc.Extent, Inputs.SceneColor.ViewRect);
+				const FScreenPassTextureViewport OutputViewport(FallbackOutput->Desc.Extent, OutputViewRect);
+				TShaderMapRef<FCopyRectPS> PixelShader(GetGlobalShaderMap(ShaderPlatform));
+				FCopyRectPS::FParameters* Parameters = GraphBuilder.AllocParameters<FCopyRectPS::FParameters>();
+				Parameters->InputTexture = Inputs.SceneColor.Texture;
+				Parameters->InputSampler = FallbackSampler;
+				Parameters->RenderTargets[0] = FRenderTargetBinding(FallbackOutput, ERenderTargetLoadAction::EClear);
+				AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("USR.TemporalFallbackBlit"), FScreenPassViewInfo(View), OutputViewport, InputViewport, PixelShader, Parameters);
 			}
 			else
 			{
@@ -212,6 +366,7 @@ namespace UniversalSuperResolution
 		{
 			const FIntPoint InputViewSize = InputViewRect.Size();
 			const FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
+			const EUSRStorageFormat StorageFormat = SelectStorageFormatPermutation(OutputFormat, View.GetShaderPlatform(), View.GetFeatureLevel());
 
 			FRDGTextureDesc OutDesc = FRDGTextureDesc::Create2D(
 				OutputViewSize,
@@ -236,7 +391,9 @@ namespace UniversalSuperResolution
 				PassParams->Sharpness = ClampedSharpness;
 				PassParams->OutColorTexture = GraphBuilder.CreateUAV(FastOutput);
 
-				TShaderMapRef<FUSRFastSpatialCS> ComputeShader(GlobalShaderMap);
+				FUSRFastSpatialCS::FPermutationDomain PermutationVector;
+				PermutationVector.Set<FUSRStorageFormatDim>(StorageFormat);
+				TShaderMapRef<FUSRFastSpatialCS> ComputeShader(GlobalShaderMap, PermutationVector);
 				FComputeShaderUtils::AddPass(
 					GraphBuilder,
 					RDG_EVENT_NAME("USR.FastSpatial %dx%d -> %dx%d", InputViewSize.X, InputViewSize.Y, OutputViewSize.X, OutputViewSize.Y),
@@ -260,7 +417,9 @@ namespace UniversalSuperResolution
 				PassParams->InvOutputViewSize = FVector2f(1.0f / float(OutputViewSize.X), 1.0f / float(OutputViewSize.Y));
 				PassParams->OutColorTexture = GraphBuilder.CreateUAV(EasuOutput);
 
-				TShaderMapRef<FUSRSpatialEASUCS> ComputeShader(GlobalShaderMap);
+				FUSRSpatialEASUCS::FPermutationDomain PermutationVector;
+				PermutationVector.Set<FUSRStorageFormatDim>(StorageFormat);
+				TShaderMapRef<FUSRSpatialEASUCS> ComputeShader(GlobalShaderMap, PermutationVector);
 				FComputeShaderUtils::AddPass(
 					GraphBuilder,
 					RDG_EVENT_NAME("USR.SpatialEASU %dx%d -> %dx%d", InputViewSize.X, InputViewSize.Y, OutputViewSize.X, OutputViewSize.Y),
@@ -286,7 +445,9 @@ namespace UniversalSuperResolution
 				PassParams->Sharpness = ClampedSharpness;
 				PassParams->OutColorTexture = GraphBuilder.CreateUAV(RcasOutput);
 
-				TShaderMapRef<FUSRSpatialRCASCS> ComputeShader(GlobalShaderMap);
+				FUSRSpatialRCASCS::FPermutationDomain PermutationVector;
+				PermutationVector.Set<FUSRStorageFormatDim>(StorageFormat);
+				TShaderMapRef<FUSRSpatialRCASCS> ComputeShader(GlobalShaderMap, PermutationVector);
 				FComputeShaderUtils::AddPass(
 					GraphBuilder,
 					RDG_EVENT_NAME("USR.SpatialRCAS %dx%d", OutputViewSize.X, OutputViewSize.Y),
@@ -411,15 +572,18 @@ namespace UniversalSuperResolution
 		const FIntPoint OutputViewSize = OutputViewRect.Size();
 
 		const EPixelFormat OutputFormat = Inputs.SceneColor.IsValid()
-			? SelectComputeSafeOutputFormat(Inputs.SceneColor.Texture->Desc.Format)
+			? SelectComputeSafeOutputFormat(Inputs.SceneColor.Texture->Desc.Format, View.GetShaderPlatform(), View.GetFeatureLevel(), /*bRequiresLinearFiltering=*/true)
 			: PF_Unknown;
 
 		const bool bValidInputs =
 			Inputs.SceneColor.IsValid()
 			&& Inputs.SceneDepth.IsValid()
 			&& OutputFormat != PF_Unknown
+			&& IsFormatLinearFilterable(Inputs.SceneColor.Texture->Desc.Format, View.GetShaderPlatform())
 			&& Inputs.SceneColor.Texture->Desc.Dimension == ETextureDimension::Texture2D
+			&& Inputs.SceneColor.Texture->Desc.NumSamples == 1
 			&& Inputs.SceneDepth.Texture->Desc.Dimension == ETextureDimension::Texture2D
+			&& Inputs.SceneDepth.Texture->Desc.NumSamples == 1
 			&& Inputs.SceneDepth.ViewRect.Size() == InputViewSize
 			&& ValidateUpscaleExtents(InputViewRect, Inputs.SceneColor.Texture->Desc.Extent, OutputViewRect, 1.0f, 4.0f)
 			&& Inputs.SceneDepth.Texture->Desc.Extent.X >= Inputs.SceneDepth.ViewRect.Max.X
@@ -470,6 +634,7 @@ namespace UniversalSuperResolution
 			&& Inputs.SceneVelocity.Texture != VelocityDummy
 			&& bVelocityFormatCompatible
 			&& Inputs.SceneVelocity.Texture->Desc.Dimension == ETextureDimension::Texture2D
+			&& Inputs.SceneVelocity.Texture->Desc.NumSamples == 1
 			&& Inputs.SceneVelocity.ViewRect.Size() == InputViewSize
 			&& Inputs.SceneVelocity.Texture->Desc.Extent.X >= Inputs.SceneVelocity.ViewRect.Max.X
 			&& Inputs.SceneVelocity.Texture->Desc.Extent.Y >= Inputs.SceneVelocity.ViewRect.Max.Y;
@@ -489,6 +654,7 @@ namespace UniversalSuperResolution
 		FRDGTextureRef TemporalRawOutput = GraphBuilder.CreateTexture(FullResDesc, TEXT("USR.TemporalRawOutput"));
 
 		const FGlobalShaderMap* GlobalShaderMap = GetGlobalShaderMap(View.GetFeatureLevel());
+		const EUSRStorageFormat StorageFormat = SelectStorageFormatPermutation(OutputFormat, View.GetShaderPlatform(), View.GetFeatureLevel());
 		const FIntPoint InputExtent = Inputs.SceneColor.Texture->Desc.Extent;
 		{
 			auto* PassParams = GraphBuilder.AllocParameters<FUSRTemporalAccumCS::FParameters>();
@@ -517,7 +683,9 @@ namespace UniversalSuperResolution
 			PassParams->OutHistoryTexture = GraphBuilder.CreateUAV(NewHistoryTexture);
 			PassParams->OutColorTexture = GraphBuilder.CreateUAV(TemporalRawOutput);
 
-			TShaderMapRef<FUSRTemporalAccumCS> ComputeShader(GlobalShaderMap);
+			FUSRTemporalAccumCS::FPermutationDomain PermutationVector;
+			PermutationVector.Set<FUSRStorageFormatDim>(StorageFormat);
+			TShaderMapRef<FUSRTemporalAccumCS> ComputeShader(GlobalShaderMap, PermutationVector);
 			FComputeShaderUtils::AddPass(
 				GraphBuilder,
 				RDG_EVENT_NAME("USR.TemporalAccum %dx%d -> %dx%d", InputViewSize.X, InputViewSize.Y, OutputViewSize.X, OutputViewSize.Y),
@@ -542,7 +710,9 @@ namespace UniversalSuperResolution
 			RcasParams->Sharpness = Sharpness * 0.75f; // Slightly softer RCAS after temporal accumulation
 			RcasParams->OutColorTexture = GraphBuilder.CreateUAV(SharpenedOutput);
 
-			TShaderMapRef<FUSRSpatialRCASCS> ComputeShader(GlobalShaderMap);
+			FUSRSpatialRCASCS::FPermutationDomain PermutationVector;
+			PermutationVector.Set<FUSRStorageFormatDim>(StorageFormat);
+			TShaderMapRef<FUSRSpatialRCASCS> ComputeShader(GlobalShaderMap, PermutationVector);
 			FComputeShaderUtils::AddPass(
 				GraphBuilder,
 				RDG_EVENT_NAME("USR.TemporalRCAS %dx%d", OutputViewSize.X, OutputViewSize.Y),
@@ -553,17 +723,35 @@ namespace UniversalSuperResolution
 			FinalDisplayOutput = SharpenedOutput;
 		}
 
-		TRefCountPtr<FUSRTemporalHistory> NextHistory = new FUSRTemporalHistory();
-		NextHistory->HistorySize = OutputViewSize;
-		NextHistory->HistoryFormat = OutputFormat;
-		NextHistory->PrevPreExposure = CurrPreExposure;
-		GraphBuilder.QueueTextureExtraction(NewHistoryTexture, &NextHistory->HistoryRT);
-
 		FOutputs Outputs;
 		Outputs.FullRes = FScreenPassTexture(FinalDisplayOutput, OutputViewRect);
-		Outputs.NewHistory = NextHistory;
+		// Only persist temporal history when the view is a writable FViewInfo (not paused, frozen, or hit-proxy).
+		// ConvertToExternalTexture() returns a const TRefCountPtr<IPooledRenderTarget>& whose assignment
+		// immediately acquires an owning reference rather than queuing a raw pointer into NextHistory,
+		// making dangling extraction writes structurally impossible.
+		const FViewInfo* ViewInfo = View.bIsViewInfo ? static_cast<const FViewInfo*>(&View) : nullptr;
+		const bool bPersistHistory = (ViewInfo != nullptr) && !ViewInfo->bStatePrevViewInfoIsReadOnly;
+		if (bPersistHistory)
+		{
+			TRefCountPtr<FUSRTemporalHistory> NextHistory = new FUSRTemporalHistory();
+			NextHistory->HistorySize = OutputViewSize;
+			NextHistory->HistoryFormat = OutputFormat;
+			NextHistory->PrevPreExposure = CurrPreExposure;
+			NextHistory->HistoryRT = GraphBuilder.ConvertToExternalTexture(NewHistoryTexture);
+			Outputs.NewHistory = NextHistory;
+		}
+		else
+		{
+			Outputs.NewHistory = PrevHistory.IsValid()
+				? PrevHistory
+				: TRefCountPtr<FUSRTemporalHistory>(new FUSRTemporalHistory());
+		}
 		return Outputs;
 	}
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FUSRResolveInputParameters, )
+		RENDER_TARGET_BINDING_SLOTS()
+	END_SHADER_PARAMETER_STRUCT()
 
 	// ========================================================================
 	// FUSRSpatialUpscaler
@@ -589,13 +777,457 @@ namespace UniversalSuperResolution
 		const FViewInfo& View,
 		const FInputs& PassInputs) const
 	{
-		if (!PassInputs.SceneColor.IsValid()
-			|| PassInputs.SceneColor.Texture->Desc.Dimension != ETextureDimension::Texture2D
+		if (!PassInputs.SceneColor.IsValid())
+		{
+			return PassInputs.OverrideOutput.IsValid() ? FScreenPassTexture(PassInputs.OverrideOutput) : FScreenPassTexture();
+		}
+
+		// Respect format linear-filterability on spatial fallback so unfilterable SceneColor
+		// (e.g. RGBA32F without float32 filtering) uses Nearest (SF_Point) rather than CatmullRom/Bilinear (VUID-04553).
+		// ES3.1/Mobile only cooks Nearest, Bilinear, and Area for FUpscalePS (CatmullRom is SM5+ only).
+		const bool bSceneColorFilterable = IsFormatLinearFilterable(PassInputs.SceneColor.Texture->Desc.Format, View.GetShaderPlatform());
+		const EUpscaleMethod SafeFallbackMethod = !bSceneColorFilterable
+			? EUpscaleMethod::Nearest
+			: ((View.GetFeatureLevel() >= ERHIFeatureLevel::SM5) ? EUpscaleMethod::CatmullRom : EUpscaleMethod::Bilinear);
+		const FLensDistortionLUT LensDistortionLUT =
+			(PassInputs.Stage == EUpscaleStage::PrimaryToSecondary || PassInputs.Stage == EUpscaleStage::PrimaryToOutput)
+			? View.LensDistortionLUT
+			: FLensDistortionLUT();
+
+		auto InvokeSafeSpatialFallback = [&GraphBuilder, &View, &PassInputs, SafeFallbackMethod, &LensDistortionLUT]() -> FScreenPassTexture
+		{
+			const EShaderPlatform ShaderPlatform = View.GetShaderPlatform();
+			const bool bAlphaInvert = (View.Family && View.Family->EngineShowFlags.AlphaInvert);
+
+			// Normalize non-2D-single-sample SceneColor inputs (MSAA or Texture2DArray) into a single-sample
+			// Texture2D BEFORE entering either the raster fallback or ISpatialUpscaler::AddDefaultUpscalePass,
+			// since PostProcessUpscale binds SceneColor directly as Texture2D.
+			FInputs NormalizedInputs = PassInputs;
+			bool bSceneColorIs2DSingleSample = NormalizedInputs.SceneColor.IsValid()
+				&& NormalizedInputs.SceneColor.Texture->Desc.Dimension == ETextureDimension::Texture2D
+				&& NormalizedInputs.SceneColor.Texture->Desc.NumSamples == 1;
+			if (NormalizedInputs.SceneColor.IsValid() && !bSceneColorIs2DSingleSample)
+			{
+				FRDGTextureRef SrcTex = NormalizedInputs.SceneColor.Texture;
+				// Restrict standalone MSAA resolve passes to preserved non-memoryless attachments on backends
+				// with explicit render-pass resolve semantics (OpenGL/GLES tile-memory MSAA substitutes ResolveTarget
+				// for ColorRenderTarget and ignores standalone resolves; memoryless attachments discard contents
+				// after their producing pass so a subsequent ELoad yields undefined memory).
+				if (SrcTex->Desc.NumSamples > 1
+					&& !IsOpenGLPlatform(ShaderPlatform)
+					&& (SrcTex->Desc.Dimension == ETextureDimension::Texture2D || SrcTex->Desc.Dimension == ETextureDimension::Texture2DArray)
+					&& EnumHasAnyFlags(SrcTex->Desc.Flags, TexCreate_RenderTargetable)
+					&& !EnumHasAnyFlags(SrcTex->Desc.Flags, TexCreate_Memoryless))
+				{
+					const FRDGTextureDesc& SrcDesc = SrcTex->Desc;
+					// Do NOT combine TexCreate_RenderTargetable with TexCreate_ResolveTargetable:
+					// D3D11 and D3D12 explicitly assert mutual exclusion between those flags.
+					const ETextureCreateFlags ResolveFlags = TexCreate_ShaderResource | TexCreate_ResolveTargetable
+						| (SrcDesc.Flags & TexCreate_SRGB);
+					// Match source dimensionality/array-size when resolving MSAA Texture2DArray (ArraySlice = -1)
+					// so we never require TexCreate_TargetArraySlicesIndependently on D3D11/D3D12/Vulkan;
+					// the Texture2DArray branch below then copies slice 0 into a single-sample Texture2D.
+					const FRDGTextureDesc ResolvedDesc = SrcDesc.IsTextureArray()
+						? FRDGTextureDesc::Create2DArray(SrcDesc.Extent, SrcDesc.Format, FClearValueBinding::None, ResolveFlags, SrcDesc.ArraySize)
+						: FRDGTextureDesc::Create2D(SrcDesc.Extent, SrcDesc.Format, FClearValueBinding::None, ResolveFlags);
+					FRDGTextureRef ResolvedTex = GraphBuilder.CreateTexture(ResolvedDesc, TEXT("USR.ResolvedSceneColor"));
+					FUSRResolveInputParameters* ResolveParams = GraphBuilder.AllocParameters<FUSRResolveInputParameters>();
+					ResolveParams->RenderTargets[0] = FRenderTargetBinding(
+						SrcTex,
+						ResolvedTex,
+						ERenderTargetLoadAction::ELoad,
+						0,
+						-1);
+					GraphBuilder.AddPass(
+						RDG_EVENT_NAME("USR.ResolveSceneColorInput"),
+						ResolveParams,
+						ERDGPassFlags::Raster,
+						[](FRHICommandList&) {});
+					SrcTex = ResolvedTex;
+					NormalizedInputs.SceneColor = FScreenPassTexture(SrcTex, NormalizedInputs.SceneColor.ViewRect);
+					bSceneColorIs2DSingleSample = (SrcTex->Desc.Dimension == ETextureDimension::Texture2D && SrcTex->Desc.NumSamples == 1);
+				}
+				if (SrcTex->Desc.NumSamples == 1 && SrcTex->Desc.Dimension == ETextureDimension::Texture2DArray)
+				{
+					const FRDGTextureDesc& SrcDesc = SrcTex->Desc;
+					const ETextureCreateFlags SliceFlags = TexCreate_ShaderResource | (SrcDesc.Flags & TexCreate_SRGB);
+					FRDGTextureRef Slice2DTex = GraphBuilder.CreateTexture(
+						FRDGTextureDesc::Create2D(SrcDesc.Extent, SrcDesc.Format, FClearValueBinding::None, SliceFlags),
+						TEXT("USR.SceneColorSlice0"));
+					FRHICopyTextureInfo CopyInfo;
+					CopyInfo.Size = FIntVector(SrcDesc.Extent.X, SrcDesc.Extent.Y, 1);
+					CopyInfo.SourceSliceIndex = 0;
+					CopyInfo.NumSlices = 1;
+					AddCopyTexturePass(GraphBuilder, SrcTex, Slice2DTex, CopyInfo);
+					NormalizedInputs.SceneColor = FScreenPassTexture(Slice2DTex, NormalizedInputs.SceneColor.ViewRect);
+					bSceneColorIs2DSingleSample = true;
+				}
+			}
+
+			auto AddGuaranteedRasterDrawPass = [&GraphBuilder, &View](
+				FRDGTextureRef InputTexture,
+				const FIntRect& InputRect,
+				FRDGTextureRef OutputTexture,
+				const FIntRect& OutputRect,
+				ERenderTargetLoadAction LoadAction,
+				FRHISamplerState* Sampler)
+			{
+				// Always execute an explicit FCopyRectPS raster draw pass (never AddCopyTexturePass),
+				// guaranteeing proper sRGB conversion and sample-count safety even when formats and sizes match.
+				const FScreenPassTextureViewport InputViewport(InputTexture->Desc.Extent, InputRect);
+				const FScreenPassTextureViewport OutputViewport(OutputTexture->Desc.Extent, OutputRect);
+				TShaderMapRef<FCopyRectPS> PixelShader(GetGlobalShaderMap(View.GetShaderPlatform()));
+				FCopyRectPS::FParameters* Parameters = GraphBuilder.AllocParameters<FCopyRectPS::FParameters>();
+				Parameters->InputTexture = InputTexture;
+				Parameters->InputSampler = Sampler ? Sampler : TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+				Parameters->RenderTargets[0] = FRenderTargetBinding(OutputTexture, LoadAction);
+				AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("USR.RasterBlit"), FScreenPassViewInfo(View), OutputViewport, InputViewport, PixelShader, Parameters);
+			};
+
+			// If the input texture could not be normalized to a single-sample Texture2D (e.g. OpenGL/GLES MSAA,
+			// memoryless MSAA, non-RT MSAA, or 3D/Cube), never pass an incompatible binding to FCopyRectPS or
+			// PostProcessUpscale; always produce a compatible cleared 2D output respecting the requested viewport.
+			if (!bSceneColorIs2DSingleSample)
+			{
+				if (NormalizedInputs.OverrideOutput.IsValid())
+				{
+					if (NormalizedInputs.OverrideOutput.LoadAction != ERenderTargetLoadAction::ELoad
+						&& EnumHasAnyFlags(NormalizedInputs.OverrideOutput.Texture->Desc.Flags, TexCreate_RenderTargetable))
+					{
+						AddClearRenderTargetPass(GraphBuilder, NormalizedInputs.OverrideOutput.Texture, FLinearColor::Black);
+					}
+					return NormalizedInputs.OverrideOutput;
+				}
+				const EPixelFormat SafeFormat = SelectFallbackRenderTargetFormat(
+					NormalizedInputs.SceneColor.IsValid() ? NormalizedInputs.SceneColor.Texture->Desc.Format : PF_FloatRGBA,
+					ShaderPlatform,
+					/*bRequiresComputeUAV=*/false);
+				if (SafeFormat != PF_Unknown)
+				{
+					FIntPoint FallbackExtent = (NormalizedInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? View.GetSecondaryViewRectSize()
+						: View.UnscaledViewRect.Max;
+					FallbackExtent.X = FMath::Max(1, FallbackExtent.X);
+					FallbackExtent.Y = FMath::Max(1, FallbackExtent.Y);
+					const FIntRect FallbackRect = (NormalizedInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? FIntRect(FIntPoint::ZeroValue, FallbackExtent)
+						: View.UnscaledViewRect;
+					FRDGTextureRef Cleared2D = GraphBuilder.CreateTexture(
+						FRDGTextureDesc::Create2D(
+							FallbackExtent,
+							SafeFormat,
+							FClearValueBinding::Black,
+							TexCreate_ShaderResource | TexCreate_RenderTargetable),
+						TEXT("USR.ClearedFallbackOutput"));
+					AddClearRenderTargetPass(GraphBuilder, Cleared2D, FLinearColor::Black);
+					return FScreenPassTexture(Cleared2D, FallbackRect);
+				}
+				return NormalizedInputs.SceneColor;
+			}
+
+			static IConsoleVariable* const UpscaleComputeVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Upscale.ComputeEnabled"));
+			const bool bDefaultUpscaleMayUseCompute =
+				(NormalizedInputs.Stage != EUpscaleStage::PrimaryToSecondary)
+				&& View.bUseComputePasses
+				&& (UpscaleComputeVar == nullptr || UpscaleComputeVar->GetInt() > 0);
+
+			// Pure raster DrawTexture fallback avoids PostProcessUpscale's compute UAV allocation entirely
+			// whenever LensDistortion / AlphaInvert are not active, guaranteeing safety for sRGB and non-UAV targets.
+			if (!LensDistortionLUT.IsEnabled() && !bAlphaInvert)
+			{
+				FRDGTextureRef TargetTexture = nullptr;
+				FIntRect FallbackRect;
+				bool bShouldClearFull = false;
+
+				if (NormalizedInputs.OverrideOutput.IsValid())
+				{
+					TargetTexture = NormalizedInputs.OverrideOutput.Texture;
+					FallbackRect = NormalizedInputs.OverrideOutput.ViewRect;
+					bShouldClearFull = (NormalizedInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear);
+				}
+				else
+				{
+					const EPixelFormat SafeFormat = SelectFallbackRenderTargetFormat(NormalizedInputs.SceneColor.Texture->Desc.Format, ShaderPlatform, /*bRequiresComputeUAV=*/false);
+					if (SafeFormat == PF_Unknown)
+					{
+						return NormalizedInputs.SceneColor;
+					}
+					FIntPoint FallbackExtent = (NormalizedInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? View.GetSecondaryViewRectSize()
+						: View.UnscaledViewRect.Max;
+					FallbackExtent.X = FMath::Max(1, FallbackExtent.X);
+					FallbackExtent.Y = FMath::Max(1, FallbackExtent.Y);
+					FallbackRect = (NormalizedInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? FIntRect(FIntPoint::ZeroValue, FallbackExtent)
+						: View.UnscaledViewRect;
+					TargetTexture = GraphBuilder.CreateTexture(
+						FRDGTextureDesc::Create2D(
+							FallbackExtent,
+							SafeFormat,
+							FClearValueBinding::Black,
+							TexCreate_ShaderResource | TexCreate_RenderTargetable),
+						TEXT("USR.SpatialFallbackOutput"));
+					bShouldClearFull = true;
+				}
+
+				if (bShouldClearFull)
+				{
+					AddClearRenderTargetPass(GraphBuilder, TargetTexture, FLinearColor::Black);
+				}
+				if (NormalizedInputs.SceneColor.ViewRect.Size().X > 0 && NormalizedInputs.SceneColor.ViewRect.Size().Y > 0
+					&& FallbackRect.Size().X > 0 && FallbackRect.Size().Y > 0)
+				{
+					FRHISamplerState* FallbackSampler = IsFormatLinearFilterable(NormalizedInputs.SceneColor.Texture->Desc.Format, ShaderPlatform)
+						? TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI()
+						: TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+					AddGuaranteedRasterDrawPass(
+						NormalizedInputs.SceneColor.Texture,
+						NormalizedInputs.SceneColor.ViewRect,
+						TargetTexture,
+						FallbackRect,
+						ERenderTargetLoadAction::ELoad,
+						FallbackSampler);
+				}
+				return FScreenPassTexture(TargetTexture, FallbackRect);
+			}
+
+			// When LensDistortion / AlphaInvert require ISpatialUpscaler::AddDefaultUpscalePass, ensure BOTH:
+			// 1. Input SceneColor is linear-filterable (stock PostProcessUpscale.usf high-quality compute sharpening
+			//    performs a bilinear boundary sample even when Method == Nearest, violating VUID-04553 on unfilterable
+			//    formats such as RGBA32F without float32 filtering). Point-blit unfilterable inputs into a filterable
+			//    2D intermediate before entering AddDefaultUpscalePass.
+			// 2. Destination format satisfies both render-target AND (when compute upscale can run) SPIR-V-compatible UAV
+			//    + single-sample requirements so PostProcessUpscale never allocates an unsupported UAV or copies into MSAA.
+			FInputs SafeInputs = NormalizedInputs;
+			EUpscaleMethod EffectiveFallbackMethod = SafeFallbackMethod;
+			if (!IsFormatLinearFilterable(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform))
+			{
+				EPixelFormat FilterableInputFmt = PF_Unknown;
+				const EPixelFormat FilterableCandidates[] = { PF_FloatRGBA, PF_B8G8R8A8, PF_R8G8B8A8 };
+				for (EPixelFormat Candidate : FilterableCandidates)
+				{
+					if (IsFallbackRenderTargetFormatSupported(Candidate, ShaderPlatform, /*bRequiresComputeUAV=*/false)
+						&& IsFormatLinearFilterable(Candidate, ShaderPlatform))
+					{
+						FilterableInputFmt = Candidate;
+						break;
+					}
+				}
+				const FIntRect SrcRect = SafeInputs.SceneColor.ViewRect;
+				if (FilterableInputFmt != PF_Unknown && SrcRect.Size().X > 0 && SrcRect.Size().Y > 0)
+				{
+					const FIntPoint FilterableExtent(FMath::Max(1, SrcRect.Size().X), FMath::Max(1, SrcRect.Size().Y));
+					const FIntRect FilterableRect(FIntPoint::ZeroValue, FilterableExtent);
+					FRDGTextureRef FilterableTex = GraphBuilder.CreateTexture(
+						FRDGTextureDesc::Create2D(
+							FilterableExtent,
+							FilterableInputFmt,
+							FClearValueBinding::Black,
+							TexCreate_ShaderResource | TexCreate_RenderTargetable),
+						TEXT("USR.FilterableSceneColor"));
+					AddGuaranteedRasterDrawPass(
+						SafeInputs.SceneColor.Texture,
+						SrcRect,
+						FilterableTex,
+						FilterableRect,
+						ERenderTargetLoadAction::EClear,
+						TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI());
+					SafeInputs.SceneColor = FScreenPassTexture(FilterableTex, FilterableRect);
+					EffectiveFallbackMethod = (View.GetFeatureLevel() >= ERHIFeatureLevel::SM5) ? EUpscaleMethod::CatmullRom : EUpscaleMethod::Bilinear;
+				}
+				else
+				{
+					// No linear-filterable RT format exists on this device: stay on guaranteed SF_Point raster draw
+					// so PostProcessUpscale never binds SF_Bilinear to an unfilterable texture.
+					FRDGTextureRef TargetTexture = nullptr;
+					FIntRect FallbackRect;
+					bool bShouldClearFull = false;
+					if (SafeInputs.OverrideOutput.IsValid())
+					{
+						TargetTexture = SafeInputs.OverrideOutput.Texture;
+						FallbackRect = SafeInputs.OverrideOutput.ViewRect;
+						bShouldClearFull = (SafeInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear);
+					}
+					else
+					{
+						const EPixelFormat SafeFormat = SelectFallbackRenderTargetFormat(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform, /*bRequiresComputeUAV=*/false);
+						if (SafeFormat == PF_Unknown)
+						{
+							return SafeInputs.SceneColor;
+						}
+						FIntPoint FallbackExtent = (SafeInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+							? View.GetSecondaryViewRectSize()
+							: View.UnscaledViewRect.Max;
+						FallbackExtent.X = FMath::Max(1, FallbackExtent.X);
+						FallbackExtent.Y = FMath::Max(1, FallbackExtent.Y);
+						FallbackRect = (SafeInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+							? FIntRect(FIntPoint::ZeroValue, FallbackExtent)
+							: View.UnscaledViewRect;
+						TargetTexture = GraphBuilder.CreateTexture(
+							FRDGTextureDesc::Create2D(FallbackExtent, SafeFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_RenderTargetable),
+							TEXT("USR.PointFallbackOutput"));
+						bShouldClearFull = true;
+					}
+					if (bShouldClearFull)
+					{
+						AddClearRenderTargetPass(GraphBuilder, TargetTexture, FLinearColor::Black);
+					}
+					if (SrcRect.Size().X > 0 && SrcRect.Size().Y > 0 && FallbackRect.Size().X > 0 && FallbackRect.Size().Y > 0)
+					{
+						AddGuaranteedRasterDrawPass(
+							SafeInputs.SceneColor.Texture,
+							SrcRect,
+							TargetTexture,
+							FallbackRect,
+							ERenderTargetLoadAction::ELoad,
+							TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI());
+					}
+					return FScreenPassTexture(TargetTexture, FallbackRect);
+				}
+			}
+			if (!SafeInputs.OverrideOutput.IsValid())
+			{
+				const bool bSceneColorCompatibleForDefault = bDefaultUpscaleMayUseCompute
+					? (!EnumHasAnyFlags(SafeInputs.SceneColor.Texture->Desc.Flags, TexCreate_SRGB)
+						&& SafeInputs.SceneColor.Texture->Desc.Dimension == ETextureDimension::Texture2D
+						&& SafeInputs.SceneColor.Texture->Desc.NumSamples == 1
+						&& IsStockComputeUpscaleFormatCompatible(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform))
+					: IsFallbackRenderTargetFormatSupported(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform, /*bRequiresComputeUAV=*/false);
+				if (!bSceneColorCompatibleForDefault)
+				{
+					const EPixelFormat SafeFormat = bDefaultUpscaleMayUseCompute
+						? SelectStockComputeUpscaleFormat(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform)
+						: SelectFallbackRenderTargetFormat(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform, /*bRequiresComputeUAV=*/false);
+					FIntPoint FallbackExtent = (SafeInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? View.GetSecondaryViewRectSize()
+						: View.UnscaledViewRect.Max;
+					FallbackExtent.X = FMath::Max(1, FallbackExtent.X);
+					FallbackExtent.Y = FMath::Max(1, FallbackExtent.Y);
+					const FIntRect FallbackRect = (SafeInputs.Stage == EUpscaleStage::PrimaryToSecondary)
+						? FIntRect(FIntPoint::ZeroValue, FallbackExtent)
+						: View.UnscaledViewRect;
+					if (SafeFormat == PF_Unknown)
+					{
+						// No compute-UAV format is compatible with stock PostProcessUpscale: stay on guaranteed raster blit
+						// at the requested output viewport so downstream output-extent invariants always hold.
+						const EPixelFormat RasterFormat = SelectFallbackRenderTargetFormat(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform, /*bRequiresComputeUAV=*/false);
+						if (RasterFormat == PF_Unknown)
+						{
+							return SafeInputs.SceneColor;
+						}
+						FRDGTextureRef RasterRT = GraphBuilder.CreateTexture(
+							FRDGTextureDesc::Create2D(
+								FallbackExtent,
+								RasterFormat,
+								FClearValueBinding::Black,
+								TexCreate_ShaderResource | TexCreate_RenderTargetable),
+							TEXT("USR.SpatialRasterFallbackOutput"));
+						AddClearRenderTargetPass(GraphBuilder, RasterRT, FLinearColor::Black);
+						if (SafeInputs.SceneColor.ViewRect.Size().X > 0 && SafeInputs.SceneColor.ViewRect.Size().Y > 0
+							&& FallbackRect.Size().X > 0 && FallbackRect.Size().Y > 0)
+						{
+							FRHISamplerState* FallbackSampler = IsFormatLinearFilterable(SafeInputs.SceneColor.Texture->Desc.Format, ShaderPlatform)
+								? TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI()
+								: TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+							AddGuaranteedRasterDrawPass(
+								SafeInputs.SceneColor.Texture,
+								SafeInputs.SceneColor.ViewRect,
+								RasterRT,
+								FallbackRect,
+								ERenderTargetLoadAction::ELoad,
+								FallbackSampler);
+						}
+						return FScreenPassTexture(RasterRT, FallbackRect);
+					}
+					const ETextureCreateFlags SafeFlags = TexCreate_ShaderResource | TexCreate_RenderTargetable
+						| (bDefaultUpscaleMayUseCompute ? TexCreate_UAV : TexCreate_None);
+					FRDGTextureRef SafeRT = GraphBuilder.CreateTexture(
+						FRDGTextureDesc::Create2D(
+							FallbackExtent,
+							SafeFormat,
+							FClearValueBinding::Black,
+							SafeFlags),
+						TEXT("USR.SpatialFallbackOutput"));
+					SafeInputs.OverrideOutput = FScreenPassRenderTarget(SafeRT, FallbackRect, ERenderTargetLoadAction::EClear);
+				}
+			}
+			else if (bDefaultUpscaleMayUseCompute)
+			{
+				const FRDGTextureDesc& OverrideDesc = SafeInputs.OverrideOutput.Texture->Desc;
+				const bool bOverrideSupportsComputeUAV = !EnumHasAnyFlags(OverrideDesc.Flags, TexCreate_SRGB)
+					&& OverrideDesc.Dimension == ETextureDimension::Texture2D
+					&& OverrideDesc.NumSamples == 1
+					&& IsStockComputeUpscaleFormatCompatible(OverrideDesc.Format, ShaderPlatform);
+				if (!bOverrideSupportsComputeUAV)
+				{
+					// Route through a single-sample SPIR-V-compatible compute-safe intermediate RT, then raster-blit
+					// to OverrideOutput so AddDefaultUpscalePass never allocates an invalid UAV or copies single-sample
+					// output into an MSAA target (VUID-vkCmdCopyImage-srcImage-00136 / VUID-OpTypeImage-07027).
+					const EPixelFormat SafeIntermediateFmt = SelectStockComputeUpscaleFormat(OverrideDesc.Format, ShaderPlatform);
+					const FIntRect OrigRect = SafeInputs.OverrideOutput.ViewRect;
+					if (SafeIntermediateFmt != PF_Unknown)
+					{
+						const FIntPoint IntermExtent(FMath::Max(1, OrigRect.Size().X), FMath::Max(1, OrigRect.Size().Y));
+						FRDGTextureRef IntermRT = GraphBuilder.CreateTexture(
+							FRDGTextureDesc::Create2D(IntermExtent, SafeIntermediateFmt, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_RenderTargetable | TexCreate_UAV),
+							TEXT("USR.SpatialFallbackIntermediate"));
+						SafeInputs.OverrideOutput = FScreenPassRenderTarget(IntermRT, FIntRect(FIntPoint::ZeroValue, IntermExtent), ERenderTargetLoadAction::EClear);
+						FScreenPassTexture IntermResult = ISpatialUpscaler::AddDefaultUpscalePass(GraphBuilder, View, SafeInputs, EffectiveFallbackMethod, LensDistortionLUT);
+						if (PassInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear)
+						{
+							AddClearRenderTargetPass(GraphBuilder, PassInputs.OverrideOutput.Texture, FLinearColor::Black);
+						}
+						if (IntermResult.IsValid()
+							&& IntermResult.ViewRect.Size().X > 0 && IntermResult.ViewRect.Size().Y > 0
+							&& OrigRect.Size().X > 0 && OrigRect.Size().Y > 0)
+						{
+							AddGuaranteedRasterDrawPass(
+								IntermResult.Texture,
+								IntermResult.ViewRect,
+								PassInputs.OverrideOutput.Texture,
+								OrigRect,
+								ERenderTargetLoadAction::ELoad,
+								TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI());
+						}
+						return PassInputs.OverrideOutput;
+					}
+					else
+					{
+						// No compute-safe intermediate format exists: never fall through to AddDefaultUpscalePass with an incompatible OverrideOutput.
+						if (PassInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear)
+						{
+							AddClearRenderTargetPass(GraphBuilder, PassInputs.OverrideOutput.Texture, FLinearColor::Black);
+						}
+						if (bSceneColorIs2DSingleSample
+							&& NormalizedInputs.SceneColor.ViewRect.Size().X > 0 && NormalizedInputs.SceneColor.ViewRect.Size().Y > 0
+							&& OrigRect.Size().X > 0 && OrigRect.Size().Y > 0)
+						{
+							FRHISamplerState* FallbackSampler = IsFormatLinearFilterable(NormalizedInputs.SceneColor.Texture->Desc.Format, ShaderPlatform)
+								? TStaticSamplerState<SF_Bilinear, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI()
+								: TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+							AddGuaranteedRasterDrawPass(
+								NormalizedInputs.SceneColor.Texture,
+								NormalizedInputs.SceneColor.ViewRect,
+								PassInputs.OverrideOutput.Texture,
+								OrigRect,
+								ERenderTargetLoadAction::ELoad,
+								FallbackSampler);
+						}
+						return PassInputs.OverrideOutput;
+					}
+				}
+			}
+			return ISpatialUpscaler::AddDefaultUpscalePass(GraphBuilder, View, SafeInputs, EffectiveFallbackMethod, LensDistortionLUT);
+		};
+
+		if (PassInputs.SceneColor.Texture->Desc.Dimension != ETextureDimension::Texture2D
+			|| PassInputs.SceneColor.Texture->Desc.NumSamples != 1
 			|| EnumHasAnyFlags(PassInputs.SceneColor.Texture->Desc.Flags, TexCreate_SRGB)
 			|| (PassInputs.OverrideOutput.IsValid() && EnumHasAnyFlags(PassInputs.OverrideOutput.Texture->Desc.Flags, TexCreate_SRGB))
-			|| (View.Family && View.Family->EngineShowFlags.AlphaInvert))
+			|| (View.Family && View.Family->EngineShowFlags.AlphaInvert)
+			|| LensDistortionLUT.IsEnabled())
 		{
-			return ISpatialUpscaler::AddDefaultUpscalePass(GraphBuilder, View, PassInputs, EUpscaleMethod::CatmullRom);
+			return InvokeSafeSpatialFallback();
 		}
 
 		const FIntRect InputViewRect = PassInputs.SceneColor.ViewRect;
@@ -615,12 +1247,15 @@ namespace UniversalSuperResolution
 
 		const FIntPoint OutputViewSize = TargetRect.Size();
 		const EPixelFormat OutputFormat = SelectComputeSafeOutputFormat(
-			PassInputs.OverrideOutput.IsValid() ? PassInputs.OverrideOutput.Texture->Desc.Format : PassInputs.SceneColor.Texture->Desc.Format);
+			PassInputs.OverrideOutput.IsValid() ? PassInputs.OverrideOutput.Texture->Desc.Format : PassInputs.SceneColor.Texture->Desc.Format,
+			View.GetShaderPlatform(),
+			View.GetFeatureLevel(),
+			/*bRequiresLinearFiltering=*/false);
 
 		if (OutputFormat == PF_Unknown
 			|| !ValidateUpscaleExtents(InputViewRect, PassInputs.SceneColor.Texture->Desc.Extent, TargetRect, 1.0f, 4.0f))
 		{
-			return ISpatialUpscaler::AddDefaultUpscalePass(GraphBuilder, View, PassInputs, EUpscaleMethod::CatmullRom);
+			return InvokeSafeSpatialFallback();
 		}
 
 		const float Sharpness = FMath::Clamp(CVarUSRSharpness.GetValueOnRenderThread(), 0.0f, 1.0f);
@@ -637,12 +1272,17 @@ namespace UniversalSuperResolution
 
 		if (PassInputs.OverrideOutput.IsValid())
 		{
+			const FRDGTextureDesc& OverrideDesc = PassInputs.OverrideOutput.Texture->Desc;
 			const bool bNeedsFullClear = (PassInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear)
-				&& (TargetRect.Min != FIntPoint::ZeroValue || TargetRect.Max != PassInputs.OverrideOutput.Texture->Desc.Extent);
-			const bool bFormatAndSrgbMatch =
-				(PassInputs.OverrideOutput.Texture->Desc.Format == Upscaled->Desc.Format)
-				&& (EnumHasAnyFlags(PassInputs.OverrideOutput.Texture->Desc.Flags, TexCreate_SRGB) == EnumHasAnyFlags(Upscaled->Desc.Flags, TexCreate_SRGB));
-			if (bFormatAndSrgbMatch && !bNeedsFullClear)
+				&& (TargetRect.Min != FIntPoint::ZeroValue || TargetRect.Max != OverrideDesc.Extent);
+			const bool bCanDirectCopy =
+				(OverrideDesc.Dimension == ETextureDimension::Texture2D)
+				&& (OverrideDesc.NumSamples == 1)
+				&& (TargetRect.Min.X >= 0 && TargetRect.Min.Y >= 0)
+				&& (TargetRect.Max.X <= OverrideDesc.Extent.X && TargetRect.Max.Y <= OverrideDesc.Extent.Y)
+				&& (OverrideDesc.Format == Upscaled->Desc.Format)
+				&& (EnumHasAnyFlags(OverrideDesc.Flags, TexCreate_SRGB) == EnumHasAnyFlags(Upscaled->Desc.Flags, TexCreate_SRGB));
+			if (bCanDirectCopy && !bNeedsFullClear)
 			{
 				FRHICopyTextureInfo CopyInfo;
 				CopyInfo.Size = FIntVector(OutputViewSize.X, OutputViewSize.Y, 1);
@@ -653,11 +1293,20 @@ namespace UniversalSuperResolution
 			}
 			else
 			{
-				ISpatialUpscaler::FInputs BlitInputs;
-				BlitInputs.OverrideOutput = PassInputs.OverrideOutput;
-				BlitInputs.SceneColor = FScreenPassTexture(Upscaled, FIntRect(FIntPoint::ZeroValue, OutputViewSize));
-				BlitInputs.Stage = PassInputs.Stage;
-				return ISpatialUpscaler::AddDefaultUpscalePass(GraphBuilder, View, BlitInputs, EUpscaleMethod::Nearest);
+				// Guaranteed FCopyRectPS raster blit to OverrideOutput (safe for sRGB, MSAA, and non-UAV targets, never hitting AddCopyTexturePass).
+				if (PassInputs.OverrideOutput.LoadAction == ERenderTargetLoadAction::EClear)
+				{
+					AddClearRenderTargetPass(GraphBuilder, PassInputs.OverrideOutput.Texture, FLinearColor::Black);
+				}
+				const FScreenPassTextureViewport BlitInputViewport(Upscaled->Desc.Extent, FIntRect(FIntPoint::ZeroValue, OutputViewSize));
+				const FScreenPassTextureViewport BlitOutputViewport(PassInputs.OverrideOutput.Texture->Desc.Extent, TargetRect);
+				TShaderMapRef<FCopyRectPS> BlitPixelShader(GetGlobalShaderMap(View.GetShaderPlatform()));
+				FCopyRectPS::FParameters* BlitParameters = GraphBuilder.AllocParameters<FCopyRectPS::FParameters>();
+				BlitParameters->InputTexture = Upscaled;
+				BlitParameters->InputSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+				BlitParameters->RenderTargets[0] = FRenderTargetBinding(PassInputs.OverrideOutput.Texture, ERenderTargetLoadAction::ELoad);
+				AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("USR.OverrideOutputBlit"), FScreenPassViewInfo(View), BlitOutputViewport, BlitInputViewport, BlitPixelShader, BlitParameters);
+				return PassInputs.OverrideOutput;
 			}
 		}
 
@@ -767,12 +1416,26 @@ namespace UniversalSuperResolution
 
 		const FSceneView* PrimaryView = InViewFamily.Views[0];
 		const int32 Mode = CVarUSRMode.GetValueOnGameThread();
-		const EUSRQualityPath Path = SelectEffectivePath(
+		EUSRQualityPath Path = SelectEffectivePath(
 			Mode,
 			bAllViewsEligibleForTemporal,
 			PrimaryView->PrimaryScreenPercentageMethod == EPrimaryScreenPercentageMethod::TemporalUpscale,
 			PrimaryView->PrimaryScreenPercentageMethod == EPrimaryScreenPercentageMethod::SpatialUpscale,
 			IsMobileSpatialFastPreferred());
+
+		// If a higher-priority upscaler CVar prevented SetupView from setting PrimaryScreenPercentageMethod
+		// and that upscaler declined the view, never install an unexecuted upscaler or silently switch an explicit mode.
+		if ((Path == EUSRQualityPath::SpatialTwoPass || Path == EUSRQualityPath::SpatialFastSinglePass)
+			&& PrimaryView->PrimaryScreenPercentageMethod != EPrimaryScreenPercentageMethod::SpatialUpscale)
+		{
+			Path = EUSRQualityPath::None;
+		}
+		else if (Path == EUSRQualityPath::Temporal
+			&& (PrimaryView->PrimaryScreenPercentageMethod != EPrimaryScreenPercentageMethod::TemporalUpscale
+				|| SelectFallbackRenderTargetFormat(PF_FloatRGBA, PrimaryView->GetShaderPlatform()) == PF_Unknown))
+		{
+			Path = EUSRQualityPath::None;
+		}
 
 		switch (Path)
 		{

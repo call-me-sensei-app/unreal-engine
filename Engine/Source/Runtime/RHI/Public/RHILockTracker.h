@@ -56,6 +56,21 @@ struct FRHILockTracker
 		return FTextureLockParams();
 	}
 
+	inline bool TryUnlock(const FRHILockedTextureDesc& InDesc, FTextureLockParams& OutParams)
+	{
+		for (int32 Index = 0; Index < OutstandingTextureLocks.Num(); Index++)
+		{
+			if (OutstandingTextureLocks[Index].Desc == InDesc)
+			{
+				OutParams = OutstandingTextureLocks[Index];
+				OutstandingTextureLocks.RemoveAtSwap(Index, EAllowShrinking::No);
+				return true;
+			}
+		}
+		OutParams = FTextureLockParams();
+		return false;
+	}
+
 
 
 

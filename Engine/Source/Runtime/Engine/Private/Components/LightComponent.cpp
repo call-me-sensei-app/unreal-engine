@@ -66,14 +66,18 @@ void FStaticShadowDepthMap::InitRHI(FRHICommandListBase& RHICmdList)
 
 		uint32 DestStride = 0;
 		uint8* TextureData = (uint8*)RHICmdList.GetAsImmediate().LockTexture2D(TextureRHI, 0, RLM_WriteOnly, DestStride, false);
-		uint32 RowSize = Data->ShadowMapSizeX * GPixelFormats[PF_R16F].BlockBytes;
-
-		for (int32 Y = 0; Y < Data->ShadowMapSizeY; Y++)
+		if (TextureData)
 		{
-			FMemory::Memcpy(TextureData + DestStride * Y, ((uint8*)Data->DepthSamples.GetData()) + RowSize * Y, RowSize);
+			uint32 RowSize = Data->ShadowMapSizeX * GPixelFormats[PF_R16F].BlockBytes;
+			if (DestStride >= RowSize)
+			{
+				for (int32 Y = 0; Y < Data->ShadowMapSizeY; Y++)
+				{
+					FMemory::Memcpy(TextureData + static_cast<size_t>(DestStride) * Y, ((uint8*)Data->DepthSamples.GetData()) + static_cast<size_t>(RowSize) * Y, RowSize);
+				}
+			}
+			RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, 0, false);
 		}
-
-		RHICmdList.GetAsImmediate().UnlockTexture2D(TextureRHI, 0, false);
 	}
 }
 

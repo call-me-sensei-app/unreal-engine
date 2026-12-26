@@ -910,11 +910,20 @@ void FOpenGLDynamicRHI::ResolveTexture(FOpenGLTexture* Texture, uint32 MipIndex,
 uint32 FOpenGLTexture::GetLockSize(uint32 InMipIndex, EResourceLockMode LockMode, uint32& DestStride)
 {
 	check(LockMode != EResourceLockMode::RLM_WriteOnly_NoOverwrite);
-	uint64 LargerStride{};
-	const uint64 MipSize = UE::RHITextureUtils::CalculateTextureMipSize(GetDesc(), InMipIndex, LargerStride);
+	uint64 LargerStride = 0;
+	uint64 MipSize = 0;
+	if (!UE::RHITextureUtils::CalculateCheckedTextureMipSize(GetDesc(), InMipIndex, LargerStride, MipSize)
+		|| MipSize == 0
+		|| MipSize > static_cast<uint64>(MAX_uint32)
+		|| LargerStride > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::GetLockSize: Unrepresentable mip %u size (%llu B, stride %llu B)."), InMipIndex, MipSize, LargerStride);
+		DestStride = 0;
+		return 0u;
+	}
 
 	DestStride = static_cast<uint32>(LargerStride);
-	return MipSize;
+	return static_cast<uint32>(MipSize);
 }
 
 void FOpenGLTexture::FillGLTextureImage(const FOpenGLTextureFormat& GLFormat, bool bSRGB, uint32 MipIndex, uint32 ArrayIndex, const FUintVector3& MipExtents, const void* BufferOrPBOOffset, size_t ImageSize)
@@ -923,7 +932,7 @@ void FOpenGLTexture::FillGLTextureImage(const FOpenGLTextureFormat& GLFormat, bo
 
 	if (GetDesc().IsTextureArray() || GetDesc().IsTexture3D())
 	{
-		const GLsizei Depth = 1;
+		const GLsizei Depth = GetDesc().IsTexture3D() ? static_cast<GLsizei>(MipExtents.Z) : 1;
 
 		if (GLFormat.bCompressed)
 		{
@@ -1015,18 +1024,39 @@ void* FOpenGLTexture::Lock(uint32 InMipIndex,uint32 ArrayIndex,EResourceLockMode
 	SCOPE_CYCLE_COUNTER(STAT_OpenGLLockTextureTime);
 	
 	const uint32 MipBytes = GetLockSize(InMipIndex, LockMode, DestStride);
+	if (MipBytes == 0)
+	{
+		return nullptr;
+	}
+
+	const uint32 SlicesPerMip = (bCubemap ? 6u : 1u) * static_cast<uint32>(FMath::Max<int32>(1, this->GetEffectiveSizeZ()));
+	if (InMipIndex >= GetNumMips() || ArrayIndex >= SlicesPerMip)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Lock: Out-of-range indices (Mip=%u/%u, Array=%u/%u)."), InMipIndex, GetNumMips(), ArrayIndex, SlicesPerMip);
+		return nullptr;
+	}
 
 	check(!IsEvicted() || ArrayIndex==0);
 	void* result = NULL;
 
-	const int32 BufferIndex = InMipIndex * (bCubemap ? 6 : 1) * this->GetEffectiveSizeZ() + ArrayIndex;
+	const uint64 BufferIndex64 = static_cast<uint64>(InMipIndex) * static_cast<uint64>(SlicesPerMip) + static_cast<uint64>(ArrayIndex);
+	if (!IsEvicted() && BufferIndex64 >= static_cast<uint64>(PixelBuffers.Num()))
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Lock: BufferIndex %llu out of range [0, %d)."), BufferIndex64, PixelBuffers.Num());
+		return nullptr;
+	}
+	const int32 BufferIndex = static_cast<int32>(BufferIndex64);
 	EPixelFormat PixelFormat = this->GetFormat();
 
 	// Should we use client-storage to improve update time on platforms that require it
 	const FOpenGLTextureFormat& GLFormat = GOpenGLTextureFormats[PixelFormat];
 	if (IsEvicted())
 	{
-		check(ArrayIndex == 0);
+		if (ArrayIndex != 0 || !EvictionParamsPtr.IsValid() || InMipIndex >= static_cast<uint32>(EvictionParamsPtr->MipImageData.Num()))
+		{
+			UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Lock: Invalid evicted lock indices (Mip=%u, Array=%u)."), InMipIndex, ArrayIndex);
+			return nullptr;
+		}
 		EvictionParamsPtr->SetMipData(InMipIndex, nullptr, MipBytes);
 		return EvictionParamsPtr->MipImageData[InMipIndex].GetData();
 	}
@@ -1131,14 +1161,29 @@ void FOpenGLTexture::Unlock(uint32 MipIndex,uint32 ArrayIndex)
 		return;
 	}
 
-	const int32 BufferIndex = MipIndex * (bCubemap ? 6 : 1) * this->GetEffectiveSizeZ() + ArrayIndex;
+	const uint32 SlicesPerMip = (bCubemap ? 6u : 1u) * static_cast<uint32>(FMath::Max<int32>(1, this->GetEffectiveSizeZ()));
+	if (MipIndex >= GetNumMips() || ArrayIndex >= SlicesPerMip)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Unlock: Out-of-range indices (Mip=%u/%u, Array=%u/%u)."), MipIndex, GetNumMips(), ArrayIndex, SlicesPerMip);
+		return;
+	}
+
+	const uint64 BufferIndex64 = static_cast<uint64>(MipIndex) * static_cast<uint64>(SlicesPerMip) + static_cast<uint64>(ArrayIndex);
+	if (BufferIndex64 >= static_cast<uint64>(PixelBuffers.Num()))
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Unlock: BufferIndex %llu out of range [0, %d)."), BufferIndex64, PixelBuffers.Num());
+		return;
+	}
+	const int32 BufferIndex = static_cast<int32>(BufferIndex64);
 	const FOpenGLTextureFormat& GLFormat = GOpenGLTextureFormats[this->GetFormat()];
 	const bool bSRGB = EnumHasAnyFlags(this->GetFlags(), TexCreate_SRGB);
 
-	check(BufferIndex < PixelBuffers.Num());
 	TRefCountPtr<FOpenGLPixelBuffer> PixelBuffer = PixelBuffers[BufferIndex];
-
-	check(IsValidRef(PixelBuffer));
+	if (!IsValidRef(PixelBuffer))
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLTexture::Unlock: PixelBuffer at index %d is null (Mip=%u, Array=%u)."), BufferIndex, MipIndex, ArrayIndex);
+		return;
+	}
 	
 #if PLATFORM_ANDROID
 	// check for FloatRGBA to RGBA8 conversion needed
@@ -1387,10 +1432,25 @@ void FOpenGLTexture::RemoveEvictionData()
 	2D texture support.
 -----------------------------------------------------------------------------*/
 
-static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitializer(FRHICommandListBase& RHICmdList, FOpenGLTexture* Texture, const FRHITextureCreateDesc& CreateDesc)
+static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitializer(FRHICommandListBase& RHICmdList, FOpenGLTexture* Texture, const FRHITextureCreateDesc& CreateDesc, bool bZeroInitialize = true)
 {
-	const uint64 WritableMemorySize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
-	void* WritableMemory = FMemory::Malloc(WritableMemorySize, 16);
+	uint64 WritableMemorySize = 0;
+	void* WritableMemory = nullptr;
+	if (UE::RHITextureUtils::CalculateCheckedTextureSize(CreateDesc, WritableMemorySize) && WritableMemorySize > 0)
+	{
+		WritableMemory = FMemory::Malloc(WritableMemorySize, 16);
+		if (WritableMemory)
+		{
+			if (bZeroInitialize)
+			{
+				FMemory::Memzero(WritableMemory, WritableMemorySize);
+			}
+		}
+		else
+		{
+			WritableMemorySize = 0;
+		}
+	}
 
 	// TODO: when not evicted, we can use PixelBuffer memory for the Initializer. This may get too complicated to justify.
 
@@ -1401,6 +1461,10 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 				[Texture, WritableMemory = MoveTemp(WritableMemory), WritableMemorySize](FRHICommandListBase& RHICmdList)
 				{
 					FOpenGLDynamicRHI::Get().InitializeGLTexture(Texture, nullptr, 0);
+					if (!WritableMemory.Pointer || WritableMemorySize == 0)
+					{
+						return;
+					}
 
 					const FRHITextureDesc& TextureDesc = Texture->GetDesc();
 					const uint32 FaceCount = TextureDesc.IsTextureCube() ? 6 : 1;
@@ -1415,15 +1479,33 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 								uint64 SubresourceSize = 0;
 								const uint64 Offset = UE::RHITextureUtils::CalculateSubresourceOffset(TextureDesc, FaceIndex, ArrayIndex, MipIndex, SubresourceStride, SubresourceSize);
 
-								check((Offset + SubresourceSize) <= WritableMemorySize);
+								if (SubresourceSize == 0
+									|| SubresourceSize > static_cast<uint64>(MAX_uint32)
+									|| SubresourceSize > WritableMemorySize
+									|| Offset > (WritableMemorySize - SubresourceSize))
+								{
+									UE_LOG(LogRHI, Error, TEXT("OpenGLRHI TextureInitializer: Subresource(Face=%u,Array=%u,Mip=%u) unrepresentable or out of bounds (Offset=%llu, Size=%llu, Capacity=%llu); skipping."),
+										FaceIndex, ArrayIndex, MipIndex, Offset, SubresourceSize, WritableMemorySize);
+									continue;
+								}
 
 								const uint32 GLArrayIndex = FaceIndex + ArrayIndex * FaceCount;
 
 								uint32 DestStride = 0;
-								void* DestinationMemory = Texture->Lock(MipIndex, GLArrayIndex, RLM_WriteOnly, DestStride);
+								const uint32 DestCapacity = Texture->GetLockSize(MipIndex, RLM_WriteOnly, DestStride);
+								if (DestCapacity < SubresourceSize)
+								{
+									UE_LOG(LogRHI, Error, TEXT("OpenGLRHI TextureInitializer: Destination lock capacity (%u B) < SubresourceSize (%llu B) on mip %u; skipping."),
+										DestCapacity, SubresourceSize, MipIndex);
+									continue;
+								}
 
-								FMemory::Memcpy(DestinationMemory, reinterpret_cast<const uint8*>(WritableMemory.Pointer) + Offset, SubresourceSize);
-								Texture->Unlock(MipIndex, GLArrayIndex);
+								void* DestinationMemory = Texture->Lock(MipIndex, GLArrayIndex, RLM_WriteOnly, DestStride);
+								if (DestinationMemory)
+								{
+									FMemory::Memcpy(DestinationMemory, reinterpret_cast<const uint8*>(WritableMemory.Pointer) + Offset, SubresourceSize);
+									Texture->Unlock(MipIndex, GLArrayIndex);
+								}
 							}
 						}
 					}
@@ -1456,14 +1538,17 @@ FRHITextureInitializer FOpenGLDynamicRHI::RHICreateTextureInitializer(FRHIComman
 
 	if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 	{
-		check(CreateDesc.BulkData);
+		UE::RHICore::FDefaultLayoutTextureInitializer Initializer = CreateWritableTextureInitializer(RHICmdList, Texture, CreateDesc, /*bZeroInitialize=*/false);
+		UE::RHICore::CopyBulkDataToWritableMemoryChecked(
+			Initializer.GetWritableData(),
+			Initializer.GetWritableSize(),
+			CreateDesc.BulkData,
+			TEXT("OpenGLRHI::RHICreateTextureInitializer"));
 
-		UE::RHICore::FDefaultLayoutTextureInitializer Initializer = CreateWritableTextureInitializer(RHICmdList, Texture, CreateDesc);
-		check(CreateDesc.BulkData->GetResourceBulkDataSize() <= Initializer.GetWritableSize());
-
-		FMemory::Memcpy(Initializer.GetWritableData(), CreateDesc.BulkData->GetResourceBulkData(), CreateDesc.BulkData->GetResourceBulkDataSize());
-
-		CreateDesc.BulkData->Discard();
+		if (CreateDesc.BulkData)
+		{
+			CreateDesc.BulkData->Discard();
+		}
 
 		return MoveTemp(Initializer);
 	}
@@ -1972,10 +2057,31 @@ FRHILockTextureResult FOpenGLDynamicRHI::RHILockTexture(FRHICommandListImmediate
 	check(IsInRenderingThread());
 	check(Arguments.LockMode != EResourceLockMode::RLM_WriteOnly_NoOverwrite);
 
+	FRHILockTextureResult Result{};
 	FOpenGLTexture* Texture = ResourceCast(Arguments.Texture);
-	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Texture->GetDesc(), Arguments);
+	if (!Texture)
+	{
+		return Result;
+	}
 
-	FRHILockTextureResult Result;
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const uint32 FaceCount = Desc.IsTextureCube() ? 6u : 1u;
+	if (Arguments.MipIndex >= Texture->GetNumMips()
+		|| Arguments.FaceIndex >= FaceCount
+		|| Arguments.ArrayIndex >= Desc.ArraySize)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHILockTexture: Out-of-range lock indices (Face=%u/%u, Array=%u/%u, Mip=%u/%u)."),
+			Arguments.FaceIndex, FaceCount, Arguments.ArrayIndex, Desc.ArraySize, Arguments.MipIndex, Texture->GetNumMips());
+		return Result;
+	}
+
+	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Desc, Arguments);
+	const uint32 SlicesPerMip = FaceCount * static_cast<uint32>(FMath::Max<int32>(1, Texture->GetEffectiveSizeZ()));
+	if (ArrayIndex >= SlicesPerMip)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHILockTexture: Combined ArrayIndex %u out of range [0, %u)."), ArrayIndex, SlicesPerMip);
+		return Result;
+	}
 
 	if (Arguments.LockMode == RLM_ReadOnly)
 	{
@@ -1986,15 +2092,28 @@ FRHILockTextureResult FOpenGLDynamicRHI::RHILockTexture(FRHICommandListImmediate
 
 		RHITHREAD_GLTRACE_BLOCKING;
 		RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
+		if (!Result.Data)
+		{
+			Result.ByteCount = 0;
+			return Result;
+		}
 		Result.ByteCount = Texture->GetLockSize(Arguments.MipIndex, RLM_ReadOnly, Result.Stride);
 	}
 	else
 	{
 		Result.ByteCount = Texture->GetLockSize(Arguments.MipIndex, RLM_WriteOnly, Result.Stride);
+		if (Result.ByteCount == 0)
+		{
+			return Result;
+		}
 		Result.Data = FMemory::Malloc(Result.ByteCount, 16);
+		if (!Result.Data)
+		{
+			Result.ByteCount = 0;
+			return Result;
+		}
 	}
 
-	check(Result.Data);
 	GLLockTracker.Lock(Texture, Result.Data, ArrayIndex, Arguments.MipIndex, Result.Stride, Result.ByteCount, Arguments.LockMode);
 	return Result;
 }
@@ -2004,9 +2123,36 @@ void FOpenGLDynamicRHI::RHIUnlockTexture(FRHICommandListImmediate& RHICmdList, c
 	check(IsInRenderingThread());
 
 	FOpenGLTexture* Texture = ResourceCast(Arguments.Texture);
-	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Texture->GetDesc(), Arguments);
+	if (!Texture)
+	{
+		return;
+	}
 
-	FTextureLockTracker::FLockParams Params = GLLockTracker.Unlock(Texture, ArrayIndex, Arguments.MipIndex);
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const uint32 FaceCount = Desc.IsTextureCube() ? 6u : 1u;
+	if (Arguments.MipIndex >= Texture->GetNumMips()
+		|| Arguments.FaceIndex >= FaceCount
+		|| Arguments.ArrayIndex >= Desc.ArraySize)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHIUnlockTexture: Out-of-range unlock indices (Face=%u/%u, Array=%u/%u, Mip=%u/%u)."),
+			Arguments.FaceIndex, FaceCount, Arguments.ArrayIndex, Desc.ArraySize, Arguments.MipIndex, Texture->GetNumMips());
+		return;
+	}
+
+	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Desc, Arguments);
+	const uint32 SlicesPerMip = FaceCount * static_cast<uint32>(FMath::Max<int32>(1, Texture->GetEffectiveSizeZ()));
+	if (ArrayIndex >= SlicesPerMip)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHIUnlockTexture: Combined ArrayIndex %u out of range [0, %u)."), ArrayIndex, SlicesPerMip);
+		return;
+	}
+
+	FTextureLockTracker::FLockParams Params(nullptr, nullptr, 0, 0, 0, 0, RLM_WriteOnly);
+	if (!GLLockTracker.TryUnlock(Texture, ArrayIndex, Arguments.MipIndex, Params) || !Params.RHIBuffer)
+	{
+		UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHIUnlockTexture: Unmatched unlock (Mip=%u, Array=%u); ignoring."), Arguments.MipIndex, ArrayIndex);
+		return;
+	}
 	if (Params.LockMode == RLM_ReadOnly)
 	{
 		RHICmdList.EnqueueLambda([this, Texture, MipIndex = Arguments.MipIndex, ArrayIndex](FRHICommandListImmediate&)
@@ -2020,12 +2166,31 @@ void FOpenGLDynamicRHI::RHIUnlockTexture(FRHICommandListImmediate& RHICmdList, c
 		{
 			uint32 DestStride = 0;
 			void* DestinationMemory = Texture->Lock(MipIndex, ArrayIndex, RLM_WriteOnly, DestStride);
-			check(DestStride == Params.Stride);
+			if (DestinationMemory)
+			{
+				const uint32 DestCapacity = Texture->GetLockSize(MipIndex, RLM_WriteOnly, DestStride);
+				if (Params.Buffer && DestCapacity >= Params.BufferSize)
+				{
+					FMemory::Memcpy(DestinationMemory, Params.Buffer, Params.BufferSize);
+				}
+				else if (Params.Buffer && DestCapacity > 0)
+				{
+					UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHIUnlockTexture: Deferred lock capacity %u < buffer size %u (Mip=%u, Array=%u); clamping copy."),
+						DestCapacity, Params.BufferSize, MipIndex, ArrayIndex);
+					FMemory::Memcpy(DestinationMemory, Params.Buffer, DestCapacity);
+				}
+				Texture->Unlock(MipIndex, ArrayIndex);
+			}
+			else
+			{
+				UE_LOG(LogRHI, Error, TEXT("FOpenGLDynamicRHI::RHIUnlockTexture: Deferred Lock failed (Mip=%u, Array=%u); skipping upload without unlocking."),
+					MipIndex, ArrayIndex);
+			}
 
-			FMemory::Memcpy(DestinationMemory, Params.Buffer, Params.BufferSize);
-			FMemory::Free(Params.Buffer);
-
-			Texture->Unlock(MipIndex, ArrayIndex);
+			if (Params.Buffer)
+			{
+				FMemory::Free(Params.Buffer);
+			}
 		});
 	}
 }

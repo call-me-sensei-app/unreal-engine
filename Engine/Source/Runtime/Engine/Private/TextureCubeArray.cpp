@@ -162,8 +162,11 @@ public:
 				{
 					uint32 DestStride;
 					void* TheMipData = RHICmdList.GetAsImmediate().LockTextureCubeFace(TextureCubeRHI, FaceIndex, ArrayIndex, MipIndex, RLM_WriteOnly, DestStride, false);
-					GetData(ArrayIndex, FaceIndex, MipIndex, TheMipData, DestStride);
-					RHICmdList.GetAsImmediate().UnlockTextureCubeFace(TextureCubeRHI, FaceIndex, ArrayIndex, MipIndex, false);
+					if (TheMipData)
+					{
+						GetData(ArrayIndex, FaceIndex, MipIndex, TheMipData, DestStride);
+						RHICmdList.GetAsImmediate().UnlockTextureCubeFace(TextureCubeRHI, FaceIndex, ArrayIndex, MipIndex, false);
+					}
 				}
 			}
 		}

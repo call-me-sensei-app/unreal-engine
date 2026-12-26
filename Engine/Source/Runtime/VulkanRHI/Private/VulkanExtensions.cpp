@@ -121,8 +121,8 @@ TAutoConsoleVariable<int32> GVulkanAllowHostImageCopyCVar(
 	TEXT("r.Vulkan.AllowHostImageCopy"),
 	0,
 	TEXT("Enables the use of VK_EXT_host_image_copy to avoid an extra staging copy on unified memory devices.\n")
-	TEXT("-1: Opt-in auto-enable on Unified Memory GPUs (Android UMA / Linux integrated APU) with clean HardwareProbeCache\n")
-	TEXT("0: Do not enable support for Host Image Copy (safe default until physical Vulkan 1.4 device soak)\n")
+	TEXT("-1: Opt-in auto-enable on Vulkan 1.3+ unified/integrated GPUs (e.g. Linux APU or Vulkan 1.3+ mobile profile) with clean HardwareProbeCache\n")
+	TEXT("0: Do not enable support for Host Image Copy (safe default until physical Vulkan 1.3/1.4 device soak)\n")
 	TEXT("1: Force enable Host Image Copy when supported"),
 	ECVF_ReadOnly
 );

@@ -34,7 +34,7 @@ struct RHI_API FRHIHardwareProbeThresholds
 /** Persistent per-device probe result cached across launches in Saved/Config/HardwareProbeCache_<Hash>.ini. */
 struct RHI_API FRHIHardwareProbeResult
 {
-	static constexpr uint32 CurrentSchemaVersion = 2;
+	static constexpr uint32 CurrentSchemaVersion = 3;
 
 	uint32 SchemaVersion = CurrentSchemaVersion;
 	ERHIHardwareProbeStatus Status = ERHIHardwareProbeStatus::NotRun;
@@ -45,6 +45,7 @@ struct RHI_API FRHIHardwareProbeResult
 	bool bAsyncComputeBeneficial = false;
 	bool bParallelRecordingBeneficial = false;
 	bool bFP16RealTypesVerified = false; // Diagnostic hardware telemetry (does not toggle cook-time shader flags)
+	bool bHostImageCopyVerified = false; // True only after vkCreateDevice succeeded with VK_EXT_host_image_copy enabled
 
 	// Measured hardware telemetry (persisted for diagnostics & before/after impact tracking)
 	bool bAsyncProbeExecuted = false;
@@ -141,6 +142,13 @@ public:
 	/** Disarms the device-init sentinel after successful device creation so same-launch reads see a clean slate. */
 	static void EndDeviceInitSentinel(const FString& Fingerprint, const FString& OverrideFilePath = FString());
 
+	/**
+	 * Best-effort cleanup of an active InProgress sentinel (used when device init succeeds or when a completed
+	 * benchmark fails final persistence, avoiding a false FailedDriverCrash blacklist on next launch).
+	 * Returns true if no stale InProgress sentinel remains for Fingerprint.
+	 */
+	static bool ClearInProgressSentinel(const FString& Fingerprint, const FString& OverrideFilePath = FString());
+
 	/** Atomically writes Status=InProgress watchdog sentinel before executing GPU probe kernels. Fail-closed on false. */
 	static bool BeginProbe(const FString& Fingerprint, const FString& OverrideFilePath = FString());
 
@@ -150,6 +158,26 @@ public:
 	/** Deletes all persisted HardwareProbeCache*.ini files (or OverrideFilePath) and resets the in-memory session snapshot. */
 	static void ResetCache(const FString& OverrideFilePath = FString());
 
+	/**
+	 * RAII helper for automation tests: redirects default HardwareProbeCache*.ini storage into an isolated
+	 * directory and saves/restores live session state and active sentinel keys so tests never delete or
+	 * modify real project probe caches or live runtime telemetry.
+	 */
+	struct RHI_API FScopedTestIsolation
+	{
+		explicit FScopedTestIsolation(const FString& InIsolatedCacheDir);
+		~FScopedTestIsolation();
+		FScopedTestIsolation(const FScopedTestIsolation&) = delete;
+		FScopedTestIsolation& operator=(const FScopedTestIsolation&) = delete;
+
+	private:
+		FRHIHardwareProbeResult SavedActiveResult;
+		FString SavedCanonicalFingerprint;
+		FString SavedCacheDirOverride;
+		TSet<FString> SavedSentinelKeys;
+		bool bSavedHostImageCopyVerified = false;
+	};
+
 	/** Stores/queries the canonical fingerprint published by the active RHI backend during initialization. */
 	static void SetCanonicalFingerprint(const FString& Fingerprint);
 	static FString GetCanonicalFingerprint();
@@ -157,6 +185,10 @@ public:
 	/** Stores/queries the active session's cached probe snapshot (loaded during RHI init, updated after probe). */
 	static void SetActiveSessionResult(const FRHIHardwareProbeResult& Result);
 	static FRHIHardwareProbeResult GetActiveSessionResult();
+
+	/** Records whether the active RHI device successfully initialized with VK_EXT_host_image_copy enabled. */
+	static void SetHostImageCopyDeviceVerified(bool bVerified);
+	static bool IsHostImageCopyDeviceVerified();
 
 	static const TCHAR* LexToString(ERHIHardwareProbeStatus Status);
 };

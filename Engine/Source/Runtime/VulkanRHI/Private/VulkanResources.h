@@ -442,6 +442,7 @@ struct FVulkanTextureViewDesc
 	VkImageUsageFlags ImageUsageFlags = 0;
 	VkSamplerYcbcrConversion SamplerYcbcrConversion = VK_NULL_HANDLE;
 	bool bUseIdentitySwizzle = false;
+	bool bIsDepthStencilAttachment = false;
 
 	uint32 GetHash() const;
 };
@@ -635,8 +636,9 @@ public:
 
 	void AliasTextureResources(FTextureRHIRef& SrcTextureRHI);
 
-	void UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRHI::FStagingBuffer* UploadBuffer);
-	void HostUploadInitialData(FRHICommandListBase& RHICmdList, const uint8* BulkData, uint32 BulkDataSize);
+	void UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRHI::FStagingBuffer* UploadBuffer, VkImageLayout TargetLayout = VK_IMAGE_LAYOUT_UNDEFINED);
+	bool HostUploadInitialData(FRHICommandListBase& RHICmdList, const uint8* BulkData, uint64 BulkDataSize, VkImageLayout TargetLayout = VK_IMAGE_LAYOUT_UNDEFINED);
+	void InitializeZeroAndTransition(FRHICommandListBase& RHICmdList, VkImageLayout TargetLayout);
 
 	// View with all mips/layers
 	FVulkanView* DefaultView = nullptr;

@@ -887,9 +887,10 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 		VkImageLayout SrcLayout, DstLayout;
 
 		const bool bIsDepthStencil = Texture && Texture->IsDepthOrStencilAspect();
+		const bool bIsDepthStencilAttachment = bIsDepthStencil && VKHasAnyFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 		const bool bStrictDiscardBarrier = Data.bHasAliasingInfo || (Context.Device.GetVendorId() == EGpuVendorId::Arm);
 
-		if (bIsDepthStencil)
+		if (bIsDepthStencilAttachment)
 		{
 			// if we use separate transitions, then just feed them in as they are
 			SrcLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(ResourceState.AccessBefore);
@@ -902,8 +903,8 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 			
 			const bool bSupportsReadOnlyOptimal = (Texture == nullptr) || Texture->SupportsSampling();
 
-			GetVkStageAndAccessFlags(ResourceState.AccessBefore, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, SrcStageMask, SrcAccessFlags, SrcLayout, true, bStrictDiscardBarrier);
-			GetVkStageAndAccessFlags(ResourceState.AccessAfter, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, DstStageMask, DstAccessFlags, DstLayout, false, bStrictDiscardBarrier);
+			GetVkStageAndAccessFlags(ResourceState.AccessBefore, UnderlyingType, UsageFlags, false, bSupportsReadOnlyOptimal, SrcStageMask, SrcAccessFlags, SrcLayout, true, bStrictDiscardBarrier);
+			GetVkStageAndAccessFlags(ResourceState.AccessAfter, UnderlyingType, UsageFlags, false, bSupportsReadOnlyOptimal, DstStageMask, DstAccessFlags, DstLayout, false, bStrictDiscardBarrier);
 
 			// Keep this hack around until we know we can always be running with UseDedicatedNonPixelAccess
 			if (!GRHIGlobals.SupportsDedicatedSRVGraphicsNonPixelAccess)
@@ -1196,8 +1197,9 @@ static void MergePlanes(VkImageMemoryBarrier* ImageBarriers, const FImageBarrier
 	check(ImageBarrier.newLayout != VK_IMAGE_LAYOUT_UNDEFINED);
 	check((ImageBarrier.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED) || RemainingExtras->IsAliasingBarrier);
 
-	// For Depth/Stencil formats where only one of the aspects is transitioned, look ahead for other barriers on the same resource
-	if (Texture->IsDepthOrStencilAspect())
+	// For Depth/Stencil attachment formats where only one of the aspects is transitioned, look ahead for other barriers on the same resource.
+	// Sampled-only depth textures (no VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, e.g. GBlackTextureDepthCube) stay in SHADER_READ_ONLY_OPTIMAL/GENERAL.
+	if (Texture->IsDepthOrStencilAspect() && VKHasAnyFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
 	{
 		if (Texture->GetFullAspectMask() != ImageBarrier.subresourceRange.aspectMask)
 		{
@@ -1319,6 +1321,12 @@ void ProcessTransitionLegacy(FVulkanCommandListContext& Context, TArrayView<cons
 			{
 				const int32 RemainingCount = BarrierArrays.ImageExtraData.Num() - Index;
 				MergePlanes(RemainingBarriers, RemainingExtras, RemainingCount);
+				if (RemainingExtras->BaseTexture->IsDepthOrStencilAspect() && RemainingBarriers->subresourceRange.aspectMask != 0)
+				{
+					// Expand surviving legacy depth/stencil barriers to the full physical aspect mask
+					// (e.g. PF_D24 backed by VK_FORMAT_D24_UNORM_S8_UINT) to satisfy VUID-VkImageMemoryBarrier-image-03320.
+					RemainingBarriers->subresourceRange.aspectMask = FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*RemainingExtras->BaseTexture);
+				}
 			}
 		}
 
@@ -1819,8 +1827,8 @@ void FVulkanPipelineBarrier::AddFullImageLayoutTransition(const FVulkanTexture& 
 	const VkAccessFlags SrcAccessFlags = GetVkAccessMaskForLayout(SrcLayout);
 	const VkAccessFlags DstAccessFlags = GetVkAccessMaskForLayout(DstLayout);
 
-	const VkImageSubresourceRange SubresourceRange = MakeSubresourceRange(Texture.GetFullAspectMask());
-	if (Texture.IsDepthOrStencilAspect())
+	const VkImageSubresourceRange SubresourceRange = MakeSubresourceRange(GetPhysicalBarrierAspectMask(Texture));
+	if (Texture.IsDepthOrStencilAspect() && VKHasAnyFlags(Texture.ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
 	{
 		SrcLayout = VulkanRHI::GetMergedDepthStencilLayout(SrcLayout, SrcLayout);
 		DstLayout = VulkanRHI::GetMergedDepthStencilLayout(DstLayout, DstLayout);
@@ -1961,7 +1969,7 @@ VkImageLayout FVulkanPipelineBarrier::GetDefaultLayout(const FVulkanTexture& Vul
 	case ERHIAccess::SRVGraphicsPixel:
 	case ERHIAccess::SRVMask:
 	{
-		if (VulkanTexture.IsDepthOrStencilAspect())
+		if (VulkanTexture.IsDepthOrStencilAspect() && VKHasAnyFlags(VulkanTexture.ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
 		{
 			if (VulkanTexture.Device->SupportsParallelRendering())
 			{
@@ -2004,4 +2012,47 @@ VkImageLayout FVulkanPipelineBarrier::GetDefaultLayout(const FVulkanTexture& Vul
 		checkNoEntry();
 		return VK_IMAGE_LAYOUT_UNDEFINED;
 	}
+}
+
+VkImageAspectFlags FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(const FVulkanTexture& VulkanTexture)
+{
+	VkImageAspectFlags AspectMask = VulkanTexture.GetFullAspectMask();
+	if (VulkanRHI::VulkanFormatHasStencil(VulkanTexture.StorageFormat))
+	{
+		if (VulkanTexture.StorageFormat == VK_FORMAT_S8_UINT)
+		{
+			return VK_IMAGE_ASPECT_STENCIL_BIT;
+		}
+		// Combined depth+stencil physical VkFormat (including PF_D24 backed by VK_FORMAT_D24_UNORM_S8_UINT):
+		// VUID-VkImageMemoryBarrier2-image-03320 requires BOTH depth and stencil aspects in full-resource barriers
+		// whenever separateDepthStencilLayouts is unavailable.
+		AspectMask |= (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+	}
+	return AspectMask;
+}
+
+VkImageLayout FVulkanPipelineBarrier::GetLayoutForRHIAccess(const FVulkanTexture& VulkanTexture, ERHIAccess Access)
+{
+	if (Access == ERHIAccess::Unknown || Access == ERHIAccess::Discard)
+	{
+		return VK_IMAGE_LAYOUT_UNDEFINED;
+	}
+	if (VulkanTexture.IsDepthOrStencilAspect() && VKHasAnyFlags(VulkanTexture.ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+	{
+		return FVulkanPipelineBarrier::GetDepthOrStencilLayout(Access);
+	}
+	VkPipelineStageFlags StageFlags = 0;
+	VkAccessFlags AccessFlags = 0;
+	VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	GetVkStageAndAccessFlags(
+		Access,
+		FRHITransitionInfo::EType::Texture,
+		0,
+		/*bIsDepthStencil=*/false,
+		VulkanTexture.SupportsSampling(),
+		StageFlags,
+		AccessFlags,
+		Layout,
+		/*bIsSourceState=*/true);
+	return Layout;
 }

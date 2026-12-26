@@ -511,25 +511,30 @@ void FSystemTextures::InitializeFeatureLevelDependentTextures(FRHICommandListImm
 		};
 
 		GRenderTargetPool.FindFreeElement(RHICmdList, Desc, AsciiTexture, TEXT("AsciiTexture"));
-		uint32 DestStride;
+		uint32 DestStride = 0;
 		uint8* DestBuffer = (uint8*)RHICmdList.LockTexture2D(AsciiTexture->GetRHI(), 0, RLM_WriteOnly, DestStride, false);
-
-		for (int32 c = 0; c < CharacterCount; c++)
+		if (DestBuffer)
 		{
-			const uint32 Hi = Characters[c * 2];
-			const uint32 Lo = Characters[c * 2 + 1];
-
-			for (int32 y = 0; y < CharacterRes; y++)
-			for (int32 x = 0; x < CharacterRes; x++)
+			if (DestStride >= static_cast<uint32>(CharacterCount * CharacterStride))
 			{
-				uint8* Dest = (uint8*)(DestBuffer + x * BytesPerPixel + (c * CharacterStride) +  y * DestStride);
+				for (int32 c = 0; c < CharacterCount; c++)
+				{
+					const uint32 Hi = Characters[c * 2];
+					const uint32 Lo = Characters[c * 2 + 1];
 
-				const uint32 C = y < CharacterRes/2 ? Hi : Lo;
-				const bool bFilled = (C & (1u << ((y * CharacterRes + x) & 31u)));
-				Dest[0] = bFilled ? 0xFF : 0x0;
+					for (int32 y = 0; y < CharacterRes; y++)
+					for (int32 x = 0; x < CharacterRes; x++)
+					{
+						uint8* Dest = (uint8*)(DestBuffer + x * BytesPerPixel + (c * CharacterStride) +  y * DestStride);
+
+						const uint32 C = y < CharacterRes/2 ? Hi : Lo;
+						const bool bFilled = (C & (1u << ((y * CharacterRes + x) & 31u)));
+						Dest[0] = bFilled ? 0xFF : 0x0;
+					}
+				}
 			}
+			RHICmdList.UnlockTexture2D(AsciiTexture->GetRHI(), 0, false);
 		}
-		RHICmdList.UnlockTexture2D(AsciiTexture->GetRHI(), 0, false);
 	}
 
 	// The PreintegratedGF maybe used on forward shading including mobile platform, initialize it anyway.
@@ -1189,15 +1194,21 @@ FRDGTextureRef FSystemTextures::GetSpaceFillingCurveTexture(FRDGBuilder& GraphBu
 		Temp.Sort([](FIntVector A, FIntVector B) { return A.Z < B.Z; });
 		GRenderTargetPool.FindFreeElement(GraphBuilder.RHICmdList, Desc, SpaceFillingCurve, Desc.DebugName);
 		check(SpaceFillingCurve.IsValid());
-		uint32 DestStride;
+		uint32 DestStride = 0;
 		uint16* DestBuffer = (uint16*) GraphBuilder.RHICmdList.LockTexture2D(SpaceFillingCurve->GetRHI(), 0, RLM_WriteOnly, DestStride, false);
-		DestStride /= sizeof(uint16);
-		for (int Index = 0; Index < Res * Res; Index++)
+		if (DestBuffer)
 		{
-			FIntVector P = Temp[Index];
-			DestBuffer[P.X + DestStride * P.Y] = Index;
+			DestStride /= sizeof(uint16);
+			if (DestStride >= static_cast<uint32>(Res))
+			{
+				for (int Index = 0; Index < Res * Res; Index++)
+				{
+					FIntVector P = Temp[Index];
+					DestBuffer[P.X + DestStride * P.Y] = Index;
+				}
+			}
+			GraphBuilder.RHICmdList.UnlockTexture2D(SpaceFillingCurve->GetRHI(), 0, false);
 		}
-		GraphBuilder.RHICmdList.UnlockTexture2D(SpaceFillingCurve->GetRHI(), 0, false);
 	}
 	return GraphBuilder.RegisterExternalTexture(GSystemTextures.SpaceFillingCurve, TEXT("SpaceFillingCurve"), ERDGTextureFlags::SkipTracking);
 }

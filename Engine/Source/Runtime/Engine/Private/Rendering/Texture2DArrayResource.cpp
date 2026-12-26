@@ -77,12 +77,12 @@ void FTexture2DArrayResource::CreateTexture(FRHICommandListBase& RHICmdList)
 			if (DestData)
 			{
 				GetData(FirstMip.SizeX, FirstMip.SizeY, ArrayIndex, MipIndex, DestData, DestStride);
+				RHICmdList.GetAsImmediate().UnlockTexture2DArray(TextureRHI, ArrayIndex, MipIndex, false);
 			}
 			else
 			{
 				UE_LOGF(LogTexture, Warning, "Failed to lock texture 2d array mip/slice %d / %d (%ls)", MipIndex, ArrayIndex, *TextureName.ToString());
 			}
-			RHICmdList.GetAsImmediate().UnlockTexture2DArray(TextureRHI, ArrayIndex, MipIndex, false);
 		}
 	}
 

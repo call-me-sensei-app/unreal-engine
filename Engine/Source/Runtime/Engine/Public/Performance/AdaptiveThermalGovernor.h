@@ -164,6 +164,13 @@ public:
 	/** Returns true if a Linux /sys/class/power_supply/<name> entry represents a system battery (excluding wireless peripherals). */
 	static bool IsSystemBatteryPowerSupply(const FString& SupplyType, const FString& Scope);
 
+	/**
+	 * Pure deterministic interpreter for Win32 SYSTEM_POWER_STATUS fields.
+	 * Returns true ONLY when actively discharging on battery (ACLineStatus == 0) or Windows Battery Saver is on (SystemStatusFlag & 1).
+	 * Plugged-in laptops/handhelds on AC power with a charging battery (ACLineStatus == 1, SystemStatusFlag == 0) return false.
+	 */
+	static bool IsWindowsOnBatteryOrSaver(uint8 ACLineStatus, uint8 SystemStatusFlag);
+
 	/** Fires on GameThread whenever the active thermal level changes. */
 	FOnThermalGovernorLevelChanged OnLevelChanged;
 

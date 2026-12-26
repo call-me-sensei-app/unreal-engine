@@ -110,6 +110,17 @@ void FTexture2DDynamicResource::WriteRawToTexture_RenderThread(TArrayView64<cons
 
 	uint32 DestStride = 0;
 	uint8* DestData = reinterpret_cast<uint8*>(RHICmdList.LockTexture2D(Texture2DRHI, 0, RLM_WriteOnly, DestStride, false, false));
+	if (!DestData)
+	{
+		UE_LOG(LogTexture, Error, TEXT("FTexture2DDynamicResource::WriteRawToTexture_RenderThread: Failed to lock dynamic texture (%ux%u)."), Width, Height);
+		return;
+	}
+	if (static_cast<uint64>(DestStride) < static_cast<uint64>(Width) * sizeof(FColor))
+	{
+		UE_LOG(LogTexture, Error, TEXT("FTexture2DDynamicResource::WriteRawToTexture_RenderThread: DestStride %u smaller than required row size %llu."), DestStride, static_cast<uint64>(Width) * sizeof(FColor));
+		RHICmdList.UnlockTexture2D(Texture2DRHI, 0, false, false);
+		return;
+	}
 
 
 	for (uint32 y = 0; y < Height; y++)

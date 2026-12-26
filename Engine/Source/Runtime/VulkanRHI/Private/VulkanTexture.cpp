@@ -19,6 +19,7 @@
 #include "ProfilingDebugging/AssetMetadataTrace.h"
 #include "RHICoreTexture.h"
 #include "RHICoreTextureInitializer.h"
+#include "Math/Float16.h"
 
 // This is a workaround for issues with AFBC on Mali GPUs before the G710
 int32 GVulkanDepthStencilForceStorageBit = 0;
@@ -116,72 +117,6 @@ static TStatId GetVulkanStatEnum(bool bIsCube, bool bIs3D, bool bIsRT)
 #endif
 }
 
-static VkImageLayout ChooseVRSLayout()
-{
-	if (GRHIVariableRateShadingImageDataType == VRSImage_Palette)
-	{
-		return VK_IMAGE_LAYOUT_FRAGMENT_SHADING_RATE_ATTACHMENT_OPTIMAL_KHR;
-	}
-	else if (GRHIVariableRateShadingImageDataType == VRSImage_Fractional)
-	{
-		return VK_IMAGE_LAYOUT_FRAGMENT_DENSITY_MAP_OPTIMAL_EXT;
-	}
-
-	checkNoEntry();
-	return VK_IMAGE_LAYOUT_UNDEFINED;
-}
-
-static VkImageLayout GetInitialLayoutFromRHIAccess(ERHIAccess RHIAccess, bool bIsDepthStencilTarget, bool bSupportReadOnlyOptimal)
-{
-	if (EnumHasAnyFlags(RHIAccess, ERHIAccess::RTV))
-	{
-		return VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	}
-
-	if (RHIAccess == ERHIAccess::Present)
-	{
-		return VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-	}
-
-	if (EnumHasAnyFlags(RHIAccess, ERHIAccess::DSVWrite))
-	{
-		return VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL;
-	}
-
-	if (EnumHasAnyFlags(RHIAccess, ERHIAccess::DSVRead))
-	{
-		return VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
-	}
-
-	if (EnumHasAnyFlags(RHIAccess, ERHIAccess::SRVMask))
-	{
-		if (bIsDepthStencilTarget)
-		{
-			return VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL;
-		}
-
-		return bSupportReadOnlyOptimal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-	}
-
-	if (EnumHasAnyFlags(RHIAccess, ERHIAccess::UAVMask))
-	{
-		return VK_IMAGE_LAYOUT_GENERAL;
-	}
-
-	switch (RHIAccess)
-	{
-	case ERHIAccess::Unknown:	return VK_IMAGE_LAYOUT_UNDEFINED;
-	case ERHIAccess::Discard:	return VK_IMAGE_LAYOUT_UNDEFINED;
-	case ERHIAccess::CPURead:	return VK_IMAGE_LAYOUT_UNDEFINED;
-	case ERHIAccess::CopySrc:	return VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-	case ERHIAccess::CopyDest:	return VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-	case ERHIAccess::ShadingRateSource:	return ChooseVRSLayout();
-	}
-
-	checkf(false, TEXT("Invalid initial access %d"), EnumToUnderlyingType(RHIAccess));
-	return VK_IMAGE_LAYOUT_UNDEFINED;
-}
-
 static void UpdateVulkanTextureStats(const FRHITextureDesc& TextureDesc, uint64 TextureSize, bool bAllocating)
 {
 	const bool bOnlyStreamableTexturesInTexturePool = false;
@@ -198,6 +133,45 @@ static void VulkanTextureDestroyed(const FRHITextureDesc& TextureDesc, uint64 Si
 	UpdateVulkanTextureStats(TextureDesc, Size, false);
 }
 
+static VkAccessFlags2 GetDstAccessMaskForImageLayout(VkImageLayout Layout, bool bIsDepthOrStencil)
+{
+	switch (Layout)
+	{
+	case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+		return VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+	case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+		return bIsDepthOrStencil
+			? (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)
+			: (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+	case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+	case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+		return VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+			| VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+			| VK_ACCESS_2_SHADER_READ_BIT;
+	case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+	case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+		return bIsDepthOrStencil
+			? (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT)
+			: VK_ACCESS_2_SHADER_READ_BIT;
+	case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+		return VK_ACCESS_2_SHADER_READ_BIT;
+	case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+		return VK_ACCESS_2_TRANSFER_READ_BIT;
+	case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+		return VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+		return VK_ACCESS_2_NONE;
+	case VK_IMAGE_LAYOUT_GENERAL:
+		return VK_ACCESS_2_SHADER_READ_BIT
+			| VK_ACCESS_2_SHADER_WRITE_BIT
+			| VK_ACCESS_2_TRANSFER_READ_BIT
+			| VK_ACCESS_2_TRANSFER_WRITE_BIT;
+	default:
+		return VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+	}
+}
+
 void FVulkanTexture::InternalLockWrite(FVulkanContextCommon& Context, FVulkanTexture* Surface, const VkBufferImageCopy& Region, VulkanRHI::FStagingBuffer* StagingBuffer, bool bNeedsTransitions)
 {
 	FVulkanCommandBuffer* CmdBuffer = Context.GetActiveCmdBuffer();
@@ -205,13 +179,112 @@ void FVulkanTexture::InternalLockWrite(FVulkanContextCommon& Context, FVulkanTex
 	VkCommandBuffer StagingCommandBuffer = CmdBuffer->GetHandle();
 
 	const VkImageSubresourceLayers& ImageSubresource = Region.imageSubresource;
-	const VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(ImageSubresource.aspectMask, ImageSubresource.mipLevel, 1, ImageSubresource.baseArrayLayer, ImageSubresource.layerCount);
+	const bool bIs3DTexture = (Surface->GetDesc().Dimension == ETextureDimension::Texture3D);
+	const bool bIsDepthOrStencil = Surface->IsDepthOrStencilAspect();
+	const bool bIsDepthStencilAttachment = bIsDepthOrStencil && VKHasAnyFlags(Surface->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+	// Separate barrier subresource range from copy region:
+	// 1. Match UE's active barrier mode (SupportsParallelRendering() requires HasSeparateDepthStencilLayouts +
+	//    HasKHRSynchronization2 + HasKHRRenderPass2 + !RequiresMergedDepthStencilLayout):
+	//    - When active, transition ONLY the copied depth/stencil aspect so the other plane's layout is untouched.
+	//    - Otherwise (legacy merged depth-stencil mode, NeedsAllPlanes() == true), VUID-03320 requires the full
+	//      physical aspect mask (including PF_D24 -> D24_UNORM_S8_UINT) and a merged layout from AllPlanesTrackedAccess.
+	// 2. Maintenance9: 3D image barriers use baseArrayLayer=0, layerCount=VK_REMAINING_ARRAY_LAYERS to transition all depth slices,
+	//    even when the copy descriptor uses layerCount=1 (required without Maintenance5).
+	const bool bSeparateDepthStencil = bIsDepthOrStencil && Surface->Device->SupportsParallelRendering();
+	const VkImageAspectFlags FullBarrierAspect = FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*Surface);
+	const VkImageAspectFlags BarrierAspectMask = bSeparateDepthStencil
+		? ImageSubresource.aspectMask
+		: ((FullBarrierAspect != 0) ? FullBarrierAspect : ImageSubresource.aspectMask);
+	const uint32 BarrierBaseLayer = bIs3DTexture ? 0u : ImageSubresource.baseArrayLayer;
+	const uint32 BarrierLayerCount = bIs3DTexture ? VK_REMAINING_ARRAY_LAYERS : ImageSubresource.layerCount;
+	const VkImageSubresourceRange BarrierSubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(BarrierAspectMask, ImageSubresource.mipLevel, 1, BarrierBaseLayer, BarrierLayerCount);
+
+	const ERHIAccess DefaultAccess = RHIGetDefaultResourceState(Surface->GetDesc().Flags, false);
+	VkImageLayout ResolvedDefaultLayout = FVulkanPipelineBarrier::GetLayoutForRHIAccess(*Surface, DefaultAccess);
+	if (bIsDepthStencilAttachment && !bSeparateDepthStencil && ResolvedDefaultLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+	{
+		ResolvedDefaultLayout = VulkanRHI::GetMergedDepthStencilLayout(ResolvedDefaultLayout, ResolvedDefaultLayout);
+	}
+	const VkImageLayout DestLayout = (ResolvedDefaultLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+		? ResolvedDefaultLayout
+		: (bIsDepthStencilAttachment
+			? (bSeparateDepthStencil ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+			: (Surface->SupportsSampling() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL));
+
+	VkImageLayout RestoreLayout = DestLayout;
 
 	// We might skip transitions in passes where copies are batched
 	if (bNeedsTransitions)
 	{
+		VkImageLayout OldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		if (bIsDepthStencilAttachment && Surface->Device->NeedsAllPlanes())
+		{
+			// Legacy merged depth-stencil mode: reconstruct the exact merged layout from AllPlanesTrackedAccess
+			// identically to MergePlanes() in VulkanBarriers.cpp.
+			const bool bLogicalHasBothPlanes = VKHasAllFlags(Surface->GetFullAspectMask(), VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+			if (bLogicalHasBothPlanes)
+			{
+				const ERHIAccess DepthAccess = Surface->AllPlanesTrackedAccess[0];
+				const ERHIAccess StencilAccess = Surface->AllPlanesTrackedAccess[1];
+				if (DepthAccess != ERHIAccess::Unknown && DepthAccess != ERHIAccess::Discard
+					&& StencilAccess != ERHIAccess::Unknown && StencilAccess != ERHIAccess::Discard)
+				{
+					const VkImageLayout DepthLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(DepthAccess);
+					const VkImageLayout StencilLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(StencilAccess);
+					const VkImageLayout MergedLayout = VulkanRHI::GetMergedDepthStencilLayout(DepthLayout, StencilLayout);
+					if (MergedLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+					{
+						OldLayout = MergedLayout;
+						RestoreLayout = MergedLayout;
+					}
+				}
+			}
+			else
+			{
+				const uint32 PlaneIdx = (Surface->GetFullAspectMask() == VK_IMAGE_ASPECT_STENCIL_BIT) ? 1u : 0u;
+				const ERHIAccess PlaneAccess = Surface->AllPlanesTrackedAccess[PlaneIdx];
+				if (PlaneAccess != ERHIAccess::Unknown && PlaneAccess != ERHIAccess::Discard)
+				{
+					const VkImageLayout PlaneLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(PlaneAccess);
+					const VkImageLayout MergedLayout = VulkanRHI::GetMergedDepthStencilLayout(PlaneLayout, PlaneLayout);
+					if (MergedLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+					{
+						OldLayout = MergedLayout;
+						RestoreLayout = MergedLayout;
+					}
+				}
+			}
+		}
+		else
+		{
+			// Reuse the normal Vulkan barrier transition layout resolver so combined access flags
+			// (e.g. SRV|CopySrc -> GENERAL, ResolveSrc/ResolveDst, CPURead, Present) match tracked layouts identically.
+			const ERHIAccess TrackedAccess = Surface->GetTrackedAccess_Unsafe();
+			if (TrackedAccess != ERHIAccess::Unknown && TrackedAccess != ERHIAccess::Discard)
+			{
+				const VkImageLayout PriorLayout = FVulkanPipelineBarrier::GetLayoutForRHIAccess(*Surface, TrackedAccess);
+				if (PriorLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+				{
+					OldLayout = PriorLayout;
+					RestoreLayout = PriorLayout;
+				}
+			}
+		}
+
 		FVulkanPipelineBarrier Barrier;
-		Barrier.AddImageLayoutTransition(Surface->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+		VkImageMemoryBarrier2& PreBarrier = Barrier.ImageBarriers.AddZeroed_GetRef();
+		PreBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		PreBarrier.pNext = nullptr;
+		PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		PreBarrier.srcAccessMask = (OldLayout == VK_IMAGE_LAYOUT_UNDEFINED) ? VK_ACCESS_2_NONE : (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+		PreBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+		PreBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		PreBarrier.oldLayout = OldLayout;
+		PreBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		PreBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		PreBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		PreBarrier.image = Surface->Image;
+		PreBarrier.subresourceRange = BarrierSubresourceRange;
 		Barrier.Execute(CmdBuffer);
 	}
 
@@ -219,12 +292,21 @@ void FVulkanTexture::InternalLockWrite(FVulkanContextCommon& Context, FVulkanTex
 
 	if (bNeedsTransitions)
 	{
-		const bool bIsTargetable = EnumHasAnyFlags(Surface->GetDesc().Flags, TexCreate_RenderTargetable | TexCreate_DepthStencilTargetable);
-		const ERHIAccess DefaultAccess = RHIGetDefaultResourceState(Surface->GetDesc().Flags, false);
-		const VkImageLayout DestLayout = GetInitialLayoutFromRHIAccess(DefaultAccess, bIsTargetable && Surface->IsDepthOrStencilAspect(), Surface->SupportsSampling());
-
+		// Sync2 post-copy barrier covering ALL consumer stages (graphics, compute, ray-tracing) and restoring RestoreLayout.
 		FVulkanPipelineBarrier Barrier;
-		Barrier.AddImageLayoutTransition(Surface->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, DestLayout, SubresourceRange);
+		VkImageMemoryBarrier2& PostBarrier = Barrier.ImageBarriers.AddZeroed_GetRef();
+		PostBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		PostBarrier.pNext = nullptr;
+		PostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+		PostBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		PostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		PostBarrier.dstAccessMask = GetDstAccessMaskForImageLayout(RestoreLayout, Surface->IsDepthOrStencilAspect());
+		PostBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		PostBarrier.newLayout = RestoreLayout;
+		PostBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		PostBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		PostBarrier.image = Surface->Image;
+		PostBarrier.subresourceRange = BarrierSubresourceRange;
 		Barrier.Execute(CmdBuffer);
 	}
 
@@ -282,7 +364,11 @@ static bool FormatSupportsHostImageTransfer(FVulkanDevice& InDevice, VkFormat Fo
 	const VkFormatFeatureFlags2 Features = (Tiling == VK_IMAGE_TILING_LINEAR)
 		? FormatProps3.linearTilingFeatures
 		: FormatProps3.optimalTilingFeatures;
-	const bool bSupported = VKHasAllFlags(Features, VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
+	// VkFormatFeatureFlags2 is 64-bit and VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT sits at bit 46;
+	// never pass it through 32-bit VKHasAllFlags(VkFlags, ...), which truncates bits >= 32!
+	static_assert(sizeof(VkFormatFeatureFlags2) == sizeof(uint64), "VkFormatFeatureFlags2 must be 64-bit");
+	static_assert(VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT > 0xFFFFFFFFull, "Host image transfer bit requires 64-bit mask comparison");
+	const bool bSupported = ((Features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) == VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
 
 	{
 		FRWScopeLock WriteLock(GHostTransferFormatCacheLock, SLT_Write);
@@ -782,10 +868,10 @@ void FVulkanTexture::InternalMoveSurface(FVulkanDevice& InDevice, FVulkanCommand
 
 	{
 		const uint32 NumberOfArrayLevels = GetNumberOfArrayLevels();
-		const VkImageSubresourceRange FullSubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(FullAspectMask);
+		const VkImageSubresourceRange FullSubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*this));
 
 		const ERHIAccess OriginalAccess = GetTrackedAccess_Unsafe();
-		const VkImageLayout OriginalLayout = GetInitialLayoutFromRHIAccess(OriginalAccess, IsDepthOrStencilAspect(), SupportsSampling());
+		const VkImageLayout OriginalLayout = FVulkanPipelineBarrier::GetLayoutForRHIAccess(*this, OriginalAccess);
 
 		// Transition to copying layouts
 		{
@@ -1004,7 +1090,7 @@ void FVulkanTexture::SetInitialImageState(FRHICommandListBase& RHICmdList, VkIma
 				FVulkanUploadContext::Get(ExecutingCmdList).GetCommandBuffer();
 			ensure(CommandBuffer.IsOutsideRenderPass());
 
-			VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(VulkanTexture->GetFullAspectMask());
+			VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*VulkanTexture));
 
 			VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			if (bClear && !bIsTransientResource)
@@ -1040,10 +1126,41 @@ void FVulkanTexture::SetInitialImageState(FRHICommandListBase& RHICmdList, VkIma
 				CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 			}
 
-			if ((InitialLayout != CurrentLayout) && (InitialLayout != VK_IMAGE_LAYOUT_UNDEFINED))
+			// Use Sync2-aware post-upload/post-clear barrier so ALL consumer stages (graphics, compute, ray-tracing)
+			// and access masks (including GENERAL, SHADER_READ_ONLY_OPTIMAL, and TRANSFER_DST_OPTIMAL after a clear)
+			// have complete memory dependencies even when InitialLayout == TRANSFER_DST_OPTIMAL.
+			const bool bClearedToTransferDst = (CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			if (InitialLayout != VK_IMAGE_LAYOUT_UNDEFINED && (InitialLayout != CurrentLayout || bClearedToTransferDst))
 			{
 				FVulkanPipelineBarrier Barrier;
-				Barrier.AddFullImageLayoutTransition(*VulkanTexture, CurrentLayout, InitialLayout);
+				VkImageMemoryBarrier2& ImgBarrier = Barrier.ImageBarriers.AddZeroed_GetRef();
+				ImgBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+				ImgBarrier.pNext = nullptr;
+				if (bClearedToTransferDst)
+				{
+					ImgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+					ImgBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+				}
+				else
+				{
+					ImgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+					ImgBarrier.srcAccessMask = VK_ACCESS_2_NONE;
+				}
+				const bool bIsDepthStencilAttachment = VulkanTexture->IsDepthOrStencilAspect()
+					&& VKHasAnyFlags(VulkanTexture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+				VkImageLayout ResolvedDstLayout = InitialLayout;
+				if (bIsDepthStencilAttachment && !VulkanTexture->Device->SupportsParallelRendering())
+				{
+					ResolvedDstLayout = VulkanRHI::GetMergedDepthStencilLayout(ResolvedDstLayout, ResolvedDstLayout);
+				}
+				ImgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+				ImgBarrier.dstAccessMask = GetDstAccessMaskForImageLayout(ResolvedDstLayout, bIsDepthStencilAttachment);
+				ImgBarrier.oldLayout = CurrentLayout;
+				ImgBarrier.newLayout = ResolvedDstLayout;
+				ImgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				ImgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+				ImgBarrier.image = VulkanTexture->Image;
+				ImgBarrier.subresourceRange = SubresourceRange;
 				Barrier.Execute(&CommandBuffer);
 			}
 		});
@@ -1273,6 +1390,8 @@ void FVulkanDynamicRHI::RHIUpdateTextureReference(FRHICommandListBase& RHICmdLis
 					VulkanViewDesc.ArraySliceIndex = 0u;
 					VulkanViewDesc.NumArraySlices = NewTexture->GetNumberOfArrayLevels();
 					VulkanViewDesc.bUseIdentitySwizzle = !NewTexture->SupportsSampling();
+					VulkanViewDesc.bIsDepthStencilAttachment = NewTexture->IsDepthOrStencilAspect()
+						&& VKHasAnyFlags(NewTexture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 					VulkanTextureRefSRV->UpdateTextureView(Contexts, NewTexture->Image, VulkanViewDesc);
 				}
 			});
@@ -1309,7 +1428,9 @@ FVulkanDynamicRHI::FCreateTextureResult FVulkanDynamicRHI::BeginCreateTextureInt
 
 	FCreateTextureResult Result{};
 	Result.Texture = Texture;
-	Result.DefaultLayout = GetInitialLayoutFromRHIAccess(CreateDesc.InitialState, bIsTargetable && Texture->IsDepthOrStencilAspect(), Texture->SupportsSampling());
+	// Use the same transition layout resolver as FVulkanPipelineBarrier and InternalLockWrite so
+	// combined initial states (e.g. SRVMask | CopySrc -> GENERAL) match all subsequent barriers identically.
+	Result.DefaultLayout = FVulkanPipelineBarrier::GetLayoutForRHIAccess(*Texture, CreateDesc.InitialState);
 	Result.bTransientResource = bIsTransientResource;
 	Result.bClear = bDoInitialClear;
 
@@ -1365,138 +1486,1099 @@ size_t VulkanCalculateTextureSize(FVulkanTexture* Texture)
 
 namespace UE::VulkanTexture
 {
-	// Vulkan stores subresources by layer first. 
-	// ie: Layer0.Mip0->Layer1.Mip0->Layer0.Mip1->Layer1->Mip1
-	static uint64 CalculateSubresourceOffset(const FRHITextureDesc& Desc, FRHITextureInitializer::FSubresourceIndex SubresourceIndex, uint64& OutStride, uint64& OutSize)
+	static bool AlignUpChecked(uint64 Value, uint64 Alignment, uint64& OutAligned)
 	{
-		const uint64 FaceCount = Desc.IsTextureCube() ? 6 : 1;
-		const uint64 LayerCount = FaceCount * Desc.ArraySize;
-		const uint64 LayerIndex = SubresourceIndex.FaceIndex + SubresourceIndex.ArrayIndex * FaceCount;
+		if (Alignment <= 1ull)
+		{
+			OutAligned = Value;
+			return true;
+		}
+		const uint64 Rem = Value % Alignment;
+		if (Rem == 0ull)
+		{
+			OutAligned = Value;
+			return true;
+		}
+		const uint64 Pad = Alignment - Rem;
+		if (Pad > (MAX_uint64 - Value))
+		{
+			return false;
+		}
+		OutAligned = Value + Pad;
+		return true;
+	}
+
+	// Vulkan stores subresources by layer first:
+	// Layer0.Mip0 -> Layer1.Mip0 -> [optional mip offset alignment] -> Layer0.Mip1 -> Layer1.Mip1
+	static bool CalculateCheckedSubresourceOffset(
+		const FRHITextureDesc& Desc,
+		FRHITextureInitializer::FSubresourceIndex SubresourceIndex,
+		uint64& OutOffset,
+		uint64& OutStride,
+		uint64& OutSize,
+		uint64 MipOffsetAlignment = 1ull)
+	{
+		OutOffset = 0;
+		OutStride = 0;
+		OutSize = 0;
+
+		const int32 FaceCount = Desc.IsTextureCube() ? 6 : 1;
+		if (SubresourceIndex.FaceIndex < 0 || SubresourceIndex.FaceIndex >= FaceCount
+			|| SubresourceIndex.ArrayIndex < 0 || SubresourceIndex.ArrayIndex >= static_cast<int32>(Desc.ArraySize)
+			|| SubresourceIndex.MipIndex < 0 || SubresourceIndex.MipIndex >= static_cast<int32>(Desc.NumMips))
+		{
+			return false;
+		}
+
+		const uint64 LayerCount = static_cast<uint64>(FaceCount) * static_cast<uint64>(Desc.ArraySize);
+		const uint64 LayerIndex = static_cast<uint64>(SubresourceIndex.FaceIndex) + static_cast<uint64>(SubresourceIndex.ArrayIndex) * static_cast<uint64>(FaceCount);
 
 		uint64 LayerOffset = 0;
-
-		uint64 MipOffset = 0;
-		uint64 MipStride = 0;
-
 		for (int32 Index = 0; Index <= SubresourceIndex.MipIndex; Index++)
 		{
-			const uint64 MipSize = UE::RHITextureUtils::CalculateTextureMipSize(Desc, Index, MipStride);
+			if (!AlignUpChecked(LayerOffset, MipOffsetAlignment, LayerOffset))
+			{
+				return false;
+			}
+
+			uint64 MipStride = 0;
+			uint64 MipSize = 0;
+			if (!UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, static_cast<uint32>(Index), MipStride, MipSize))
+			{
+				return false;
+			}
 
 			if (Index == SubresourceIndex.MipIndex)
 			{
-				LayerOffset += MipSize * LayerIndex;
-
+				if (LayerIndex > 0 && MipSize > (MAX_uint64 / LayerIndex))
+				{
+					return false;
+				}
+				const uint64 AddOffset = MipSize * LayerIndex;
+				if (AddOffset > (MAX_uint64 - LayerOffset))
+				{
+					return false;
+				}
+				LayerOffset += AddOffset;
+				OutOffset = LayerOffset;
 				OutSize = MipSize;
 				OutStride = MipStride;
 			}
 			else
 			{
-				LayerOffset += MipSize * LayerCount;
+				if (LayerCount > 0 && MipSize > (MAX_uint64 / LayerCount))
+				{
+					return false;
+				}
+				const uint64 AddOffset = MipSize * LayerCount;
+				if (AddOffset > (MAX_uint64 - LayerOffset))
+				{
+					return false;
+				}
+				LayerOffset += AddOffset;
 			}
 		}
 
-		return LayerOffset;
+		return true;
 	}
+
+	static bool IsMultiPlanarVulkanFormat(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		if (UEFormat == PF_NV12 || UEFormat == PF_P010)
+		{
+			return true;
+		}
+		switch (PhysicalFormat)
+		{
+		case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
+		case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+		case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
+		case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+		case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
+		case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_420_UNORM_3PACK16:
+		case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16:
+		case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_422_UNORM_3PACK16:
+		case VK_FORMAT_G10X6_B10X6R10X6_2PLANE_422_UNORM_3PACK16:
+		case VK_FORMAT_G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16:
+		case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_420_UNORM_3PACK16:
+		case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_420_UNORM_3PACK16:
+		case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_422_UNORM_3PACK16:
+		case VK_FORMAT_G12X4_B12X4R12X4_2PLANE_422_UNORM_3PACK16:
+		case VK_FORMAT_G12X4_B12X4_R12X4_3PLANE_444_UNORM_3PACK16:
+		case VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM:
+		case VK_FORMAT_G16_B16R16_2PLANE_420_UNORM:
+		case VK_FORMAT_G16_B16_R16_3PLANE_422_UNORM:
+		case VK_FORMAT_G16_B16R16_2PLANE_422_UNORM:
+		case VK_FORMAT_G16_B16_R16_3PLANE_444_UNORM:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	// Returns exact bytes per texel block transferred by vkCmdCopyBufferToImage for CopyAspect.
+	// Per Vulkan spec (Depth/Stencil Copy Formats), depth-only copies of D32_SFLOAT_S8_UINT transfer 4 bytes/texel
+	// (float32 depth), D16_UNORM_S8_UINT depth transfers 2 bytes/texel, and stencil-only copies transfer 1 byte/texel.
+	static uint32 GetPhysicalFormatBlockBytes(EPixelFormat UEFormat, VkFormat PhysicalFormat, VkImageAspectFlags CopyAspect = VK_IMAGE_ASPECT_COLOR_BIT)
+	{
+		if (CopyAspect == VK_IMAGE_ASPECT_STENCIL_BIT)
+		{
+			switch (PhysicalFormat)
+			{
+			case VK_FORMAT_S8_UINT:
+			case VK_FORMAT_D16_UNORM_S8_UINT:
+			case VK_FORMAT_D24_UNORM_S8_UINT:
+			case VK_FORMAT_D32_SFLOAT_S8_UINT:
+				return 1;
+			default:
+				break;
+			}
+		}
+		else if (CopyAspect == VK_IMAGE_ASPECT_DEPTH_BIT)
+		{
+			switch (PhysicalFormat)
+			{
+			case VK_FORMAT_D16_UNORM:
+			case VK_FORMAT_D16_UNORM_S8_UINT:
+				return 2;
+			case VK_FORMAT_X8_D24_UNORM_PACK32:
+			case VK_FORMAT_D24_UNORM_S8_UINT:
+			case VK_FORMAT_D32_SFLOAT:
+			case VK_FORMAT_D32_SFLOAT_S8_UINT:
+				return 4;
+			default:
+				break;
+			}
+		}
+
+		switch (PhysicalFormat)
+		{
+		case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+			return 4;
+		case VK_FORMAT_R16G16B16_SFLOAT:
+			return 6;
+		case VK_FORMAT_R16G16B16A16_SFLOAT:
+		case VK_FORMAT_R16G16B16A16_UNORM:
+		case VK_FORMAT_R16G16B16A16_SNORM:
+			return 8;
+		case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+		case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+		case VK_FORMAT_D16_UNORM:
+		case VK_FORMAT_R16_UNORM:
+		case VK_FORMAT_R16_SFLOAT:
+			return 2;
+		case VK_FORMAT_B8G8R8A8_UNORM:
+		case VK_FORMAT_B8G8R8A8_SRGB:
+		case VK_FORMAT_R16G16_UNORM:
+		case VK_FORMAT_R16G16_SFLOAT:
+		case VK_FORMAT_X8_D24_UNORM_PACK32:
+		case VK_FORMAT_D24_UNORM_S8_UINT:
+		case VK_FORMAT_D32_SFLOAT:
+			return 4;
+		case VK_FORMAT_R64_UINT:
+		case VK_FORMAT_R32G32_UINT:
+		case VK_FORMAT_D32_SFLOAT_S8_UINT:
+			return 8;
+		case VK_FORMAT_D16_UNORM_S8_UINT:
+			return 3;
+		default:
+			return (UEFormat != PF_Unknown && static_cast<int32>(UEFormat) < PF_MAX)
+				? static_cast<uint32>(GPixelFormats[UEFormat].BlockBytes)
+				: 0u;
+		}
+	}
+
+	// Computes minimum spec-required bufferOffset alignment for vkCmdCopyBufferToImage:
+	// - Depth/stencil aspects require 4-byte alignment (VUID-vkCmdCopyBufferToImage-pRegions-07978)
+	//   as well as texel block size alignment -> LCM(BlockBytes, 4).
+	// - Color aspects require texel block size alignment (VUID-vkCmdCopyBufferToImage-pRegions-07931).
+	static uint64 GetStagingMipOffsetAlignment(EPixelFormat UEFormat, VkFormat PhysicalFormat, VkImageAspectFlags AspectMask)
+	{
+		const uint64 BlockBytes = FMath::Max<uint64>(1ull, static_cast<uint64>(GetPhysicalFormatBlockBytes(UEFormat, PhysicalFormat, AspectMask)));
+		if ((AspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0)
+		{
+			if ((BlockBytes % 4ull) == 0ull)
+			{
+				return BlockBytes;
+			}
+			if ((BlockBytes % 2ull) == 0ull)
+			{
+				return BlockBytes * 2ull;
+			}
+			return BlockBytes * 4ull;
+		}
+		return BlockBytes;
+	}
+
+	static bool IsPackedFloatRGBToHalfFallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return (UEFormat == PF_FloatRGB || UEFormat == PF_FloatR11G11B10)
+			&& (PhysicalFormat == VK_FORMAT_R16G16B16A16_SFLOAT || PhysicalFormat == VK_FORMAT_R16G16B16_SFLOAT);
+	}
+
+	static bool IsB5G5R5A1ToBGRA8Fallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return (UEFormat == PF_B5G5R5A1_UNORM)
+			&& (PhysicalFormat == VK_FORMAT_B8G8R8A8_UNORM || PhysicalFormat == VK_FORMAT_B8G8R8A8_SRGB);
+	}
+
+	static bool IsB5G5R5A1ToR5G5B5A1Fallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return (UEFormat == PF_B5G5R5A1_UNORM) && (PhysicalFormat == VK_FORMAT_R5G5B5A1_UNORM_PACK16);
+	}
+
+	static bool IsShadowDepthD16Fallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return (UEFormat == PF_ShadowDepth) && (PhysicalFormat == VK_FORMAT_D16_UNORM);
+	}
+
+	static bool IsUnorm16ToHalfFallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return ((UEFormat == PF_G16) && (PhysicalFormat == VK_FORMAT_R16_SFLOAT))
+			|| ((UEFormat == PF_G16R16) && (PhysicalFormat == VK_FORMAT_R16G16_SFLOAT))
+			|| (((UEFormat == PF_A16B16G16R16) || (UEFormat == PF_R16G16B16A16_UNORM)) && (PhysicalFormat == VK_FORMAT_R16G16B16A16_SFLOAT));
+	}
+
+	static bool IsSnorm16ToHalfFallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return (UEFormat == PF_R16G16B16A16_SNORM) && (PhysicalFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
+	}
+
+	static bool IsDepthEncodingMismatch(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		if (UEFormat == PF_D24)
+		{
+			return (PhysicalFormat != VK_FORMAT_X8_D24_UNORM_PACK32) && (PhysicalFormat != VK_FORMAT_D24_UNORM_S8_UINT);
+		}
+		if (UEFormat == PF_DepthStencil)
+		{
+			return (PhysicalFormat != VK_FORMAT_D24_UNORM_S8_UINT) && (PhysicalFormat != VK_FORMAT_D32_SFLOAT_S8_UINT);
+		}
+		return false;
+	}
+
+	static bool DoesPhysicalLayoutMatchLogical(EPixelFormat UEFormat, VkFormat PhysicalFormat, VkImageAspectFlags CopyAspect = VK_IMAGE_ASPECT_COLOR_BIT)
+	{
+		if (UEFormat == PF_Unknown || static_cast<int32>(UEFormat) >= PF_MAX || IsMultiPlanarVulkanFormat(UEFormat, PhysicalFormat))
+		{
+			return false;
+		}
+		if (IsB5G5R5A1ToR5G5B5A1Fallback(UEFormat, PhysicalFormat)
+			|| IsUnorm16ToHalfFallback(UEFormat, PhysicalFormat)
+			|| IsSnorm16ToHalfFallback(UEFormat, PhysicalFormat)
+			|| IsDepthEncodingMismatch(UEFormat, PhysicalFormat))
+		{
+			return false;
+		}
+		const uint32 LogicalBlockBytes = static_cast<uint32>(GPixelFormats[UEFormat].BlockBytes);
+		const uint32 PhysicalBlockBytes = GetPhysicalFormatBlockBytes(UEFormat, PhysicalFormat, CopyAspect);
+		return (LogicalBlockBytes > 0u) && (PhysicalBlockBytes == LogicalBlockBytes);
+	}
+
+	static bool HasConvertiblePhysicalFallback(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		return IsPackedFloatRGBToHalfFallback(UEFormat, PhysicalFormat)
+			|| IsB5G5R5A1ToBGRA8Fallback(UEFormat, PhysicalFormat)
+			|| IsB5G5R5A1ToR5G5B5A1Fallback(UEFormat, PhysicalFormat)
+			|| IsShadowDepthD16Fallback(UEFormat, PhysicalFormat)
+			|| IsUnorm16ToHalfFallback(UEFormat, PhysicalFormat)
+			|| IsSnorm16ToHalfFallback(UEFormat, PhysicalFormat);
+	}
+
+	static bool CanClearVulkanColorImage(EPixelFormat UEFormat, VkFormat PhysicalFormat)
+	{
+		if (UEFormat == PF_Unknown || static_cast<int32>(UEFormat) >= PF_MAX)
+		{
+			return false;
+		}
+		const FPixelFormatInfo& Info = GPixelFormats[UEFormat];
+		if (Info.BlockSizeX != 1 || Info.BlockSizeY != 1 || Info.BlockSizeZ != 1)
+		{
+			return false;
+		}
+		if (IsBlockCompressedFormat(UEFormat)
+			|| UEFormat == PF_UYVY
+			|| IsMultiPlanarVulkanFormat(UEFormat, PhysicalFormat))
+		{
+			return false;
+		}
+		if (PhysicalFormat == VK_FORMAT_G8B8G8R8_422_UNORM
+			|| PhysicalFormat == VK_FORMAT_B8G8R8G8_422_UNORM)
+		{
+			return false;
+		}
+		return true;
+	}
+
+	static bool CalculateCheckedPhysicalMipSize(const FRHITextureDesc& Desc, VkFormat PhysicalFormat, uint32 MipIndex, uint64& OutSize, VkImageAspectFlags CopyAspect = VK_IMAGE_ASPECT_COLOR_BIT)
+	{
+		OutSize = 0;
+		if (Desc.Format == PF_Unknown || static_cast<int32>(Desc.Format) >= PF_MAX)
+		{
+			return false;
+		}
+		const FPixelFormatInfo& PixelFormat = GPixelFormats[Desc.Format];
+		const uint32 PhysicalBlockBytes = GetPhysicalFormatBlockBytes(Desc.Format, PhysicalFormat, CopyAspect);
+		if (PixelFormat.BlockSizeX <= 0 || PixelFormat.BlockSizeY <= 0 || PixelFormat.BlockSizeZ <= 0 || PhysicalBlockBytes == 0)
+		{
+			return false;
+		}
+		if (Desc.Extent.X <= 0 || Desc.Extent.Y <= 0 || Desc.Depth == 0 || Desc.NumMips == 0 || Desc.NumMips > 32u || MipIndex >= Desc.NumMips)
+		{
+			return false;
+		}
+
+		const FUintVector3 BlockCounts = UE::RHITextureUtils::CalculateMipBlockCounts(Desc, MipIndex, PixelFormat);
+		const uint64 BlocksX = static_cast<uint64>(BlockCounts.X);
+		const uint64 BlocksY = static_cast<uint64>(BlockCounts.Y);
+		const uint64 BlocksZ = static_cast<uint64>(BlockCounts.Z);
+		const uint64 BlockBytes64 = static_cast<uint64>(PhysicalBlockBytes);
+		if (BlocksX > (MAX_uint64 / BlockBytes64))
+		{
+			return false;
+		}
+		const uint64 RowBytes = BlocksX * BlockBytes64;
+		if (BlocksY > 0 && RowBytes > (MAX_uint64 / BlocksY))
+		{
+			return false;
+		}
+		const uint64 SliceBytes = RowBytes * BlocksY;
+		if (BlocksZ > 0 && SliceBytes > (MAX_uint64 / BlocksZ))
+		{
+			return false;
+		}
+		OutSize = SliceBytes * BlocksZ;
+		return true;
+	}
+
+	static bool CalculateCheckedPhysicalTextureSize(const FRHITextureDesc& Desc, VkFormat PhysicalFormat, uint32 LayerCount, uint64& OutTotalSize, uint64 MipOffsetAlignment = 1ull, VkImageAspectFlags CopyAspect = VK_IMAGE_ASPECT_COLOR_BIT)
+	{
+		OutTotalSize = 0;
+		if (Desc.NumMips == 0 || Desc.NumMips > 32u || LayerCount == 0)
+		{
+			return false;
+		}
+		uint64 Total = 0;
+		for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; ++MipIndex)
+		{
+			if (!AlignUpChecked(Total, MipOffsetAlignment, Total))
+			{
+				return false;
+			}
+			uint64 MipSize = 0;
+			if (!CalculateCheckedPhysicalMipSize(Desc, PhysicalFormat, MipIndex, MipSize, CopyAspect))
+			{
+				return false;
+			}
+			if (MipSize > (MAX_uint64 / LayerCount))
+			{
+				return false;
+			}
+			const uint64 SubresourceSize = MipSize * LayerCount;
+			if (SubresourceSize > (MAX_uint64 - Total))
+			{
+				return false;
+			}
+			Total += SubresourceSize;
+		}
+		OutTotalSize = Total;
+		return true;
+	}
+
+	// Bit-exact IEEE-754 R11G11B10 (VK_FORMAT_B10G11R11_UFLOAT_PACK32 / FFloat3Packed) -> RGB16F / RGBA16F conversion
+	// Supports both separate buffers and in-place expansion (SrcData == DstData) via descending iteration.
+	static void ConvertPackedFloatRGBToHalf(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity, VkFormat PhysicalFormat)
+	{
+		const uint64 DstStrideBytes = (PhysicalFormat == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8ull : 6ull;
+		const uint64 DstTexelCount = DstCapacity / DstStrideBytes;
+		const uint64 SrcTexelCount = (SrcData != nullptr) ? (SrcSize / 4ull) : 0ull;
+		const uint64 CopyTexels = FMath::Min(SrcTexelCount, DstTexelCount);
+		const bool bWriteAlpha = (PhysicalFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
+
+		const uint64 WrittenBytes = CopyTexels * DstStrideBytes;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+
+		for (uint64 RevIdx = CopyTexels; RevIdx > 0; --RevIdx)
+		{
+			const uint64 Idx = RevIdx - 1;
+			uint32 Packed = 0;
+			FMemory::Memcpy(&Packed, SrcData + Idx * 4ull, sizeof(uint32));
+			const uint16 R16 = static_cast<uint16>((Packed & 0x7FFu) << 4);
+			const uint16 G16 = static_cast<uint16>(((Packed >> 11) & 0x7FFu) << 4);
+			const uint16 B16 = static_cast<uint16>(((Packed >> 22) & 0x3FFu) << 5);
+			uint16* Out = reinterpret_cast<uint16*>(DstData + Idx * DstStrideBytes);
+			Out[0] = R16;
+			Out[1] = G16;
+			Out[2] = B16;
+			if (bWriteAlpha)
+			{
+				Out[3] = 0x3C00u; // 1.0h
+			}
+		}
+	}
+
+	// Bit-exact A1R5G5B5 (PF_B5G5R5A1_UNORM) -> BGRA8_UNORM expansion (supports in-place descending).
+	static void ConvertB5G5R5A1ToBGRA8(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity)
+	{
+		const uint64 DstTexelCount = DstCapacity / 4ull;
+		const uint64 SrcTexelCount = (SrcData != nullptr) ? (SrcSize / 2ull) : 0ull;
+		const uint64 CopyTexels = FMath::Min(SrcTexelCount, DstTexelCount);
+
+		const uint64 WrittenBytes = CopyTexels * 4ull;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+
+		for (uint64 RevIdx = CopyTexels; RevIdx > 0; --RevIdx)
+		{
+			const uint64 Idx = RevIdx - 1;
+			uint16 Packed = 0;
+			FMemory::Memcpy(&Packed, SrcData + Idx * 2ull, sizeof(uint16));
+			const uint32 B5 = (Packed & 0x1Fu);
+			const uint32 G5 = ((Packed >> 5) & 0x1Fu);
+			const uint32 R5 = ((Packed >> 10) & 0x1Fu);
+			const uint32 A1 = ((Packed >> 15) & 0x1u);
+			uint8* Out = DstData + Idx * 4ull;
+			Out[0] = static_cast<uint8>((B5 << 3) | (B5 >> 2));
+			Out[1] = static_cast<uint8>((G5 << 3) | (G5 >> 2));
+			Out[2] = static_cast<uint8>((R5 << 3) | (R5 >> 2));
+			Out[3] = A1 ? 0xFFu : 0x00u;
+		}
+	}
+
+	// Bit-exact A1R5G5B5 (PF_B5G5R5A1_UNORM) -> R5G5B5A1_UNORM_PACK16 bit repack (supports in-place).
+	static void ConvertB5G5R5A1ToR5G5B5A1(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity)
+	{
+		const uint64 DstTexelCount = DstCapacity / 2ull;
+		const uint64 SrcTexelCount = (SrcData != nullptr) ? (SrcSize / 2ull) : 0ull;
+		const uint64 CopyTexels = FMath::Min(SrcTexelCount, DstTexelCount);
+
+		for (uint64 Idx = 0; Idx < CopyTexels; ++Idx)
+		{
+			uint16 Packed = 0;
+			FMemory::Memcpy(&Packed, SrcData + Idx * 2ull, sizeof(uint16));
+			const uint16 B5 = (Packed & 0x1Fu);
+			const uint16 G5 = ((Packed >> 5) & 0x1Fu);
+			const uint16 R5 = ((Packed >> 10) & 0x1Fu);
+			const uint16 A1 = ((Packed >> 15) & 0x1u);
+			const uint16 Repacked = static_cast<uint16>((R5 << 11) | (G5 << 6) | (B5 << 1) | A1);
+			FMemory::Memcpy(DstData + Idx * 2ull, &Repacked, sizeof(uint16));
+		}
+
+		const uint64 WrittenBytes = CopyTexels * 2ull;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+	}
+
+	// Logical PF_ShadowDepth (4 B/texel) -> physical VK_FORMAT_D16_UNORM (2 B/texel) packing (supports in-place ascending).
+	static void ConvertShadowDepthToD16(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity)
+	{
+		const uint64 DstTexelCount = DstCapacity / 2ull;
+		const uint64 SrcTexelCount = (SrcData != nullptr) ? (SrcSize / 4ull) : 0ull;
+		const uint64 CopyTexels = FMath::Min(SrcTexelCount, DstTexelCount);
+
+		for (uint64 Idx = 0; Idx < CopyTexels; ++Idx)
+		{
+			uint16 Depth16 = 0;
+			FMemory::Memcpy(&Depth16, SrcData + Idx * 4ull, sizeof(uint16));
+			FMemory::Memcpy(DstData + Idx * 2ull, &Depth16, sizeof(uint16));
+		}
+
+		const uint64 WrittenBytes = CopyTexels * 2ull;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+	}
+
+	// In-place-safe UNORM16 -> IEEE-754 SFLOAT16 conversion (handles PF_G16 -> R16_SFLOAT, PF_G16R16 -> R16G16_SFLOAT, PF_A16B16G16R16/PF_R16G16B16A16_UNORM -> R16G16B16A16_SFLOAT).
+	static void ConvertUnorm16ToHalf(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity)
+	{
+		const uint64 DstElems = DstCapacity / 2ull;
+		const uint64 SrcElems = (SrcData != nullptr) ? (SrcSize / 2ull) : 0ull;
+		const uint64 CopyElems = FMath::Min(SrcElems, DstElems);
+		for (uint64 Idx = 0; Idx < CopyElems; ++Idx)
+		{
+			uint16 Unorm16 = 0;
+			FMemory::Memcpy(&Unorm16, SrcData + Idx * 2ull, sizeof(uint16));
+			const uint16 HalfBits = FFloat16(static_cast<float>(Unorm16) * (1.0f / 65535.0f)).Encoded;
+			FMemory::Memcpy(DstData + Idx * 2ull, &HalfBits, sizeof(uint16));
+		}
+		const uint64 WrittenBytes = CopyElems * 2ull;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+	}
+
+	// In-place-safe SNORM16 -> IEEE-754 SFLOAT16 conversion (handles PF_R16G16B16A16_SNORM -> R16G16B16A16_SFLOAT).
+	static void ConvertSnorm16ToHalf(const uint8* SrcData, uint64 SrcSize, uint8* DstData, uint64 DstCapacity)
+	{
+		const uint64 DstElems = DstCapacity / 2ull;
+		const uint64 SrcElems = (SrcData != nullptr) ? (SrcSize / 2ull) : 0ull;
+		const uint64 CopyElems = FMath::Min(SrcElems, DstElems);
+		for (uint64 Idx = 0; Idx < CopyElems; ++Idx)
+		{
+			int16 Snorm16 = 0;
+			FMemory::Memcpy(&Snorm16, SrcData + Idx * 2ull, sizeof(int16));
+			const float Normalized = FMath::Max(-1.0f, static_cast<float>(Snorm16) * (1.0f / 32767.0f));
+			const uint16 HalfBits = FFloat16(Normalized).Encoded;
+			FMemory::Memcpy(DstData + Idx * 2ull, &HalfBits, sizeof(uint16));
+		}
+		const uint64 WrittenBytes = CopyElems * 2ull;
+		if (WrittenBytes < DstCapacity)
+		{
+			FMemory::Memzero(DstData + WrittenBytes, DstCapacity - WrittenBytes);
+		}
+	}
+
+	static void ConvertLogicalFallbackToPhysical(
+		EPixelFormat UEFormat,
+		VkFormat PhysicalFormat,
+		const uint8* SrcData,
+		uint64 SrcSize,
+		uint8* DstData,
+		uint64 DstCapacity)
+	{
+		if (IsPackedFloatRGBToHalfFallback(UEFormat, PhysicalFormat))
+		{
+			ConvertPackedFloatRGBToHalf(SrcData, SrcSize, DstData, DstCapacity, PhysicalFormat);
+		}
+		else if (IsB5G5R5A1ToBGRA8Fallback(UEFormat, PhysicalFormat))
+		{
+			ConvertB5G5R5A1ToBGRA8(SrcData, SrcSize, DstData, DstCapacity);
+		}
+		else if (IsB5G5R5A1ToR5G5B5A1Fallback(UEFormat, PhysicalFormat))
+		{
+			ConvertB5G5R5A1ToR5G5B5A1(SrcData, SrcSize, DstData, DstCapacity);
+		}
+		else if (IsShadowDepthD16Fallback(UEFormat, PhysicalFormat))
+		{
+			ConvertShadowDepthToD16(SrcData, SrcSize, DstData, DstCapacity);
+		}
+		else if (IsUnorm16ToHalfFallback(UEFormat, PhysicalFormat))
+		{
+			ConvertUnorm16ToHalf(SrcData, SrcSize, DstData, DstCapacity);
+		}
+		else if (IsSnorm16ToHalfFallback(UEFormat, PhysicalFormat))
+		{
+			ConvertSnorm16ToHalf(SrcData, SrcSize, DstData, DstCapacity);
+		}
+		else if (DstData && DstCapacity > 0)
+		{
+			FMemory::Memzero(DstData, DstCapacity);
+		}
+	}
+
+	// Copies/converts tightly-packed logical mip-major payload into aligned physical staging offsets.
+	static void CopyOrConvertLogicalToAlignedPhysicalStaging(
+		const FRHITextureDesc& Desc,
+		VkFormat PhysicalFormat,
+		uint32 LayerCount,
+		uint64 MipOffsetAlignment,
+		bool bConvertFallback,
+		const uint8* SrcData,
+		uint64 SrcSize,
+		uint8* DstData,
+		uint64 DstCapacity,
+		VkImageAspectFlags CopyAspect = VK_IMAGE_ASPECT_COLOR_BIT)
+	{
+		if (!DstData || DstCapacity == 0)
+		{
+			return;
+		}
+		FMemory::Memzero(DstData, DstCapacity);
+		if (!SrcData || SrcSize == 0 || LayerCount == 0)
+		{
+			return;
+		}
+
+		uint64 LogicalOffset = 0;
+		uint64 PhysicalOffset = 0;
+		for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; ++MipIndex)
+		{
+			if (!AlignUpChecked(PhysicalOffset, MipOffsetAlignment, PhysicalOffset))
+			{
+				return;
+			}
+			uint64 LogicalStride = 0;
+			uint64 LogicalMipSize = 0;
+			uint64 PhysicalMipSize = 0;
+			if (!UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, MipIndex, LogicalStride, LogicalMipSize)
+				|| !CalculateCheckedPhysicalMipSize(Desc, PhysicalFormat, MipIndex, PhysicalMipSize, CopyAspect)
+				|| LogicalMipSize > (MAX_uint64 / LayerCount)
+				|| PhysicalMipSize > (MAX_uint64 / LayerCount))
+			{
+				return;
+			}
+			const uint64 LogicalSubSize = LogicalMipSize * LayerCount;
+			const uint64 PhysicalSubSize = PhysicalMipSize * LayerCount;
+			if (PhysicalSubSize > DstCapacity || PhysicalOffset > (DstCapacity - PhysicalSubSize))
+			{
+				return;
+			}
+
+			const uint64 SrcAvail = (LogicalOffset < SrcSize) ? FMath::Min<uint64>(LogicalSubSize, SrcSize - LogicalOffset) : 0ull;
+			if (bConvertFallback)
+			{
+				ConvertLogicalFallbackToPhysical(
+					Desc.Format,
+					PhysicalFormat,
+					(SrcAvail > 0) ? (SrcData + LogicalOffset) : nullptr,
+					SrcAvail,
+					DstData + PhysicalOffset,
+					PhysicalSubSize);
+			}
+			else if (SrcAvail > 0)
+			{
+				FMemory::Memcpy(DstData + PhysicalOffset, SrcData + LogicalOffset, FMath::Min<uint64>(SrcAvail, PhysicalSubSize));
+			}
+
+			if (LogicalSubSize > (MAX_uint64 - LogicalOffset))
+			{
+				return;
+			}
+			LogicalOffset += LogicalSubSize;
+			PhysicalOffset += PhysicalSubSize;
+		}
+	}
+
+	static VkImageLayout GetValidPostUploadLayout(const FVulkanTexture& Texture)
+	{
+		if (Texture.IsDepthOrStencilAspect() && VKHasAnyFlags(Texture.ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+		{
+			if (VKHasAnyFlags(Texture.ImageUsageFlags, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+			{
+				return Texture.Device->SupportsParallelRendering()
+					? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL
+					: VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+			}
+			return VK_IMAGE_LAYOUT_GENERAL;
+		}
+		return VKHasAnyFlags(Texture.ImageUsageFlags, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
+			? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+			: VK_IMAGE_LAYOUT_GENERAL;
+	}
+
+	// Emits a Sync2-aware post-upload/post-clear barrier covering ALL consuming stages (graphics, compute, ray-tracing)
+	// and matching the destination layout's access contract (SRV, UAV/GENERAL, RTV, DSV, Present, Transfer).
+	static void EmitPostUploadImageBarrier(
+		FVulkanCommandBuffer* CmdBuffer,
+		const FVulkanTexture& Texture,
+		VkImageLayout OldLayout,
+		VkImageLayout NewLayout,
+		const VkImageSubresourceRange& SubresourceRange)
+	{
+		FVulkanPipelineBarrier Barrier;
+		VkImageMemoryBarrier2& ImgBarrier = Barrier.ImageBarriers.AddZeroed_GetRef();
+		ImgBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+		ImgBarrier.pNext = nullptr;
+		if (OldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+		{
+			ImgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+			ImgBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+		}
+		else if (OldLayout == VK_IMAGE_LAYOUT_GENERAL)
+		{
+			ImgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+			ImgBarrier.srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+		}
+		else
+		{
+			ImgBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+			ImgBarrier.srcAccessMask = VK_ACCESS_2_NONE;
+		}
+
+		ImgBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+		ImgBarrier.dstAccessMask = GetDstAccessMaskForImageLayout(NewLayout, Texture.IsDepthOrStencilAspect());
+		ImgBarrier.oldLayout = OldLayout;
+		ImgBarrier.newLayout = NewLayout;
+		ImgBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ImgBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		ImgBarrier.image = Texture.Image;
+		ImgBarrier.subresourceRange = SubresourceRange;
+		Barrier.Execute(CmdBuffer);
+	}
+
+	// RAII owner for VulkanRHI::FStagingBuffer so unfinalized FRHITextureInitializer instances never leak staging memory.
+	struct FVulkanScopedStagingBuffer
+	{
+		FVulkanDevice* Device = nullptr;
+		VulkanRHI::FStagingBuffer* Buffer = nullptr;
+
+		FVulkanScopedStagingBuffer() = default;
+		FVulkanScopedStagingBuffer(FVulkanDevice* InDevice, VulkanRHI::FStagingBuffer* InBuffer)
+			: Device(InDevice)
+			, Buffer(InBuffer)
+		{
+		}
+		FVulkanScopedStagingBuffer(const FVulkanScopedStagingBuffer&) = delete;
+		FVulkanScopedStagingBuffer& operator=(const FVulkanScopedStagingBuffer&) = delete;
+		FVulkanScopedStagingBuffer(FVulkanScopedStagingBuffer&& Other) noexcept
+			: Device(Other.Device)
+			, Buffer(Other.Buffer)
+		{
+			Other.Device = nullptr;
+			Other.Buffer = nullptr;
+		}
+		FVulkanScopedStagingBuffer& operator=(FVulkanScopedStagingBuffer&& Other) noexcept
+		{
+			if (this != &Other)
+			{
+				Reset();
+				Device = Other.Device;
+				Buffer = Other.Buffer;
+				Other.Device = nullptr;
+				Other.Buffer = nullptr;
+			}
+			return *this;
+		}
+		~FVulkanScopedStagingBuffer()
+		{
+			Reset();
+		}
+		void Reset()
+		{
+			if (Device && Buffer)
+			{
+				Device->GetStagingManager().ReleaseBuffer(nullptr, Buffer);
+				Buffer = nullptr;
+			}
+		}
+		VulkanRHI::FStagingBuffer* Relinquish()
+		{
+			VulkanRHI::FStagingBuffer* Out = Buffer;
+			Buffer = nullptr;
+			return Out;
+		}
+	};
 }
 
-void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRHI::FStagingBuffer* UploadBuffer)
+void FVulkanTexture::InitializeZeroAndTransition(FRHICommandListBase& RHICmdList, VkImageLayout TargetLayout)
 {
-	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::UploadInitialData"),
-		[this, UploadBuffer](FRHICommandListBase& ExecutingCmdList) mutable
+	// CPUReadback textures are backed by a pre-zeroed VkBuffer with Image == VK_NULL_HANDLE; never issue image barriers.
+	if (Image == VK_NULL_HANDLE || CpuReadbackBuffer != nullptr || EnumHasAnyFlags(GetDesc().Flags, TexCreate_CPUReadback))
+	{
+		return;
+	}
+
+	TRefCountPtr<FVulkanTexture> KeepAlive(this);
+	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::InitializeZeroAndTransition"),
+		[KeepAlive = MoveTemp(KeepAlive), TargetLayout](FRHICommandListBase& ExecutingCmdList)
 		{
-			const FRHITextureDesc& Desc = GetDesc();
-
-			const uint32 LayerCount = GetNumberOfArrayLevels();
-
-			TArray<VkBufferImageCopy, TInlineAllocator<12>> Regions;
-			Regions.AddZeroed(Desc.NumMips);
-
-			uint64 MipOffset = 0;
-
-			for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; MipIndex++)
+			FVulkanTexture* Self = KeepAlive.GetReference();
+			if (Self->Image == VK_NULL_HANDLE || Self->CpuReadbackBuffer != nullptr)
 			{
-				VkBufferImageCopy& Region = Regions[MipIndex];
-
-				check(MipOffset < UploadBuffer->GetSize());
-
-				const FUintVector3 MipExtents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
-
-				Region.bufferOffset = MipOffset;
-
-				Region.imageExtent.width = MipExtents.X;
-				Region.imageExtent.height = MipExtents.Y;
-				Region.imageExtent.depth = MipExtents.Z;
-
-				Region.imageSubresource.aspectMask = FullAspectMask;
-				Region.imageSubresource.layerCount = LayerCount;
-				Region.imageSubresource.mipLevel = MipIndex;
-
-				uint64 Stride = 0;
-				const uint64 MipSize = UE::RHITextureUtils::CalculateTextureMipSize(Desc, MipIndex, Stride);
-				const uint64 SubresourceSize = MipSize * LayerCount;
-
-				MipOffset += SubresourceSize;
+				return;
 			}
 
 			FVulkanUploadContext& Context = FVulkanUploadContext::Get(ExecutingCmdList);
+			FVulkanCommandBuffer& CommandBuffer = Context.GetCommandBuffer();
+			ensure(CommandBuffer.IsOutsideRenderPass());
+
+			const FRHITextureDesc& Desc = Self->GetDesc();
+			const uint32 LayerCount = Self->GetNumberOfArrayLevels();
+			const bool bIs3DTexture = (Desc.Dimension == ETextureDimension::Texture3D);
+			const VkImageAspectFlags BarrierAspectMask = FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*Self);
+			const VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(
+				BarrierAspectMask,
+				0,
+				Desc.NumMips,
+				0,
+				bIs3DTexture ? VK_REMAINING_ARRAY_LAYERS : LayerCount);
+
+			const VkImageLayout SafeTargetLayout = (TargetLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+				? UE::VulkanTexture::GetValidPostUploadLayout(*Self)
+				: TargetLayout;
+			const bool bHasTransferDst = VKHasAllFlags(Self->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+			const bool bIsColor = (Self->GetFullAspectMask() == VK_IMAGE_ASPECT_COLOR_BIT);
+			const bool bCanClearColor = bIsColor && UE::VulkanTexture::CanClearVulkanColorImage(Desc.Format, Self->StorageFormat);
+
+			VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			if (bHasTransferDst && bCanClearColor)
+			{
+				{
+					FVulkanPipelineBarrier Barrier;
+					Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+					Barrier.Execute(&CommandBuffer);
+				}
+
+				VkClearColorValue Color{};
+				VulkanRHI::vkCmdClearColorImage(CommandBuffer.GetHandle(), Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &Color, 1, &SubresourceRange);
+				CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			}
+			else if (bHasTransferDst && Self->IsDepthOrStencilAspect())
+			{
+				{
+					FVulkanPipelineBarrier Barrier;
+					Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+					Barrier.Execute(&CommandBuffer);
+				}
+
+				VkClearDepthStencilValue Value{};
+				VulkanRHI::vkCmdClearDepthStencilImage(CommandBuffer.GetHandle(), Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &Value, 1, &SubresourceRange);
+				CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+			}
+			else if (bHasTransferDst && bIsColor && !UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Self->StorageFormat) && Desc.NumSamples <= 1 && Desc.NumMips > 0 && LayerCount > 0)
+			{
+				// Block-compressed / non-clearable single-plane color formats cannot use vkCmdClearColorImage (VUID-00007 / VUID-01545).
+				// Initialize with legal zero-filled block data via aligned staging copy when representable.
+				const uint64 ZeroMipAlign = UE::VulkanTexture::GetStagingMipOffsetAlignment(Desc.Format, Self->StorageFormat, Self->FullAspectMask);
+				uint64 ZeroStagingSize = 0;
+				if (UE::VulkanTexture::CalculateCheckedPhysicalTextureSize(Desc, Self->StorageFormat, LayerCount, ZeroStagingSize, ZeroMipAlign)
+					&& ZeroStagingSize > 0
+					&& ZeroStagingSize <= static_cast<uint64>(MAX_uint32))
+				{
+					VulkanRHI::FStagingBuffer* ZeroBuffer = Self->Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(ZeroStagingSize));
+					if (ZeroBuffer && ZeroBuffer->GetMappedPointer() && static_cast<uint64>(ZeroBuffer->GetSize()) >= ZeroStagingSize)
+					{
+						FMemory::Memzero(ZeroBuffer->GetMappedPointer(), ZeroStagingSize);
+						TArray<VkBufferImageCopy, TInlineAllocator<12>> Regions;
+						Regions.AddZeroed(Desc.NumMips);
+						uint64 MipOffset = 0;
+						bool bRegionsValid = true;
+						for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; ++MipIndex)
+						{
+							if (!UE::VulkanTexture::AlignUpChecked(MipOffset, ZeroMipAlign, MipOffset))
+							{
+								bRegionsValid = false;
+								break;
+							}
+							uint64 MipSize = 0;
+							if (!UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, Self->StorageFormat, MipIndex, MipSize)
+								|| MipSize > (MAX_uint64 / LayerCount))
+							{
+								bRegionsValid = false;
+								break;
+							}
+							const uint64 SubSize = MipSize * LayerCount;
+							if (SubSize > ZeroStagingSize || MipOffset > (ZeroStagingSize - SubSize))
+							{
+								bRegionsValid = false;
+								break;
+							}
+							const FUintVector3 MipExtents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+							Regions[MipIndex].bufferOffset = MipOffset;
+							Regions[MipIndex].imageExtent = { MipExtents.X, MipExtents.Y, MipExtents.Z };
+							Regions[MipIndex].imageSubresource = { Self->FullAspectMask, MipIndex, 0, LayerCount };
+							MipOffset += SubSize;
+						}
+						if (bRegionsValid)
+						{
+							{
+								FVulkanPipelineBarrier Barrier;
+								Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+								Barrier.Execute(&CommandBuffer);
+							}
+							VulkanRHI::vkCmdCopyBufferToImage(CommandBuffer.GetHandle(), ZeroBuffer->GetHandle(), Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.Num(), Regions.GetData());
+							CurrentLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+						}
+						Self->Device->GetStagingManager().ReleaseBuffer(&Context, ZeroBuffer);
+					}
+					else if (ZeroBuffer)
+					{
+						Self->Device->GetStagingManager().ReleaseBuffer(nullptr, ZeroBuffer);
+					}
+				}
+			}
+
+			if (CurrentLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL || SafeTargetLayout != CurrentLayout)
+			{
+				UE::VulkanTexture::EmitPostUploadImageBarrier(&CommandBuffer, *Self, CurrentLayout, SafeTargetLayout, SubresourceRange);
+			}
+		});
+}
+
+void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRHI::FStagingBuffer* UploadBuffer, VkImageLayout TargetLayout)
+{
+	TRefCountPtr<FVulkanTexture> KeepAlive(this);
+	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::UploadInitialData"),
+		[KeepAlive = MoveTemp(KeepAlive), UploadBuffer, TargetLayout](FRHICommandListBase& ExecutingCmdList) mutable
+		{
+			FVulkanTexture* Self = KeepAlive.GetReference();
+			FVulkanUploadContext& Context = FVulkanUploadContext::Get(ExecutingCmdList);
+
+			if (Self->Image == VK_NULL_HANDLE || Self->CpuReadbackBuffer != nullptr || EnumHasAnyFlags(Self->GetDesc().Flags, TexCreate_CPUReadback))
+			{
+				if (UploadBuffer)
+				{
+					Self->Device->GetStagingManager().ReleaseBuffer(&Context, UploadBuffer);
+				}
+				return;
+			}
+
+			const FRHITextureDesc& Desc = Self->GetDesc();
+			const uint32 LayerCount = Self->GetNumberOfArrayLevels();
 
 			FVulkanCommandBuffer* CmdBuffer = Context.GetActiveCmdBuffer();
 			ensure(CmdBuffer->IsOutsideRenderPass());
 			VkCommandBuffer StagingCommandBuffer = CmdBuffer->GetHandle();
 
-			// The layers refer to slices in 3D textures created with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT if Maintenance9 is enabled 
-			const bool bUseSlices =
-				(Desc.Dimension == ETextureDimension::Texture3D) &&
-				Device->GetOptionalExtensions().HasKHRMaintenance9 &&
-				!EnumHasAnyFlags(Desc.Flags, TexCreate_ReservedResource);
+			const bool bIs3DTexture = (Desc.Dimension == ETextureDimension::Texture3D);
+			const VkImageAspectFlags BarrierAspectMask = FVulkanPipelineBarrier::GetPhysicalBarrierAspectMask(*Self);
+			const VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(
+				BarrierAspectMask, 0, Desc.NumMips, 0, bIs3DTexture ? VK_REMAINING_ARRAY_LAYERS : LayerCount);
+			const VkImageLayout FinalLayout = (TargetLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+				? TargetLayout
+				: UE::VulkanTexture::GetValidPostUploadLayout(*Self);
 
-			const VkImageSubresourceRange SubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(FullAspectMask, 0, Desc.NumMips, 0, bUseSlices ? VK_REMAINING_ARRAY_LAYERS : LayerCount);
+			const VkImageAspectFlags CopyAspect = Self->FullAspectMask;
+			const bool bSingleAspect = (FMath::CountBits(static_cast<uint32>(CopyAspect)) == 1);
+			const bool bHasTransferDst = VKHasAllFlags(Self->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+			const bool bSingleSample = (Desc.NumSamples <= 1);
+			const bool bMultiPlanar = UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Self->StorageFormat);
+			const uint64 BufferCapacity = UploadBuffer ? static_cast<uint64>(UploadBuffer->GetSize()) : 0ull;
+			const uint64 MipOffsetAlign = UE::VulkanTexture::GetStagingMipOffsetAlignment(Desc.Format, Self->StorageFormat, CopyAspect);
 
+			TArray<VkBufferImageCopy, TInlineAllocator<12>> Regions;
+			bool bCanCopy = (UploadBuffer != nullptr) && bSingleAspect && !bMultiPlanar && bHasTransferDst && bSingleSample && (Desc.NumMips > 0) && (Desc.NumMips <= 32u) && (LayerCount > 0);
+			if (bCanCopy)
 			{
-				FVulkanPipelineBarrier Barrier;
-				Barrier.AddImageLayoutTransition(Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
-				Barrier.Execute(CmdBuffer);
+				Regions.AddZeroed(Desc.NumMips);
+				uint64 MipOffset = 0;
+				for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; MipIndex++)
+				{
+					if (!UE::VulkanTexture::AlignUpChecked(MipOffset, MipOffsetAlign, MipOffset))
+					{
+						bCanCopy = false;
+						break;
+					}
+					uint64 MipSize = 0;
+					if (!UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, Self->StorageFormat, MipIndex, MipSize, CopyAspect)
+						|| MipSize > (MAX_uint64 / LayerCount))
+					{
+						UE_LOG(LogVulkanRHI, Error, TEXT("UploadInitialData physical mip size overflow on mip %u; skipping copy and clearing."), MipIndex);
+						bCanCopy = false;
+						break;
+					}
+					const uint64 SubresourceSize = MipSize * LayerCount;
+					if (SubresourceSize > BufferCapacity || MipOffset > (BufferCapacity - SubresourceSize))
+					{
+						UE_LOG(LogVulkanRHI, Error, TEXT("UploadInitialData staging out-of-bounds on mip %u: Offset=%llu + Size=%llu > BufferCapacity=%llu; skipping copy and clearing."),
+							MipIndex, MipOffset, SubresourceSize, BufferCapacity);
+						bCanCopy = false;
+						break;
+					}
+
+					const FUintVector3 MipExtents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+					VkBufferImageCopy& Region = Regions[MipIndex];
+					Region.bufferOffset = MipOffset;
+					Region.imageExtent.width = MipExtents.X;
+					Region.imageExtent.height = MipExtents.Y;
+					Region.imageExtent.depth = MipExtents.Z;
+					Region.imageSubresource.aspectMask = Self->FullAspectMask;
+					Region.imageSubresource.layerCount = LayerCount;
+					Region.imageSubresource.mipLevel = MipIndex;
+
+					MipOffset += SubresourceSize;
+				}
+			}
+			else
+			{
+				UE_LOG(LogVulkanRHI, Error, TEXT("UploadInitialData rejected invalid staging upload (UploadBuffer=%p, AspectMask=0x%x, Usage=0x%x, Samples=%u, MultiPlanar=%d); transitioning deterministically."),
+					UploadBuffer, static_cast<uint32>(Self->FullAspectMask), static_cast<uint32>(Self->ImageUsageFlags), static_cast<uint32>(Desc.NumSamples), bMultiPlanar ? 1 : 0);
 			}
 
-			VulkanRHI::vkCmdCopyBufferToImage(StagingCommandBuffer, UploadBuffer->GetHandle(), Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.Num(), Regions.GetData());
-
+			if (bCanCopy)
 			{
-				FVulkanPipelineBarrier Barrier;
-				Barrier.AddImageLayoutTransition(Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, SubresourceRange);
-				Barrier.Execute(CmdBuffer);
+				{
+					FVulkanPipelineBarrier Barrier;
+					Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+					Barrier.Execute(CmdBuffer);
+				}
+
+				VulkanRHI::vkCmdCopyBufferToImage(StagingCommandBuffer, UploadBuffer->GetHandle(), Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.Num(), Regions.GetData());
+				// Unconditional Sync2 post-upload barrier (even when FinalLayout == TRANSFER_DST_OPTIMAL) prevents TRANSFER_WRITE -> TRANSFER_WRITE WAW hazards.
+				UE::VulkanTexture::EmitPostUploadImageBarrier(CmdBuffer, *Self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, FinalLayout, SubresourceRange);
+			}
+			else if (bHasTransferDst && Self->FullAspectMask == VK_IMAGE_ASPECT_COLOR_BIT && UE::VulkanTexture::CanClearVulkanColorImage(Desc.Format, Self->StorageFormat))
+			{
+				{
+					FVulkanPipelineBarrier Barrier;
+					Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+					Barrier.Execute(CmdBuffer);
+				}
+				VkClearColorValue Color{};
+				VulkanRHI::vkCmdClearColorImage(StagingCommandBuffer, Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &Color, 1, &SubresourceRange);
+				UE::VulkanTexture::EmitPostUploadImageBarrier(CmdBuffer, *Self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, FinalLayout, SubresourceRange);
+			}
+			else if (bHasTransferDst && Self->IsDepthOrStencilAspect())
+			{
+				{
+					FVulkanPipelineBarrier Barrier;
+					Barrier.AddImageLayoutTransition(Self->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SubresourceRange);
+					Barrier.Execute(CmdBuffer);
+				}
+				VkClearDepthStencilValue Value{};
+				VulkanRHI::vkCmdClearDepthStencilImage(StagingCommandBuffer, Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &Value, 1, &SubresourceRange);
+				UE::VulkanTexture::EmitPostUploadImageBarrier(CmdBuffer, *Self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, FinalLayout, SubresourceRange);
+			}
+			else
+			{
+				// Compressed/YCbCr or non-transfer-dst image on rejected staging path: transition cleanly without illegal clear.
+				UE::VulkanTexture::EmitPostUploadImageBarrier(CmdBuffer, *Self, VK_IMAGE_LAYOUT_UNDEFINED, FinalLayout, SubresourceRange);
 			}
 
-			Device->GetStagingManager().ReleaseBuffer(&Context, UploadBuffer);
+			if (UploadBuffer)
+			{
+				Self->Device->GetStagingManager().ReleaseBuffer(&Context, UploadBuffer);
+			}
 		});
 }
 
-void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, const uint8* BulkData, uint32 BulkDataSize)
+bool FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, const uint8* BulkData, uint64 BulkDataSize, VkImageLayout TargetLayout)
 {
-	check(Device->GetOptionalExtensions().HasEXTHostImageCopy);
-	check(BulkData);
+	if (!Device->GetOptionalExtensions().HasEXTHostImageCopy
+		|| !BulkData
+		|| Image == VK_NULL_HANDLE
+		|| CpuReadbackBuffer != nullptr
+		|| EnumHasAnyFlags(GetDesc().Flags, TexCreate_CPUReadback)
+		|| GetDesc().NumSamples > 1
+		|| GetFullAspectMask() != VK_IMAGE_ASPECT_COLOR_BIT
+		|| UE::VulkanTexture::IsMultiPlanarVulkanFormat(GetDesc().Format, StorageFormat)
+		|| !VKHasAllFlags(ImageUsageFlags, VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData called with invalid state (HasEXTHostImageCopy=%d, BulkData=%p, Image=%p, Aspect=0x%x, Usage=0x%x); aborting host upload."),
+			Device->GetOptionalExtensions().HasEXTHostImageCopy ? 1 : 0, BulkData, Image, static_cast<uint32>(GetFullAspectMask()), static_cast<uint32>(ImageUsageFlags));
+		return false;
+	}
 
 	const FRHITextureDesc& Desc = GetDesc();
+	if (!UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(Desc.Format, StorageFormat))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData physical/logical format mismatch (UEFormat=%d, VkFormat=%d); aborting host upload."),
+			static_cast<int32>(Desc.Format), static_cast<int32>(StorageFormat));
+		return false;
+	}
+
 	const uint32 LayerCount = GetNumberOfArrayLevels();
+	if (Desc.NumMips == 0 || Desc.NumMips > 32u || LayerCount == 0)
+	{
+		return false;
+	}
 
-	const VkImageSubresourceRange FullSubresourceRange = {
-			.aspectMask = GetFullAspectMask(),
-			.baseMipLevel = 0,
-			.levelCount = Desc.NumMips,
-			.baseArrayLayer = 0,
-			.layerCount = LayerCount
-	};
+	// Mirror UploadInitialData: 3D images created with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT
+	// under Maintenance9 treat subresourceRange.layerCount as depth slices (VUID-10799).
+	const bool bUseSlices =
+		(Desc.Dimension == ETextureDimension::Texture3D) &&
+		Device->GetOptionalExtensions().HasKHRMaintenance9 &&
+		!EnumHasAnyFlags(Desc.Flags, TexCreate_ReservedResource);
 
-	// Transition the entire texture to GENERAL
-	VkHostImageLayoutTransitionInfo TransitionInfo = {
-		.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
-		.pNext = nullptr,
-		.image = Image,
-		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
-		.subresourceRange = FullSubresourceRange
-	};
-	VERIFYVULKANRESULT(VulkanRHI::vkTransitionImageLayoutEXT(Device->GetHandle(), 1, &TransitionInfo));
+	const VkImageSubresourceRange FullSubresourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(
+		GetFullAspectMask(),
+		0,
+		Desc.NumMips,
+		0,
+		bUseSlices ? VK_REMAINING_ARRAY_LAYERS : LayerCount);
 
+	// Unconditional runtime bounds validation (active in Shipping even when DO_CHECK=0) BEFORE any Vulkan host calls,
+	// preventing VUID-VkMemoryToImageCopy-pHostPointer-09061 out-of-bounds host reads on truncated payloads.
 	TArray<VkMemoryToImageCopy, TInlineAllocator<12>> Regions;
 	Regions.AddZeroed(Desc.NumMips);
 	{
@@ -1507,9 +2589,23 @@ void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, cons
 			Region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
 			Region.pNext = nullptr;
 
-			check(MipOffset < BulkDataSize);
-
 			const FUintVector3 MipExtents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+
+			uint64 MipSize = 0;
+			if (!UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, StorageFormat, MipIndex, MipSize)
+				|| MipSize > (MAX_uint64 / LayerCount))
+			{
+				UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData subresource size overflow on mip %u (MipSize=%llu, LayerCount=%u); aborting host upload."),
+					MipIndex, MipSize, LayerCount);
+				return false;
+			}
+			const uint64 SubresourceSize = MipSize * LayerCount;
+			if (SubresourceSize > BulkDataSize || MipOffset > (BulkDataSize - SubresourceSize))
+			{
+				UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData out-of-bounds on mip %u: Offset=%llu + SubresourceSize=%llu > BulkDataSize=%llu; aborting host upload."),
+					MipIndex, MipOffset, SubresourceSize, BulkDataSize);
+				return false;
+			}
 
 			Region.pHostPointer = BulkData + MipOffset;
 
@@ -1521,12 +2617,24 @@ void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, cons
 			Region.imageSubresource.layerCount = LayerCount;
 			Region.imageSubresource.mipLevel = MipIndex;
 
-			uint64 Stride = 0;
-			const uint64 MipSize = UE::RHITextureUtils::CalculateTextureMipSize(Desc, MipIndex, Stride);
-			const uint64 SubresourceSize = MipSize * LayerCount;
-
 			MipOffset += SubresourceSize;
 		}
+	}
+
+	// Transition the entire texture to GENERAL on the host
+	VkHostImageLayoutTransitionInfo TransitionInfo = {
+		.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO,
+		.pNext = nullptr,
+		.image = Image,
+		.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+		.newLayout = VK_IMAGE_LAYOUT_GENERAL,
+		.subresourceRange = FullSubresourceRange
+	};
+	const VkResult TransitionResult = VulkanRHI::vkTransitionImageLayoutEXT(Device->GetHandle(), 1, &TransitionInfo);
+	if (TransitionResult != VK_SUCCESS)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData vkTransitionImageLayoutEXT failed (%d); falling back to deterministic zero clear."), static_cast<int32>(TransitionResult));
+		return false;
 	}
 
 	VkCopyMemoryToImageInfo CopyMemoryToImageInfo = {
@@ -1538,22 +2646,29 @@ void FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, cons
 		.regionCount = (uint32)Regions.Num(),
 		.pRegions = Regions.GetData()
 	};
-	VERIFYVULKANRESULT(VulkanRHI::vkCopyMemoryToImageEXT(Device->GetHandle(), &CopyMemoryToImageInfo));
+	const VkResult CopyResult = VulkanRHI::vkCopyMemoryToImageEXT(Device->GetHandle(), &CopyMemoryToImageInfo);
+	if (CopyResult != VK_SUCCESS)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("HostUploadInitialData vkCopyMemoryToImageEXT failed (%d); falling back to deterministic zero clear."), static_cast<int32>(CopyResult));
+		return false;
+	}
 
-	// Queue up a barrier on the RHI execution thread (never mutating CmdList->UploadContext on the recording thread)
-	// and use Sync2-aware Barrier.Execute(&CommandBuffer).
+	const VkImageLayout FinalLayout = (TargetLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+		? TargetLayout
+		: UE::VulkanTexture::GetValidPostUploadLayout(*this);
+
+	// Queue up a Sync2 barrier on the RHI execution thread transitioning from host-written GENERAL
+	// to the texture's actual requested initial layout (SRV, UAV/GENERAL, RTV, etc.) across all stages.
 	TRefCountPtr<FVulkanTexture> KeepAlive(this);
 	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::HostUploadInitialDataBarrier"),
-		[KeepAlive = MoveTemp(KeepAlive), FullSubresourceRange](FRHICommandListBase& ExecutingCmdList)
+		[KeepAlive = MoveTemp(KeepAlive), FullSubresourceRange, FinalLayout](FRHICommandListBase& ExecutingCmdList)
 		{
 			FVulkanUploadContext& Context = FVulkanUploadContext::Get(ExecutingCmdList);
 			FVulkanCommandBuffer& CommandBuffer = Context.GetCommandBuffer();
 			ensure(CommandBuffer.IsOutsideRenderPass());
-
-			FVulkanPipelineBarrier Barrier;
-			Barrier.AddImageLayoutTransition(KeepAlive->Image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, FullSubresourceRange);
-			Barrier.Execute(&CommandBuffer);
+			UE::VulkanTexture::EmitPostUploadImageBarrier(&CommandBuffer, *KeepAlive, VK_IMAGE_LAYOUT_GENERAL, FinalLayout, FullSubresourceRange);
 		});
+	return true;
 }
 
 
@@ -1581,66 +2696,171 @@ FRHITextureInitializer FVulkanDynamicRHI::RHICreateTextureInitializer(FRHIComman
 		return UE::RHICore::FDefaultTextureInitializer(RHICmdList, CreateTextureInternal(RHICmdList, CreateDesc));
 	}
 
-	check(EnumHasAnyFlags(CreateDesc.InitialState, ERHIAccess::SRVMask));
-
-	// TODO: add something to force VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL as the default layout
+	// Validate InitAction up-front before allocating any texture or staging buffer.
+	if (CreateDesc.InitAction != ERHITextureInitAction::BulkData && CreateDesc.InitAction != ERHITextureInitAction::Initializer)
+	{
+		return UE::RHICore::HandleUnknownTextureInitializerInitAction(RHICmdList, CreateDesc);
+	}
 
 	FCreateTextureResult CreateResult = BeginCreateTextureInternal(CreateDesc, nullptr);
-	const bool bUseHostImageCopies = Device->GetOptionalExtensions().HasEXTHostImageCopy && 
-		!CreateResult.bClear && CreateResult.Texture && 
-		VKHasAllFlags(CreateResult.Texture->ImageUsageFlags, VK_IMAGE_USAGE_HOST_TRANSFER_BIT);
-	if (bUseHostImageCopies)
-	{
-		// We don't want finalize to transition the image when done from host
-		CreateResult.DefaultLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	}
+	const bool bHasImage = (CreateResult.Texture != nullptr)
+		&& (CreateResult.Texture->Image != VK_NULL_HANDLE)
+		&& (CreateResult.Texture->GetCpuReadbackBuffer() == nullptr)
+		&& !EnumHasAnyFlags(CreateDesc.Flags, TexCreate_CPUReadback);
+
+	const VkFormat PhysicalFormat = CreateResult.Texture ? CreateResult.Texture->StorageFormat : VK_FORMAT_UNDEFINED;
+	const VkImageAspectFlags InitCopyAspect = CreateResult.Texture ? CreateResult.Texture->GetFullAspectMask() : VK_IMAGE_ASPECT_COLOR_BIT;
+	const bool bMultiPlanar = UE::VulkanTexture::IsMultiPlanarVulkanFormat(CreateDesc.Format, PhysicalFormat);
+	const bool bPhysicalMatchesLogical = UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(CreateDesc.Format, PhysicalFormat, InitCopyAspect);
+	const bool bConvertibleFallback = !bMultiPlanar && !bPhysicalMatchesLogical && UE::VulkanTexture::HasConvertiblePhysicalFallback(CreateDesc.Format, PhysicalFormat);
+
+	// Restrict host image copies to single-aspect single-sample single-plane color images with HOST_TRANSFER usage
+	// and matching physical/logical texel layout.
+	const bool bUseHostImageCopies = bHasImage
+		&& Device->GetOptionalExtensions().HasEXTHostImageCopy
+		&& !CreateResult.bClear
+		&& !bMultiPlanar
+		&& (CreateDesc.NumSamples <= 1)
+		&& bPhysicalMatchesLogical
+		&& VKHasAllFlags(CreateResult.Texture->ImageUsageFlags, VK_IMAGE_USAGE_HOST_TRANSFER_BIT)
+		&& (CreateResult.Texture->GetFullAspectMask() == VK_IMAGE_ASPECT_COLOR_BIT);
+
+	// Defer initial layout transition and clear for ALL BulkData/Initializer paths (both host-copy and staging)
+	// so we never issue a redundant initial transition/clear before uploading from VK_IMAGE_LAYOUT_UNDEFINED,
+	// and transition once at completion to the caller's actual requested InitialState (SRV, UAV/GENERAL, RTV, DSV, etc.).
+	const VkImageLayout OriginalDefaultLayout = CreateResult.DefaultLayout;
+	CreateResult.DefaultLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	CreateResult.bClear = false;
 	FVulkanTexture* Texture = FinalizeCreateTextureInternal(RHICmdList, CreateResult);
+	const VkImageLayout SafeFinalLayout = (OriginalDefaultLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+		? OriginalDefaultLayout
+		: (bHasImage ? UE::VulkanTexture::GetValidPostUploadLayout(*Texture) : VK_IMAGE_LAYOUT_UNDEFINED);
+
+	uint64 LogicalUploadSize = 0;
+	const bool bValidLogicalSize = UE::RHITextureUtils::CalculateCheckedTextureSize(CreateDesc, LogicalUploadSize) && LogicalUploadSize > 0;
+
+	// For rejected/unsupported Initializer paths, supply owned zero-initialized logical scratch memory
+	// (upfront up to 256 MiB, or per-subresource on-demand for larger textures) so direct Subresource.Data
+	// writers (e.g. SystemTextures, GlobalRenderResources) never dereference nullptr prior to Finalize().
+	auto MakeRejectedSafeInitializer = [&RHICmdList, Texture, SafeFinalLayout, bHasImage, bValidLogicalSize, LogicalUploadSize, InitAction = CreateDesc.InitAction]() -> FRHITextureInitializer
+	{
+		TRefCountPtr<FVulkanTexture> TextureRef(Texture);
+		if (InitAction == ERHITextureInitAction::BulkData)
+		{
+			if (bHasImage)
+			{
+				Texture->InitializeZeroAndTransition(RHICmdList, SafeFinalLayout);
+			}
+			return UE::RHICore::FDefaultTextureInitializer(RHICmdList, Texture);
+		}
+
+		// Use the shared 64 MiB aggregate-capped discard scratch pool so rejected multi-GiB GPU textures
+		// cannot reproduce unbounded CPU allocations while still protecting small direct Subresource.Data writers.
+		TSharedPtr<UE::RHICore::FDiscardScratchPool> ScratchPool = MakeShared<UE::RHICore::FDiscardScratchPool>();
+
+		return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, nullptr, 0,
+			[Texture = MoveTemp(TextureRef), ScratchPool, bHasImage, SafeFinalLayout](FRHICommandListBase& InRHICmdList) mutable
+			{
+				if (bHasImage)
+				{
+					Texture->InitializeZeroAndTransition(InRHICmdList, SafeFinalLayout);
+				}
+				ScratchPool->ReleaseAll();
+				return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
+			},
+			[Texture = TRefCountPtr<FVulkanTexture>(Texture), ScratchPool](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) -> FRHITextureSubresourceInitializer
+			{
+				FRHITextureSubresourceInitializer Result{};
+				uint64 Offset = 0;
+				uint64 SubresourceStride = 0;
+				uint64 SubresourceSize = 0;
+				if (!UE::VulkanTexture::CalculateCheckedSubresourceOffset(Texture->GetDesc(), SubresourceIndex, Offset, SubresourceStride, SubresourceSize)
+					|| SubresourceSize == 0)
+				{
+					return Result;
+				}
+				const uint64 SubKey = (static_cast<uint64>(SubresourceIndex.FaceIndex) << 40)
+					| (static_cast<uint64>(SubresourceIndex.ArrayIndex) << 16)
+					| static_cast<uint64>(SubresourceIndex.MipIndex);
+				if (void* SubScratch = ScratchPool->GetOrAllocate(SubKey, SubresourceSize))
+				{
+					Result.Data = SubScratch;
+					Result.Stride = SubresourceStride;
+					Result.Size = SubresourceSize;
+				}
+				return Result;
+			});
+	};
 
 	if (bUseHostImageCopies)
 	{
 		if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 		{
-			checkf(CreateDesc.BulkData, TEXT("InitAction was BulkData, but none was specified!"));
 			// Hold an owning ref across HostUploadInitialData so the RHI barrier lambda's KeepAlive
 			// (including synchronous RHICmdList.Bypass() execution) never drops refcount 1 -> 0 before
 			// FDefaultTextureInitializer takes ownership.
 			TRefCountPtr<FVulkanTexture> TextureRef(Texture);
-			Texture->HostUploadInitialData(RHICmdList, reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()), CreateDesc.BulkData->GetResourceBulkDataSize());
-
-			// Discard the bulk data's contents.
-			CreateDesc.BulkData->Discard();
+			const uint8* BulkPtr = CreateDesc.BulkData ? reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()) : nullptr;
+			const uint64 BulkSize = CreateDesc.BulkData ? static_cast<uint64>(CreateDesc.BulkData->GetResourceBulkDataSize()) : 0ull;
+			const bool bUploaded = Texture->HostUploadInitialData(RHICmdList, BulkPtr, BulkSize, SafeFinalLayout);
+			if (CreateDesc.BulkData)
+			{
+				CreateDesc.BulkData->Discard();
+			}
+			if (!bUploaded)
+			{
+				Texture->InitializeZeroAndTransition(RHICmdList, SafeFinalLayout);
+			}
 
 			return UE::RHICore::FDefaultTextureInitializer(RHICmdList, Texture);
 		}
-		else if (CreateDesc.InitAction == ERHITextureInitAction::Initializer)
+		else
 		{
-			const uint64 UploadMemorySize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
-			uint8* UploadMemory = reinterpret_cast<uint8*>(FMemory::Malloc(UploadMemorySize));
+			if (!bValidLogicalSize)
+			{
+				UE_LOG(LogVulkanRHI, Error, TEXT("RHICreateTextureInitializer: Invalid/overflowing texture size for host upload; zero-initializing deterministically."));
+				return MakeRejectedSafeInitializer();
+			}
+			uint8* UploadMemory = reinterpret_cast<uint8*>(FMemory::Malloc(LogicalUploadSize));
+			if (!UploadMemory)
+			{
+				UE_LOG(LogVulkanRHI, Error, TEXT("RHICreateTextureInitializer: Failed to allocate %llu B host upload memory; zero-initializing deterministically."), LogicalUploadSize);
+				return MakeRejectedSafeInitializer();
+			}
+			FMemory::Memzero(UploadMemory, LogicalUploadSize);
 
-			return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, UploadMemory, UploadMemorySize,
-				[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadMemory, UploadMemorySize](FRHICommandListBase& RHICmdList) mutable
+			return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, UploadMemory, LogicalUploadSize,
+				[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadMemory = UE::RHICore::FInitializerScopedMemory(UploadMemory), LogicalUploadSize, SafeFinalLayout](FRHICommandListBase& InRHICmdList) mutable
 				{
-					Texture->HostUploadInitialData(RHICmdList, UploadMemory, UploadMemorySize);
-					FMemory::Free(UploadMemory);
+					const bool bUploaded = UploadMemory.Pointer
+						&& Texture->HostUploadInitialData(InRHICmdList, reinterpret_cast<const uint8*>(UploadMemory.Pointer), LogicalUploadSize, SafeFinalLayout);
+					if (!bUploaded)
+					{
+						Texture->InitializeZeroAndTransition(InRHICmdList, SafeFinalLayout);
+					}
 					return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
 				},
-				[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadMemory, UploadMemorySize](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) mutable
+				[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadMemory, LogicalUploadSize](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) mutable
 				{
+					FRHITextureSubresourceInitializer Result{};
 					const FRHITextureDesc& TextureDesc = Texture->GetDesc();
 
+					uint64 Offset = 0;
 					uint64 SubresourceStride = 0;
 					uint64 SubresourceSize = 0;
-					const uint64 Offset = UE::VulkanTexture::CalculateSubresourceOffset(TextureDesc, SubresourceIndex, SubresourceStride, SubresourceSize);
-					checkf(Offset + SubresourceSize <= UploadMemorySize,
-						TEXT("Subresource(Face=%d,Array=%d,Mip=%d) access out of bounds: Offset=%lld + SubresourceSize=%lld > UploadMemorySize=%lld"), 
-						SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex,
-						Offset, SubresourceSize, UploadMemorySize);
+					if (!UE::VulkanTexture::CalculateCheckedSubresourceOffset(TextureDesc, SubresourceIndex, Offset, SubresourceStride, SubresourceSize)
+						|| SubresourceSize > LogicalUploadSize
+						|| Offset > (LogicalUploadSize - SubresourceSize))
+					{
+						UE_LOG(LogVulkanRHI, Error, TEXT("VulkanRHI Host Initializer: Subresource(Face=%d,Array=%d,Mip=%d) out of bounds (Offset=%llu, Size=%llu, Capacity=%llu)."),
+							SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex,
+							Offset, SubresourceSize, LogicalUploadSize);
+						return Result;
+					}
 
-					FRHITextureSubresourceInitializer Result{};
 					Result.Data = UploadMemory + Offset;
 					Result.Stride = SubresourceStride;
 					Result.Size = SubresourceSize;
-
 					return Result;
 				}
 			);
@@ -1648,29 +2868,165 @@ FRHITextureInitializer FVulkanDynamicRHI::RHICreateTextureInitializer(FRHIComman
 	}
 	else
 	{
-		const uint64 UploadMemorySize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
+		const uint32 LayerCount = Texture->GetNumberOfArrayLevels();
+		const VkImageAspectFlags CopyAspect = Texture->GetFullAspectMask();
+		const uint64 MipOffsetAlign = UE::VulkanTexture::GetStagingMipOffsetAlignment(CreateDesc.Format, PhysicalFormat, CopyAspect);
+		uint64 PhysicalUploadSize = 0;
+		const bool bValidPhysicalSize = UE::VulkanTexture::CalculateCheckedPhysicalTextureSize(CreateDesc, PhysicalFormat, LayerCount, PhysicalUploadSize, MipOffsetAlign, CopyAspect)
+			&& PhysicalUploadSize > 0
+			&& PhysicalUploadSize <= static_cast<uint64>(MAX_uint32);
+		const bool bFormatUploadable = bPhysicalMatchesLogical || bConvertibleFallback;
+		const bool bSingleAspect = (FMath::CountBits(static_cast<uint32>(Texture->GetFullAspectMask())) == 1);
+		const bool bHasTransferDst = bHasImage && VKHasAllFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+		const bool bSingleSample = (CreateDesc.NumSamples <= 1);
 
-		// Transfer bulk data
-		VulkanRHI::FStagingBuffer* UploadBuffer = Device->GetStagingManager().AcquireBuffer(UploadMemorySize);
-		void* const UploadData = UploadBuffer->GetMappedPointer();
-
-		UE::RHICore::FBaseTextureInitializerImplementation Initializer(RHICmdList, Texture, UploadData, UploadMemorySize,
-			[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadBuffer](FRHICommandListBase& RHICmdList) mutable
+		if (!bHasImage || bMultiPlanar || !bValidLogicalSize || !bValidPhysicalSize || !bFormatUploadable || !bSingleAspect || !bHasTransferDst || !bSingleSample)
+		{
+			UE_LOG(LogVulkanRHI, Error, TEXT("VulkanRHI RHICreateTextureInitializer: Rejecting incompatible/unrepresentable staging upload (HasImage=%d, MultiPlanar=%d, LogicalValid=%d, PhysicalSize=%llu, FormatCompat=%d, Aspect=0x%x, Usage=0x%x, Samples=%u); handling deterministically."),
+				bHasImage ? 1 : 0, bMultiPlanar ? 1 : 0, bValidLogicalSize ? 1 : 0, PhysicalUploadSize, bFormatUploadable ? 1 : 0, static_cast<uint32>(Texture->GetFullAspectMask()), static_cast<uint32>(Texture->ImageUsageFlags), static_cast<uint32>(CreateDesc.NumSamples));
+			if (CreateDesc.InitAction == ERHITextureInitAction::BulkData && CreateDesc.BulkData)
 			{
-				Texture->UploadInitialData(RHICmdList, UploadBuffer);
+				CreateDesc.BulkData->Discard();
+			}
+			return MakeRejectedSafeInitializer();
+		}
+
+		// Convertible physical-format fallback path (R11G11B10 -> RGB16F/RGBA16F, B5G5R5A1 -> BGRA8/R5G5B5A1, ShadowDepth -> D16):
+		// keeps CPU subresource layout at logical BlockBytes while uploading properly converted, offset-aligned physical texels.
+		if (bConvertibleFallback)
+		{
+			if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
+			{
+				UE::VulkanTexture::FVulkanScopedStagingBuffer ScopedUpload(Device, Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(PhysicalUploadSize)));
+				void* const UploadData = ScopedUpload.Buffer ? ScopedUpload.Buffer->GetMappedPointer() : nullptr;
+				if (!ScopedUpload.Buffer || !UploadData || static_cast<uint64>(ScopedUpload.Buffer->GetSize()) < PhysicalUploadSize)
+				{
+					UE_LOG(LogVulkanRHI, Error, TEXT("VulkanRHI RHICreateTextureInitializer: Staging allocation failed for fallback format (%llu B); zero-initializing."), PhysicalUploadSize);
+					ScopedUpload.Reset();
+					if (CreateDesc.BulkData)
+					{
+						CreateDesc.BulkData->Discard();
+					}
+					return MakeRejectedSafeInitializer();
+				}
+
+				const uint8* SrcPtr = CreateDesc.BulkData ? reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()) : nullptr;
+				const uint64 SrcSize = CreateDesc.BulkData ? static_cast<uint64>(CreateDesc.BulkData->GetResourceBulkDataSize()) : 0ull;
+				UE::VulkanTexture::CopyOrConvertLogicalToAlignedPhysicalStaging(
+					CreateDesc, PhysicalFormat, LayerCount, MipOffsetAlign, /*bConvertFallback=*/true,
+					SrcPtr, SrcSize, static_cast<uint8*>(UploadData), PhysicalUploadSize, CopyAspect);
+				if (CreateDesc.BulkData)
+				{
+					CreateDesc.BulkData->Discard();
+				}
+
+				return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, UploadData, PhysicalUploadSize,
+					[Texture = TRefCountPtr<FVulkanTexture>(Texture), ScopedUpload = MoveTemp(ScopedUpload), SafeFinalLayout](FRHICommandListBase& InRHICmdList) mutable
+					{
+						Texture->UploadInitialData(InRHICmdList, ScopedUpload.Relinquish(), SafeFinalLayout);
+						return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
+					},
+					[](FRHITextureInitializer::FSubresourceIndex) -> FRHITextureSubresourceInitializer
+					{
+						return FRHITextureSubresourceInitializer{};
+					});
+			}
+			else
+			{
+				uint8* LogicalScratch = reinterpret_cast<uint8*>(FMemory::Malloc(LogicalUploadSize));
+				if (!LogicalScratch)
+				{
+					return MakeRejectedSafeInitializer();
+				}
+				FMemory::Memzero(LogicalScratch, LogicalUploadSize);
+
+				return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, LogicalScratch, LogicalUploadSize,
+					[Device = this->Device, Texture = TRefCountPtr<FVulkanTexture>(Texture), LogicalScratch = UE::RHICore::FInitializerScopedMemory(LogicalScratch), LogicalUploadSize, PhysicalUploadSize, PhysicalFormat, LayerCount, MipOffsetAlign, CopyAspect, SafeFinalLayout](FRHICommandListBase& InRHICmdList) mutable
+					{
+						UE::VulkanTexture::FVulkanScopedStagingBuffer ScopedUpload(Device, Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(PhysicalUploadSize)));
+						void* const UploadData = ScopedUpload.Buffer ? ScopedUpload.Buffer->GetMappedPointer() : nullptr;
+						if (LogicalScratch.Pointer && ScopedUpload.Buffer && UploadData && static_cast<uint64>(ScopedUpload.Buffer->GetSize()) >= PhysicalUploadSize)
+						{
+							UE::VulkanTexture::CopyOrConvertLogicalToAlignedPhysicalStaging(
+								Texture->GetDesc(), PhysicalFormat, LayerCount, MipOffsetAlign, /*bConvertFallback=*/true,
+								reinterpret_cast<const uint8*>(LogicalScratch.Pointer), LogicalUploadSize, static_cast<uint8*>(UploadData), PhysicalUploadSize, CopyAspect);
+							Texture->UploadInitialData(InRHICmdList, ScopedUpload.Relinquish(), SafeFinalLayout);
+						}
+						else
+						{
+							ScopedUpload.Reset();
+							Texture->InitializeZeroAndTransition(InRHICmdList, SafeFinalLayout);
+						}
+						return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
+					},
+					[Texture = TRefCountPtr<FVulkanTexture>(Texture), LogicalScratch, LogicalUploadSize](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) mutable
+					{
+						FRHITextureSubresourceInitializer Result{};
+						uint64 Offset = 0;
+						uint64 SubresourceStride = 0;
+						uint64 SubresourceSize = 0;
+						if (!UE::VulkanTexture::CalculateCheckedSubresourceOffset(Texture->GetDesc(), SubresourceIndex, Offset, SubresourceStride, SubresourceSize)
+							|| SubresourceSize > LogicalUploadSize
+							|| Offset > (LogicalUploadSize - SubresourceSize))
+						{
+							return Result;
+						}
+						Result.Data = LogicalScratch + Offset;
+						Result.Stride = SubresourceStride;
+						Result.Size = SubresourceSize;
+						return Result;
+					});
+			}
+		}
+
+		// Standard matching-format staging buffer transfer with RAII cleanup on abandoned initializers.
+		UE::VulkanTexture::FVulkanScopedStagingBuffer ScopedUpload(Device, Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(PhysicalUploadSize)));
+		VulkanRHI::FStagingBuffer* const RawUploadBuffer = ScopedUpload.Buffer;
+		void* const UploadData = RawUploadBuffer ? RawUploadBuffer->GetMappedPointer() : nullptr;
+		const uint64 StagingCapacity = RawUploadBuffer ? static_cast<uint64>(RawUploadBuffer->GetSize()) : 0ull;
+		if (!RawUploadBuffer || !UploadData || StagingCapacity < PhysicalUploadSize)
+		{
+			UE_LOG(LogVulkanRHI, Error, TEXT("VulkanRHI RHICreateTextureInitializer: Staging buffer acquisition failed or undersized (Need=%llu, Got=%llu); zero-initializing."),
+				PhysicalUploadSize, StagingCapacity);
+			ScopedUpload.Reset();
+			if (CreateDesc.InitAction == ERHITextureInitAction::BulkData && CreateDesc.BulkData)
+			{
+				CreateDesc.BulkData->Discard();
+			}
+			return MakeRejectedSafeInitializer();
+		}
+
+		UE::RHICore::FBaseTextureInitializerImplementation Initializer(RHICmdList, Texture, UploadData, PhysicalUploadSize,
+			[Texture = TRefCountPtr<FVulkanTexture>(Texture), ScopedUpload = MoveTemp(ScopedUpload), SafeFinalLayout](FRHICommandListBase& InRHICmdList) mutable
+			{
+				Texture->UploadInitialData(InRHICmdList, ScopedUpload.Relinquish(), SafeFinalLayout);
 				return TRefCountPtr<FRHITexture>(MoveTemp(Texture));
 			},
-			[Texture = TRefCountPtr<FVulkanTexture>(Texture), UploadBuffer](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) mutable
+			[Texture = TRefCountPtr<FVulkanTexture>(Texture), RawUploadBuffer, PhysicalUploadSize, MipOffsetAlign](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) mutable
 			{
-				const FRHITextureDesc& TextureDesc = Texture->GetDesc();
+				FRHITextureSubresourceInitializer Result{};
+				const uint64 Capacity = FMath::Min<uint64>(PhysicalUploadSize, static_cast<uint64>(RawUploadBuffer->GetSize()));
+				void* const MappedPtr = RawUploadBuffer->GetMappedPointer();
+				if (!MappedPtr || Capacity == 0)
+				{
+					return Result;
+				}
 
+				const FRHITextureDesc& TextureDesc = Texture->GetDesc();
+				uint64 Offset = 0;
 				uint64 SubresourceStride = 0;
 				uint64 SubresourceSize = 0;
-				const uint64 Offset = UE::VulkanTexture::CalculateSubresourceOffset(TextureDesc, SubresourceIndex, SubresourceStride, SubresourceSize);
-				check(Offset + SubresourceSize <= UploadBuffer->GetSize());
+				if (!UE::VulkanTexture::CalculateCheckedSubresourceOffset(TextureDesc, SubresourceIndex, Offset, SubresourceStride, SubresourceSize, MipOffsetAlign)
+					|| SubresourceSize > Capacity
+					|| Offset > (Capacity - SubresourceSize))
+				{
+					UE_LOG(LogVulkanRHI, Error, TEXT("VulkanRHI Staging Initializer: Subresource(Face=%d,Array=%d,Mip=%d) out of bounds (Offset=%llu, Size=%llu, Capacity=%llu)."),
+						SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex,
+						Offset, SubresourceSize, Capacity);
+					return Result;
+				}
 
-				FRHITextureSubresourceInitializer Result{};
-				Result.Data = reinterpret_cast<uint8*>(UploadBuffer->GetMappedPointer()) + Offset;
+				Result.Data = reinterpret_cast<uint8*>(MappedPtr) + Offset;
 				Result.Stride = SubresourceStride;
 				Result.Size = SubresourceSize;
 
@@ -1680,23 +3036,38 @@ FRHITextureInitializer FVulkanDynamicRHI::RHICreateTextureInitializer(FRHIComman
 
 		if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 		{
-			check(CreateDesc.BulkData);
-			check(UploadMemorySize >= CreateDesc.BulkData->GetResourceBulkDataSize());
-
-			FMemory::Memcpy(UploadData, CreateDesc.BulkData->GetResourceBulkData(), CreateDesc.BulkData->GetResourceBulkDataSize());
-
-			// Discard the bulk data's contents.
-			CreateDesc.BulkData->Discard();
+			if (PhysicalUploadSize != LogicalUploadSize)
+			{
+				// Inter-mip alignment padding required (e.g. odd-sized D16 depth mips needing 4-byte bufferOffset alignment):
+				// unpack tightly-packed BulkData mips into their aligned physical staging offsets.
+				const uint8* SrcPtr = CreateDesc.BulkData ? reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()) : nullptr;
+				const uint64 SrcSize = CreateDesc.BulkData ? static_cast<uint64>(CreateDesc.BulkData->GetResourceBulkDataSize()) : 0ull;
+				UE::VulkanTexture::CopyOrConvertLogicalToAlignedPhysicalStaging(
+					CreateDesc, PhysicalFormat, LayerCount, MipOffsetAlign, /*bConvertFallback=*/false,
+					SrcPtr, SrcSize, static_cast<uint8*>(UploadData), PhysicalUploadSize, CopyAspect);
+			}
+			else
+			{
+				UE::RHICore::CopyBulkDataToWritableMemoryChecked(
+					UploadData,
+					PhysicalUploadSize,
+					CreateDesc.BulkData,
+					TEXT("VulkanRHI::RHICreateTextureInitializer"));
+			}
+			if (CreateDesc.BulkData)
+			{
+				CreateDesc.BulkData->Discard();
+			}
 
 			return MoveTemp(Initializer);
 		}
-		else if (CreateDesc.InitAction == ERHITextureInitAction::Initializer)
+		else
 		{
+			// Zero-initialize recycled staging memory so partial subresource writes can never upload stale data.
+			FMemory::Memzero(UploadData, PhysicalUploadSize);
 			return MoveTemp(Initializer);
 		}
 	}
-
-	return UE::RHICore::HandleUnknownTextureInitializerInitAction(RHICmdList, CreateDesc);
 }
 
 FTextureRHIRef FVulkanDynamicRHI::RHIAsyncCreateTexture2D(uint32 SizeX,uint32 SizeY,uint8 Format,uint32 NumMips,ETextureCreateFlags Flags, ERHIAccess InResourceState,void** InitialMipData,uint32 NumInitialMips, const TCHAR* DebugName, FGraphEventRef& OutCompletionEvent)
@@ -1712,20 +3083,83 @@ FRHILockTextureResult FVulkanDynamicRHI::RHILockTexture(FRHICommandListImmediate
 {
 	LLM_SCOPE_VULKAN(ELLMTagVulkan::VulkanTextures);
 
-	FVulkanTexture* Texture = ResourceCast(Arguments.Texture);
-
 	FRHILockTextureResult Result{};
-	Texture->GetMipSize(Arguments.MipIndex, Result.ByteCount);
-	Texture->GetMipStride(Arguments.MipIndex, Result.Stride);
+	FVulkanTexture* Texture = ResourceCast(Arguments.Texture);
+	if (!Texture)
+	{
+		return Result;
+	}
 
-	VulkanRHI::FStagingBuffer* StagingBuffer = Device->GetStagingManager().AcquireBuffer(Result.ByteCount);
+	if (Arguments.LockMode == RLM_ReadOnly)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("RHILockTexture: RLM_ReadOnly is not supported on Vulkan textures; use a CPUReadback staging texture or ReadSurfaceData."));
+		return Result;
+	}
+
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const uint32 FaceCount = Desc.IsTextureCube() ? 6u : 1u;
+	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Desc, Arguments);
+	const uint32 LayerCount = Texture->GetNumberOfArrayLevels();
+	const VkImageAspectFlags CopyAspect = Texture->GetPartialAspectMask();
+	const bool bPhysicalMatchesLogical = UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(Desc.Format, Texture->StorageFormat, CopyAspect);
+	const bool bConvertibleFallback = !bPhysicalMatchesLogical && UE::VulkanTexture::HasConvertiblePhysicalFallback(Desc.Format, Texture->StorageFormat);
+
+	if (Texture->Image == VK_NULL_HANDLE
+		|| Texture->GetCpuReadbackBuffer() != nullptr
+		|| EnumHasAnyFlags(Desc.Flags, TexCreate_CPUReadback)
+		|| Desc.NumSamples > 1
+		|| !VKHasAllFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		|| FMath::CountBits(static_cast<uint32>(CopyAspect)) != 1
+		|| UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Texture->StorageFormat)
+		|| (!bPhysicalMatchesLogical && !bConvertibleFallback)
+		|| Arguments.MipIndex >= Desc.NumMips
+		|| Arguments.FaceIndex >= FaceCount
+		|| Arguments.ArrayIndex >= Desc.ArraySize
+		|| ArrayIndex >= LayerCount)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("RHILockTexture: Rejected invalid lock (Image=%p, Samples=%u, Usage=0x%x, Aspect=0x%x, Mip=%u/%u, Array=%u/%u)."),
+			Texture->Image, static_cast<uint32>(Desc.NumSamples), static_cast<uint32>(Texture->ImageUsageFlags), static_cast<uint32>(CopyAspect),
+			Arguments.MipIndex, Desc.NumMips, ArrayIndex, LayerCount);
+		return Result;
+	}
+
+	uint64 LogicalStride64 = 0;
+	uint64 LogicalMipBytes = 0;
+	uint64 PhysicalMipBytes = 0;
+	if (!UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, Arguments.MipIndex, LogicalStride64, LogicalMipBytes)
+		|| !UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, Texture->StorageFormat, Arguments.MipIndex, PhysicalMipBytes, CopyAspect)
+		|| LogicalStride64 > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("RHILockTexture: Checked mip size failed on mip %u."), Arguments.MipIndex);
+		return Result;
+	}
+
+	const uint64 AllocBytes = FMath::Max<uint64>(LogicalMipBytes, PhysicalMipBytes);
+	if (AllocBytes == 0 || AllocBytes > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("RHILockTexture: Unrepresentable staging size (%llu B) on mip %u."), AllocBytes, Arguments.MipIndex);
+		return Result;
+	}
+
+	VulkanRHI::FStagingBuffer* StagingBuffer = Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(AllocBytes));
+	void* MappedPtr = StagingBuffer ? StagingBuffer->GetMappedPointer() : nullptr;
+	if (!StagingBuffer || !MappedPtr || static_cast<uint64>(StagingBuffer->GetSize()) < AllocBytes)
+	{
+		if (StagingBuffer)
+		{
+			Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		}
+		return Result;
+	}
+
 	{
 		FScopeLock Lock(&GTextureMapLock);
 		GRHILockTracker.Lock(Arguments, reinterpret_cast<void*>(StagingBuffer), false);
 	}
 
-	Result.Data = StagingBuffer->GetMappedPointer();
-	
+	Result.Data = MappedPtr;
+	Result.Stride = static_cast<uint32>(LogicalStride64);
+	Result.ByteCount = LogicalMipBytes;
 	return Result;
 }
 
@@ -1734,28 +3168,79 @@ void FVulkanDynamicRHI::RHIUnlockTexture(FRHICommandListImmediate& RHICmdList, c
 	LLM_SCOPE_VULKAN(ELLMTagVulkan::VulkanTextures);
 
 	VulkanRHI::FStagingBuffer* StagingBuffer = nullptr;
+	EResourceLockMode LockedMode = RLM_WriteOnly;
 	{
 		FScopeLock Lock(&GTextureMapLock);
-		const FRHILockTracker::FTextureLockParams Params = GRHILockTracker.Unlock(Arguments);
+		FRHILockTracker::FTextureLockParams Params;
+		if (!GRHILockTracker.TryUnlock(Arguments, Params))
+		{
+			UE_LOG(LogVulkanRHI, Error, TEXT("RHIUnlockTexture: Unmatched unlock for texture %p (Mip=%u, Array=%u); ignoring."),
+				Arguments.Texture, Arguments.MipIndex, Arguments.ArrayIndex);
+			return;
+		}
 		StagingBuffer = reinterpret_cast<VulkanRHI::FStagingBuffer*>(Params.Data);
-		checkf(StagingBuffer, TEXT("Texture was not locked!"));
+		LockedMode = Params.LockMode;
+	}
+	if (!StagingBuffer)
+	{
+		return;
+	}
+	if (LockedMode == RLM_ReadOnly)
+	{
+		Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		return;
 	}
 
 	FVulkanTexture* Texture = ResourceCast(Arguments.Texture);
+	if (!Texture)
+	{
+		Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		return;
+	}
+
 	const FRHITextureDesc& Desc = Texture->GetDesc();
-
 	const uint32 ArrayIndex = UE::RHICore::GetLockArrayIndex(Desc, Arguments);
+	const VkImageAspectFlags CopyAspect = Texture->GetPartialAspectMask();
+	if (Texture->Image == VK_NULL_HANDLE
+		|| Texture->GetCpuReadbackBuffer() != nullptr
+		|| EnumHasAnyFlags(Desc.Flags, TexCreate_CPUReadback)
+		|| Desc.NumSamples > 1
+		|| !VKHasAllFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		|| FMath::CountBits(static_cast<uint32>(CopyAspect)) != 1
+		|| UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Texture->StorageFormat)
+		|| Arguments.MipIndex >= Desc.NumMips
+		|| ArrayIndex >= Texture->GetNumberOfArrayLevels())
+	{
+		Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		return;
+	}
 
-	uint32 MipWidth  = FMath::Max<uint32>(Desc.Extent.X >> Arguments.MipIndex, 0);
-	uint32 MipHeight = FMath::Max<uint32>(Desc.Extent.Y >> Arguments.MipIndex, 0);
+	// Convert logical texels -> physical Vulkan fallback format in-place when physical/logical layouts differ.
+	if (UE::VulkanTexture::HasConvertiblePhysicalFallback(Desc.Format, Texture->StorageFormat))
+	{
+		uint64 LogicalStride64 = 0;
+		uint64 LogicalMipBytes = 0;
+		uint64 PhysicalMipBytes = 0;
+		if (UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, Arguments.MipIndex, LogicalStride64, LogicalMipBytes)
+			&& UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, Texture->StorageFormat, Arguments.MipIndex, PhysicalMipBytes, CopyAspect)
+			&& StagingBuffer->GetMappedPointer()
+			&& static_cast<uint64>(StagingBuffer->GetSize()) >= FMath::Max(LogicalMipBytes, PhysicalMipBytes))
+		{
+			uint8* Mapped = static_cast<uint8*>(StagingBuffer->GetMappedPointer());
+			UE::VulkanTexture::ConvertLogicalFallbackToPhysical(Desc.Format, Texture->StorageFormat, Mapped, LogicalMipBytes, Mapped, PhysicalMipBytes);
+		}
+		else
+		{
+			Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+			return;
+		}
+	}
 
-	ensure(!(MipHeight == 0 && MipWidth == 0));
-
-	MipWidth = FMath::Max<uint32>(MipWidth, 1);
-	MipHeight = FMath::Max<uint32>(MipHeight, 1);
+	const uint32 MipWidth  = FMath::Max<uint32>(UE::RHITextureUtils::CalculateMipExtent(Desc.Extent.X, Arguments.MipIndex), 1u);
+	const uint32 MipHeight = FMath::Max<uint32>(UE::RHITextureUtils::CalculateMipExtent(Desc.Extent.Y, Arguments.MipIndex), 1u);
 
 	VkBufferImageCopy Region{};
-	Region.imageSubresource.aspectMask = Texture->GetPartialAspectMask();
+	Region.imageSubresource.aspectMask = CopyAspect;
 	Region.imageSubresource.mipLevel = Arguments.MipIndex;
 	Region.imageSubresource.baseArrayLayer = ArrayIndex;
 	Region.imageSubresource.layerCount = 1;
@@ -1775,50 +3260,146 @@ void FVulkanDynamicRHI::RHIUnlockTexture(FRHICommandListImmediate& RHICmdList, c
 void FVulkanDynamicRHI::InternalUpdateTexture2D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion2D& UpdateRegion, uint32 SourcePitch, const uint8* SourceData)
 {
 	LLM_SCOPE_VULKAN(ELLMTagVulkan::VulkanTextures);
+	if (!TextureRHI || !SourceData || UpdateRegion.Width == 0 || UpdateRegion.Height == 0)
+	{
+		return;
+	}
+	if (UpdateRegion.SrcX < 0 || UpdateRegion.SrcY < 0)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: Negative source offset (SrcX=%d, SrcY=%d); skipping update."), UpdateRegion.SrcX, UpdateRegion.SrcY);
+		return;
+	}
 
-	const FPixelFormatInfo& FormatInfo = GPixelFormats[TextureRHI->GetFormat()];
+	FVulkanTexture* Texture = ResourceCast(TextureRHI);
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const VkImageAspectFlags CopyAspect = Texture->GetPartialAspectMask();
+	if (Texture->Image == VK_NULL_HANDLE
+		|| Texture->GetCpuReadbackBuffer() != nullptr
+		|| EnumHasAnyFlags(Desc.Flags, TexCreate_CPUReadback)
+		|| Desc.NumSamples > 1
+		|| !VKHasAllFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		|| FMath::CountBits(static_cast<uint32>(CopyAspect)) != 1
+		|| UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Texture->StorageFormat)
+		|| MipIndex >= Desc.NumMips)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: Rejected invalid texture/mip state (Image=%p, Samples=%u, Usage=0x%x, Aspect=0x%x, Mip=%u/%u)."),
+			Texture->Image, static_cast<uint32>(Desc.NumSamples), static_cast<uint32>(Texture->ImageUsageFlags), static_cast<uint32>(CopyAspect), MipIndex, Desc.NumMips);
+		return;
+	}
 
-	check(UpdateRegion.Width  % FormatInfo.BlockSizeX == 0);
-	check(UpdateRegion.Height % FormatInfo.BlockSizeY == 0);
-	check(UpdateRegion.DestX  % FormatInfo.BlockSizeX == 0);
-	check(UpdateRegion.DestY  % FormatInfo.BlockSizeY == 0);
-	check(UpdateRegion.SrcX   % FormatInfo.BlockSizeX == 0);
-	check(UpdateRegion.SrcY   % FormatInfo.BlockSizeY == 0);
+	const EPixelFormat UEFormat = TextureRHI->GetFormat();
+	if (UEFormat == PF_Unknown || static_cast<int32>(UEFormat) >= PF_MAX)
+	{
+		return;
+	}
+	const FPixelFormatInfo& FormatInfo = GPixelFormats[UEFormat];
+	if (FormatInfo.BlockSizeX <= 0 || FormatInfo.BlockSizeY <= 0 || FormatInfo.BlockSizeZ != 1 || FormatInfo.BlockBytes <= 0)
+	{
+		return;
+	}
+	const uint32 LogicalBlockBytes = static_cast<uint32>(FormatInfo.BlockBytes);
+	const uint32 PhysicalBlockBytes = UE::VulkanTexture::GetPhysicalFormatBlockBytes(UEFormat, Texture->StorageFormat, CopyAspect);
+	const bool bPhysicalMatchesLogical = UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(UEFormat, Texture->StorageFormat, CopyAspect);
+	const bool bConvertibleFallback = !bPhysicalMatchesLogical && UE::VulkanTexture::HasConvertiblePhysicalFallback(UEFormat, Texture->StorageFormat);
+	if (PhysicalBlockBytes == 0 || (!bPhysicalMatchesLogical && !bConvertibleFallback))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: Unsupported physical/logical format mismatch (UEFormat=%d, VkFormat=%d); skipping update."),
+			static_cast<int32>(UEFormat), static_cast<int32>(Texture->StorageFormat));
+		return;
+	}
 
-	const uint32 SrcXInBlocks   = FMath::DivideAndRoundUp<uint32>(UpdateRegion.SrcX,   FormatInfo.BlockSizeX);
-	const uint32 SrcYInBlocks   = FMath::DivideAndRoundUp<uint32>(UpdateRegion.SrcY,   FormatInfo.BlockSizeY);
-	const uint32 WidthInBlocks  = FMath::DivideAndRoundUp<uint32>(UpdateRegion.Width,  FormatInfo.BlockSizeX);
-	const uint32 HeightInBlocks = FMath::DivideAndRoundUp<uint32>(UpdateRegion.Height, FormatInfo.BlockSizeY);
+	const FUintVector3 MipExtents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+	if (UpdateRegion.DestX >= MipExtents.X || UpdateRegion.DestY >= MipExtents.Y)
+	{
+		return;
+	}
+
+	const uint32 ClampedWidth = FMath::Min(UpdateRegion.Width, MipExtents.X - UpdateRegion.DestX);
+	const uint32 ClampedHeight = FMath::Min(UpdateRegion.Height, MipExtents.Y - UpdateRegion.DestY);
+	const uint32 BlockSizeX = static_cast<uint32>(FormatInfo.BlockSizeX);
+	const uint32 BlockSizeY = static_cast<uint32>(FormatInfo.BlockSizeY);
+	const bool bWidthAlignedOrEdge = ((ClampedWidth % BlockSizeX) == 0) || ((UpdateRegion.DestX + ClampedWidth) == MipExtents.X);
+	const bool bHeightAlignedOrEdge = ((ClampedHeight % BlockSizeY) == 0) || ((UpdateRegion.DestY + ClampedHeight) == MipExtents.Y);
+	if (ClampedWidth == 0 || ClampedHeight == 0
+		|| !bWidthAlignedOrEdge
+		|| !bHeightAlignedOrEdge
+		|| (UpdateRegion.DestX % BlockSizeX) != 0
+		|| (UpdateRegion.DestY % BlockSizeY) != 0
+		|| (static_cast<uint32>(UpdateRegion.SrcX) % BlockSizeX) != 0
+		|| (static_cast<uint32>(UpdateRegion.SrcY) % BlockSizeY) != 0)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: Unaligned block update region (Dest=%u,%u Size=%ux%u Mip=%ux%u Src=%d,%d Block=%ux%u); skipping update."),
+			UpdateRegion.DestX, UpdateRegion.DestY, ClampedWidth, ClampedHeight, MipExtents.X, MipExtents.Y, UpdateRegion.SrcX, UpdateRegion.SrcY, BlockSizeX, BlockSizeY);
+		return;
+	}
+
+	const uint32 SrcXInBlocks   = static_cast<uint32>(UpdateRegion.SrcX) / BlockSizeX;
+	const uint32 SrcYInBlocks   = static_cast<uint32>(UpdateRegion.SrcY) / BlockSizeY;
+	const uint32 WidthInBlocks  = FMath::DivideAndRoundUp<uint32>(ClampedWidth,  BlockSizeX);
+	const uint32 HeightInBlocks = FMath::DivideAndRoundUp<uint32>(ClampedHeight, BlockSizeY);
+
+	const uint64 LogicalRowBytes = static_cast<uint64>(WidthInBlocks) * static_cast<uint64>(LogicalBlockBytes);
+	const uint64 SrcXByteOffset = static_cast<uint64>(SrcXInBlocks) * static_cast<uint64>(LogicalBlockBytes);
+	if (LogicalRowBytes > static_cast<uint64>(SourcePitch) || SrcXByteOffset > (static_cast<uint64>(SourcePitch) - LogicalRowBytes))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: SourcePitch %u insufficient for SrcX offset %llu + row width %llu; skipping update."),
+			SourcePitch, SrcXByteOffset, LogicalRowBytes);
+		return;
+	}
 
 	const VkPhysicalDeviceLimits& Limits = Device->GetLimits();
 
-	const size_t StagingPitch = static_cast<size_t>(WidthInBlocks) * FormatInfo.BlockBytes;
-	const size_t StagingBufferSize = Align(StagingPitch * HeightInBlocks, Limits.minMemoryMapAlignment);
+	const uint64 StagingPitch = static_cast<uint64>(WidthInBlocks) * static_cast<uint64>(PhysicalBlockBytes);
+	if (HeightInBlocks > 0 && StagingPitch > (MAX_uint64 / HeightInBlocks))
+	{
+		return;
+	}
+	const uint64 UnalignedBytes = StagingPitch * static_cast<uint64>(HeightInBlocks);
+	const uint64 Alignment = FMath::Max<uint64>(1ull, static_cast<uint64>(Limits.minMemoryMapAlignment));
+	const uint64 StagingBufferSize = Align(UnalignedBytes, Alignment);
+	if (StagingBufferSize == 0 || StagingBufferSize > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture2D: Unrepresentable staging size (%llu B)."), StagingBufferSize);
+		return;
+	}
 
-	VulkanRHI::FStagingBuffer* StagingBuffer = Device->GetStagingManager().AcquireBuffer(StagingBufferSize);
-	void* RESTRICT StagingMemory = StagingBuffer->GetMappedPointer();
+	VulkanRHI::FStagingBuffer* StagingBuffer = Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(StagingBufferSize));
+	void* RESTRICT StagingMemory = StagingBuffer ? StagingBuffer->GetMappedPointer() : nullptr;
+	if (!StagingBuffer || !StagingMemory || static_cast<uint64>(StagingBuffer->GetSize()) < UnalignedBytes)
+	{
+		if (StagingBuffer)
+		{
+			Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		}
+		return;
+	}
 
-	const uint8* CopySrc = SourceData + FormatInfo.BlockBytes * SrcXInBlocks + SourcePitch * SrcYInBlocks;
-	uint8* CopyDst = (uint8*)StagingMemory;
+	const uint8* CopySrc = SourceData + SrcXByteOffset + static_cast<uint64>(SourcePitch) * static_cast<uint64>(SrcYInBlocks);
+	uint8* CopyDst = static_cast<uint8*>(StagingMemory);
 	for (uint32 BlockRow = 0; BlockRow < HeightInBlocks; BlockRow++)
 	{
-		FMemory::Memcpy(CopyDst, CopySrc, WidthInBlocks * FormatInfo.BlockBytes);
+		if (bConvertibleFallback)
+		{
+			UE::VulkanTexture::ConvertLogicalFallbackToPhysical(UEFormat, Texture->StorageFormat, CopySrc, LogicalRowBytes, CopyDst, StagingPitch);
+		}
+		else
+		{
+			FMemory::Memcpy(CopyDst, CopySrc, LogicalRowBytes);
+		}
 		CopySrc += SourcePitch;
 		CopyDst += StagingPitch;
 	}
 
-	const FIntVector MipDimensions = TextureRHI->GetMipDimensions(MipIndex);
 	VkBufferImageCopy Region{};
-	Region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	Region.imageSubresource.aspectMask = CopyAspect;
 	Region.imageSubresource.mipLevel = MipIndex;
 	Region.imageSubresource.layerCount = 1;
-	Region.imageOffset.x = UpdateRegion.DestX;
-	Region.imageOffset.y = UpdateRegion.DestY;
-	Region.imageExtent.width = FMath::Min(UpdateRegion.Width, static_cast<uint32>(MipDimensions.X) - UpdateRegion.DestX);
-	Region.imageExtent.height = FMath::Min(UpdateRegion.Height, static_cast<uint32>(MipDimensions.Y) - UpdateRegion.DestY);
+	Region.imageOffset.x = static_cast<int32>(UpdateRegion.DestX);
+	Region.imageOffset.y = static_cast<int32>(UpdateRegion.DestY);
+	Region.imageExtent.width = ClampedWidth;
+	Region.imageExtent.height = ClampedHeight;
 	Region.imageExtent.depth = 1;
 
-	FVulkanTexture* Texture = ResourceCast(TextureRHI);
 	const bool bNeedsTransition = RHICmdList.NeedsExtraTransitions();
 	RHICmdList.EnqueueLambda(TEXT("FVulkanTexture::InternalLockWrite"),
 		[Texture, Region, StagingBuffer, bNeedsTransition](FRHICommandListBase& ExecutingCmdList)
@@ -1829,14 +3410,76 @@ void FVulkanDynamicRHI::InternalUpdateTexture2D(FRHICommandListBase& RHICmdList,
 
 FUpdateTexture3DData FVulkanDynamicRHI::RHIBeginUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* Texture, uint32 MipIndex, const struct FUpdateTextureRegion3D& UpdateRegion)
 {
-	const int32 FormatSize = PixelFormatBlockBytes[Texture->GetFormat()];
-	const int32 RowPitch = UpdateRegion.Width * FormatSize;
-	const int32 DepthPitch = UpdateRegion.Width * UpdateRegion.Height * FormatSize;
+	uint64 RowPitch64 = 0;
+	uint64 DepthPitch64 = 0;
+	uint64 MemorySize = 0;
+	// The Begin-owned scratch buffer starts at offset (0, 0, 0) for UpdateRegion.Width x Height x Depth,
+	// so normalize SrcX/SrcY/SrcZ to 0 to guarantee RHIEndUpdateTexture3D never indexes beyond DataSizeBytes.
+	FUpdateTextureRegion3D NormalizedRegion = UpdateRegion;
+	NormalizedRegion.SrcX = 0;
+	NormalizedRegion.SrcY = 0;
+	NormalizedRegion.SrcZ = 0;
 
-	SIZE_T MemorySize = static_cast<SIZE_T>(DepthPitch)* UpdateRegion.Depth;
-	uint8* Data = (uint8*)FMemory::Malloc(MemorySize);
+	bool bValid = (Texture != nullptr)
+		&& (Texture->GetFormat() != PF_Unknown)
+		&& (static_cast<int32>(Texture->GetFormat()) < PF_MAX)
+		&& (UpdateRegion.Width > 0)
+		&& (UpdateRegion.Height > 0)
+		&& (UpdateRegion.Depth > 0);
+	if (bValid)
+	{
+		const FPixelFormatInfo& FormatInfo = GPixelFormats[Texture->GetFormat()];
+		const uint64 FormatSize = static_cast<uint64>(PixelFormatBlockBytes[Texture->GetFormat()]);
+		if (FormatInfo.BlockSizeX <= 0 || FormatInfo.BlockSizeY <= 0 || FormatInfo.BlockSizeZ != 1 || FormatSize == 0)
+		{
+			bValid = false;
+		}
+		else
+		{
+			const uint64 WidthBlocks64 = static_cast<uint64>(FMath::DivideAndRoundUp<uint32>(UpdateRegion.Width, static_cast<uint32>(FormatInfo.BlockSizeX)));
+			const uint64 HeightBlocks64 = static_cast<uint64>(FMath::DivideAndRoundUp<uint32>(UpdateRegion.Height, static_cast<uint32>(FormatInfo.BlockSizeY)));
+			const uint64 Depth64 = static_cast<uint64>(UpdateRegion.Depth);
+			if (WidthBlocks64 == 0 || HeightBlocks64 == 0 || WidthBlocks64 > (MAX_uint64 / FormatSize))
+			{
+				bValid = false;
+			}
+			else
+			{
+				RowPitch64 = WidthBlocks64 * FormatSize;
+				if (RowPitch64 > static_cast<uint64>(MAX_int32) || RowPitch64 > (MAX_uint64 / HeightBlocks64))
+				{
+					bValid = false;
+				}
+				else
+				{
+					DepthPitch64 = RowPitch64 * HeightBlocks64;
+					if (DepthPitch64 > static_cast<uint64>(MAX_int32) || DepthPitch64 > (MAX_uint64 / Depth64))
+					{
+						bValid = false;
+					}
+					else
+					{
+						MemorySize = DepthPitch64 * Depth64;
+						// FUpdateTexture3DData::DataSizeBytes is uint32; reject sizes > MAX_uint32 before allocating.
+						if (MemorySize == 0 || MemorySize > static_cast<uint64>(MAX_uint32))
+						{
+							bValid = false;
+						}
+					}
+				}
+			}
+		}
+	}
 
-	return FUpdateTexture3DData(Texture, MipIndex, UpdateRegion, RowPitch, DepthPitch, Data, MemorySize, GFrameNumberRenderThread);
+	uint8* Data = bValid ? reinterpret_cast<uint8*>(FMemory::Malloc(MemorySize)) : nullptr;
+	if (!Data)
+	{
+		RowPitch64 = 0;
+		DepthPitch64 = 0;
+		MemorySize = 0;
+	}
+
+	return FUpdateTexture3DData(Texture, MipIndex, NormalizedRegion, static_cast<uint32>(RowPitch64), static_cast<uint32>(DepthPitch64), Data, static_cast<uint32>(MemorySize), GFrameNumberRenderThread);
 }
 
 void FVulkanDynamicRHI::RHIEndUpdateTexture3D(FRHICommandListBase& RHICmdList, FUpdateTexture3DData& UpdateData)
@@ -1844,82 +3487,225 @@ void FVulkanDynamicRHI::RHIEndUpdateTexture3D(FRHICommandListBase& RHICmdList, F
 	check(IsInParallelRenderingThread());
 	check(GFrameNumberRenderThread == UpdateData.FrameNumber);
 
-	InternalUpdateTexture3D(RHICmdList, UpdateData.Texture, UpdateData.MipIndex, UpdateData.UpdateRegion, UpdateData.RowPitch, UpdateData.DepthPitch, UpdateData.Data);
-	
-	FMemory::Free(UpdateData.Data);
-	UpdateData.Data = nullptr;
+	if (UpdateData.Data)
+	{
+		InternalUpdateTexture3D(RHICmdList, UpdateData.Texture, UpdateData.MipIndex, UpdateData.UpdateRegion, UpdateData.RowPitch, UpdateData.DepthPitch, UpdateData.Data, static_cast<uint64>(UpdateData.DataSizeBytes));
+		FMemory::Free(UpdateData.Data);
+		UpdateData.Data = nullptr;
+	}
 }
 
-void FVulkanDynamicRHI::InternalUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion3D& UpdateRegion, uint32 SourceRowPitch, uint32 SourceDepthPitch, const uint8* SourceData)
+void FVulkanDynamicRHI::InternalUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion3D& UpdateRegion, uint32 SourceRowPitch, uint32 SourceDepthPitch, const uint8* SourceData, uint64 SourceDataSizeBytes)
 {
 	LLM_SCOPE_VULKAN(ELLMTagVulkan::VulkanTextures);
-	FVulkanTexture* Texture = ResourceCast(TextureRHI);
+	if (!TextureRHI || !SourceData || UpdateRegion.Width == 0 || UpdateRegion.Height == 0 || UpdateRegion.Depth == 0)
+	{
+		return;
+	}
+	if (UpdateRegion.SrcX < 0 || UpdateRegion.SrcY < 0 || UpdateRegion.SrcZ < 0)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Negative source offset (Src=%d,%d,%d); skipping update."), UpdateRegion.SrcX, UpdateRegion.SrcY, UpdateRegion.SrcZ);
+		return;
+	}
 
-	const EPixelFormat PixelFormat = Texture->GetDesc().Format;
+	FVulkanTexture* Texture = ResourceCast(TextureRHI);
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const VkImageAspectFlags CopyAspect = Texture->GetPartialAspectMask();
+	if (Texture->Image == VK_NULL_HANDLE
+		|| Texture->GetCpuReadbackBuffer() != nullptr
+		|| EnumHasAnyFlags(Desc.Flags, TexCreate_CPUReadback)
+		|| Desc.NumSamples > 1
+		|| !VKHasAllFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_TRANSFER_DST_BIT)
+		|| FMath::CountBits(static_cast<uint32>(CopyAspect)) != 1
+		|| UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Texture->StorageFormat)
+		|| MipIndex >= Desc.NumMips)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Rejected invalid texture/mip state (Image=%p, Samples=%u, Usage=0x%x, Aspect=0x%x, Mip=%u/%u)."),
+			Texture->Image, static_cast<uint32>(Desc.NumSamples), static_cast<uint32>(Texture->ImageUsageFlags), static_cast<uint32>(CopyAspect), MipIndex, Desc.NumMips);
+		return;
+	}
+
+	const EPixelFormat PixelFormat = Desc.Format;
+	if (PixelFormat == PF_Unknown || static_cast<int32>(PixelFormat) >= PF_MAX)
+	{
+		return;
+	}
 	const int32 BlockSizeX = GPixelFormats[PixelFormat].BlockSizeX;
 	const int32 BlockSizeY = GPixelFormats[PixelFormat].BlockSizeY;
 	const int32 BlockSizeZ = GPixelFormats[PixelFormat].BlockSizeZ;
-	const int32 BlockBytes = GPixelFormats[PixelFormat].BlockBytes;
-	const VkFormat Format = UEToVkTextureFormat(PixelFormat, false);
+	const uint32 LogicalBlockBytes = static_cast<uint32>(GPixelFormats[PixelFormat].BlockBytes);
+	const uint32 PhysicalBlockBytes = UE::VulkanTexture::GetPhysicalFormatBlockBytes(PixelFormat, Texture->StorageFormat, CopyAspect);
+	const bool bPhysicalMatchesLogical = UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(PixelFormat, Texture->StorageFormat, CopyAspect);
+	const bool bConvertibleFallback = !bPhysicalMatchesLogical && UE::VulkanTexture::HasConvertiblePhysicalFallback(PixelFormat, Texture->StorageFormat);
+	if (BlockSizeX <= 0 || BlockSizeY <= 0 || BlockSizeZ != 1 || LogicalBlockBytes == 0 || PhysicalBlockBytes == 0 || (!bPhysicalMatchesLogical && !bConvertibleFallback))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Unsupported format/block geometry (UEFormat=%d, VkFormat=%d, Block=%dx%dx%d); skipping update."),
+			static_cast<int32>(PixelFormat), static_cast<int32>(Texture->StorageFormat), BlockSizeX, BlockSizeY, BlockSizeZ);
+		return;
+	}
 
-	ensure(BlockSizeZ == 1);
+	const uint32 TextureSizeX = UE::RHITextureUtils::CalculateMipExtent(Desc.Extent.X, MipIndex);
+	const uint32 TextureSizeY = UE::RHITextureUtils::CalculateMipExtent(Desc.Extent.Y, MipIndex);
+	const uint32 TextureSizeZ = UE::RHITextureUtils::CalculateMipExtent(Desc.Depth, MipIndex);
+	if (UpdateRegion.DestX >= TextureSizeX || UpdateRegion.DestY >= TextureSizeY || UpdateRegion.DestZ >= TextureSizeZ)
+	{
+		return;
+	}
+
+	const uint32 ClampedWidth = FMath::Min(TextureSizeX - UpdateRegion.DestX, UpdateRegion.Width);
+	const uint32 ClampedHeight = FMath::Min(TextureSizeY - UpdateRegion.DestY, UpdateRegion.Height);
+	const uint32 ClampedDepth = FMath::Min(TextureSizeZ - UpdateRegion.DestZ, UpdateRegion.Depth);
+
+	const uint32 BlockX = static_cast<uint32>(BlockSizeX);
+	const uint32 BlockY = static_cast<uint32>(BlockSizeY);
+	const bool bWidthAlignedOrEdge = ((ClampedWidth % BlockX) == 0) || ((UpdateRegion.DestX + ClampedWidth) == TextureSizeX);
+	const bool bHeightAlignedOrEdge = ((ClampedHeight % BlockY) == 0) || ((UpdateRegion.DestY + ClampedHeight) == TextureSizeY);
+	if (ClampedWidth == 0 || ClampedHeight == 0 || ClampedDepth == 0
+		|| !bWidthAlignedOrEdge
+		|| !bHeightAlignedOrEdge
+		|| (UpdateRegion.DestX % BlockX) != 0
+		|| (UpdateRegion.DestY % BlockY) != 0
+		|| (static_cast<uint32>(UpdateRegion.SrcX) % BlockX) != 0
+		|| (static_cast<uint32>(UpdateRegion.SrcY) % BlockY) != 0)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Unaligned block update region (Dest=%u,%u,%u Size=%ux%ux%u Mip=%ux%ux%u Src=%d,%d,%d Block=%ux%u); skipping update."),
+			UpdateRegion.DestX, UpdateRegion.DestY, UpdateRegion.DestZ, ClampedWidth, ClampedHeight, ClampedDepth,
+			TextureSizeX, TextureSizeY, TextureSizeZ, UpdateRegion.SrcX, UpdateRegion.SrcY, UpdateRegion.SrcZ, BlockX, BlockY);
+		return;
+	}
 
 	const VkPhysicalDeviceLimits& Limits = Device->GetLimits();
 
-	VulkanRHI::FStagingBuffer* StagingBuffer = nullptr;
-	const uint32 NumBlocksX = (uint32)FMath::DivideAndRoundUp<int32>(UpdateRegion.Width, (uint32)BlockSizeX);
-	const uint32 NumBlocksY = (uint32)FMath::DivideAndRoundUp<int32>(UpdateRegion.Height, (uint32)BlockSizeY);
-	check(NumBlocksX * BlockBytes <= SourceRowPitch);
-	check(NumBlocksX * BlockBytes * NumBlocksY <= SourceDepthPitch);
+	const uint32 SrcXBlocks = static_cast<uint32>(UpdateRegion.SrcX) / BlockX;
+	const uint32 SrcYBlocks = static_cast<uint32>(UpdateRegion.SrcY) / BlockY;
+	const uint32 NumBlocksX = FMath::DivideAndRoundUp<uint32>(ClampedWidth, BlockX);
+	const uint32 NumBlocksY = FMath::DivideAndRoundUp<uint32>(ClampedHeight, BlockY);
+	const uint64 LogicalRowBytes = static_cast<uint64>(NumBlocksX) * static_cast<uint64>(LogicalBlockBytes);
+	const uint64 SrcXByteOffset = static_cast<uint64>(SrcXBlocks) * static_cast<uint64>(LogicalBlockBytes);
 
-	const uint32 DestRowPitch = NumBlocksX * BlockBytes;
-	const uint32 DestSlicePitch = DestRowPitch * NumBlocksY;
-
-	const uint32 BufferSize = Align(DestSlicePitch * UpdateRegion.Depth, Limits.minMemoryMapAlignment);
-	StagingBuffer = Device->GetStagingManager().AcquireBuffer(BufferSize);
-	void* RESTRICT Memory = StagingBuffer->GetMappedPointer();
-
-	ensure(UpdateRegion.SrcX == 0);
-	ensure(UpdateRegion.SrcY == 0);
-
-	uint8* RESTRICT DestData = (uint8*)Memory;
-	for (uint32 Depth = 0; Depth < UpdateRegion.Depth; Depth++)
+	// Validate actual pitched row and slice spans (including SrcX/SrcY offsets and padded SourceRowPitch).
+	if (LogicalRowBytes > static_cast<uint64>(SourceRowPitch)
+		|| SrcXByteOffset > (static_cast<uint64>(SourceRowPitch) - LogicalRowBytes))
 	{
-		uint8* RESTRICT SourceRowData = (uint8*)SourceData + SourceDepthPitch * Depth;
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: SourceRowPitch %u insufficient for SrcX offset %llu + row bytes %llu; skipping update."),
+			SourceRowPitch, SrcXByteOffset, LogicalRowBytes);
+		return;
+	}
+	const uint64 TotalRowsAccessedInSlice = static_cast<uint64>(SrcYBlocks) + static_cast<uint64>(NumBlocksY);
+	if (TotalRowsAccessedInSlice == 0)
+	{
+		return;
+	}
+	const uint64 RowPitch64 = static_cast<uint64>(SourceRowPitch);
+	if ((TotalRowsAccessedInSlice - 1ull) > 0 && RowPitch64 > (MAX_uint64 / (TotalRowsAccessedInSlice - 1ull)))
+	{
+		return;
+	}
+	const uint64 LastRowOffsetInSlice = (TotalRowsAccessedInSlice - 1ull) * RowPitch64;
+	const uint64 RowEndOffset = SrcXByteOffset + LogicalRowBytes;
+	if (RowEndOffset > (MAX_uint64 - LastRowOffsetInSlice))
+	{
+		return;
+	}
+	const uint64 RequiredPitchedSliceBytes = LastRowOffsetInSlice + RowEndOffset;
+	if (RequiredPitchedSliceBytes > static_cast<uint64>(SourceDepthPitch))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: SourceDepthPitch %u smaller than pitched slice span %llu; skipping update."),
+			SourceDepthPitch, RequiredPitchedSliceBytes);
+		return;
+	}
+	// Validate full 3D source span (including SrcZ and ClampedDepth) against SourceDataSizeBytes when known (e.g. RHIEndUpdateTexture3D).
+	const uint64 LastSliceIndex = static_cast<uint64>(UpdateRegion.SrcZ) + static_cast<uint64>(ClampedDepth - 1u);
+	const uint64 DepthPitch64 = static_cast<uint64>(SourceDepthPitch);
+	if (LastSliceIndex > 0 && DepthPitch64 > (MAX_uint64 / LastSliceIndex))
+	{
+		return;
+	}
+	const uint64 LastSliceOffset = LastSliceIndex * DepthPitch64;
+	if (RequiredPitchedSliceBytes > (MAX_uint64 - LastSliceOffset))
+	{
+		return;
+	}
+	const uint64 RequiredTotalSourceBytes = LastSliceOffset + RequiredPitchedSliceBytes;
+	if (RequiredTotalSourceBytes > SourceDataSizeBytes)
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Total source span %llu exceeds SourceDataSizeBytes %llu (SrcZ=%d, Depth=%u); skipping update."),
+			RequiredTotalSourceBytes, SourceDataSizeBytes, UpdateRegion.SrcZ, ClampedDepth);
+		return;
+	}
+
+	const uint64 DestRowPitch = static_cast<uint64>(NumBlocksX) * static_cast<uint64>(PhysicalBlockBytes);
+	if (NumBlocksY > 0 && DestRowPitch > (MAX_uint64 / NumBlocksY))
+	{
+		return;
+	}
+	const uint64 DestSlicePitch = DestRowPitch * static_cast<uint64>(NumBlocksY);
+	if (ClampedDepth > 0 && DestSlicePitch > (MAX_uint64 / ClampedDepth))
+	{
+		return;
+	}
+	const uint64 UnalignedVolumeBytes = DestSlicePitch * static_cast<uint64>(ClampedDepth);
+	const uint64 Alignment = FMath::Max<uint64>(1ull, static_cast<uint64>(Limits.minMemoryMapAlignment));
+	const uint64 BufferSize = Align(UnalignedVolumeBytes, Alignment);
+	if (BufferSize == 0 || BufferSize > static_cast<uint64>(MAX_uint32))
+	{
+		UE_LOG(LogVulkanRHI, Error, TEXT("InternalUpdateTexture3D: Unrepresentable staging size (%llu B); skipping update."), BufferSize);
+		return;
+	}
+
+	VulkanRHI::FStagingBuffer* StagingBuffer = Device->GetStagingManager().AcquireBuffer(static_cast<uint32>(BufferSize));
+	void* RESTRICT Memory = StagingBuffer ? StagingBuffer->GetMappedPointer() : nullptr;
+	if (!StagingBuffer || !Memory || static_cast<uint64>(StagingBuffer->GetSize()) < UnalignedVolumeBytes)
+	{
+		if (StagingBuffer)
+		{
+			Device->GetStagingManager().ReleaseBuffer(nullptr, StagingBuffer);
+		}
+		return;
+	}
+
+	const uint64 SrcSliceStartOffset = static_cast<uint64>(SrcYBlocks) * RowPitch64 + SrcXByteOffset;
+	uint8* RESTRICT DestData = static_cast<uint8*>(Memory);
+	for (uint32 Depth = 0; Depth < ClampedDepth; Depth++)
+	{
+		const uint64 SliceIndex = static_cast<uint64>(UpdateRegion.SrcZ) + static_cast<uint64>(Depth);
+		const uint8* RESTRICT SourceRowData = SourceData + static_cast<uint64>(SourceDepthPitch) * SliceIndex + SrcSliceStartOffset;
 		for (uint32 Height = 0; Height < NumBlocksY; ++Height)
 		{
-			FMemory::Memcpy(DestData, SourceRowData, NumBlocksX * BlockBytes);
+			if (bConvertibleFallback)
+			{
+				UE::VulkanTexture::ConvertLogicalFallbackToPhysical(PixelFormat, Texture->StorageFormat, SourceRowData, LogicalRowBytes, DestData, DestRowPitch);
+			}
+			else
+			{
+				FMemory::Memcpy(DestData, SourceRowData, LogicalRowBytes);
+			}
 			DestData += DestRowPitch;
 			SourceRowData += SourceRowPitch;
 		}
 	}
-	uint32 TextureSizeX = FMath::Max(1u, TextureRHI->GetSizeX() >> MipIndex);
-	uint32 TextureSizeY = FMath::Max(1u, TextureRHI->GetSizeY() >> MipIndex);
-	uint32 TextureSizeZ = FMath::Max(1u, TextureRHI->GetSizeZ() >> MipIndex);
 
-	// The layers refer to slices in 3D textures created with VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT if Maintenance9 is enabled 
-	// (Maintenance5 allows the use of VK_REMAINING_ARRAY_LAYERS for copies)
-	const bool bUseSlices = Device->GetOptionalExtensions().HasKHRMaintenance5 && Device->GetOptionalExtensions().HasKHRMaintenance9 && !EnumHasAnyFlags(Texture->GetDesc().Flags, TexCreate_ReservedResource);
-
+	// For 3D vkCmdCopyBufferToImage, baseArrayLayer must be 0 and layerCount must be 1 (always valid with or
+	// without Maintenance5/Maintenance9); InternalLockWrite separately transitions all 3D slices via VK_REMAINING_ARRAY_LAYERS.
 	const VkBufferImageCopy Region = {
 		.bufferOffset = 0,
 		.bufferRowLength = 0,   // zero assumes tightly packed buffer
 		.bufferImageHeight = 0, // zero assumes tightly packed buffer
 		.imageSubresource = {
-			.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+			.aspectMask = CopyAspect,
 			.mipLevel = MipIndex,
 			.baseArrayLayer = 0,
-			.layerCount = bUseSlices ? VK_REMAINING_ARRAY_LAYERS : 1
+			.layerCount = 1
 		},
-		.imageOffset = { 
-			.x = (int32)UpdateRegion.DestX, 
-			.y = (int32)UpdateRegion.DestY,
-			.z = (int32)UpdateRegion.DestZ
+		.imageOffset = {
+			.x = static_cast<int32>(UpdateRegion.DestX),
+			.y = static_cast<int32>(UpdateRegion.DestY),
+			.z = static_cast<int32>(UpdateRegion.DestZ)
 		},
 		.imageExtent = {
-			.width = (uint32)FMath::Min((int32)(TextureSizeX - UpdateRegion.DestX), (int32)UpdateRegion.Width),
-			.height = (uint32)FMath::Min((int32)(TextureSizeY - UpdateRegion.DestY), (int32)UpdateRegion.Height),
-			.depth = (uint32)FMath::Min((int32)(TextureSizeZ - UpdateRegion.DestZ), (int32)UpdateRegion.Depth)
+			.width = ClampedWidth,
+			.height = ClampedHeight,
+			.depth = ClampedDepth
 		}
 	};
 
@@ -2408,6 +4194,8 @@ static FVulkanTextureViewDesc CreateTextureViewDesc(FVulkanTexture* Texture, VkI
 	ViewDesc.ArraySliceIndex = 0;
 	ViewDesc.NumArraySlices = Texture->GetNumberOfArrayLevels();
 	ViewDesc.bUseIdentitySwizzle = bUseIdentitySwizzle;
+	ViewDesc.bIsDepthStencilAttachment = Texture->IsDepthOrStencilAspect()
+		&& VKHasAnyFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 	ViewDesc.ImageUsageFlags = ViewUsageFlags;
 	ViewDesc.SamplerYcbcrConversion = SamplerYcbcrConversion;
 

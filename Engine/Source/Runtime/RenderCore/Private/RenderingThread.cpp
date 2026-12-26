@@ -359,6 +359,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		FAndroidPlatformPerformanceHint::UnregisterThread(FAndroidPlatformPerformanceHint::EThreadRole::RenderThread);
 #elif PLATFORM_WINDOWS
 		FWindowsPlatformProcess::TeardownRenderThread();
+#elif PLATFORM_LINUX
+		FLinuxPlatformProcess::TeardownRenderThread();
 #endif
 		return 0;
 	}

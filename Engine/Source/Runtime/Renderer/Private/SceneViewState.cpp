@@ -786,13 +786,21 @@ static void SystemMemoryUpdateTexture(FRHICommandListImmediate& RHICmdList, FRHI
 
 	FRHILockTextureArgs LockArgs = FRHILockTextureArgs::Lock2D(TextureRHI, 0, EResourceLockMode::RLM_WriteOnly, false, false);
 	FRHILockTextureResult LockResult = RHICmdList.LockTexture(LockArgs);
-
-	uint8* CopyDst = (uint8*)LockResult.Data;
-	for (uint32 BlockRow = 0; BlockRow < HeightInBlocks; BlockRow++)
+	if (!LockResult.Data)
 	{
-		FMemory::Memcpy(CopyDst, CopySrc, WidthInBlocks * FormatInfo.BlockBytes);
-		CopySrc += SourcePitchInBytes;
-		CopyDst += LockResult.Stride;
+		return;
+	}
+
+	const uint32 RowCopyBytes = WidthInBlocks * FormatInfo.BlockBytes;
+	if (LockResult.Stride >= RowCopyBytes)
+	{
+		uint8* CopyDst = (uint8*)LockResult.Data;
+		for (uint32 BlockRow = 0; BlockRow < HeightInBlocks; BlockRow++)
+		{
+			FMemory::Memcpy(CopyDst, CopySrc, RowCopyBytes);
+			CopySrc += SourcePitchInBytes;
+			CopyDst += LockResult.Stride;
+		}
 	}
 
 	RHICmdList.UnlockTexture(LockArgs);

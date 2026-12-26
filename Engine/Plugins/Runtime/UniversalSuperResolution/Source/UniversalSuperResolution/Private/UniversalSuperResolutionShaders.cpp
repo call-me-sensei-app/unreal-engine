@@ -10,8 +10,22 @@ namespace
 {
 	static bool ShouldCompileUSRShader(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return FDataDrivenShaderPlatformInfo::IsValid(Parameters.Platform)
-			&& IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1);
+		if (!FDataDrivenShaderPlatformInfo::IsValid(Parameters.Platform)
+			|| !IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::ES3_1))
+		{
+			return false;
+		}
+
+		const FUSRFastSpatialCS::FPermutationDomain PermutationVector(Parameters.PermutationId);
+		const EUSRStorageFormat StorageFormat = PermutationVector.Get<FUSRStorageFormatDim>();
+		if (StorageFormat == EUSRStorageFormat::RGBA32F)
+		{
+			// Only Vulkan SM5+ needs a dedicated Rgba32f storage-image permutation;
+			// OpenGL/GLES uses RGBA16F (RGBA32F is non-filterable on ES3.1) and D3D/Metal UAVs are formatless.
+			return IsVulkanPlatform(Parameters.Platform)
+				&& IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		}
+		return true;
 	}
 }
 

@@ -2234,17 +2234,22 @@ void UploadReflectionCapture_RenderingThread(FRHICommandListImmediate& RHICmdLis
 		{
 			uint32 DestStride = 0;
 			uint8* DestBuffer = (uint8*)RHICmdList.LockTextureCubeFace(CubeMapArray, CubeFace, CaptureIndex, MipIndex, RLM_WriteOnly, DestStride, false);
-
-			// Handle DestStride by copying each row
-			for (int32 Y = 0; Y < MipSize; Y++)
+			if (DestBuffer)
 			{
-				FFloat16Color* DestPtr = (FFloat16Color*)((uint8*)DestBuffer + Y * DestStride);
-				const int32 SourceIndex = MipBaseIndex + CubeFace * CubeFaceBytes + Y * MipSize * sizeof(FFloat16Color);
-				const uint8* SourcePtr = &CaptureData->FullHDRCapturedData[SourceIndex];
-				FMemory::Memcpy(DestPtr, SourcePtr, MipSize * sizeof(FFloat16Color));
+				const uint32 RowBytes = static_cast<uint32>(MipSize) * sizeof(FFloat16Color);
+				if (DestStride >= RowBytes)
+				{
+					// Handle DestStride by copying each row
+					for (int32 Y = 0; Y < MipSize; Y++)
+					{
+						FFloat16Color* DestPtr = (FFloat16Color*)((uint8*)DestBuffer + static_cast<size_t>(Y) * DestStride);
+						const int32 SourceIndex = MipBaseIndex + CubeFace * CubeFaceBytes + Y * MipSize * sizeof(FFloat16Color);
+						const uint8* SourcePtr = &CaptureData->FullHDRCapturedData[SourceIndex];
+						FMemory::Memcpy(DestPtr, SourcePtr, RowBytes);
+					}
+				}
+				RHICmdList.UnlockTextureCubeFace(CubeMapArray, CubeFace, CaptureIndex, MipIndex, false);
 			}
-
-			RHICmdList.UnlockTextureCubeFace(CubeMapArray, CubeFace, CaptureIndex, MipIndex, false);
 		}
 
 		MipBaseIndex += CubeFaceBytes * CubeFace_MAX;

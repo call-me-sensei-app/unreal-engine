@@ -139,6 +139,8 @@ void FVulkanShaderResourceView::UpdateView(const FVulkanContextArray& Contexts)
 		VulkanViewDesc.ArraySliceIndex = ArrayFirst;
 		VulkanViewDesc.NumArraySlices = ArrayNum;
 		VulkanViewDesc.bUseIdentitySwizzle = false;
+		VulkanViewDesc.bIsDepthStencilAttachment = Texture->IsDepthOrStencilAspect()
+			&& VKHasAnyFlags(Texture->ImageUsageFlags, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
 		VulkanViewDesc.ImageUsageFlags = ImageUsageFlags;
 		InitAsTextureView(Contexts, Texture->Image, VulkanViewDesc);
 	}

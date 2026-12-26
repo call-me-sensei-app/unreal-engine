@@ -507,18 +507,29 @@ public:
 		for (int32 MipIndex = 0; MipIndex < NumMips; ++MipIndex)
 		{
 			const FRHITextureSubresourceInitializer Subresource = Initializer.GetTexture2DSubresource(MipIndex);
+			if (!Subresource.Data || Subresource.Size == 0 || Subresource.Stride < sizeof(FColor))
+			{
+				Size >>= 1;
+				continue;
+			}
 
 			FColor* DestBuffer = reinterpret_cast<FColor*>(Subresource.Data);
 			uint64 DestBufferOffset = 0;
 
+			const uint64 RowPitchElements = Subresource.Stride / sizeof(FColor);
 			for (int32 Y = 0; Y < Size; ++Y)
 			{
+				const uint64 RequiredBytes = (DestBufferOffset + static_cast<uint64>(Size)) * sizeof(FColor);
+				check(RequiredBytes <= Subresource.Size);
+				if (RequiredBytes > Subresource.Size)
+				{
+					break;
+				}
 				for (int32 X = 0; X < Size; ++X)
 				{
 					DestBuffer[X + DestBufferOffset] = MipColors[NumMips - 1 - MipIndex];
 				}
-				DestBufferOffset += Subresource.Stride / sizeof(FColor);
-				check(DestBufferOffset <= Subresource.Size);
+				DestBufferOffset += RowPitchElements;
 			}
 
 			Size >>= 1;

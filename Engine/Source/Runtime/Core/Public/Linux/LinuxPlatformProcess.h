@@ -19,7 +19,9 @@ struct FLinuxPlatformProcess : public FUnixPlatformProcess
 	static CORE_API const TCHAR* GetBinariesSubdirectory();
 	static CORE_API EWaitAndForkResult WaitAndFork();
 	static CORE_API void ApplyRealtimeGameThreadHints();
+	static CORE_API void TeardownGameThread();
 	static CORE_API void SetupRenderThread();
+	static CORE_API void TeardownRenderThread();
 };
 
 typedef FLinuxPlatformProcess FPlatformProcess;

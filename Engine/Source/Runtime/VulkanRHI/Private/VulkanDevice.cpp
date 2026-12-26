@@ -318,19 +318,32 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 	DeviceInfo.pEnabledFeatures = &PhysicalDeviceFeatures.Core_1_0;
 
 	bool bArmedDeviceInitSentinel = false;
+	bool bArmedHostCopySentinel = false;
+	const FRHIHardwareProbeResult CachedProbeBeforeDevice = FRHIHardwareProbeCache::GetActiveSessionResult();
+	const bool bHostCopyAlreadyVerifiedInCache = (CachedProbeBeforeDevice.Status == ERHIHardwareProbeStatus::Passed && CachedProbeBeforeDevice.bHostImageCopyVerified);
+	bool bHadPriorPassedProbe = false;
+	FRHIHardwareProbeResult PriorPassedProbe;
 	FString ArmedSentinelFingerprint;
 	if (OptionalDeviceExtensions.HasEXTHostImageCopy)
 	{
 		IConsoleVariable* HostImageCopyVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Vulkan.AllowHostImageCopy"));
 		const bool bHostImageCopyAutoProbe = (HostImageCopyVar != nullptr && HostImageCopyVar->GetInt() < 0);
-		const FRHIHardwareProbeResult ActiveProbe = FRHIHardwareProbeCache::GetActiveSessionResult();
-		if (bHostImageCopyAutoProbe && ActiveProbe.Status == ERHIHardwareProbeStatus::NotRun)
+		// Always arm the crash-watchdog sentinel whenever auto host-image-copy has NOT yet been
+		// verified for this exact hardware fingerprint (including when a prior Passed cache entry
+		// was recorded with host-image-copy disabled).
+		if (bHostImageCopyAutoProbe && !bHostCopyAlreadyVerifiedInCache)
 		{
+			if (CachedProbeBeforeDevice.Status == ERHIHardwareProbeStatus::Passed)
+			{
+				bHadPriorPassedProbe = true;
+				PriorPassedProbe = CachedProbeBeforeDevice;
+			}
 			// Fail-closed: arm the device-init watchdog BEFORE enabling VK_EXT_host_image_copy in VkDeviceCreateInfo.
 			if (FRHIHardwareProbeCache::ShouldAutoProbeEarly())
 			{
 				ArmedSentinelFingerprint = FRHIHardwareProbeCache::GetCanonicalFingerprint();
 				bArmedDeviceInitSentinel = FRHIHardwareProbeCache::BeginDeviceInitSentinel(ArmedSentinelFingerprint);
+				bArmedHostCopySentinel = bArmedDeviceInitSentinel;
 			}
 			if (!bArmedDeviceInitSentinel)
 			{
@@ -400,8 +413,13 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 			const bool bRDGMergeBlocksAsync = (!MergeRenderPassesVar || MergeRenderPassesVar->GetInt() != 0)
 				&& FDataDrivenShaderPlatformInfo::IsValid(GMaxRHIShaderPlatform)
 				&& RHIHasTiledGPU(GMaxRHIShaderPlatform);
+			const bool bActiveProbeHasEngineBenchmarks = ActiveProbe.bParallelProbeExecuted
+				|| ActiveProbe.bAsyncProbeExecuted
+				|| ActiveProbe.bFP16ProbeExecuted;
+			const bool bUnbenchmarkedForAsync = (ActiveProbe.Status == ERHIHardwareProbeStatus::NotRun)
+				|| (ActiveProbe.Status == ERHIHardwareProbeStatus::Passed && !bActiveProbeHasEngineBenchmarks);
 			const bool bLaunch1ProbeCandidate = (AsyncComputeMode < 0)
-				&& (ActiveProbe.Status == ERHIHardwareProbeStatus::NotRun)
+				&& bUnbenchmarkedForAsync
 				&& !bRDGMergeBlocksAsync
 				&& FRHIHardwareProbeCache::ShouldAutoProbeEarly();
 			const bool bAutoAsyncAllowed = (AsyncComputeMode < 0)
@@ -418,6 +436,14 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 				bool bAllowThisComputeQueue = true;
 				if (bLaunch1ProbeCandidate && !bArmedDeviceInitSentinel)
 				{
+					// Preserve any existing Passed probe record (e.g. host-copy-only verification from an earlier
+					// ES3.1/XR session) before overwriting the file with the temporary queue-init sentinel so we
+					// recommit it on success instead of deleting it when disarming.
+					if (ActiveProbe.Status == ERHIHardwareProbeStatus::Passed && !bHadPriorPassedProbe)
+					{
+						bHadPriorPassedProbe = true;
+						PriorPassedProbe = ActiveProbe;
+					}
 					// Fail-closed: arm a dedicated device-init watchdog sentinel before vkCreateDevice with a second queue family.
 					// If we cannot durably persist the sentinel, do NOT risk an unprotected Launch-1 dual-queue device creation.
 					ArmedSentinelFingerprint = FRHIHardwareProbeCache::GetCanonicalFingerprint();
@@ -497,11 +523,185 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 	}
 	VERIFYVULKANRESULT_EXPANDED(Result);
 
-	// vkCreateDevice succeeded cleanly: disarm the temporary device-init sentinel immediately so
-	// same-launch Engine micro-probing (or a skipped-probe exit) never mistakes it for a previous crash.
+	// If VK_EXT_host_image_copy is enabled under an armed watchdog sentinel, operationally verify
+	// a real 1x1 vkTransitionImageLayoutEXT + vkCopyMemoryToImageEXT BEFORE disarming the sentinel
+	// so a driver crash on the first host-copy call is captured and permanently blacklisted on next launch.
+	// Preserve any previously verified same-fingerprint cache status when host copy is simply disabled
+	// for this session (only an actual smoke-test failure invalidates it).
+	bool bHostCopyOperationalVerified = bHostCopyAlreadyVerifiedInCache;
+	if (OptionalDeviceExtensions.HasEXTHostImageCopy)
+	{
+		if (bArmedHostCopySentinel)
+		{
+			auto RunRepresentativeHostImageCopySmokeTest = [](VkPhysicalDevice InGpu, VkDevice InDevice) -> bool
+			{
+				if (VulkanDynamicAPI::vkTransitionImageLayoutEXT == nullptr || VulkanDynamicAPI::vkCopyMemoryToImageEXT == nullptr)
+				{
+					return false;
+				}
+				VkFormatProperties3 Props3;
+				ZeroVulkanStruct(Props3, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3);
+				VkFormatProperties2 Props2;
+				ZeroVulkanStruct(Props2, VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2);
+				Props2.pNext = &Props3;
+				VulkanRHI::vkGetPhysicalDeviceFormatProperties2(InGpu, VK_FORMAT_R8G8B8A8_UNORM, &Props2);
+				if ((Props3.optimalTilingFeatures & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT) != VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT)
+				{
+					return false;
+				}
+
+				VkImageCreateInfo ImgInfo;
+				ZeroVulkanStruct(ImgInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+				ImgInfo.imageType = VK_IMAGE_TYPE_2D;
+				ImgInfo.format = VK_FORMAT_R8G8B8A8_UNORM;
+				ImgInfo.extent = { 1, 1, 1 };
+				ImgInfo.mipLevels = 1;
+				ImgInfo.arrayLayers = 1;
+				ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+				ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+				ImgInfo.usage = VK_IMAGE_USAGE_HOST_TRANSFER_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+				ImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+				ImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+				VkImage ProbeImg = VK_NULL_HANDLE;
+				if (VulkanRHI::vkCreateImage(InDevice, &ImgInfo, VULKAN_CPU_ALLOCATOR, &ProbeImg) != VK_SUCCESS || ProbeImg == VK_NULL_HANDLE)
+				{
+					return false;
+				}
+
+				VkMemoryRequirements MemReqs{};
+				VulkanRHI::vkGetImageMemoryRequirements(InDevice, ProbeImg, &MemReqs);
+				VkPhysicalDeviceMemoryProperties MemProps{};
+				VulkanRHI::vkGetPhysicalDeviceMemoryProperties(InGpu, &MemProps);
+
+				uint32 ChosenMemType = UINT32_MAX;
+				for (uint32 Idx = 0; Idx < MemProps.memoryTypeCount; ++Idx)
+				{
+					if ((MemReqs.memoryTypeBits & (1u << Idx)) != 0u)
+					{
+						if (ChosenMemType == UINT32_MAX || (MemProps.memoryTypes[Idx].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u)
+						{
+							ChosenMemType = Idx;
+							if ((MemProps.memoryTypes[Idx].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u)
+							{
+								break;
+							}
+						}
+					}
+				}
+
+				VkDeviceMemory ProbeMem = VK_NULL_HANDLE;
+				bool bAllocatedMem = false;
+				bool bOk = false;
+				if (ChosenMemType != UINT32_MAX && MemReqs.size > 0)
+				{
+					VkMemoryAllocateInfo AllocInfo;
+					ZeroVulkanStruct(AllocInfo, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+					AllocInfo.allocationSize = MemReqs.size;
+					AllocInfo.memoryTypeIndex = ChosenMemType;
+					if (VulkanRHI::vkAllocateMemory(InDevice, &AllocInfo, VULKAN_CPU_ALLOCATOR, &ProbeMem) == VK_SUCCESS
+						&& ProbeMem != VK_NULL_HANDLE)
+					{
+						bAllocatedMem = true;
+						if (VulkanRHI::vkBindImageMemory(InDevice, ProbeImg, ProbeMem, 0) == VK_SUCCESS)
+						{
+							VkHostImageLayoutTransitionInfo TransInfo{};
+							TransInfo.sType = VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO;
+							TransInfo.image = ProbeImg;
+							TransInfo.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+							TransInfo.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+							TransInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+							const uint8 TestPixel[4] = { 0x11, 0x22, 0x33, 0xFF };
+							VkMemoryToImageCopy Region{};
+							Region.sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY;
+							Region.pHostPointer = TestPixel;
+							Region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+							Region.imageExtent = { 1, 1, 1 };
+
+							VkCopyMemoryToImageInfo CopyInfo{};
+							CopyInfo.sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO;
+							CopyInfo.dstImage = ProbeImg;
+							CopyInfo.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+							CopyInfo.regionCount = 1;
+							CopyInfo.pRegions = &Region;
+
+							if (VulkanRHI::vkTransitionImageLayoutEXT(InDevice, 1, &TransInfo) == VK_SUCCESS
+								&& VulkanRHI::vkCopyMemoryToImageEXT(InDevice, &CopyInfo) == VK_SUCCESS)
+							{
+								bOk = true;
+							}
+						}
+					}
+				}
+
+				if (ProbeImg != VK_NULL_HANDLE)
+				{
+					VulkanRHI::vkDestroyImage(InDevice, ProbeImg, VULKAN_CPU_ALLOCATOR);
+				}
+				if (bAllocatedMem)
+				{
+					VulkanRHI::vkFreeMemory(InDevice, ProbeMem, VULKAN_CPU_ALLOCATOR);
+				}
+				return bOk;
+			};
+
+			bHostCopyOperationalVerified = RunRepresentativeHostImageCopySmokeTest(Gpu, Device);
+			if (!bHostCopyOperationalVerified)
+			{
+				OptionalDeviceExtensions.HasEXTHostImageCopy = false;
+				UE_LOGF(LogVulkanRHI, Warning, "VulkanRHI: Representative VK_EXT_host_image_copy smoke test failed; disabling host image copy for this session.");
+			}
+		}
+		else
+		{
+			// Only certify operational verification if previously verified in cache;
+			// explicit forced enablement (r.Vulkan.AllowHostImageCopy=1) must NOT certify future auto launches without testing.
+			bHostCopyOperationalVerified = bHostCopyAlreadyVerifiedInCache;
+		}
+	}
+
+	// Atomically persist host-copy operational verification BEFORE disarming the sentinel:
+	// - If a prior Passed probe existed, preserve all AsyncCompute/Parallel/FP16 telemetry and update bHostImageCopyVerified.
+	// - If this is a first-run verification with no prior Passed record (including ES3.1 and XR launches where
+	//   the later SM5 GPU benchmark does not run), persist bHostImageCopyVerified=true immediately so verification
+	//   is not lost across restarts.
+	FRHIHardwareProbeCache::SetHostImageCopyDeviceVerified(bHostCopyOperationalVerified);
+	bool bProbeRecordPersisted = false;
+	if (bArmedDeviceInitSentinel && bHadPriorPassedProbe && !PriorPassedProbe.Fingerprint.IsEmpty())
+	{
+		if (bArmedHostCopySentinel)
+		{
+			PriorPassedProbe.bHostImageCopyVerified = bHostCopyOperationalVerified;
+		}
+		bProbeRecordPersisted = FRHIHardwareProbeCache::CommitResult(PriorPassedProbe);
+		if (!bProbeRecordPersisted)
+		{
+			UE_LOGF(LogVulkanRHI, Warning, "VulkanRHI: Failed to persist updated prior hardware probe result; preserving in-memory session telemetry and disarming temporary sentinel.");
+			FRHIHardwareProbeCache::SetActiveSessionResult(PriorPassedProbe);
+		}
+	}
+	else if (bArmedHostCopySentinel && bHostCopyOperationalVerified && !ArmedSentinelFingerprint.IsEmpty())
+	{
+		FRHIHardwareProbeResult HostCopyVerifiedRecord;
+		HostCopyVerifiedRecord.Status = ERHIHardwareProbeStatus::Passed;
+		HostCopyVerifiedRecord.Fingerprint = ArmedSentinelFingerprint;
+		HostCopyVerifiedRecord.NumCores = FPlatformMisc::NumberOfCores();
+		HostCopyVerifiedRecord.bHostImageCopyVerified = true;
+		bProbeRecordPersisted = FRHIHardwareProbeCache::CommitResult(HostCopyVerifiedRecord);
+		if (!bProbeRecordPersisted)
+		{
+			UE_LOGF(LogVulkanRHI, Warning, "VulkanRHI: Failed to persist host-image-copy verification record; disarming temporary sentinel.");
+		}
+	}
+
+	// vkCreateDevice + operational host-copy smoke test succeeded cleanly: disarm temporary device-init sentinel.
 	if (bArmedDeviceInitSentinel)
 	{
-		FRHIHardwareProbeCache::EndDeviceInitSentinel(ArmedSentinelFingerprint);
+		if (!bProbeRecordPersisted)
+		{
+			FRHIHardwareProbeCache::EndDeviceInitSentinel(ArmedSentinelFingerprint);
+		}
 		bArmedDeviceInitSentinel = false;
 	}
 
@@ -855,7 +1055,8 @@ void FVulkanDevice::SetupFormats()
 	MapFormatSupport(PF_A16B16G16R16, { VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT }, ComponentMappingRGBA, 8);
 	MapFormatSupport(PF_A8, { VK_FORMAT_R8_UNORM }, ComponentMapping000R);
 	MapFormatSupport(PF_R5G6B5_UNORM, { VK_FORMAT_R5G6B5_UNORM_PACK16 }, ComponentMappingRGBA);
-	MapFormatSupport(PF_B5G5R5A1_UNORM, { VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16, VK_FORMAT_B8G8R8A8_UNORM }, ComponentMappingRGBA);
+	// Do not map PF_B5G5R5A1_UNORM (A1R5G5B5 bit layout) to VK_FORMAT_R5G5B5A1_UNORM_PACK16 (different bit order).
+	MapFormatSupport(PF_B5G5R5A1_UNORM, { VK_FORMAT_A1R5G5B5_UNORM_PACK16, VK_FORMAT_B8G8R8A8_UNORM }, ComponentMappingRGBA);
 	MapFormatSupport(PF_R8G8B8A8, { VK_FORMAT_R8G8B8A8_UNORM }, ComponentMappingRGBA);
 	MapFormatSupport(PF_R8G8B8A8_UINT, { VK_FORMAT_R8G8B8A8_UINT }, ComponentMappingRGBA);
 	MapFormatSupport(PF_R8G8B8A8_SNORM, { VK_FORMAT_R8G8B8A8_SNORM }, ComponentMappingRGBA);
@@ -1226,8 +1427,8 @@ void FVulkanDevice::MapImageFormatSupport(FPixelFormatInfo& PixelFormatInfo, con
 		const VkFormat VulkanFormat = PrioritizedFormats[FormatIndex];
 		const VkFormatProperties& LocalFormatProperties = GetFormatProperties(VulkanFormat);
 
-		// Check for individual texture caps
-		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::AnyTexture | EPixelFormatCapabilities::TextureSample | EPixelFormatCapabilities::TextureLoad, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, false);
+		// Check for individual texture caps — require optimal-tiling support since ordinary Vulkan textures use VK_IMAGE_TILING_OPTIMAL.
+		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::AnyTexture | EPixelFormatCapabilities::TextureSample | EPixelFormatCapabilities::TextureLoad, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, true);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::DepthStencil, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, true);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::RenderTarget, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, true);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureBlendable, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT, true);
@@ -1250,10 +1451,12 @@ void FVulkanDevice::MapImageFormatSupport(FPixelFormatInfo& PixelFormatInfo, con
 		const EPixelFormatCapabilities StorageImageCaps = bSupportsTypedUAVLoad
 			? (EPixelFormatCapabilities::AllUAVFlags | EPixelFormatCapabilities::TextureStore)
 			: ((EPixelFormatCapabilities::AllUAVFlags & ~EPixelFormatCapabilities::TypedUAVLoad) | EPixelFormatCapabilities::TextureStore);
-		ConvertImageCap(LocalFormatProperties, StorageImageCaps, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, false);
+		// Require optimal-tiling support for storage image and linear filtering capabilities since
+		// 2D/3D/Cube/RenderTarget Vulkan textures use VK_IMAGE_TILING_OPTIMAL.
+		ConvertImageCap(LocalFormatProperties, StorageImageCaps, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, true);
 
-		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureAtomics, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, false);
-		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureFilterable, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, false);
+		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureAtomics, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, true);
+		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureFilterable, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, true);
 
 		if (EnumHasAllFlags(Capabilities, EPixelFormatCapabilities::AnyTexture))
 		{

@@ -247,7 +247,7 @@ public:
 	void Initialize(FRHICommandListBase& RHICmdList);
 
 	/** @returns A newly allocated buffer object large enough for the surface within the texture specified. */
-	MTL::Buffer* AllocSurface(const FRHILockTextureArgs& Arguments, uint32 MipBytes, uint32 DestStride);
+	MTL::Buffer* AllocSurface(const FRHILockTextureArgs& Arguments, uint32 MipBytes, uint32& DestStride);
 
 	/** Apply the data in Buffer to the surface specified.
 	 * Will also handle destroying SourceBuffer appropriately.

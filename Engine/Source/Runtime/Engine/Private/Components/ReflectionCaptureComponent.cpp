@@ -697,6 +697,10 @@ public:
 				{
 					uint32 DestPitch = 0;
 					uint8* DestBuffer = (uint8*)RHICmdList.GetAsImmediate().LockTextureCubeFace(TextureCubeRHI, CubeFace, 0, MipIndex, RLM_WriteOnly, DestPitch, false);
+					if (!DestBuffer)
+					{
+						continue;
+					}
 					
 					const int32 SourceIndex = MipBaseIndex + CubeFace * CubeFaceBytes;
 					const uint8* SourceBuffer = &SourceData[SourceIndex];
@@ -705,7 +709,7 @@ public:
 					{
 						FMemory::Memcpy(DestBuffer, SourceBuffer, CubeFaceBytes);
 					}
-					else
+					else if (DestPitch > SrcPitch)
 					{
 						// Copy data, taking the stride into account!
 						uint8* Src = (uint8*)SourceBuffer;

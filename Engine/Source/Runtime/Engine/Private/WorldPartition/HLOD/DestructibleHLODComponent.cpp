@@ -292,13 +292,14 @@ void UWorldPartitionDestructibleHLODComponent::UpdateVisibilityTexture()
 					FRHITexture* TextureRHI = TextureResource->GetTexture2DRHI();
 					FRHILockTextureArgs LockArgs = FRHILockTextureArgs::Lock2D(TextureRHI, 0, RLM_WriteOnly, false, false);
 					FRHILockTextureResult LockResult = RHICmdList.LockTexture(LockArgs);
+					if (LockResult.Data)
 					{
 						checkf(VisibilityTextureSize <= LockResult.Stride, TEXT("UpdateVisibilityTexture: copy dest (%d) is smaller than source (%d)"), LockResult.Stride, VisibilityTextureSize);
 						checkf(VisibilityTextureSize <= (uint32)VisibilityBuffer.Num(), TEXT("UpdateVisibilityTexture: Visibility texture size (%d) is greater than the visibility buffer size (%d)"), VisibilityTextureSize, VisibilityBuffer.Num());
 						uint32 CopyLen = FMath::Min(VisibilityTextureSize, FMath::Min(LockResult.Stride, (uint32)VisibilityBuffer.Num()));
 						FMemory::Memcpy((uint8*)LockResult.Data, VisibilityBuffer.GetData(), CopyLen);
+						RHICmdList.UnlockTexture(LockArgs);
 					}
-					RHICmdList.UnlockTexture(LockArgs);
 				});
 		}
 	}

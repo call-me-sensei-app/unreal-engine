@@ -19,6 +19,7 @@ uint32 FVulkanTextureViewDesc::GetHash() const
 	Hash = FCrc::TypeCrc32(ArraySliceIndex, Hash);
 	Hash = FCrc::TypeCrc32(NumArraySlices, Hash);
 	Hash = FCrc::TypeCrc32(bUseIdentitySwizzle, Hash);
+	Hash = FCrc::TypeCrc32(bIsDepthStencilAttachment, Hash);
 	Hash = FCrc::TypeCrc32(ImageUsageFlags, Hash);
 	Hash = FCrc::TypeCrc32(SamplerYcbcrConversion, Hash);
 	return Hash;
@@ -222,22 +223,22 @@ void FVulkanView::InitAsTextureView(const FVulkanContextArray& Contexts, VkImage
 
 	if (BindlessHandle.IsValid())
 	{
+		const bool bIsDepthStencilAttachment = VKHasAnyFlags(ViewDesc.AspectFlags, (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+			&& ViewDesc.bIsDepthStencilAttachment;
 		if (Device.GetBindlessDescriptorManager()->UseDescriptorHeaps())
 		{
-			const bool bIsDepthStencil = VKHasAnyFlags(ViewDesc.AspectFlags, (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
 			const VkImageDescriptorInfoEXT ImageDescriptorInfo = {
 				.sType = VK_STRUCTURE_TYPE_IMAGE_DESCRIPTOR_INFO_EXT,
 				.pNext = nullptr,
 				.pView = &ViewInfo,
-				.layout = (DescriptorType == ERHIDescriptorType::TextureUAV) ? VK_IMAGE_LAYOUT_GENERAL : bIsDepthStencil ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+				.layout = (DescriptorType == ERHIDescriptorType::TextureUAV) ? VK_IMAGE_LAYOUT_GENERAL : bIsDepthStencilAttachment ? VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 			};
 
 			Device.GetBindlessDescriptorManager()->UpdateDescriptor(Contexts, BindlessHandle, ImageDescriptorInfo, bImmediateUpdate);
 		}
 		else
 		{
-			const bool bDepthOrStencilAspect = (ViewDesc.AspectFlags & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
-			Device.GetBindlessDescriptorManager()->UpdateDescriptor(Contexts, BindlessHandle, TV.View, bDepthOrStencilAspect, bImmediateUpdate);
+			Device.GetBindlessDescriptorManager()->UpdateDescriptor(Contexts, BindlessHandle, TV.View, bIsDepthStencilAttachment, bImmediateUpdate);
 		}
 	}
 }

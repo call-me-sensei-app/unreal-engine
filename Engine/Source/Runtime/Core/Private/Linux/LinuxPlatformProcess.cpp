@@ -14,6 +14,7 @@
 #include "Misc/Parse.h"
 #include "HAL/FileManager.h"
 
+#include <atomic>
 #include <sys/prctl.h>
 
 const TCHAR* FLinuxPlatformProcess::BaseDir()
@@ -129,6 +130,9 @@ namespace LinuxPlatformProcessImpl
 		TEXT("Timer slack in nanoseconds passed to prctl(PR_SET_TIMERSLACK) for GameThread & RenderThread when r.Linux.ThreadQoS.Enable=1 (default 1000 = 1us)."),
 		ECVF_Default);
 
+	static thread_local unsigned long GOrigTimerSlackNs = 0;
+	static thread_local bool bHasTightenedTimerSlack = false;
+
 	static void ApplyLinuxRealtimeThreadHints()
 	{
 		if (GIsEditor || IsRunningCommandlet() || IsRunningDedicatedServer())
@@ -144,8 +148,41 @@ namespace LinuxPlatformProcessImpl
 			return;
 		}
 #if defined(PR_SET_TIMERSLACK)
+		if (!bHasTightenedTimerSlack)
+		{
+#if defined(PR_GET_TIMERSLACK)
+			const long OrigSlack = prctl(PR_GET_TIMERSLACK, 0, 0, 0, 0);
+			GOrigTimerSlackNs = (OrigSlack > 0) ? static_cast<unsigned long>(OrigSlack) : 50000ul;
+#else
+			GOrigTimerSlackNs = 50000ul;
+#endif
+		}
 		const unsigned long SlackNs = static_cast<unsigned long>(FMath::Clamp(CVarLinuxThreadTimerSlackNs.GetValueOnAnyThread(), 1, 500000));
-		(void)prctl(PR_SET_TIMERSLACK, SlackNs, 0, 0, 0);
+		if (prctl(PR_SET_TIMERSLACK, SlackNs, 0, 0, 0) == 0)
+		{
+			bHasTightenedTimerSlack = true;
+		}
+		else
+		{
+			static std::atomic<bool> bLoggedTimerSlackError{ false };
+			if (!bLoggedTimerSlackError.exchange(true, std::memory_order_relaxed))
+			{
+				UE_LOG(LogCore, Warning, TEXT("FLinuxPlatformProcess: prctl(PR_SET_TIMERSLACK, %lu) failed (errno=%d); continuing with default timer slack."), SlackNs, errno);
+			}
+		}
+#endif
+	}
+
+	static void RestoreLinuxRealtimeThreadHints()
+	{
+#if defined(PR_SET_TIMERSLACK)
+		if (bHasTightenedTimerSlack)
+		{
+			const unsigned long RestoreSlackNs = (GOrigTimerSlackNs > 0) ? GOrigTimerSlackNs : 50000ul;
+			(void)prctl(PR_SET_TIMERSLACK, RestoreSlackNs, 0, 0, 0);
+			bHasTightenedTimerSlack = false;
+			GOrigTimerSlackNs = 0;
+		}
 #endif
 	}
 }
@@ -155,7 +192,17 @@ void FLinuxPlatformProcess::ApplyRealtimeGameThreadHints()
 	LinuxPlatformProcessImpl::ApplyLinuxRealtimeThreadHints();
 }
 
+void FLinuxPlatformProcess::TeardownGameThread()
+{
+	LinuxPlatformProcessImpl::RestoreLinuxRealtimeThreadHints();
+}
+
 void FLinuxPlatformProcess::SetupRenderThread()
 {
 	LinuxPlatformProcessImpl::ApplyLinuxRealtimeThreadHints();
+}
+
+void FLinuxPlatformProcess::TeardownRenderThread()
+{
+	LinuxPlatformProcessImpl::RestoreLinuxRealtimeThreadHints();
 }

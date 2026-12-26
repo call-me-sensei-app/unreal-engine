@@ -201,11 +201,22 @@ void FSlateTexture2DRHIRef::SetTextureData(FRHICommandListImmediate& RHICmdList,
 	
 	uint32 DstStride = 0;
 	uint8* DstData = (uint8*)RHICmdList.LockTexture2D(GetTypedResource(), 0, RLM_WriteOnly, DstStride, false);
+	if (!DstData)
+	{
+		UE_LOG(LogSlate, Error, TEXT("FSlateTexture2DRHIRef::SetTextureData: Failed to lock texture (%ux%u, Format=%d)."), Width, Height, static_cast<int32>(PixelFormat));
+		return;
+	}
 
 	const uint32 NumBlocksX = (Width  + GPixelFormats[PixelFormat].BlockSizeX - 1) / GPixelFormats[PixelFormat].BlockSizeX;
 	const uint32 NumBlocksY = (Height + GPixelFormats[PixelFormat].BlockSizeY - 1) / GPixelFormats[PixelFormat].BlockSizeY;
 	const uint32 SrcStride = NumBlocksX * GPixelFormats[PixelFormat].BlockBytes;
 	ensure(SrcStride * NumBlocksY == Bytes.Num());
+	if (DstStride < SrcStride || Bytes.Num() < static_cast<int64>(SrcStride) * static_cast<int64>(NumBlocksY))
+	{
+		UE_LOG(LogSlate, Error, TEXT("FSlateTexture2DRHIRef::SetTextureData: Invalid lock stride or payload size (DstStride=%u < SrcStride=%u, Bytes=%d)."), DstStride, SrcStride, Bytes.Num());
+		RHICmdList.UnlockTexture2D(GetTypedResource(), 0, false);
+		return;
+	}
 
 	if (SrcStride == DstStride)
 	{

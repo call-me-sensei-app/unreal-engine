@@ -159,48 +159,54 @@ namespace ShadingEnergyConservationData
 		const uint32 DstBytesPerPixel = (b8bit? 1u : 2u) * ComponentCount;
 
 		// Write the contents of the texture with transcoding
-		uint32 DestStride;
+		uint32 DestStride = 0;
 		uint8* DestBuffer = (uint8*)RHICmdList.LockTexture2D(Texture, 0, RLM_WriteOnly, DestStride, false);
-		for (int32 y = 0; y < DataSize.Y; ++y)
+		if (DestBuffer)
 		{
-			for (int32 x = 0; x < DataSize.X; ++x)
-			{		
-				const FFloat16Color Value = DataView[x + y * DataSize.X];
-				if (b8bit)
+			if (DestStride >= static_cast<uint32>(DataSize.X) * DstBytesPerPixel)
+			{
+				for (int32 y = 0; y < DataSize.Y; ++y)
 				{
-					uint8* Dest  = (uint8*)(DestBuffer + x * DstBytesPerPixel + y * DestStride);
+					for (int32 x = 0; x < DataSize.X; ++x)
 					{
-						Dest[0] = uint8(FMath::Clamp(float(Value.R) * 0xFF, 0u, 0xFF));
-					}
-					if (ComponentCount > 1)
-					{
-						Dest[1] = uint8(FMath::Clamp(float(Value.G) * 0xFF, 0u, 0xFF));
-					}
-					if (ComponentCount > 2)
-					{
-						Dest[2] = uint8(FMath::Clamp(float(Value.B) * 0xFF, 0u, 0xFF));
-						Dest[3] = uint8(FMath::Clamp(float(Value.A) * 0xFF, 0u, 0xFF));
-					}
-				}
-				else
-				{
-					uint16* Dest = (uint16*)(DestBuffer + x * DstBytesPerPixel + y * DestStride);
-					{
-						Dest[0] = uint16(FMath::Clamp(float(Value.R) * 0xFFFF, 0u, 0xFFFF));
-					}
-					if (ComponentCount > 1)
-					{
-						Dest[1] = uint16(FMath::Clamp(float(Value.G) * 0xFFFF, 0u, 0xFFFF));
-					}
-					if (ComponentCount > 2)
-					{
-						Dest[2] = uint16(FMath::Clamp(float(Value.B) * 0xFFFF, 0u, 0xFFFF));
-						Dest[3] = uint16(FMath::Clamp(float(Value.A) * 0xFFFF, 0u, 0xFFFF));
+						const FFloat16Color Value = DataView[x + y * DataSize.X];
+						if (b8bit)
+						{
+							uint8* Dest  = (uint8*)(DestBuffer + x * DstBytesPerPixel + y * DestStride);
+							{
+								Dest[0] = uint8(FMath::Clamp(float(Value.R) * 0xFF, 0u, 0xFF));
+							}
+							if (ComponentCount > 1)
+							{
+								Dest[1] = uint8(FMath::Clamp(float(Value.G) * 0xFF, 0u, 0xFF));
+							}
+							if (ComponentCount > 2)
+							{
+								Dest[2] = uint8(FMath::Clamp(float(Value.B) * 0xFF, 0u, 0xFF));
+								Dest[3] = uint8(FMath::Clamp(float(Value.A) * 0xFF, 0u, 0xFF));
+							}
+						}
+						else
+						{
+							uint16* Dest = (uint16*)(DestBuffer + x * DstBytesPerPixel + y * DestStride);
+							{
+								Dest[0] = uint16(FMath::Clamp(float(Value.R) * 0xFFFF, 0u, 0xFFFF));
+							}
+							if (ComponentCount > 1)
+							{
+								Dest[1] = uint16(FMath::Clamp(float(Value.G) * 0xFFFF, 0u, 0xFFFF));
+							}
+							if (ComponentCount > 2)
+							{
+								Dest[2] = uint16(FMath::Clamp(float(Value.B) * 0xFFFF, 0u, 0xFFFF));
+								Dest[3] = uint16(FMath::Clamp(float(Value.A) * 0xFFFF, 0u, 0xFFFF));
+							}
+						}
 					}
 				}
 			}
+			RHICmdList.UnlockTexture2D(Texture, 0, false);
 		}
-		RHICmdList.UnlockTexture2D(Texture, 0, false);
 
 		// Release CPU data which are no longer needed
 		#if !WITH_EDITORONLY_DATA

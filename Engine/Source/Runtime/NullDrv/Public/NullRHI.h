@@ -219,22 +219,33 @@ public:
 
 	struct FNullTextureInitializer : public FRHITextureInitializer
 	{
-		FNullTextureInitializer(FRHICommandListBase& RHICmdList, FRHITexture* Texture, void* InWritableData, uint64 InWritableDataSize)
-			: FRHITextureInitializer(RHICmdList, Texture, InWritableData, InWritableDataSize,
-				[Texture = TRefCountPtr<FRHITexture>(Texture)](FRHICommandListBase&) mutable
+		FNullTextureInitializer(FRHICommandListBase& RHICmdList, FRHITexture* Texture, TSharedPtr<uint8> InOwnedStorage, uint64 InWritableDataSize)
+			: FRHITextureInitializer(RHICmdList, Texture, InOwnedStorage.Get(), InWritableDataSize,
+				[Texture = TRefCountPtr<FRHITexture>(Texture), OwnedStorage = InOwnedStorage](FRHICommandListBase&) mutable
 				{
+					OwnedStorage.Reset();
 					return MoveTemp(Texture);
 				},
-				[Texture = TRefCountPtr<FRHITexture>(Texture), WritableData = InWritableData](FRHITextureInitializer::FSubresourceIndex SubresourceIndex)
+				[Texture = TRefCountPtr<FRHITexture>(Texture), OwnedStorage = InOwnedStorage, WritableCapacity = InWritableDataSize](FRHITextureInitializer::FSubresourceIndex SubresourceIndex)
 				{
+					FRHITextureSubresourceInitializer Result{};
+					uint8* const WritableData = OwnedStorage.Get();
+					if (!WritableData || WritableCapacity == 0)
+					{
+						return Result;
+					}
 					const FRHITextureDesc& TextureDesc = Texture->GetDesc();
-
+					uint64 Offset = 0;
 					uint64 SubresourceStride = 0;
 					uint64 SubresourceSize = 0;
-					const uint64 Offset = UE::RHITextureUtils::CalculateSubresourceOffset(TextureDesc, SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, SubresourceStride, SubresourceSize);
+					if (!UE::RHITextureUtils::CalculateCheckedSubresourceOffset(TextureDesc, SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, Offset, SubresourceStride, SubresourceSize)
+						|| SubresourceSize > WritableCapacity
+						|| Offset > (WritableCapacity - SubresourceSize))
+					{
+						return Result;
+					}
 
-					FRHITextureSubresourceInitializer Result{};
-					Result.Data = reinterpret_cast<uint8*>(WritableData) + Offset;
+					Result.Data = WritableData + Offset;
 					Result.Stride = SubresourceStride;
 					Result.Size = SubresourceSize;
 
@@ -253,18 +264,40 @@ public:
 			CreateDesc.BulkData->Discard();
 		}
 
-		void* WritableData = nullptr;
+		// Give each outstanding initializer independently owned scratch storage rather than aliasing
+		// GetStaticBuffer(), which can be reallocated by any subsequent larger allocation.
+		TSharedPtr<uint8> OwnedStorage;
 		uint64 WritableDataSize = 0;
 
 		if (CreateDesc.InitAction == ERHITextureInitAction::Initializer)
 		{
-			WritableDataSize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
-			WritableData = GetStaticBuffer(WritableDataSize);
+			if (UE::RHITextureUtils::CalculateCheckedTextureSize(CreateDesc, WritableDataSize) && WritableDataSize > 0)
+			{
+				if (uint8* RawMem = reinterpret_cast<uint8*>(FMemory::Malloc(WritableDataSize, 16)))
+				{
+					FMemory::Memzero(RawMem, WritableDataSize);
+					OwnedStorage = TSharedPtr<uint8>(RawMem, [](uint8* Ptr)
+					{
+						if (Ptr)
+						{
+							FMemory::Free(Ptr);
+						}
+					});
+				}
+				else
+				{
+					WritableDataSize = 0;
+				}
+			}
+			else
+			{
+				WritableDataSize = 0;
+			}
 		}
 
 		FRHITexture* Texture = new FNullTexture(CreateDesc);
 
-		return FNullTextureInitializer(RHICmdList, Texture, WritableData, WritableDataSize);
+		return FNullTextureInitializer(RHICmdList, Texture, MoveTemp(OwnedStorage), WritableDataSize);
 	}
 
 	virtual FTextureRHIRef RHIAsyncCreateTexture2D(uint32 SizeX, uint32 SizeY, uint8 Format, uint32 NumMips, ETextureCreateFlags Flags, ERHIAccess InResourceState, void** InitialMipData, uint32 NumInitialMips, const TCHAR* DebugName, FGraphEventRef& OutCompletionEvent) final override

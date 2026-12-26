@@ -3,6 +3,7 @@
 
 #include "Performance/AdaptiveThermalGovernor.h"
 
+#include "Containers/StringConv.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "Engine/Engine.h"
 #include "HAL/IConsoleManager.h"
@@ -29,16 +30,23 @@
 #endif
 
 #if PLATFORM_WINDOWS
-#include "Windows/WindowsPlatformMisc.h"
+#include "Windows/WindowsHWrapper.h"
 #endif
 
 #if PLATFORM_LINUX
-#include "Async/Async.h"
-#include "Containers/StringConv.h"
 #include "HAL/PlatformProcess.h"
 #include <atomic>
-#include <dirent.h>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
 #include <fcntl.h>
+#include <new>
+#include <pthread.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -425,245 +433,867 @@ const TCHAR* FAdaptiveThermalGovernor::LexToString(EThermalGovernorLevel Level)
 	}
 }
 
+namespace ThermalGovernorPure
+{
+	static constexpr int32 DefaultLinuxAmbientBaselineMilliC = 45000;
+
+	// Zero-dependency pure C/ASCII helpers shared by both public UE tests and the isolated Linux
+	// POSIX worker thread (which performs zero UE allocator, GMalloc, FString, or C++ static calls).
+	static inline float ComputeHeadroomFromMilliC(int32 CurrentMilliC, int32 TripMilliC, int32 AmbientBaselineMilliC)
+	{
+		if (CurrentMilliC <= 0 || CurrentMilliC > 150000 || TripMilliC <= AmbientBaselineMilliC + 10000 || TripMilliC > 150000)
+		{
+			return -1.0f;
+		}
+		const float Span = static_cast<float>(TripMilliC - AmbientBaselineMilliC);
+		const float Normalized = static_cast<float>(CurrentMilliC - AmbientBaselineMilliC) / Span;
+		return (Normalized < 0.0f) ? 0.0f : ((Normalized > 1.25f) ? 1.25f : Normalized);
+	}
+
+	static inline char AsciiToLower(char C)
+	{
+		return (C >= 'A' && C <= 'Z') ? static_cast<char>(C + ('a' - 'A')) : C;
+	}
+
+	static inline bool AsciiIsSpace(char C)
+	{
+		return C == ' ' || C == '\t' || C == '\r' || C == '\n' || C == '\v' || C == '\f';
+	}
+
+	static inline void AsciiTrimAndLower(const char* Src, char* OutBuf, size_t OutCap)
+	{
+		if (!OutBuf || OutCap == 0)
+		{
+			return;
+		}
+		OutBuf[0] = '\0';
+		if (!Src)
+		{
+			return;
+		}
+		while (*Src && AsciiIsSpace(*Src))
+		{
+			++Src;
+		}
+		size_t Len = 0;
+		while (Src[Len] != '\0')
+		{
+			++Len;
+		}
+		while (Len > 0 && AsciiIsSpace(Src[Len - 1]))
+		{
+			--Len;
+		}
+		const size_t CopyLen = (Len < (OutCap - 1)) ? Len : (OutCap - 1);
+		for (size_t Idx = 0; Idx < CopyLen; ++Idx)
+		{
+			OutBuf[Idx] = AsciiToLower(Src[Idx]);
+		}
+		OutBuf[CopyLen] = '\0';
+	}
+
+	static inline bool AsciiContainsLower(const char* LowerHaystack, const char* LowerNeedle)
+	{
+		if (!LowerHaystack || !LowerNeedle || !LowerNeedle[0])
+		{
+			return false;
+		}
+		for (size_t i = 0; LowerHaystack[i] != '\0'; ++i)
+		{
+			size_t j = 0;
+			while (LowerNeedle[j] != '\0' && LowerHaystack[i + j] == LowerNeedle[j])
+			{
+				++j;
+			}
+			if (LowerNeedle[j] == '\0')
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	static inline bool AsciiEqualsLower(const char* LowerA, const char* LowerB)
+	{
+		if (!LowerA || !LowerB)
+		{
+			return false;
+		}
+		size_t i = 0;
+		while (LowerA[i] != '\0' && LowerB[i] != '\0')
+		{
+			if (LowerA[i] != LowerB[i])
+			{
+				return false;
+			}
+			++i;
+		}
+		return LowerA[i] == '\0' && LowerB[i] == '\0';
+	}
+
+	static inline bool IsEligibleLinuxThermalZoneTypeAscii(const char* ZoneType)
+	{
+		char Lower[256];
+		AsciiTrimAndLower(ZoneType, Lower, sizeof(Lower));
+		if (Lower[0] == '\0')
+		{
+			return false;
+		}
+		if (AsciiContainsLower(Lower, "wifi") || AsciiContainsLower(Lower, "iwl") || AsciiContainsLower(Lower, "nvme")
+			|| AsciiContainsLower(Lower, "battery") || AsciiContainsLower(Lower, "charger") || AsciiContainsLower(Lower, "skin")
+			|| AsciiContainsLower(Lower, "ambient") || AsciiContainsLower(Lower, "pch") || AsciiContainsLower(Lower, "b0d4"))
+		{
+			return false;
+		}
+		return AsciiContainsLower(Lower, "x86_pkg") || AsciiContainsLower(Lower, "coretemp") || AsciiContainsLower(Lower, "k10temp")
+			|| AsciiContainsLower(Lower, "zenpower") || AsciiContainsLower(Lower, "amdgpu") || AsciiContainsLower(Lower, "radeon")
+			|| AsciiContainsLower(Lower, "nouveau") || AsciiContainsLower(Lower, "cpu") || AsciiContainsLower(Lower, "gpu")
+			|| AsciiContainsLower(Lower, "soc") || AsciiContainsLower(Lower, "apu") || AsciiContainsLower(Lower, "tdie")
+			|| AsciiContainsLower(Lower, "tctl") || AsciiContainsLower(Lower, "tsens");
+	}
+
+	static inline bool IsSystemBatteryPowerSupplyAscii(const char* SupplyType, const char* Scope)
+	{
+		char LowerType[64];
+		AsciiTrimAndLower(SupplyType, LowerType, sizeof(LowerType));
+		if (!AsciiEqualsLower(LowerType, "battery"))
+		{
+			return false;
+		}
+		char LowerScope[64];
+		AsciiTrimAndLower(Scope, LowerScope, sizeof(LowerScope));
+		return (LowerScope[0] == '\0') || AsciiEqualsLower(LowerScope, "system");
+	}
+}
+
 float FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(int32 CurrentMilliC, int32 TripMilliC, int32 AmbientBaselineMilliC)
 {
-	// Reject bogus/uninitialized sysfs readings (e.g. 0 mC, negative, or > 150C sensor faults)
-	if (CurrentMilliC <= 0 || CurrentMilliC > 150000 || TripMilliC <= AmbientBaselineMilliC + 10000 || TripMilliC > 150000)
-	{
-		return -1.0f;
-	}
-	const float Span = static_cast<float>(TripMilliC - AmbientBaselineMilliC);
-	const float Normalized = static_cast<float>(CurrentMilliC - AmbientBaselineMilliC) / Span;
-	return FMath::Clamp(Normalized, 0.0f, 1.25f);
+	return ThermalGovernorPure::ComputeHeadroomFromMilliC(CurrentMilliC, TripMilliC, AmbientBaselineMilliC);
 }
 
 bool FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(const FString& ZoneType)
 {
-	const FString Lower = ZoneType.TrimStartAndEnd().ToLower();
-	if (Lower.IsEmpty())
-	{
-		return false;
-	}
-	// Explicitly exclude non-SoC peripherals & noisy board/Wi-Fi/NVMe/skin sensors
-	if (Lower.Contains(TEXT("wifi")) || Lower.Contains(TEXT("iwl")) || Lower.Contains(TEXT("nvme"))
-		|| Lower.Contains(TEXT("battery")) || Lower.Contains(TEXT("charger")) || Lower.Contains(TEXT("skin"))
-		|| Lower.Contains(TEXT("ambient")) || Lower.Contains(TEXT("pch")) || Lower.Contains(TEXT("b0d4")))
-	{
-		return false;
-	}
-	return Lower.Contains(TEXT("x86_pkg")) || Lower.Contains(TEXT("coretemp")) || Lower.Contains(TEXT("k10temp"))
-		|| Lower.Contains(TEXT("zenpower")) || Lower.Contains(TEXT("amdgpu")) || Lower.Contains(TEXT("radeon"))
-		|| Lower.Contains(TEXT("nouveau")) || Lower.Contains(TEXT("cpu")) || Lower.Contains(TEXT("gpu"))
-		|| Lower.Contains(TEXT("soc")) || Lower.Contains(TEXT("apu")) || Lower.Contains(TEXT("tdie"))
-		|| Lower.Contains(TEXT("tctl")) || Lower.Contains(TEXT("tsens"));
+	return ThermalGovernorPure::IsEligibleLinuxThermalZoneTypeAscii(TCHAR_TO_UTF8(*ZoneType));
 }
 
 bool FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(const FString& SupplyType, const FString& Scope)
 {
-	if (!SupplyType.TrimStartAndEnd().Equals(TEXT("Battery"), ESearchCase::IgnoreCase))
-	{
-		return false;
-	}
-	const FString TrimmedScope = Scope.TrimStartAndEnd();
-	// Exclude wireless mice/controllers/headsets (scope == "Device"); accept empty or "System"
-	return TrimmedScope.IsEmpty() || TrimmedScope.Equals(TEXT("System"), ESearchCase::IgnoreCase);
+	return ThermalGovernorPure::IsSystemBatteryPowerSupplyAscii(TCHAR_TO_UTF8(*SupplyType), TCHAR_TO_UTF8(*Scope));
+}
+
+bool FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(uint8 ACLineStatus, uint8 SystemStatusFlag)
+{
+	// Win32 SYSTEM_POWER_STATUS:
+	//   ACLineStatus: 0 = Offline (DC battery), 1 = Online (AC power), 255 = Unknown
+	//   SystemStatusFlag: bit 0 (1) = Battery Saver is on, 0 = Battery Saver is off
+	const bool bDischargingOnBattery = (ACLineStatus == 0);
+	const bool bBatterySaverOn = ((SystemStatusFlag & 0x1u) != 0u);
+	return bDischargingOnBattery || bBatterySaverOn;
 }
 
 #if PLATFORM_LINUX
 namespace LinuxThermalAsync
 {
+	static constexpr int32_t kMaxZones = 32;
+	static constexpr int32_t kMaxBatteries = 8;
+	static constexpr size_t kMaxPathLen = 256;
+
 	struct FCachedLinuxThermalZone
 	{
-		FString TempPath;
-		int32 TripMilliC = 95000;
+		char TempPath[kMaxPathLen];
+		int32_t TripMilliC;
 	};
 
-	static TArray<FCachedLinuxThermalZone> GCachedZones;
-	static TArray<FString> GCachedSystemBatteryStatusPaths;
-	static std::atomic<bool> GLinuxDiscoveryDone{ false };
-	static std::atomic<bool> GLinuxPollInFlight{ false };
-	static std::atomic<bool> GLinuxShutdown{ false };
-	static std::atomic<float> GLinuxCachedHeadroom{ -1.0f };
-	static std::atomic<bool> GLinuxCachedBattery{ false };
+	// Direct-mmap state shared with an isolated POSIX pthread (never on UE TaskGraph; worker body
+	// performs zero UE allocator/GMalloc/FString/TArray/FPlatformTime/opendir calls).
+	// Explicitly placement-constructed via `new (RawMem) FLinuxThermalAsyncState()` and explicitly
+	// destroyed prior to `::munmap()` to satisfy C++20 object-lifetime rules for std::atomic fields.
+	// On normal exit, ShutdownAsyncPoll wakes and joins the thread cleanly; if a wedged kernel ACPI
+	// driver stalls read() past the 250ms CV wait budget, ShutdownAsyncPoll detaches the thread and
+	// drops its ref so engine exit never hangs.
+	struct FLinuxThermalAsyncState
+	{
+		FCachedLinuxThermalZone CachedZones[kMaxZones]{};
+		int32_t NumCachedZones = 0;
+		char CachedBatteryStatusPaths[kMaxBatteries][kMaxPathLen]{};
+		int32_t NumCachedBatteries = 0;
+		double LastDiscoveryMonoSec = -1000.0;
+		int32_t ConsecutiveReadFailures = 0;
+		bool bHasCompletedDiscovery = false;
+		bool bBatteryDiscoverySucceeded = false;
+
+		pthread_mutex_t Mutex{};
+		pthread_cond_t WakeCV{};
+		pthread_cond_t ExitCV{};
+		bool bPollRequested = false;
+		bool bThreadExited = false;
+
+		std::atomic<bool> bShutdown{ false };
+		std::atomic<uint32_t> RefCount{ 2u };
+		std::atomic<float> CachedHeadroom{ -1.0f };
+		std::atomic<bool> CachedBattery{ false };
+		std::atomic<double> LastThermalSampleMonoSec{ -1000.0 };
+		std::atomic<double> LastBatterySampleMonoSec{ -1000.0 };
+	};
+
+	// Raw trivial globals only (zero non-trivial static destructors).
+	static FLinuxThermalAsyncState* GState = nullptr;
+	static pthread_t GWorkerThread{};
+	static bool GHasWorkerThread = false;
+	static bool GShutdownRequested = false;
+
+	static double GetMonotonicSeconds()
+	{
+		struct timespec Ts{};
+		if (::clock_gettime(CLOCK_MONOTONIC, &Ts) != 0)
+		{
+			return 0.0;
+		}
+		return static_cast<double>(Ts.tv_sec) + (static_cast<double>(Ts.tv_nsec) * 1e-9);
+	}
+
+	static void DestroyAndUnmapState(FLinuxThermalAsyncState* State)
+	{
+		if (!State)
+		{
+			return;
+		}
+		State->~FLinuxThermalAsyncState();
+		::munmap(State, sizeof(FLinuxThermalAsyncState));
+	}
+
+	static void ReleaseState(FLinuxThermalAsyncState* State)
+	{
+		if (!State)
+		{
+			return;
+		}
+		if (State->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1u)
+		{
+			::pthread_cond_destroy(&State->ExitCV);
+			::pthread_cond_destroy(&State->WakeCV);
+			::pthread_mutex_destroy(&State->Mutex);
+			DestroyAndUnmapState(State);
+		}
+	}
+
+	enum class ELinuxSysfsReadResult : uint8
+	{
+		Ok,
+		NotFound,
+		Error
+	};
 
 	// Linux /sys/ pseudo-files report st_size == PAGE_SIZE (4096) via fstat() while returning only
-	// a few bytes from read(). UE's FFileHelper::LoadFileToString treats short reads vs cached st_size
-	// as errors and logs ReadFile warnings; read sysfs directly with POSIX open/read like UnixPlatformMisc.
-	static bool ReadLinuxSysfsSmallFile(const FString& Path, FString& OutText)
+	// a few bytes from read(). Read directly with POSIX open/read into a stack buffer (zero heap alloc).
+	static ELinuxSysfsReadResult ReadLinuxSysfsSmallFileEx(const char* Path, char* OutBuf, size_t OutCap)
 	{
-		OutText.Reset();
-		FTCHARToUTF8 PathUtf8(*Path);
-		const int Fd = ::open(PathUtf8.Get(), O_RDONLY | O_CLOEXEC);
+		if (!Path || !OutBuf || OutCap < 2)
+		{
+			return ELinuxSysfsReadResult::Error;
+		}
+		OutBuf[0] = '\0';
+		errno = 0;
+		const int Fd = ::open(Path, O_RDONLY | O_CLOEXEC);
 		if (Fd < 0)
 		{
-			return false;
+			return (errno == ENOENT || errno == ENOTDIR) ? ELinuxSysfsReadResult::NotFound : ELinuxSysfsReadResult::Error;
 		}
-		char Buffer[256];
-		const ssize_t BytesRead = ::read(Fd, Buffer, sizeof(Buffer) - 1);
+		char RawBuf[256];
+		const ssize_t BytesRead = ::read(Fd, RawBuf, sizeof(RawBuf) - 1);
+		const int ReadErrno = errno;
 		::close(Fd);
 		if (BytesRead <= 0)
 		{
+			return (BytesRead < 0 && (ReadErrno == ENOENT || ReadErrno == ENOTDIR))
+				? ELinuxSysfsReadResult::NotFound
+				: ELinuxSysfsReadResult::Error;
+		}
+		if (static_cast<size_t>(BytesRead) >= (sizeof(RawBuf) - 1))
+		{
+			// Reject potentially truncated sysfs attributes rather than guessing from partial text.
+			return ELinuxSysfsReadResult::Error;
+		}
+		RawBuf[BytesRead] = '\0';
+
+		const char* Start = RawBuf;
+		while (*Start && ThermalGovernorPure::AsciiIsSpace(*Start))
+		{
+			++Start;
+		}
+		size_t Len = ::strlen(Start);
+		while (Len > 0 && ThermalGovernorPure::AsciiIsSpace(Start[Len - 1]))
+		{
+			--Len;
+		}
+		if (Len == 0 || Len >= OutCap)
+		{
+			return ELinuxSysfsReadResult::Error;
+		}
+		::memcpy(OutBuf, Start, Len);
+		OutBuf[Len] = '\0';
+		return ELinuxSysfsReadResult::Ok;
+	}
+
+	static bool ReadLinuxSysfsSmallFile(const char* Path, char* OutBuf, size_t OutCap)
+	{
+		return ReadLinuxSysfsSmallFileEx(Path, OutBuf, OutCap) == ELinuxSysfsReadResult::Ok;
+	}
+
+	static bool ParseInt32Strict(const char* Str, int32_t& OutVal)
+	{
+		if (!Str || !Str[0])
+		{
 			return false;
 		}
-		Buffer[BytesRead] = '\0';
-		OutText = FString(UTF8_TO_TCHAR(Buffer));
-		OutText.TrimStartAndEndInline();
-		return !OutText.IsEmpty();
+		char* EndPtr = nullptr;
+		errno = 0;
+		const long Val = ::strtol(Str, &EndPtr, 10);
+		if (EndPtr == Str || *EndPtr != '\0' || errno == ERANGE || Val < INT32_MIN || Val > INT32_MAX)
+		{
+			return false;
+		}
+		OutVal = static_cast<int32_t>(Val);
+		return true;
 	}
 
-	static void ListLinuxSysfsDirectoryEntries(const char* DirPath, const char* PrefixFilter, TArray<FString>& OutNames)
+	struct FLinuxDirent64
 	{
-		OutNames.Reset();
-		DIR* Dir = ::opendir(DirPath);
-		if (!Dir)
+		uint64_t d_ino;
+		int64_t d_off;
+		unsigned short d_reclen;
+		unsigned char d_type;
+		char d_name[1];
+	};
+
+	// Enumerate sysfs directory entries directly via SYS_getdents64 into a stack buffer (zero malloc/opendir).
+	// Returns true iff the directory opened and enumerated to EOF without error.
+	template <typename CallbackType>
+	static bool ForEachLinuxSysfsDirEntry(const char* DirPath, const char* PrefixFilter, const FLinuxThermalAsyncState& State, CallbackType&& Callback)
+	{
+		const int DirFd = ::open(DirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (DirFd < 0)
+		{
+			return false;
+		}
+		bool bEnumeratedOk = true;
+		const size_t PrefixLen = PrefixFilter ? ::strlen(PrefixFilter) : 0;
+		alignas(8) char DentBuf[4096];
+		while (!State.bShutdown.load(std::memory_order_acquire))
+		{
+			const long BytesRead = ::syscall(SYS_getdents64, DirFd, DentBuf, sizeof(DentBuf));
+			if (BytesRead < 0)
+			{
+				bEnumeratedOk = false;
+				break;
+			}
+			if (BytesRead == 0)
+			{
+				break;
+			}
+			long Pos = 0;
+			while (Pos < BytesRead && !State.bShutdown.load(std::memory_order_acquire))
+			{
+				const FLinuxDirent64* Entry = reinterpret_cast<const FLinuxDirent64*>(DentBuf + Pos);
+				if (Entry->d_reclen == 0 || (Pos + static_cast<long>(Entry->d_reclen)) > BytesRead)
+				{
+					bEnumeratedOk = false;
+					break;
+				}
+				const char* Name = Entry->d_name;
+				if (Name[0] != '\0' && Name[0] != '.')
+				{
+					if (PrefixLen == 0 || ::strncmp(Name, PrefixFilter, PrefixLen) == 0)
+					{
+						Callback(Name);
+					}
+				}
+				Pos += static_cast<long>(Entry->d_reclen);
+			}
+		}
+		::close(DirFd);
+		return bEnumeratedOk && !State.bShutdown.load(std::memory_order_acquire);
+	}
+
+	static void DiscoverLinuxSysfs(FLinuxThermalAsyncState& State)
+	{
+		if (State.bShutdown.load(std::memory_order_acquire))
 		{
 			return;
 		}
-		const size_t PrefixLen = PrefixFilter ? FCStringAnsi::Strlen(PrefixFilter) : 0;
-		while (struct dirent* Entry = ::readdir(Dir))
-		{
-			if (!Entry->d_name[0] || Entry->d_name[0] == '.')
-			{
-				continue;
-			}
-			if (PrefixLen > 0 && FCStringAnsi::Strncmp(Entry->d_name, PrefixFilter, PrefixLen) != 0)
-			{
-				continue;
-			}
-			OutNames.Add(FString(UTF8_TO_TCHAR(Entry->d_name)));
-		}
-		::closedir(Dir);
-	}
 
-	static void DiscoverLinuxSysfsOnce()
-	{
-		if (GLinuxDiscoveryDone.exchange(true, std::memory_order_acq_rel))
-		{
-			return;
-		}
-		GCachedZones.Reset();
-		GCachedSystemBatteryStatusPaths.Reset();
+		State.NumCachedZones = 0;
+		State.NumCachedBatteries = 0;
+		State.bBatteryDiscoverySucceeded = false;
 
-		TArray<FString> Zones;
-		ListLinuxSysfsDirectoryEntries("/sys/class/thermal", "thermal_zone", Zones);
-		for (const FString& ZoneName : Zones)
+		ForEachLinuxSysfsDirEntry("/sys/class/thermal", "thermal_zone", State, [&State](const char* ZoneName)
 		{
-			const FString ZoneDir = FString::Printf(TEXT("/sys/class/thermal/%s"), *ZoneName);
-			FString ZoneType;
-			if (!ReadLinuxSysfsSmallFile(ZoneDir + TEXT("/type"), ZoneType)
-				|| !FAdaptiveThermalGovernor::IsEligibleLinuxThermalZoneType(ZoneType))
+			if (State.NumCachedZones >= kMaxZones || State.bShutdown.load(std::memory_order_acquire))
 			{
-				continue;
+				return;
+			}
+			char PathBuf[kMaxPathLen];
+			const int TypeLen = ::snprintf(PathBuf, sizeof(PathBuf), "/sys/class/thermal/%s/type", ZoneName);
+			if (TypeLen <= 0 || static_cast<size_t>(TypeLen) >= sizeof(PathBuf))
+			{
+				return;
+			}
+			char ZoneType[128];
+			if (!ReadLinuxSysfsSmallFile(PathBuf, ZoneType, sizeof(ZoneType))
+				|| !ThermalGovernorPure::IsEligibleLinuxThermalZoneTypeAscii(ZoneType))
+			{
+				return;
 			}
 
-			int32 HighestPassiveTrip = 0;
-			int32 LowestCriticalTrip = 0;
-			for (int32 TripIdx = 0; TripIdx < 8; ++TripIdx)
+			int32_t HighestPassiveTrip = 0;
+			int32_t LowestCriticalTrip = 0;
+			for (int32_t TripIdx = 0; TripIdx < 8 && !State.bShutdown.load(std::memory_order_acquire); ++TripIdx)
 			{
-				FString TripType;
-				FString TripTempStr;
-				if (!ReadLinuxSysfsSmallFile(FString::Printf(TEXT("%s/trip_point_%d_type"), *ZoneDir, TripIdx), TripType)
-					|| !ReadLinuxSysfsSmallFile(FString::Printf(TEXT("%s/trip_point_%d_temp"), *ZoneDir, TripIdx), TripTempStr))
+				char TripTypePath[kMaxPathLen];
+				char TripTempPath[kMaxPathLen];
+				const int L1 = ::snprintf(TripTypePath, sizeof(TripTypePath), "/sys/class/thermal/%s/trip_point_%d_type", ZoneName, TripIdx);
+				const int L2 = ::snprintf(TripTempPath, sizeof(TripTempPath), "/sys/class/thermal/%s/trip_point_%d_temp", ZoneName, TripIdx);
+				if (L1 <= 0 || static_cast<size_t>(L1) >= sizeof(TripTypePath)
+					|| L2 <= 0 || static_cast<size_t>(L2) >= sizeof(TripTempPath))
 				{
 					continue;
 				}
-				const int32 TripMilliC = FCString::Atoi(*TripTempStr);
-				// Ignore low fan-ramp trip points (< 75C) so normal desktop temps never trigger false Emergency throttling
-				if (TripMilliC < 75000 || TripMilliC > 125000)
+				char TripType[64];
+				char TripTempStr[64];
+				if (!ReadLinuxSysfsSmallFile(TripTypePath, TripType, sizeof(TripType))
+					|| !ReadLinuxSysfsSmallFile(TripTempPath, TripTempStr, sizeof(TripTempStr)))
 				{
 					continue;
 				}
-				if (TripType.Equals(TEXT("passive"), ESearchCase::IgnoreCase))
+				int32_t TripMilliC = 0;
+				if (!ParseInt32Strict(TripTempStr, TripMilliC) || TripMilliC < 75000 || TripMilliC > 125000)
 				{
-					HighestPassiveTrip = FMath::Max(HighestPassiveTrip, TripMilliC);
+					continue;
 				}
-				else if (TripType.Equals(TEXT("critical"), ESearchCase::IgnoreCase) || TripType.Equals(TEXT("hot"), ESearchCase::IgnoreCase))
+				char LowerTripType[64];
+				ThermalGovernorPure::AsciiTrimAndLower(TripType, LowerTripType, sizeof(LowerTripType));
+				if (ThermalGovernorPure::AsciiEqualsLower(LowerTripType, "passive"))
 				{
-					LowestCriticalTrip = (LowestCriticalTrip == 0) ? TripMilliC : FMath::Min(LowestCriticalTrip, TripMilliC);
+					if (TripMilliC > HighestPassiveTrip)
+					{
+						HighestPassiveTrip = TripMilliC;
+					}
+				}
+				else if (ThermalGovernorPure::AsciiEqualsLower(LowerTripType, "critical")
+					|| ThermalGovernorPure::AsciiEqualsLower(LowerTripType, "hot"))
+				{
+					if (LowestCriticalTrip == 0 || TripMilliC < LowestCriticalTrip)
+					{
+						LowestCriticalTrip = TripMilliC;
+					}
 				}
 			}
 
-			const int32 SelectedTrip = (HighestPassiveTrip > 0) ? HighestPassiveTrip
+			const int32_t SelectedTrip = (HighestPassiveTrip > 0) ? HighestPassiveTrip
 				: ((LowestCriticalTrip > 0) ? LowestCriticalTrip : 95000);
-			GCachedZones.Add({ ZoneDir + TEXT("/temp"), SelectedTrip });
+			FCachedLinuxThermalZone& OutZone = State.CachedZones[State.NumCachedZones];
+			const int TempLen = ::snprintf(OutZone.TempPath, sizeof(OutZone.TempPath), "/sys/class/thermal/%s/temp", ZoneName);
+			if (TempLen > 0 && static_cast<size_t>(TempLen) < sizeof(OutZone.TempPath))
+			{
+				OutZone.TripMilliC = SelectedTrip;
+				++State.NumCachedZones;
+			}
+		});
+
+		bool bBatteryDiscoveryComplete = true;
+		const bool bPowerSupplyDirOk = ForEachLinuxSysfsDirEntry("/sys/class/power_supply", nullptr, State, [&State, &bBatteryDiscoveryComplete](const char* SupplyName)
+		{
+			if (State.bShutdown.load(std::memory_order_acquire))
+			{
+				return;
+			}
+			char TypePath[kMaxPathLen];
+			const int TypeLen = ::snprintf(TypePath, sizeof(TypePath), "/sys/class/power_supply/%s/type", SupplyName);
+			if (TypeLen <= 0 || static_cast<size_t>(TypeLen) >= sizeof(TypePath))
+			{
+				bBatteryDiscoveryComplete = false;
+				return;
+			}
+			char TypeStr[64];
+			if (!ReadLinuxSysfsSmallFile(TypePath, TypeStr, sizeof(TypeStr)))
+			{
+				bBatteryDiscoveryComplete = false;
+				return;
+			}
+			char ScopePath[kMaxPathLen];
+			char ScopeStr[64];
+			ScopeStr[0] = '\0';
+			const int ScopeLen = ::snprintf(ScopePath, sizeof(ScopePath), "/sys/class/power_supply/%s/scope", SupplyName);
+			if (ScopeLen <= 0 || static_cast<size_t>(ScopeLen) >= sizeof(ScopePath))
+			{
+				bBatteryDiscoveryComplete = false;
+				return;
+			}
+			const ELinuxSysfsReadResult ScopeRes = ReadLinuxSysfsSmallFileEx(ScopePath, ScopeStr, sizeof(ScopeStr));
+			if (ScopeRes == ELinuxSysfsReadResult::Error)
+			{
+				// Distinguish unreadable/truncated /scope (could be a peripheral "Device" battery)
+				// from a genuinely absent optional attribute (ENOENT defaults to System per Linux ABI).
+				bBatteryDiscoveryComplete = false;
+				return;
+			}
+			if (ThermalGovernorPure::IsSystemBatteryPowerSupplyAscii(TypeStr, ScopeStr))
+			{
+				if (State.NumCachedBatteries >= kMaxBatteries)
+				{
+					// More system batteries exist than kMaxBatteries can track: mark discovery incomplete
+					// so we never falsely publish an AC-power negative sample while untracked batteries exist.
+					bBatteryDiscoveryComplete = false;
+					return;
+				}
+				char* OutStatusPath = State.CachedBatteryStatusPaths[State.NumCachedBatteries];
+				const int StatusLen = ::snprintf(OutStatusPath, kMaxPathLen, "/sys/class/power_supply/%s/status", SupplyName);
+				if (StatusLen > 0 && static_cast<size_t>(StatusLen) < kMaxPathLen)
+				{
+					++State.NumCachedBatteries;
+				}
+				else
+				{
+					bBatteryDiscoveryComplete = false;
+				}
+			}
+		});
+
+		// Distinguish complete discovery (dir opened, all entries readable, no battery overflow or path truncation)
+		// from partial/failed discovery so a negative AC sample is never stamped over unseen batteries.
+		State.bBatteryDiscoverySucceeded = bPowerSupplyDirOk && bBatteryDiscoveryComplete;
+		State.LastDiscoveryMonoSec = GetMonotonicSeconds();
+		State.ConsecutiveReadFailures = 0;
+		State.bHasCompletedDiscovery = true;
+	}
+
+	static void* WorkerThreadProc(void* Arg)
+	{
+		FLinuxThermalAsyncState* State = static_cast<FLinuxThermalAsyncState*>(Arg);
+		while (!State->bShutdown.load(std::memory_order_acquire))
+		{
+			::pthread_mutex_lock(&State->Mutex);
+			while (!State->bPollRequested && !State->bShutdown.load(std::memory_order_acquire))
+			{
+				::pthread_cond_wait(&State->WakeCV, &State->Mutex);
+			}
+			const bool bStop = State->bShutdown.load(std::memory_order_acquire);
+			State->bPollRequested = false;
+			::pthread_mutex_unlock(&State->Mutex);
+			if (bStop)
+			{
+				break;
+			}
+
+			const double NowMono = GetMonotonicSeconds();
+			const bool bNeedsRediscovery = !State->bHasCompletedDiscovery
+				|| State->ConsecutiveReadFailures >= 3
+				|| ((NowMono - State->LastDiscoveryMonoSec) >= 60.0);
+			if (bNeedsRediscovery)
+			{
+				DiscoverLinuxSysfs(*State);
+			}
+
+			if (State->bShutdown.load(std::memory_order_acquire))
+			{
+				break;
+			}
+
+			float WorstHeadroom = -1.0f;
+			double WorstHeadroomAcquireMono = -1.0;
+			int32_t ValidZoneReads = 0;
+			for (int32_t Idx = 0; Idx < State->NumCachedZones; ++Idx)
+			{
+				if (State->bShutdown.load(std::memory_order_acquire))
+				{
+					break;
+				}
+				char TempStr[64];
+				int32_t MilliC = 0;
+				if (!ReadLinuxSysfsSmallFile(State->CachedZones[Idx].TempPath, TempStr, sizeof(TempStr))
+					|| !ParseInt32Strict(TempStr, MilliC))
+				{
+					continue;
+				}
+				// Capture acquisition time immediately after this sensor's read succeeds so a later
+				// blocked sensor read cannot artificially freshen an earlier measurement.
+				const double ZoneAcquireMono = GetMonotonicSeconds();
+				const float ZoneHeadroom = ThermalGovernorPure::ComputeHeadroomFromMilliC(
+					MilliC,
+					State->CachedZones[Idx].TripMilliC,
+					ThermalGovernorPure::DefaultLinuxAmbientBaselineMilliC);
+				if (ZoneHeadroom >= 0.0f)
+				{
+					++ValidZoneReads;
+					if (ZoneHeadroom >= WorstHeadroom)
+					{
+						WorstHeadroom = ZoneHeadroom;
+						WorstHeadroomAcquireMono = ZoneAcquireMono;
+					}
+				}
+			}
+			if (State->NumCachedZones > 0 && ValidZoneReads == 0)
+			{
+				++State->ConsecutiveReadFailures;
+			}
+			else
+			{
+				State->ConsecutiveReadFailures = 0;
+			}
+			if (ValidZoneReads > 0 && WorstHeadroomAcquireMono >= 0.0)
+			{
+				State->CachedHeadroom.store(WorstHeadroom, std::memory_order_release);
+				State->LastThermalSampleMonoSec.store(WorstHeadroomAcquireMono, std::memory_order_release);
+			}
+			else
+			{
+				// Explicitly invalidate thermal cache when no valid thermal sensor was read.
+				State->CachedHeadroom.store(-1.0f, std::memory_order_release);
+				State->LastThermalSampleMonoSec.store(-1.0, std::memory_order_release);
+			}
+
+			bool bDischarging = false;
+			int32_t ValidBatteryReads = 0;
+			double BatteryAcquireMono = -1.0;
+			for (int32_t Idx = 0; Idx < State->NumCachedBatteries; ++Idx)
+			{
+				if (State->bShutdown.load(std::memory_order_acquire))
+				{
+					break;
+				}
+				char StatusStr[64];
+				if (ReadLinuxSysfsSmallFile(State->CachedBatteryStatusPaths[Idx], StatusStr, sizeof(StatusStr)))
+				{
+					const double ReadMono = GetMonotonicSeconds();
+					char LowerStatus[64];
+					ThermalGovernorPure::AsciiTrimAndLower(StatusStr, LowerStatus, sizeof(LowerStatus));
+					if (ThermalGovernorPure::AsciiEqualsLower(LowerStatus, "discharging"))
+					{
+						++ValidBatteryReads;
+						BatteryAcquireMono = ReadMono;
+						bDischarging = true;
+						break;
+					}
+					else if (ThermalGovernorPure::AsciiEqualsLower(LowerStatus, "charging")
+						|| ThermalGovernorPure::AsciiEqualsLower(LowerStatus, "full")
+						|| ThermalGovernorPure::AsciiEqualsLower(LowerStatus, "not charging"))
+					{
+						// Only recognized non-discharging Linux power_supply states count as a valid negative read
+						// ("Unknown" or unrecognized driver strings leave ValidBatteryReads short and invalidate AC).
+						++ValidBatteryReads;
+						BatteryAcquireMono = ReadMono;
+					}
+				}
+			}
+			if (bDischarging && BatteryAcquireMono >= 0.0)
+			{
+				// At least one system battery is actively discharging (definitive positive sample).
+				State->CachedBattery.store(true, std::memory_order_release);
+				State->LastBatterySampleMonoSec.store(BatteryAcquireMono, std::memory_order_release);
+			}
+			else if (State->bBatteryDiscoverySucceeded && State->NumCachedBatteries == 0)
+			{
+				// Confirmed complete empty /sys/class/power_supply enumeration (desktop/server on AC power).
+				State->CachedBattery.store(false, std::memory_order_release);
+				State->LastBatterySampleMonoSec.store(GetMonotonicSeconds(), std::memory_order_release);
+			}
+			else if (State->bBatteryDiscoverySucceeded
+				&& State->NumCachedBatteries > 0
+				&& ValidBatteryReads == State->NumCachedBatteries
+				&& BatteryAcquireMono >= 0.0)
+			{
+				// Complete discovery AND every system battery read cleanly with none discharging.
+				State->CachedBattery.store(false, std::memory_order_release);
+				State->LastBatterySampleMonoSec.store(BatteryAcquireMono, std::memory_order_release);
+			}
+			else
+			{
+				// Incomplete battery discovery or unreadable battery status without a confirmed discharging signal:
+				// invalidate battery cache rather than stamping a fresh AC-power result.
+				State->CachedBattery.store(false, std::memory_order_release);
+				State->LastBatterySampleMonoSec.store(-1.0, std::memory_order_release);
+			}
 		}
 
-		TArray<FString> Supplies;
-		ListLinuxSysfsDirectoryEntries("/sys/class/power_supply", nullptr, Supplies);
-		for (const FString& SupplyName : Supplies)
+		// Signal exit BEFORE releasing the final POD mmap ref; zero UE objects or C++ destructors exist on this stack.
+		::pthread_mutex_lock(&State->Mutex);
+		State->bThreadExited = true;
+		::pthread_cond_broadcast(&State->ExitCV);
+		::pthread_mutex_unlock(&State->Mutex);
+
+		ReleaseState(State);
+		return nullptr;
+	}
+
+	static void PrepareForInit()
+	{
+		GShutdownRequested = false;
+	}
+
+	static bool EnsureWorkerStarted()
+	{
+		if (GState != nullptr)
 		{
-			const FString SupplyDir = FString::Printf(TEXT("/sys/class/power_supply/%s"), *SupplyName);
-			FString TypeStr;
-			if (!ReadLinuxSysfsSmallFile(SupplyDir + TEXT("/type"), TypeStr))
-			{
-				continue;
-			}
-			FString ScopeStr;
-			ReadLinuxSysfsSmallFile(SupplyDir + TEXT("/scope"), ScopeStr);
-			if (FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TypeStr, ScopeStr))
-			{
-				GCachedSystemBatteryStatusPaths.Add(SupplyDir + TEXT("/status"));
-			}
+			return true;
 		}
+		if (GShutdownRequested || !FPlatformProcess::SupportsMultithreading())
+		{
+			return false;
+		}
+
+		void* RawMem = ::mmap(nullptr, sizeof(FLinuxThermalAsyncState), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (RawMem == MAP_FAILED || RawMem == nullptr)
+		{
+			UE_LOG(LogThermalGovernor, Warning, TEXT("LinuxThermalAsync: mmap failed (%d); disabling background sysfs thermal polling."), errno);
+			return false;
+		}
+
+		FLinuxThermalAsyncState* State = ::new (RawMem) FLinuxThermalAsyncState();
+
+		if (::pthread_mutex_init(&State->Mutex, nullptr) != 0)
+		{
+			DestroyAndUnmapState(State);
+			return false;
+		}
+		if (::pthread_cond_init(&State->WakeCV, nullptr) != 0)
+		{
+			::pthread_mutex_destroy(&State->Mutex);
+			DestroyAndUnmapState(State);
+			return false;
+		}
+		pthread_condattr_t ExitAttr;
+		bool bExitCVInit = false;
+		if (::pthread_condattr_init(&ExitAttr) == 0)
+		{
+			if (::pthread_condattr_setclock(&ExitAttr, CLOCK_MONOTONIC) == 0)
+			{
+				bExitCVInit = (::pthread_cond_init(&State->ExitCV, &ExitAttr) == 0);
+			}
+			::pthread_condattr_destroy(&ExitAttr);
+		}
+		if (!bExitCVInit)
+		{
+			::pthread_cond_destroy(&State->WakeCV);
+			::pthread_mutex_destroy(&State->Mutex);
+			DestroyAndUnmapState(State);
+			return false;
+		}
+
+		pthread_t Thread{};
+		const int CreateRc = ::pthread_create(&Thread, nullptr, &WorkerThreadProc, State);
+		if (CreateRc != 0)
+		{
+			UE_LOG(LogThermalGovernor, Warning, TEXT("LinuxThermalAsync: pthread_create failed (%d); continuing without Linux sysfs thermal polling."), CreateRc);
+			::pthread_cond_destroy(&State->ExitCV);
+			::pthread_cond_destroy(&State->WakeCV);
+			::pthread_mutex_destroy(&State->Mutex);
+			DestroyAndUnmapState(State);
+			return false;
+		}
+
+		GState = State;
+		GWorkerThread = Thread;
+		GHasWorkerThread = true;
+		return true;
 	}
 
 	static void KickAsyncPoll()
 	{
-		if (GLinuxShutdown.load(std::memory_order_acquire) || GLinuxPollInFlight.exchange(true, std::memory_order_acq_rel))
+		if (!EnsureWorkerStarted() || !GState)
 		{
 			return;
 		}
-		AsyncTask(ENamedThreads::AnyBackgroundThreadNormalTask, []()
+		if (GState->bShutdown.load(std::memory_order_acquire))
 		{
-			DiscoverLinuxSysfsOnce();
-			if (!GLinuxShutdown.load(std::memory_order_acquire))
-			{
-				float WorstHeadroom = -1.0f;
-				for (const FCachedLinuxThermalZone& Zone : GCachedZones)
-				{
-					FString TempStr;
-					if (!ReadLinuxSysfsSmallFile(Zone.TempPath, TempStr))
-					{
-						continue;
-					}
-					const int32 MilliC = FCString::Atoi(*TempStr);
-					const float ZoneHeadroom = FAdaptiveThermalGovernor::ComputeThermalHeadroomFromMilliC(MilliC, Zone.TripMilliC);
-					if (ZoneHeadroom > WorstHeadroom)
-					{
-						WorstHeadroom = ZoneHeadroom;
-					}
-				}
-				GLinuxCachedHeadroom.store(WorstHeadroom, std::memory_order_release);
+			return;
+		}
+		::pthread_mutex_lock(&GState->Mutex);
+		GState->bPollRequested = true;
+		::pthread_cond_signal(&GState->WakeCV);
+		::pthread_mutex_unlock(&GState->Mutex);
+	}
 
-				bool bDischarging = false;
-				for (const FString& StatusPath : GCachedSystemBatteryStatusPaths)
-				{
-					FString StatusStr;
-					if (ReadLinuxSysfsSmallFile(StatusPath, StatusStr)
-						&& StatusStr.Equals(TEXT("Discharging"), ESearchCase::IgnoreCase))
-					{
-						bDischarging = true;
-						break;
-					}
-				}
-				GLinuxCachedBattery.store(bDischarging, std::memory_order_release);
-			}
-			GLinuxPollInFlight.store(false, std::memory_order_release);
-		});
+	static float GetCachedHeadroom(double MaxStaleSeconds)
+	{
+		if (!GState)
+		{
+			return -1.0f;
+		}
+		const double LastMono = GState->LastThermalSampleMonoSec.load(std::memory_order_acquire);
+		if (LastMono < 0.0 || (GetMonotonicSeconds() - LastMono) > MaxStaleSeconds)
+		{
+			return -1.0f;
+		}
+		return GState->CachedHeadroom.load(std::memory_order_acquire);
+	}
+
+	static bool GetCachedBattery(double MaxStaleSeconds)
+	{
+		if (!GState)
+		{
+			return false;
+		}
+		const double LastMono = GState->LastBatterySampleMonoSec.load(std::memory_order_acquire);
+		if (LastMono < 0.0 || (GetMonotonicSeconds() - LastMono) > MaxStaleSeconds)
+		{
+			return false;
+		}
+		return GState->CachedBattery.load(std::memory_order_acquire);
 	}
 
 	static void ShutdownAsyncPoll()
 	{
-		GLinuxShutdown.store(true, std::memory_order_release);
-		while (GLinuxPollInFlight.load(std::memory_order_acquire))
+		GShutdownRequested = true;
+		FLinuxThermalAsyncState* State = GState;
+		GState = nullptr;
+		const bool bHasThread = GHasWorkerThread;
+		GHasWorkerThread = false;
+		const pthread_t Thread = GWorkerThread;
+		if (!State)
 		{
-			FPlatformProcess::SleepNoStats(0.001f);
+			return;
 		}
-		GCachedZones.Reset();
-		GCachedSystemBatteryStatusPaths.Reset();
-		GLinuxDiscoveryDone.store(false, std::memory_order_release);
-		GLinuxCachedHeadroom.store(-1.0f, std::memory_order_release);
-		GLinuxCachedBattery.store(false, std::memory_order_release);
+
+		::pthread_mutex_lock(&State->Mutex);
+		State->bShutdown.store(true, std::memory_order_release);
+		::pthread_cond_broadcast(&State->WakeCV);
+
+		// Bounded monotonic CV wait (250 ms max): normal runs wake and join cleanly; if a wedged
+		// kernel ACPI driver stalls read(), detach cleanly so engine exit never hangs.
+		struct timespec Deadline{};
+		bool bHaveDeadline = (::clock_gettime(CLOCK_MONOTONIC, &Deadline) == 0);
+		if (bHaveDeadline)
+		{
+			Deadline.tv_nsec += 250L * 1000000L;
+			if (Deadline.tv_nsec >= 1000000000L)
+			{
+				Deadline.tv_sec += 1;
+				Deadline.tv_nsec -= 1000000000L;
+			}
+		}
+		while (!State->bThreadExited && bHaveDeadline)
+		{
+			const int WaitRc = ::pthread_cond_timedwait(&State->ExitCV, &State->Mutex, &Deadline);
+			if (WaitRc != 0 && WaitRc != EINTR)
+			{
+				break;
+			}
+		}
+		const bool bExitedInTime = State->bThreadExited;
+		::pthread_mutex_unlock(&State->Mutex);
+
+		if (bHasThread)
+		{
+			if (bExitedInTime)
+			{
+				::pthread_join(Thread, nullptr);
+			}
+			else
+			{
+				::pthread_detach(Thread);
+			}
+		}
+		ReleaseState(State);
 	}
 }
 #endif
@@ -702,7 +1332,8 @@ void FAdaptiveThermalGovernor::Init()
 	});
 #endif
 #if PLATFORM_LINUX
-	LinuxThermalAsync::GLinuxShutdown.store(false, std::memory_order_release);
+	LinuxThermalAsync::PrepareForInit();
+	// Lazy-spawn the Linux thermal worker only when this session is actually governed.
 	if (ShouldGovernCurrentSession())
 	{
 		LinuxThermalAsync::KickAsyncPoll();
@@ -784,11 +1415,19 @@ FThermalGovernorSample FAdaptiveThermalGovernor::CollectSample() const
 
 	Sample.bBatteryMode = (FAndroidPlatformPerformanceHint::GetGameMode() == FAndroidPlatformPerformanceHint::EGameMode::Battery);
 #elif PLATFORM_WINDOWS
-	Sample.bBatteryMode = FPlatformMisc::IsRunningOnBattery() || FWindowsPlatformMisc::IsUsingBatterySaver();
+	SYSTEM_POWER_STATUS PowerStatus{};
+	if (::GetSystemPowerStatus(&PowerStatus) != 0)
+	{
+		Sample.bBatteryMode = IsWindowsOnBatteryOrSaver(PowerStatus.ACLineStatus, PowerStatus.SystemStatusFlag);
+	}
 #elif PLATFORM_LINUX
-	Sample.HeadroomForecast = LinuxThermalAsync::GLinuxCachedHeadroom.load(std::memory_order_acquire);
-	Sample.bBatteryMode = LinuxThermalAsync::GLinuxCachedBattery.load(std::memory_order_acquire);
-	// Refresh cached sysfs sensors asynchronously on a background thread (zero GameThread ACPI stall).
+	// Scale staleness horizon with configured poll interval so long poll intervals (>15s)
+	// never invalidate healthy cached readings before kicking the next refresh.
+	const double PollInterval = FMath::Max<double>(0.25, static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread()));
+	const double MaxStaleSeconds = FMath::Max<double>(15.0, PollInterval * 2.5 + 5.0);
+	Sample.HeadroomForecast = LinuxThermalAsync::GetCachedHeadroom(MaxStaleSeconds);
+	Sample.bBatteryMode = LinuxThermalAsync::GetCachedBattery(MaxStaleSeconds);
+	// Refresh cached sysfs sensors asynchronously on the isolated POSIX worker (zero GameThread ACPI stall).
 	LinuxThermalAsync::KickAsyncPoll();
 #endif
 

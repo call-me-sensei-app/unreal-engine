@@ -115,6 +115,13 @@ bool FAdaptiveThermalGovernorTransitionsTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Wireless peripheral battery excluded"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Battery"), TEXT("Device")));
 	TestFalse(TEXT("Mains supply excluded"), FAdaptiveThermalGovernor::IsSystemBatteryPowerSupply(TEXT("Mains"), TEXT("System")));
 
+	// 10. Windows SYSTEM_POWER_STATUS interpretation (AC charging laptop must NOT be classified as on-battery)
+	TestFalse(TEXT("Windows AC online + Battery Saver off -> not battery mode"), FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(1, 0));
+	TestTrue(TEXT("Windows AC online + Battery Saver on -> battery mode"), FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(1, 1));
+	TestTrue(TEXT("Windows DC offline + Battery Saver off -> battery mode"), FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(0, 0));
+	TestTrue(TEXT("Windows DC offline + Battery Saver on -> battery mode"), FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(0, 1));
+	TestFalse(TEXT("Windows AC unknown + Battery Saver off -> conservative false"), FAdaptiveThermalGovernor::IsWindowsOnBatteryOrSaver(255, 0));
+
 	return true;
 }
 

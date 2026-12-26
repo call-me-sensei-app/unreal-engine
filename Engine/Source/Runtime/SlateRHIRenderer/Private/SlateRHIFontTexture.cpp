@@ -143,11 +143,25 @@ void FSlateFontAtlasRHI::ConditionalUpdateTexture()
 			FRHICommandListImmediate& RHICmdList = FRHICommandListImmediate::Get();
 			FontTexture->InitResource(RHICmdList);
 
-			uint32 DestStride;
+			uint32 DestStride = 0;
 			uint8* TempData = (uint8*)RHICmdList.LockTexture2D( FontTexture->GetTypedResource(), 0, RLM_WriteOnly, /*out*/ DestStride, false );
-			// check( DestStride == Atlas.BytesPerPixel * Atlas.AtlasWidth ); // Temporarily disabling check
-			FMemory::Memcpy( TempData, AtlasData.GetData(), GetSlateFontAtlasContentBytesPerPixel(ContentType)*AtlasWidth*AtlasHeight );
-			RHICmdList.UnlockTexture2D( FontTexture->GetTypedResource(),0,false );
+			if (TempData)
+			{
+				// check( DestStride == Atlas.BytesPerPixel * Atlas.AtlasWidth ); // Temporarily disabling check
+				const uint32 RowBytes = GetSlateFontAtlasContentBytesPerPixel(ContentType) * AtlasWidth;
+				if (DestStride == RowBytes)
+				{
+					FMemory::Memcpy( TempData, AtlasData.GetData(), static_cast<size_t>(RowBytes) * AtlasHeight );
+				}
+				else if (DestStride > RowBytes)
+				{
+					for (uint32 Row = 0; Row < AtlasHeight; ++Row)
+					{
+						FMemory::Memcpy( TempData + static_cast<size_t>(Row) * DestStride, AtlasData.GetData() + static_cast<size_t>(Row) * RowBytes, RowBytes );
+					}
+				}
+				RHICmdList.UnlockTexture2D( FontTexture->GetTypedResource(),0,false );
+			}
 		}
 		else
 		{
@@ -159,11 +173,25 @@ void FSlateFontAtlasRHI::ConditionalUpdateTexture()
 			ENQUEUE_RENDER_COMMAND(SlateUpdateFontAtlasTextureCommand)(
 				[Atlas](FRHICommandListImmediate& RHICmdList)
 				{
-					uint32 DestStride;
+					uint32 DestStride = 0;
 					uint8* TempData = (uint8*)RHICmdList.LockTexture2D( Atlas->FontTexture->GetTypedResource(), 0, RLM_WriteOnly, /*out*/ DestStride, false );
-					// check( DestStride == Atlas.BytesPerPixel * Atlas.AtlasWidth ); // Temporarily disabling check
-					FMemory::Memcpy( TempData, Atlas->AtlasData.GetData(), GetSlateFontAtlasContentBytesPerPixel(Atlas->GetContentType())*Atlas->AtlasWidth*Atlas->AtlasHeight );
-					RHICmdList.UnlockTexture2D( Atlas->FontTexture->GetTypedResource(),0,false );
+					if (TempData)
+					{
+						// check( DestStride == Atlas.BytesPerPixel * Atlas.AtlasWidth ); // Temporarily disabling check
+						const uint32 RowBytes = GetSlateFontAtlasContentBytesPerPixel(Atlas->GetContentType()) * Atlas->AtlasWidth;
+						if (DestStride == RowBytes)
+						{
+							FMemory::Memcpy( TempData, Atlas->AtlasData.GetData(), static_cast<size_t>(RowBytes) * Atlas->AtlasHeight );
+						}
+						else if (DestStride > RowBytes)
+						{
+							for (uint32 Row = 0; Row < Atlas->AtlasHeight; ++Row)
+							{
+								FMemory::Memcpy( TempData + static_cast<size_t>(Row) * DestStride, Atlas->AtlasData.GetData() + static_cast<size_t>(Row) * RowBytes, RowBytes );
+							}
+						}
+						RHICmdList.UnlockTexture2D( Atlas->FontTexture->GetTypedResource(),0,false );
+					}
 				});
 		}
 
@@ -220,19 +248,24 @@ void FSlateFontTextureRHI::UpdateTextureFromSource(FRHICommandListImmediate& RHI
 {
 	const uint32 BytesPerPixel = GetSlateFontAtlasContentBytesPerPixel(GetContentType());
 
-	uint32 DestStride;
+	uint32 DestStride = 0;
 	uint8* LockedTextureData = static_cast<uint8*>(RHICmdList.LockTexture2D(FontTexture->GetTypedResource(), 0, RLM_WriteOnly, /*out*/ DestStride, false));
-
-	// If our stride matches our width, we can copy in a single call, rather than copy each line
-	if (BytesPerPixel * SourceWidth == DestStride)
+	if (!LockedTextureData)
 	{
-		FMemory::Memcpy(LockedTextureData, SourceData.GetData(), BytesPerPixel * SourceWidth * SourceHeight);
+		return;
 	}
-	else
+
+	const uint32 RowBytes = BytesPerPixel * SourceWidth;
+	// If our stride matches our width, we can copy in a single call, rather than copy each line
+	if (RowBytes == DestStride)
+	{
+		FMemory::Memcpy(LockedTextureData, SourceData.GetData(), static_cast<size_t>(RowBytes) * SourceHeight);
+	}
+	else if (DestStride > RowBytes)
 	{
 		for (uint32 RowIndex = 0; RowIndex < SourceHeight; ++RowIndex)
 		{
-			FMemory::Memcpy(LockedTextureData + (RowIndex * DestStride), SourceData.GetData() + (RowIndex * SourceWidth), BytesPerPixel * SourceWidth);
+			FMemory::Memcpy(LockedTextureData + (static_cast<size_t>(RowIndex) * DestStride), SourceData.GetData() + (static_cast<size_t>(RowIndex) * RowBytes), RowBytes);
 		}
 	}
 	

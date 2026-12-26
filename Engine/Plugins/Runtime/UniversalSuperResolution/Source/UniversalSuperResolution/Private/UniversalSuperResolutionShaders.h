@@ -8,11 +8,22 @@
 #include "SceneView.h"
 #include "ShaderParameterStruct.h"
 
+enum class EUSRStorageFormat : uint8
+{
+	RGBA16F = 0,
+	RGBA32F = 1,
+	MAX
+};
+
+class FUSRStorageFormatDim : SHADER_PERMUTATION_ENUM_CLASS("USR_STORAGE_FORMAT", EUSRStorageFormat);
+
 class FUSRFastSpatialCS : public FGlobalShader
 {
 public:
 	DECLARE_GLOBAL_SHADER(FUSRFastSpatialCS);
 	SHADER_USE_PARAMETER_STRUCT(FUSRFastSpatialCS, FGlobalShader);
+
+	using FPermutationDomain = TShaderPermutationDomain<FUSRStorageFormatDim>;
 
 	static constexpr uint32 ThreadGroupSize = 8;
 
@@ -37,6 +48,8 @@ public:
 	DECLARE_GLOBAL_SHADER(FUSRSpatialEASUCS);
 	SHADER_USE_PARAMETER_STRUCT(FUSRSpatialEASUCS, FGlobalShader);
 
+	using FPermutationDomain = TShaderPermutationDomain<FUSRStorageFormatDim>;
+
 	static constexpr uint32 ThreadGroupSize = 8;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
@@ -59,6 +72,8 @@ public:
 	DECLARE_GLOBAL_SHADER(FUSRSpatialRCASCS);
 	SHADER_USE_PARAMETER_STRUCT(FUSRSpatialRCASCS, FGlobalShader);
 
+	using FPermutationDomain = TShaderPermutationDomain<FUSRStorageFormatDim>;
+
 	static constexpr uint32 ThreadGroupSize = 8;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
@@ -79,6 +94,8 @@ class FUSRTemporalAccumCS : public FGlobalShader
 public:
 	DECLARE_GLOBAL_SHADER(FUSRTemporalAccumCS);
 	SHADER_USE_PARAMETER_STRUCT(FUSRTemporalAccumCS, FGlobalShader);
+
+	using FPermutationDomain = TShaderPermutationDomain<FUSRStorageFormatDim>;
 
 	static constexpr uint32 ThreadGroupSize = 8;
 

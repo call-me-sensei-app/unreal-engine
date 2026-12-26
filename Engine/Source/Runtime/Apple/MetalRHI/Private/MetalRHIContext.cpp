@@ -531,7 +531,7 @@ void FMetalRHICommandContext::CopyFromTextureToBuffer(MTL::Texture* Texture, uin
 	EndBlitEncoder();
 }
 
-void FMetalRHICommandContext::CopyFromBufferToTexture(FMetalBufferPtr Buffer, uint32 sourceOffset, uint32 sourceBytesPerRow, uint32 sourceBytesPerImage, MTL::Size sourceSize, MTL::Texture* toTexture, uint32 destinationSlice, uint32 destinationLevel, MTL::Origin destinationOrigin, MTL::BlitOption options)
+void FMetalRHICommandContext::CopyFromBufferToTexture(FMetalBufferPtr Buffer, uint64 sourceOffset, uint64 sourceBytesPerRow, uint64 sourceBytesPerImage, MTL::Size sourceSize, MTL::Texture* toTexture, uint32 destinationSlice, uint32 destinationLevel, MTL::Origin destinationOrigin, MTL::BlitOption options)
 {
 	BeginBlitEncoder();
 	if (Buffer && Buffer->GetFreePolicy() == FMetalBuffer::FreePolicy::BufferAllocator && CurrentEncoder.GetCommandBuffer())

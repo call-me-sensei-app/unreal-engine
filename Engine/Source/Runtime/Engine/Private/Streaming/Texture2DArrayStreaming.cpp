@@ -98,8 +98,11 @@ bool FTexture2DArrayMipAllocator_Reallocate::UploadMips(const FTextureUpdateCont
 			{
 				uint32 DestStride = 0;
 				void* DestData = RHICmdList.LockTexture2DArray(IntermediateTextureRHI, SliceIdx, RHIMipIndex, RLM_WriteOnly, DestStride, false);
-				FMemory::Memcpy(DestData, MipData + SliceIdx * SlizeSize, SlizeSize);
-				RHICmdList.UnlockTexture2DArray(IntermediateTextureRHI, SliceIdx, RHIMipIndex, false);
+				if (DestData)
+				{
+					FMemory::Memcpy(DestData, MipData + SliceIdx * SlizeSize, SlizeSize);
+					RHICmdList.UnlockTexture2DArray(IntermediateTextureRHI, SliceIdx, RHIMipIndex, false);
+				}
 			}
 
 		}

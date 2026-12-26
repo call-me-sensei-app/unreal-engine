@@ -5018,8 +5018,6 @@ int32 FEngineLoop::Init()
 #endif
 #if PLATFORM_WINDOWS
 	FWindowsPlatformProcess::ApplyRealtimeGameThreadHints();
-#elif PLATFORM_LINUX
-	FLinuxPlatformProcess::ApplyRealtimeGameThreadHints();
 #endif
 
 	// Call init callbacks
@@ -5065,6 +5063,12 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	// Call module loading phases completion callbacks
 	SetEngineStartupModuleLoadingComplete();
+
+#if PLATFORM_LINUX
+	// Tighten Linux GameThread timer slack only AFTER PostEngineInit/subsystem startup threads are spawned
+	// so background services do not inherit the 1us GameThread timer slack.
+	FLinuxPlatformProcess::ApplyRealtimeGameThreadHints();
+#endif
 
 	// Disable the backlog only after module loading is complete because that gives modules
 	// a chance to consume the backlog when constructing output devices.
@@ -5216,6 +5220,8 @@ void FEngineLoop::Exit()
 	FAndroidPlatformPerformanceHint::Shutdown();
 #elif PLATFORM_WINDOWS
 	FWindowsPlatformProcess::TeardownGameThread();
+#elif PLATFORM_LINUX
+	FLinuxPlatformProcess::TeardownGameThread();
 #endif
 
 	// shutdown visual logger and flush all data

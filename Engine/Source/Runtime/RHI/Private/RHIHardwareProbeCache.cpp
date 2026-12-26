@@ -72,7 +72,41 @@ namespace
 	static FCriticalSection GActiveProbeResultCS;
 	static FRHIHardwareProbeResult GActiveProbeResult;
 	static FString GCanonicalFingerprint;
-	static FString GActiveProcessSentinelFingerprint;
+	static FString GCacheDirectoryOverride;
+	static TSet<FString> GActiveProcessSentinelKeys;
+	static bool GHostImageCopyDeviceVerified = false;
+
+	static FString GetDefaultCacheDirectory()
+	{
+		FScopeLock Lock(&GActiveProbeResultCS);
+		if (!GCacheDirectoryOverride.IsEmpty())
+		{
+			return GCacheDirectoryOverride;
+		}
+		return FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Config"));
+	}
+
+	static FString ResolveNativeWritablePath(const FString& InPath)
+	{
+		if (InPath.IsEmpty())
+		{
+			return InPath;
+		}
+		// Translate Unreal's virtual/relative Saved-directory paths to native OS writable paths
+		// (essential on iOS & Android sandboxes before raw POSIX open/rename/unlink calls).
+		FString NativePath = IFileManager::Get().ConvertToAbsolutePathForExternalAppForWrite(*InPath);
+		if (NativePath.IsEmpty())
+		{
+			NativePath = FPaths::ConvertRelativePathToFull(InPath);
+		}
+		FPaths::NormalizeFilename(NativePath);
+		return NativePath;
+	}
+
+	static FString MakeSentinelKey(const FString& CachePath, const FString& Fingerprint)
+	{
+		return ResolveNativeWritablePath(CachePath) + TEXT("|") + Fingerprint;
+	}
 
 	static FString EscapeToken(const FString& Input)
 	{
@@ -160,6 +194,7 @@ namespace
 		Text += FString::Printf(TEXT("AsyncComputeBeneficial=%d\n"), Result.bAsyncComputeBeneficial ? 1 : 0);
 		Text += FString::Printf(TEXT("ParallelRecordingBeneficial=%d\n"), Result.bParallelRecordingBeneficial ? 1 : 0);
 		Text += FString::Printf(TEXT("FP16RealTypesVerified=%d\n"), Result.bFP16RealTypesVerified ? 1 : 0);
+		Text += FString::Printf(TEXT("HostImageCopyVerified=%d\n"), Result.bHostImageCopyVerified ? 1 : 0);
 		Text += FString::Printf(TEXT("AsyncProbeExecuted=%d\n"), Result.bAsyncProbeExecuted ? 1 : 0);
 		Text += FString::Printf(TEXT("AsyncSerialMs=%.4f\n"), Result.AsyncSerialMs);
 		Text += FString::Printf(TEXT("AsyncConcurrentMs=%.4f\n"), Result.AsyncConcurrentMs);
@@ -225,6 +260,7 @@ namespace
 			else if (Key == TEXT("AsyncComputeBeneficial")) { Parsed.bAsyncComputeBeneficial = (FCString::Atoi(*Value) != 0); }
 			else if (Key == TEXT("ParallelRecordingBeneficial")) { Parsed.bParallelRecordingBeneficial = (FCString::Atoi(*Value) != 0); }
 			else if (Key == TEXT("FP16RealTypesVerified")) { Parsed.bFP16RealTypesVerified = (FCString::Atoi(*Value) != 0); }
+			else if (Key == TEXT("HostImageCopyVerified")) { Parsed.bHostImageCopyVerified = (FCString::Atoi(*Value) != 0); }
 			else if (Key == TEXT("AsyncProbeExecuted")) { Parsed.bAsyncProbeExecuted = (FCString::Atoi(*Value) != 0); }
 			else if (Key == TEXT("AsyncSerialMs")) { Parsed.AsyncSerialMs = FCString::Atof(*Value); }
 			else if (Key == TEXT("AsyncConcurrentMs")) { Parsed.AsyncConcurrentMs = FCString::Atof(*Value); }
@@ -242,12 +278,21 @@ namespace
 			else if (Key == TEXT("TotalProbeDurationMs")) { Parsed.TotalProbeDurationMs = FCString::Atof(*Value); }
 		}
 
+		// Migrate SchemaVersion 2 records conservatively so previously recorded FailedDriverCrash
+		// records and unfinished InProgress sentinels are NEVER forgotten across upgrades.
+		const bool bSupportedSchema = (Parsed.SchemaVersion == FRHIHardwareProbeResult::CurrentSchemaVersion)
+			|| (Parsed.SchemaVersion == 2u);
 		if (!bHasStatus
-			|| Parsed.SchemaVersion != FRHIHardwareProbeResult::CurrentSchemaVersion
+			|| !bSupportedSchema
 			|| Parsed.Fingerprint.IsEmpty()
 			|| !AreMeasurementsFinite(Parsed))
 		{
 			return false;
+		}
+		if (Parsed.SchemaVersion < FRHIHardwareProbeResult::CurrentSchemaVersion)
+		{
+			Parsed.SchemaVersion = FRHIHardwareProbeResult::CurrentSchemaVersion;
+			Parsed.bHostImageCopyVerified = false;
 		}
 
 		// Reject records with Status=NotRun on disk as invalid cache hits so they trigger normal probing
@@ -279,14 +324,16 @@ namespace
 			}
 		}
 
-		const FString TempPath = FString::Printf(TEXT("%s.%u.tmp"), *TargetPath, FPlatformProcess::GetCurrentProcessId());
+		const FString NativeTargetPath = ResolveNativeWritablePath(TargetPath);
+		const FString NativeTempPath = FString::Printf(TEXT("%s.%u.tmp"), *NativeTargetPath, FPlatformProcess::GetCurrentProcessId());
+		const FString NativeDir = FPaths::GetPath(NativeTargetPath);
 		FTCHARToUTF8 Utf8(*Content);
 		const char* DataPtr = Utf8.Get();
 		const size_t DataLen = static_cast<size_t>(Utf8.Length());
 
 #if PLATFORM_APPLE || PLATFORM_ANDROID || PLATFORM_UNIX
-		FTCHARToUTF8 TempPathUtf8(*TempPath);
-		FTCHARToUTF8 TargetPathUtf8(*TargetPath);
+		FTCHARToUTF8 TempPathUtf8(*NativeTempPath);
+		FTCHARToUTF8 TargetPathUtf8(*NativeTargetPath);
 
 		const int Fd = ::open(TempPathUtf8.Get(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 		if (Fd < 0)
@@ -334,9 +381,9 @@ namespace
 		}
 
 		// Best-effort parent directory fsync so the directory entry survives sudden watchdog reboot
-		if (!Dir.IsEmpty())
+		if (!NativeDir.IsEmpty())
 		{
-			FTCHARToUTF8 DirUtf8(*Dir);
+			FTCHARToUTF8 DirUtf8(*NativeDir);
 			const int DirFd = ::open(DirUtf8.Get(), O_RDONLY);
 			if (DirFd >= 0)
 			{
@@ -346,7 +393,7 @@ namespace
 		}
 		return true;
 #elif PLATFORM_WINDOWS
-		HANDLE FileHandle = ::CreateFileW(*TempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		HANDLE FileHandle = ::CreateFileW(*NativeTempPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (FileHandle == INVALID_HANDLE_VALUE)
 		{
 			return false;
@@ -359,17 +406,18 @@ namespace
 
 		if (!bFlushed)
 		{
-			::DeleteFileW(*TempPath);
+			::DeleteFileW(*NativeTempPath);
 			return false;
 		}
 
-		if (!::MoveFileExW(*TempPath, *TargetPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		if (!::MoveFileExW(*NativeTempPath, *NativeTargetPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 		{
-			::DeleteFileW(*TempPath);
+			::DeleteFileW(*NativeTempPath);
 			return false;
 		}
 		return true;
 #else
+		const FString TempPath = FString::Printf(TEXT("%s.%u.tmp"), *TargetPath, FPlatformProcess::GetCurrentProcessId());
 		if (!FFileHelper::SaveStringToFile(Content, *TempPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 		{
 			return false;
@@ -390,7 +438,8 @@ namespace
 			return;
 		}
 #if PLATFORM_APPLE || PLATFORM_ANDROID || PLATFORM_UNIX
-		FTCHARToUTF8 PathUtf8(*Path);
+		const FString NativePath = ResolveNativeWritablePath(Path);
+		FTCHARToUTF8 PathUtf8(*NativePath);
 		::unlink(PathUtf8.Get());
 #else
 		IFileManager::Get().Delete(*Path, /*bRequireExists=*/false, /*bEvenIfReadOnly=*/true, /*bQuiet=*/true);
@@ -440,8 +489,7 @@ FString FRHIHardwareProbeCache::GetCacheFilePathForFingerprint(const FString& Fi
 {
 	const uint32 Hash = FCrc::StrCrc32(*Fingerprint);
 	return FPaths::Combine(
-		FPaths::ProjectSavedDir(),
-		TEXT("Config"),
+		GetDefaultCacheDirectory(),
 		FString::Printf(TEXT("HardwareProbeCache_%08X.ini"), Hash));
 }
 
@@ -531,16 +579,19 @@ bool FRHIHardwareProbeCache::LoadForFingerprint(
 		return false;
 	}
 
-	// Never mistake this process's own currently armed sentinel for a previous-launch crash
+	const FString CachePath = ResolveCachePath(Fingerprint, OverrideFilePath);
+	const FString SentinelKey = MakeSentinelKey(CachePath, Fingerprint);
+
+	// Never mistake this process's own currently armed sentinel for a previous-launch crash.
+	// Scoped strictly by (CachePath | Fingerprint) so override-file tests never disturb the live watchdog.
 	{
 		FScopeLock Lock(&GActiveProbeResultCS);
-		if (!GActiveProcessSentinelFingerprint.IsEmpty() && GActiveProcessSentinelFingerprint == Fingerprint)
+		if (GActiveProcessSentinelKeys.Contains(SentinelKey))
 		{
 			return false;
 		}
 	}
 
-	const FString CachePath = ResolveCachePath(Fingerprint, OverrideFilePath);
 	FString FileText;
 	if (!FFileHelper::LoadFileToString(FileText, *CachePath))
 	{
@@ -566,6 +617,7 @@ bool FRHIHardwareProbeCache::LoadForFingerprint(
 		Parsed.bAsyncComputeBeneficial = false;
 		Parsed.bParallelRecordingBeneficial = false;
 		Parsed.bFP16RealTypesVerified = false;
+		Parsed.bHostImageCopyVerified = false;
 		if (!WriteAtomicallyDurable(CachePath, SerializeResult(Parsed)))
 		{
 			UE_LOG(LogRHIHardwareProbeCache, Warning,
@@ -589,6 +641,7 @@ bool FRHIHardwareProbeCache::LoadForFingerprint(
 		Parsed.bAsyncComputeBeneficial = false;
 		Parsed.bParallelRecordingBeneficial = false;
 		Parsed.bFP16RealTypesVerified = false;
+		Parsed.bHostImageCopyVerified = false;
 	}
 
 	OutResult = MoveTemp(Parsed);
@@ -616,28 +669,29 @@ bool FRHIHardwareProbeCache::BeginDeviceInitSentinel(const FString& Fingerprint,
 	}
 
 	FScopeLock Lock(&GActiveProbeResultCS);
-	GActiveProcessSentinelFingerprint = Fingerprint;
+	GActiveProcessSentinelKeys.Add(MakeSentinelKey(CachePath, Fingerprint));
 	return true;
 }
 
 void FRHIHardwareProbeCache::EndDeviceInitSentinel(const FString& Fingerprint, const FString& OverrideFilePath)
 {
+	ClearInProgressSentinel(Fingerprint, OverrideFilePath);
+}
+
+bool FRHIHardwareProbeCache::ClearInProgressSentinel(const FString& Fingerprint, const FString& OverrideFilePath)
+{
 	if (Fingerprint.IsEmpty())
 	{
-		return;
+		return false;
 	}
 
+	const FString CachePath = ResolveCachePath(Fingerprint, OverrideFilePath);
 	{
 		FScopeLock Lock(&GActiveProbeResultCS);
-		if (GActiveProcessSentinelFingerprint == Fingerprint)
-		{
-			GActiveProcessSentinelFingerprint.Empty();
-		}
+		GActiveProcessSentinelKeys.Remove(MakeSentinelKey(CachePath, Fingerprint));
 	}
 
-	// Device creation succeeded cleanly: remove the temporary InProgress sentinel so neither
-	// same-launch Engine probing nor skipped-probe exits can falsely trigger FailedDriverCrash.
-	const FString CachePath = ResolveCachePath(Fingerprint, OverrideFilePath);
+	// Verify the on-disk file is still our InProgress sentinel before removing it so we never clobber a newer valid cache.
 	FString FileText;
 	FRHIHardwareProbeResult Existing;
 	if (FFileHelper::LoadFileToString(FileText, *CachePath)
@@ -646,7 +700,17 @@ void FRHIHardwareProbeCache::EndDeviceInitSentinel(const FString& Fingerprint, c
 		&& Existing.Status == ERHIHardwareProbeStatus::InProgress)
 	{
 		DeleteFileBestEffort(CachePath);
+		FString VerifyText;
+		FRHIHardwareProbeResult VerifyExisting;
+		if (FFileHelper::LoadFileToString(VerifyText, *CachePath)
+			&& DeserializeResult(VerifyText, VerifyExisting)
+			&& VerifyExisting.Fingerprint == Fingerprint
+			&& VerifyExisting.Status == ERHIHardwareProbeStatus::InProgress)
+		{
+			return false;
+		}
 	}
+	return true;
 }
 
 bool FRHIHardwareProbeCache::BeginProbe(const FString& Fingerprint, const FString& OverrideFilePath)
@@ -670,7 +734,7 @@ bool FRHIHardwareProbeCache::BeginProbe(const FString& Fingerprint, const FStrin
 	}
 
 	FScopeLock Lock(&GActiveProbeResultCS);
-	GActiveProcessSentinelFingerprint = Fingerprint;
+	GActiveProcessSentinelKeys.Add(MakeSentinelKey(CachePath, Fingerprint));
 	return true;
 }
 
@@ -686,13 +750,16 @@ bool FRHIHardwareProbeCache::CommitResult(const FRHIHardwareProbeResult& Result,
 
 	{
 		FScopeLock Lock(&GActiveProbeResultCS);
-		if (GActiveProcessSentinelFingerprint == Result.Fingerprint)
-		{
-			GActiveProcessSentinelFingerprint.Empty();
-		}
+		// Only remove the live sentinel key when persistence actually succeeded (if saving failed,
+		// any on-disk InProgress sentinel remains owned by this live process until explicit cleanup).
 		if (bSaved)
 		{
-			GActiveProbeResult = Result;
+			GActiveProcessSentinelKeys.Remove(MakeSentinelKey(CachePath, Result.Fingerprint));
+			// Never pollute the live process's active session result when writing to an explicit override file (e.g. unit tests).
+			if (OverrideFilePath.IsEmpty())
+			{
+				GActiveProbeResult = Result;
+			}
 		}
 	}
 
@@ -710,27 +777,98 @@ void FRHIHardwareProbeCache::ResetCache(const FString& OverrideFilePath)
 	if (!OverrideFilePath.IsEmpty())
 	{
 		DeleteFileBestEffort(OverrideFilePath);
-	}
-	else
-	{
-		const FString ConfigDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Config"));
-		TArray<FString> CacheFiles;
-		IFileManager::Get().FindFiles(CacheFiles, *FPaths::Combine(ConfigDir, TEXT("HardwareProbeCache*.ini")), true, false);
-		for (const FString& FileName : CacheFiles)
+		FScopeLock Lock(&GActiveProbeResultCS);
+		const FString Prefix = ResolveNativeWritablePath(OverrideFilePath) + TEXT("|");
+		for (auto It = GActiveProcessSentinelKeys.CreateIterator(); It; ++It)
 		{
-			DeleteFileBestEffort(FPaths::Combine(ConfigDir, FileName));
+			if (It->StartsWith(Prefix))
+			{
+				It.RemoveCurrent();
+			}
 		}
+		return;
+	}
+
+	const FString ConfigDir = GetDefaultCacheDirectory();
+	TArray<FString> CacheFiles;
+	IFileManager::Get().FindFiles(CacheFiles, *FPaths::Combine(ConfigDir, TEXT("HardwareProbeCache*.ini")), true, false);
+	TSet<FString> DeletedNativePaths;
+	for (const FString& FileName : CacheFiles)
+	{
+		const FString FullPath = FPaths::Combine(ConfigDir, FileName);
+		DeletedNativePaths.Add(ResolveNativeWritablePath(FullPath));
+		DeleteFileBestEffort(FullPath);
+	}
+
+	// Only clear sentinel keys belonging to default HardwareProbeCache*.ini files directly inside ConfigDir
+	// (never clearing live override-file sentinels stored in subdirectories beneath ConfigDir).
+	FString NativeConfigDirPrefix = ResolveNativeWritablePath(ConfigDir);
+	if (!NativeConfigDirPrefix.EndsWith(TEXT("/")))
+	{
+		NativeConfigDirPrefix += TEXT("/");
 	}
 
 	FScopeLock Lock(&GActiveProbeResultCS);
 	GActiveProbeResult = FRHIHardwareProbeResult();
-	GActiveProcessSentinelFingerprint.Empty();
+	for (auto It = GActiveProcessSentinelKeys.CreateIterator(); It; ++It)
+	{
+		FString KeyPath;
+		FString KeyFingerprint;
+		if (It->Split(TEXT("|"), &KeyPath, &KeyFingerprint))
+		{
+			const bool bWasDeletedFile = DeletedNativePaths.Contains(KeyPath);
+			bool bIsDirectDefaultCacheFile = false;
+			if (!bWasDeletedFile && KeyPath.StartsWith(NativeConfigDirPrefix))
+			{
+				const FString Rel = KeyPath.Mid(NativeConfigDirPrefix.Len());
+				bIsDirectDefaultCacheFile = !Rel.Contains(TEXT("/"))
+					&& Rel.StartsWith(TEXT("HardwareProbeCache"))
+					&& Rel.EndsWith(TEXT(".ini"));
+			}
+			if (bWasDeletedFile || bIsDirectDefaultCacheFile)
+			{
+				It.RemoveCurrent();
+			}
+		}
+	}
+	GHostImageCopyDeviceVerified = false;
+}
+
+FRHIHardwareProbeCache::FScopedTestIsolation::FScopedTestIsolation(const FString& InIsolatedCacheDir)
+{
+	FScopeLock Lock(&GActiveProbeResultCS);
+	SavedActiveResult = GActiveProbeResult;
+	SavedCanonicalFingerprint = GCanonicalFingerprint;
+	SavedCacheDirOverride = GCacheDirectoryOverride;
+	SavedSentinelKeys = GActiveProcessSentinelKeys;
+	bSavedHostImageCopyVerified = GHostImageCopyDeviceVerified;
+
+	GCacheDirectoryOverride = InIsolatedCacheDir;
+	GActiveProbeResult = FRHIHardwareProbeResult();
+	GCanonicalFingerprint.Reset();
+	GActiveProcessSentinelKeys.Reset();
+	GHostImageCopyDeviceVerified = false;
+}
+
+FRHIHardwareProbeCache::FScopedTestIsolation::~FScopedTestIsolation()
+{
+	FScopeLock Lock(&GActiveProbeResultCS);
+	GActiveProbeResult = MoveTemp(SavedActiveResult);
+	GCanonicalFingerprint = MoveTemp(SavedCanonicalFingerprint);
+	GCacheDirectoryOverride = MoveTemp(SavedCacheDirOverride);
+	GActiveProcessSentinelKeys = MoveTemp(SavedSentinelKeys);
+	GHostImageCopyDeviceVerified = bSavedHostImageCopyVerified;
 }
 
 void FRHIHardwareProbeCache::SetCanonicalFingerprint(const FString& Fingerprint)
 {
 	FScopeLock Lock(&GActiveProbeResultCS);
-	GCanonicalFingerprint = Fingerprint;
+	if (GCanonicalFingerprint != Fingerprint)
+	{
+		GCanonicalFingerprint = Fingerprint;
+		GActiveProbeResult = FRHIHardwareProbeResult();
+		GHostImageCopyDeviceVerified = false;
+	}
 }
 
 FString FRHIHardwareProbeCache::GetCanonicalFingerprint()
@@ -749,6 +887,18 @@ FRHIHardwareProbeResult FRHIHardwareProbeCache::GetActiveSessionResult()
 {
 	FScopeLock Lock(&GActiveProbeResultCS);
 	return GActiveProbeResult;
+}
+
+void FRHIHardwareProbeCache::SetHostImageCopyDeviceVerified(bool bVerified)
+{
+	FScopeLock Lock(&GActiveProbeResultCS);
+	GHostImageCopyDeviceVerified = bVerified;
+}
+
+bool FRHIHardwareProbeCache::IsHostImageCopyDeviceVerified()
+{
+	FScopeLock Lock(&GActiveProbeResultCS);
+	return GHostImageCopyDeviceVerified;
 }
 
 const TCHAR* FRHIHardwareProbeCache::LexToString(ERHIHardwareProbeStatus Status)

@@ -762,42 +762,217 @@ void FD3D11DynamicRHI::FinalizeCreateTexture3DInternal(FD3D11Texture* Texture, T
 	);
 }
 
+static bool IsD3D11PlanarFormat(EPixelFormat Format)
+{
+	return Format == PF_NV12 || Format == PF_P010;
+}
+
+// Calculates checked D3D11 mip footprint, accounting for DXGI 4:2:0 planar formats (NV12, P010)
+// whose subresource payload includes both Y (Height rows) and interleaved UV (Height/2 rows).
+static bool CalculateCheckedD3D11MipSize(const FRHITextureDesc& Desc, uint32 MipIndex, uint64& OutRowPitch, uint64& OutSlicePitch, uint64& OutSubresourceSize)
+{
+	OutRowPitch = 0;
+	OutSlicePitch = 0;
+	OutSubresourceSize = 0;
+
+	if (IsD3D11PlanarFormat(Desc.Format))
+	{
+		if (Desc.IsTexture3D() || Desc.NumMips == 0 || Desc.NumMips > 32u || MipIndex >= Desc.NumMips)
+		{
+			return false;
+		}
+		const FUintVector3 Extents = UE::RHITextureUtils::CalculateMipExtents(Desc, MipIndex);
+		if (Extents.X == 0 || Extents.Y == 0 || (Extents.X % 2u) != 0 || (Extents.Y % 2u) != 0)
+		{
+			return false;
+		}
+		const uint64 BytesPerLumaTexel = (Desc.Format == PF_P010) ? 2ull : 1ull;
+		const uint64 Width64 = static_cast<uint64>(Extents.X);
+		const uint64 Height64 = static_cast<uint64>(Extents.Y);
+		if (Width64 > (MAX_uint64 / BytesPerLumaTexel))
+		{
+			return false;
+		}
+		const uint64 RowPitch = Width64 * BytesPerLumaTexel;
+		const uint64 TotalRows = Height64 + (Height64 / 2ull);
+		if (TotalRows == 0 || RowPitch > (MAX_uint64 / TotalRows))
+		{
+			return false;
+		}
+		const uint64 TotalBytes = RowPitch * TotalRows;
+		OutRowPitch = RowPitch;
+		OutSlicePitch = TotalBytes;
+		OutSubresourceSize = TotalBytes;
+		return true;
+	}
+
+	if (!UE::RHITextureUtils::CalculateCheckedTextureMipSize(Desc, MipIndex, OutRowPitch, OutSubresourceSize))
+	{
+		return false;
+	}
+	const FUintVector3 BlockCounts = UE::RHITextureUtils::CalculateMipBlockCounts(Desc, MipIndex);
+	if (BlockCounts.Y == 0 || OutRowPitch > (MAX_uint64 / static_cast<uint64>(BlockCounts.Y)))
+	{
+		return false;
+	}
+	OutSlicePitch = OutRowPitch * static_cast<uint64>(BlockCounts.Y);
+	return true;
+}
+
+static bool CalculateCheckedD3D11TextureSize(const FRHITextureDesc& Desc, uint64& OutTotalSize)
+{
+	OutTotalSize = 0;
+	if (!IsD3D11PlanarFormat(Desc.Format))
+	{
+		return UE::RHITextureUtils::CalculateCheckedTextureSize(Desc, OutTotalSize);
+	}
+	if (Desc.NumMips == 0 || Desc.NumMips > 32u || Desc.ArraySize == 0)
+	{
+		return false;
+	}
+	const uint64 FaceCount = Desc.IsTextureCube() ? 6ull : 1ull;
+	const uint64 ArrayCount = static_cast<uint64>(Desc.ArraySize) * FaceCount;
+	uint64 SliceBytes = 0;
+	for (uint32 MipIndex = 0; MipIndex < Desc.NumMips; ++MipIndex)
+	{
+		uint64 RowPitch = 0;
+		uint64 SlicePitch = 0;
+		uint64 MipBytes = 0;
+		if (!CalculateCheckedD3D11MipSize(Desc, MipIndex, RowPitch, SlicePitch, MipBytes) || MipBytes > (MAX_uint64 - SliceBytes))
+		{
+			return false;
+		}
+		SliceBytes += MipBytes;
+	}
+	if (ArrayCount > 0 && SliceBytes > (MAX_uint64 / ArrayCount))
+	{
+		return false;
+	}
+	OutTotalSize = SliceBytes * ArrayCount;
+	return true;
+}
+
+static bool CalculateCheckedD3D11SubresourceOffset(const FRHITextureDesc& Desc, int32 FaceIndex, int32 ArrayIndex, int32 MipIndex, uint64& OutOffset, uint64& OutStride, uint64& OutSize)
+{
+	if (!IsD3D11PlanarFormat(Desc.Format))
+	{
+		return UE::RHITextureUtils::CalculateCheckedSubresourceOffset(Desc, FaceIndex, ArrayIndex, MipIndex, OutOffset, OutStride, OutSize);
+	}
+	OutOffset = 0;
+	OutStride = 0;
+	OutSize = 0;
+	const int32 FaceCount = Desc.IsTextureCube() ? 6 : 1;
+	if (FaceIndex < 0 || FaceIndex >= FaceCount
+		|| ArrayIndex < 0 || ArrayIndex >= static_cast<int32>(Desc.ArraySize)
+		|| MipIndex < 0 || MipIndex >= static_cast<int32>(Desc.NumMips)
+		|| Desc.NumMips == 0 || Desc.NumMips > 32u)
+	{
+		return false;
+	}
+
+	uint64 SliceTotal = 0;
+	uint64 TargetMipOffset = 0;
+	uint64 TargetRowPitch = 0;
+	uint64 TargetMipBytes = 0;
+	for (uint32 Idx = 0; Idx < Desc.NumMips; ++Idx)
+	{
+		uint64 RowPitch = 0;
+		uint64 SlicePitch = 0;
+		uint64 MipBytes = 0;
+		if (!CalculateCheckedD3D11MipSize(Desc, Idx, RowPitch, SlicePitch, MipBytes) || MipBytes > (MAX_uint64 - SliceTotal))
+		{
+			return false;
+		}
+		if (static_cast<int32>(Idx) == MipIndex)
+		{
+			TargetMipOffset = SliceTotal;
+			TargetRowPitch = RowPitch;
+			TargetMipBytes = MipBytes;
+		}
+		SliceTotal += MipBytes;
+	}
+	const uint64 PlaneIndex = static_cast<uint64>(FaceIndex) + static_cast<uint64>(ArrayIndex) * static_cast<uint64>(FaceCount);
+	if (PlaneIndex > 0 && SliceTotal > (MAX_uint64 / PlaneIndex))
+	{
+		return false;
+	}
+	const uint64 PlaneOffset = PlaneIndex * SliceTotal;
+	if (TargetMipOffset > (MAX_uint64 - PlaneOffset))
+	{
+		return false;
+	}
+	OutOffset = PlaneOffset + TargetMipOffset;
+	OutStride = TargetRowPitch;
+	OutSize = TargetMipBytes;
+	return true;
+}
+
 static const D3D11_SUBRESOURCE_DATA* FillSubresourceData(TArray<D3D11_SUBRESOURCE_DATA>& SubresourceData, const FRHITextureDesc& CreateDesc, TConstArrayView<uint8> InitialData)
 {
 	const D3D11_SUBRESOURCE_DATA* pSubresourceData = nullptr;
 
-	if (InitialData.Num())
+	if (InitialData.Num() > 0 && InitialData.GetData() != nullptr)
 	{
-		const FPixelFormatInfo& PixelFormat = GPixelFormats[CreateDesc.Format];
-
+		const uint64 TotalBytes = static_cast<uint64>(InitialData.Num());
 		const uint32 FaceCount = CreateDesc.IsTextureCube() ? 6 : 1;
 		const uint32 ArrayCount = CreateDesc.ArraySize * FaceCount;
 		const uint32 MipCount = CreateDesc.NumMips;
+		if (ArrayCount == 0 || MipCount == 0 || MipCount > 32)
+		{
+			return nullptr;
+		}
 
 		// each mip of each array slice counts as a subresource
 		SubresourceData.AddZeroed(MipCount * ArrayCount);
 
-		uint32 SliceOffset = 0;
+		uint64 SliceOffset = 0;
 		for (uint32 ArraySliceIndex = 0; ArraySliceIndex < ArrayCount; ++ArraySliceIndex)
 		{
-			uint32 MipOffset = 0;
+			uint64 MipOffset = 0;
 			for (uint32 MipIndex = 0; MipIndex < MipCount; ++MipIndex)
 			{
-				const uint32 DataOffset = SliceOffset + MipOffset;
+				uint64 RowPitch64 = 0;
+				uint64 SlicePitch64 = 0;
+				uint64 SubresourceSize64 = 0;
+				if (!CalculateCheckedD3D11MipSize(CreateDesc, MipIndex, RowPitch64, SlicePitch64, SubresourceSize64))
+				{
+					UE_LOG(LogD3D11RHI, Error, TEXT("FillSubresourceData: Invalid/overflowing mip %u footprint; aborting initial upload."), MipIndex);
+					SubresourceData.Reset();
+					return nullptr;
+				}
+				if (RowPitch64 > static_cast<uint64>(MAX_uint32) || SlicePitch64 > static_cast<uint64>(MAX_uint32))
+				{
+					UE_LOG(LogD3D11RHI, Error, TEXT("FillSubresourceData: Pitch exceeds uint32 on mip %u; aborting initial upload."), MipIndex);
+					SubresourceData.Reset();
+					return nullptr;
+				}
+				if (MipOffset > (MAX_uint64 - SliceOffset))
+				{
+					SubresourceData.Reset();
+					return nullptr;
+				}
+				const uint64 DataOffset = SliceOffset + MipOffset;
+				if (SubresourceSize64 > TotalBytes || DataOffset > (TotalBytes - SubresourceSize64))
+				{
+					UE_LOG(LogD3D11RHI, Error, TEXT("FillSubresourceData: InitialData truncated on slice %u mip %u (Offset=%llu + Size=%llu > Total=%llu); aborting initial upload."),
+						ArraySliceIndex, MipIndex, DataOffset, SubresourceSize64, TotalBytes);
+					SubresourceData.Reset();
+					return nullptr;
+				}
+
 				const uint32 SubResourceIndex = ArraySliceIndex * MipCount + MipIndex;
+				SubresourceData[SubResourceIndex].pSysMem          = InitialData.GetData() + DataOffset;
+				SubresourceData[SubResourceIndex].SysMemPitch      = static_cast<uint32>(RowPitch64);
+				SubresourceData[SubResourceIndex].SysMemSlicePitch = static_cast<uint32>(SlicePitch64);
 
-				const FUintVector3 BlockCounts = UE::RHITextureUtils::CalculateMipBlockCounts(CreateDesc, MipIndex, PixelFormat);
-
-				const uint32 RowPitch = BlockCounts.X * PixelFormat.BlockBytes;
-				const uint32 SlicePitch = BlockCounts.Y * RowPitch;
-
-				SubresourceData[SubResourceIndex].pSysMem          = &InitialData[DataOffset];
-				SubresourceData[SubResourceIndex].SysMemPitch      = RowPitch;
-				SubresourceData[SubResourceIndex].SysMemSlicePitch = SlicePitch;
-
-				MipOffset += SlicePitch * BlockCounts.Z;
+				MipOffset += SubresourceSize64;
 			}
 
+			if (MipOffset > (MAX_uint64 - SliceOffset))
+			{
+				SubresourceData.Reset();
+				return nullptr;
+			}
 			SliceOffset += MipOffset;
 		}
 
@@ -846,12 +1021,48 @@ FRHITextureInitializer FD3D11DynamicRHI::RHICreateTextureInitializer(FRHICommand
 
 	if (CreateDesc.InitAction == ERHITextureInitAction::BulkData)
 	{
-		check(CreateDesc.BulkData);
+		uint64 RequiredBytes = 0;
+		FD3D11Texture* Texture = nullptr;
+		if (CalculateCheckedD3D11TextureSize(CreateDesc, RequiredBytes)
+			&& RequiredBytes > 0
+			&& RequiredBytes <= static_cast<uint64>(MAX_int32))
+		{
+			const uint8* RawPtr = CreateDesc.BulkData ? reinterpret_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()) : nullptr;
+			const uint64 RawSize = CreateDesc.BulkData ? static_cast<uint64>(CreateDesc.BulkData->GetResourceBulkDataSize()) : 0ull;
+			if (RawPtr && RawSize == RequiredBytes)
+			{
+				// Fast zero-copy path when caller supplies an exact descriptor-sized payload.
+				Texture = CreateTextureInternal(CreateDesc, TConstArrayView<uint8>(RawPtr, static_cast<int32>(RequiredBytes)));
+			}
+			else
+			{
+				void* CheckedScratch = FMemory::Malloc(RequiredBytes, 16);
+				if (CheckedScratch)
+				{
+					UE::RHICore::CopyBulkDataToWritableMemoryChecked(
+						CheckedScratch,
+						RequiredBytes,
+						CreateDesc.BulkData,
+						TEXT("D3D11RHI::RHICreateTextureInitializer"));
+					Texture = CreateTextureInternal(CreateDesc, TConstArrayView<uint8>(reinterpret_cast<const uint8*>(CheckedScratch), static_cast<int32>(RequiredBytes)));
+					FMemory::Free(CheckedScratch);
+				}
+				else
+				{
+					Texture = CreateTextureInternal(CreateDesc, {});
+				}
+			}
+		}
+		else
+		{
+			UE_LOG(LogD3D11RHI, Error, TEXT("D3D11RHI::RHICreateTextureInitializer: Unrepresentable BulkData texture size (%llu B); creating without initial payload."), RequiredBytes);
+			Texture = CreateTextureInternal(CreateDesc, {});
+		}
 
-		FD3D11Texture* Texture = CreateTextureInternal(CreateDesc, CreateDesc.BulkData->GetBulkDataView<uint8>());
-
-		// Discard the bulk data's contents.
-		CreateDesc.BulkData->Discard();
+		if (CreateDesc.BulkData)
+		{
+			CreateDesc.BulkData->Discard();
+		}
 
 		return UE::RHICore::FDefaultTextureInitializer(RHICmdList, Texture);
 	}
@@ -860,15 +1071,80 @@ FRHITextureInitializer FD3D11DynamicRHI::RHICreateTextureInitializer(FRHICommand
 	{
 		FD3D11Texture* Texture = BeginCreateTextureInternal(CreateDesc);
 
-		const uint64 UploadMemorySize = UE::RHITextureUtils::CalculateTextureSize(CreateDesc);
-		void* UploadMemory = FMemory::Malloc(UploadMemorySize, 16);
-
-		return UE::RHICore::FDefaultLayoutTextureInitializer(RHICmdList, Texture, UploadMemory, UploadMemorySize,
-			[this, Texture = TRefCountPtr<FD3D11Texture>(Texture), UploadMemory = UE::RHICore::FInitializerScopedMemory(UploadMemory), UploadMemorySize](FRHICommandListBase& RHICmdList) mutable
+		uint64 UploadMemorySize = 0;
+		void* UploadMemory = nullptr;
+		if (CalculateCheckedD3D11TextureSize(CreateDesc, UploadMemorySize)
+			&& UploadMemorySize > 0
+			&& UploadMemorySize <= static_cast<uint64>(MAX_int32))
+		{
+			UploadMemory = FMemory::Malloc(UploadMemorySize, 16);
+			if (UploadMemory)
 			{
-				TConstArrayView<uint8> InitialData(reinterpret_cast<const uint8*>(UploadMemory.Pointer), UploadMemorySize);
+				FMemory::Memzero(UploadMemory, UploadMemorySize);
+			}
+			else
+			{
+				UploadMemorySize = 0;
+			}
+		}
+		else
+		{
+			UE_LOG(LogD3D11RHI, Error, TEXT("D3D11RHI::RHICreateTextureInitializer: Unrepresentable Initializer texture size (%llu B > MAX_int32); falling back to discard scratch."), UploadMemorySize);
+			UploadMemorySize = 0;
+		}
 
+		TSharedPtr<UE::RHICore::FDiscardScratchPool> DiscardScratch;
+		if (UploadMemory == nullptr)
+		{
+			DiscardScratch = MakeShared<UE::RHICore::FDiscardScratchPool>();
+		}
+
+		return UE::RHICore::FBaseTextureInitializerImplementation(RHICmdList, Texture, UploadMemory, UploadMemorySize,
+			[this, Texture = TRefCountPtr<FD3D11Texture>(Texture), UploadMemory = UE::RHICore::FInitializerScopedMemory(UploadMemory), UploadMemorySize, DiscardScratch](FRHICommandListBase& RHICmdList) mutable
+			{
+				TConstArrayView<uint8> InitialData(
+					UploadMemory.Pointer ? reinterpret_cast<const uint8*>(UploadMemory.Pointer) : nullptr,
+					UploadMemory.Pointer ? static_cast<int32>(UploadMemorySize) : 0);
+				if (DiscardScratch)
+				{
+					DiscardScratch->ReleaseAll();
+				}
 				return TRefCountPtr<FRHITexture>(FinalizeCreateTextureInternal(Texture, Texture->GetDesc(), InitialData));
+			},
+			[Texture = TRefCountPtr<FD3D11Texture>(Texture), UploadMemory, UploadMemorySize, DiscardScratch](FRHITextureInitializer::FSubresourceIndex SubresourceIndex) -> FRHITextureSubresourceInitializer
+			{
+				FRHITextureSubresourceInitializer Result{};
+				const FRHITextureDesc& TextureDesc = Texture->GetDesc();
+				uint64 Offset = 0;
+				uint64 SubresourceStride = 0;
+				uint64 SubresourceSize = 0;
+				if (!CalculateCheckedD3D11SubresourceOffset(TextureDesc, SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, Offset, SubresourceStride, SubresourceSize)
+					|| SubresourceSize == 0)
+				{
+					return Result;
+				}
+				if (UploadMemory && UploadMemorySize > 0
+					&& SubresourceSize <= UploadMemorySize
+					&& Offset <= (UploadMemorySize - SubresourceSize))
+				{
+					Result.Data = reinterpret_cast<uint8*>(UploadMemory) + Offset;
+					Result.Stride = SubresourceStride;
+					Result.Size = SubresourceSize;
+					return Result;
+				}
+				if (DiscardScratch)
+				{
+					const uint64 SubKey = (static_cast<uint64>(SubresourceIndex.FaceIndex) << 40)
+						| (static_cast<uint64>(SubresourceIndex.ArrayIndex) << 16)
+						| static_cast<uint64>(SubresourceIndex.MipIndex);
+					if (void* ScratchPtr = DiscardScratch->GetOrAllocate(SubKey, SubresourceSize))
+					{
+						Result.Data = ScratchPtr;
+						Result.Stride = SubresourceStride;
+						Result.Size = SubresourceSize;
+					}
+				}
+				return Result;
 			});
 	}
 

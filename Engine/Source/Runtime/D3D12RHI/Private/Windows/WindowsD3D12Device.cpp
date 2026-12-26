@@ -1533,15 +1533,18 @@ void FD3D12DynamicRHI::Init()
 			}
 			else if (CachedProbeResult.Status == ERHIHardwareProbeStatus::Passed)
 			{
-				if (!CachedProbeResult.bAsyncComputeBeneficial)
+				const bool bForceAsyncCompute = FParse::Param(FCommandLine::Get(), TEXT("ForceAsyncCompute"));
+				if (CachedProbeResult.bAsyncProbeExecuted && !CachedProbeResult.bAsyncComputeBeneficial && !bForceAsyncCompute)
 				{
 					bProbeDisablesAsyncCompute = true;
 					GSupportsEfficientAsyncCompute = false;
+					GRHIGlobals.SupportsAsyncComputeTransientAliasing = false;
 				}
-				UE_LOGF(LogD3D12RHI, Log, "D3D12RHI: Loaded HardwareProbeCache [%ls] (AsyncOverlap=%.1f%% [%ls], ParallelRecord=%.2fx, FP16=%.2fx).",
+				UE_LOGF(LogD3D12RHI, Log, "D3D12RHI: Loaded HardwareProbeCache [%ls] (AsyncExec=%d Overlap=%.1f%% CacheVeto=%ls, ParallelRecord=%.2fx, FP16=%.2fx).",
 					*Fingerprint,
+					CachedProbeResult.bAsyncProbeExecuted ? 1 : 0,
 					CachedProbeResult.AsyncOverlapSpeedupPct,
-					CachedProbeResult.bAsyncComputeBeneficial ? TEXT("enabled") : TEXT("disabled"),
+					bProbeDisablesAsyncCompute ? TEXT("disable") : TEXT("allow"),
 					CachedProbeResult.ParallelRecordSpeedup,
 					CachedProbeResult.FP16SpeedupRatio);
 			}
@@ -1559,6 +1562,7 @@ void FD3D12DynamicRHI::Init()
 	if (bProbeDisablesAsyncCompute)
 	{
 		GSupportsEfficientAsyncCompute = false;
+		GRHIGlobals.SupportsAsyncComputeTransientAliasing = false;
 	}
 	if (bProbeFailedDriverCrash)
 	{

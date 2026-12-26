@@ -1,4 +1,4 @@
-# Unreal Engine 5.9 — Low-Spec Mobile & Unreal-as-a-Library (UEAL) Fork (`call-me-sensei-app/unreal-engine`)
+# Unreal Engine 5.9 — High-Performance, Low-Spec-Ready & Modular Fork (`call-me-sensei-app/unreal-engine`)
 
 > [!IMPORTANT]
 > **Independently Maintained Fork Notice (UE EULA Section 7 & Section 3):**
@@ -8,68 +8,115 @@
 
 ---
 
-## Headline Features of This Fork
+## Mission
 
-1. **[Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)](docs/COMPILER_TOOLCHAIN.md)** — Integrated Angelo LLVM/Clang 24 + `ld64.lld`/`ld.lld` UBT overlay (auto-detected from `~/.compiler-toolchain/llvm`) + `libAngeloSpirvOpt` mobile SPIR-V shader optimizer (strict IEEE-754, 100% parity).
-2. **[Low-Spec PC & Full-UI Lite Editor (`LowSpecEditor` / `-LiteEditor`)](docs/LOW_SPEC_EDITOR.md)** — Automatic full-UI Unreal Editor optimizations for 8–16 GB RAM laptops & integrated/low-VRAM GPUs (D3D12 UMA reservation cap, 100%-parity dynamic VSM/Lumen/Nanite/VT pools, memory-capped SCW + `MEMORY_PRIORITY_LOW` & selective EcoQoS, non-destructive High-DPI 2.8K/4K viewport guardrail, lazy CEF3 `WebBrowser`, Content Browser thumbnail & Undo buffer caps, Material Editor compile debounce, ~98-plugin `-LiteEditor` diet, true Slate sleep + idle throttling, and guarded memory trimming).
-3. **[Lightweight AgentEditor Mode (`-AgentEditor` / `AgentEditor`)](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md)** — Single-viewport, UI-chrome-free Unreal Editor mode (plus standalone trimmed `AgentEditor` target & server-side WebRTC/HTTP thin-client gateway) built for coding agents and cloud GPU hosting with ~300 unused plugins culled and full GPU rendering + in-window PIE/SIE.
-4. **[Unreal-as-a-Library (UEAL)](docs/UNREAL_AS_A_LIBRARY.md)** — Opt-in `-BuildAsLibrary` / `bBuildAsLibrary=True` packaging that builds any UE 5.9 project into a self-contained **Android `.aar`** or **iOS `.xcframework` + `.podspec`**, plus a drop-in **React Native / Expo module (`expo-unreal-embed`)** so existing 2D mobile apps can embed live 3D Unreal Engine 5.9 viewports natively behind 2D UI.
-5. **[Low-Spec Android Optimizations (`AndroidLowSpec2021`)](docs/LOW_SPEC_ANDROID_BENCHMARKS.md)** — Reusable UBT `TrimProfile`, lean Forward HDR rendering, 2–3 GB RAM LMK protection, and a sub-110 MiB self-contained APK diet for entry-level Android GPUs.
-6. **[Mobile Nanite + Real-Time Lumen + HW-RT MegaLights Benchmarks (18 Real Phones)](docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md)** — Full `VULKAN_SM5_ANDROID` (`VK_KHR_ray_query` inline RT, Wave64 fix, write-only additive composite, `fp16` spatial denoising) and `METAL_SM6_IOS` / `METAL_SM5_IOS` optimizations bringing Nanite + Lumen + 28-light MegaLights to iPhone 17 Pro (`46.3 FPS`) & Galaxy S25 (`21.4 ms` GPU, `1.22 GB`), Lumen + MegaLights to Galaxy S23/S24 & iPhone 16 (`30–60 FPS`), and Real-Time Lumen GI down to 2020 4 GB iPhone 12 (`30.2 FPS`) & 2021 Galaxy S21 (`30.5 FPS`), with clean 53–60 FPS GLES 3.1 auto-fallback on low-spec Android.
+Make Unreal Engine 5.9 **the highest-performance UE 5.9 runtime, renderer, and toolchain across desktop, web, mobile, and XR**—while enabling seamless deployment down to **any low-spec device** (8–16 GB laptops with integrated GPUs, entry-level Android phones, mobile web browsers, standalone XR) **without losing 100% visual parity**.
 
 ---
 
-## Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)
+## Platform & Capability Matrix
+
+| Target / Workflow | What This Fork Delivers | Deep-Dive Guide |
+| --- | --- | --- |
+| **Desktop Rendering & RHI** (`macOS`, `Linux`, `Win64`) | **5.5×** macOS FPS (`11.3 → 61.8 FPS` sustained, `134 FPS` peak) on full Lumen GI + Reflections + Shadows with **100% visual & motion parity**; MetalRHI/VulkanRHI fixes & Wave M1 memory reductions | Commit [`29dfcb198`](../../commit/29dfcb198) · [`5.9.0-opt-v1`](../../releases/tag/5.9.0-opt-v1) |
+| **Build-Time Auto-Trim** (`Web`, `Android`, `iOS`, `macOS`, `Win64`, `Linux`, `Quest 3`) | `< 0.3s` 5-layer static analyzer powering both **Tier 1 Tree-Growing (`UnrealNano`, `< 100 KB` engine code)** and **Tier 2 Tree-Shaking (Full UE 5.9 C++ via `ApplyAutoTrimProfile()` + `--verify-cooked`)** | [docs/WEB_AUTO_TREE_SHAKING.md](docs/WEB_AUTO_TREE_SHAKING.md) |
+| **Compiler & Shader Toolchain** (`macOS`, `Linux`, `Android`, `iOS`) | Auto-detected Angelo **LLVM/Clang 24 + `ld64.lld`/`ld.lld`** + **`libAngeloSpirvOpt`** mobile SPIR-V optimizer (strict IEEE-754, 100% parity): `1.42×` faster compiles, `1.5–5.8×` faster links, `-22.5%` mobile GPU register pressure, `9.16×` faster Metal cooks | [docs/COMPILER_TOOLCHAIN.md](docs/COMPILER_TOOLCHAIN.md) |
+| **Low-Spec PC & Full-UI Editor** (`8–16 GB` laptops, iGPUs, `≤ 6 GB` VRAM) | Automatic 100%-visual-parity full-UI Unreal Editor adaptation (`LowSpecEditor`) plus ~94–98 plugin `-LiteEditor` diet (D3D12 UMA cap, dynamic VSM/Lumen/Nanite/VT pools, lazy CEF3, High-DPI guardrail, true Slate sleep) | [docs/LOW_SPEC_EDITOR.md](docs/LOW_SPEC_EDITOR.md) |
+| **Multi-Agent Editor & Parallel Linux Builds** (`-AgentEditor`, CI/GPU fleets) | Single-viewport `-AgentEditor` + GPU slot sharing (10 concurrent editors in `≤ 5.9 GB` VRAM), concurrent-save protection (`AgentEditorSaveGuard`), fair-share shader workers, parallel multi-project Linux UBT/UAT builds, and Linux Vulkan/startup stability fixes | [Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md) |
+| **Mobile High-End & Low-Spec** (`Android`, `iOS`) | 18-phone verified Nanite + Real-Time Lumen + HW-RT MegaLights (`VULKAN_SM5_ANDROID` / `METAL_SM6_IOS`) down to 4 GB iPhone 12 / Galaxy S21 (`30 FPS`), plus 53–60 FPS `AndroidLowSpec2021` GLES 3.2 auto-fallback | [docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md](docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md) · [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) |
+| **Unreal-as-a-Library (UEAL)** (`Android .aar`, `iOS .xcframework`, React Native / Expo) | Opt-in `-BuildAsLibrary` packaging embedding live 3D UE 5.9 scenes natively behind 2D mobile app UI with drop-in `expo-unreal-embed` | [docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md) |
+| **Standalone XR** (`Meta Quest 3` / `Quest 3S`) | Native `OpenXRMetaQuest` plugin (Passthrough, Environment Depth, Application SpaceWarp), `MetaQuest3` `Armv9A` TrimProfile, and isolated Horizon OS packaging | [docs/META_QUEST_3.md](docs/META_QUEST_3.md) |
+
+---
+
+## 1. Core Engine, Renderer & RHI Performance (100% Visual Parity)
+
+Pure engine-only CPU, GPU, Renderer, MetalRHI, VulkanRHI, and memory optimizations verified with zero visual or motion compromises:
+
+- **Desktop / macOS Renderer & CPU Throughput (Waves C1–C29):** Verified on *Shiomichi / Aokaze* (`1920×1080`, `ScreenPercentage=100`, software Lumen GI + Reflections, TAA, conventional shadows, 5,305 scene inputs SHA-256 verified untouched):
+  - **Stock UE 5.9:** `11.3 FPS` (`79.25 ms` median; GT `25.21` / RT `67.35` / GPU `33.21 ms`)
+  - **This Fork:** **`61.8 FPS` sustained** (**`5.5×`**, `15.80 ms` median, **`134 FPS` peak**; GT `4.70` / RT `14.48` / RHI `4.31` / GPU `15.94 ms`; `13.44 ms` Metal GPU wall span = `74.4 FPS` in profile mode)
+  - Driven by triangle-conservative Depth-5 skeletal shadow sub-bounds culling (`12.42M → 5.01M` shadow tris), FFD 4K local shadow atlas packing (`14 → 2` atlases) with 32-shadow merged Metal encoders, batched `ClusteredDeferredShading` with inline classic local shadows, staged Lumen GBuffer reads, and zero-bubble Raster + AsyncCompute overlap.
+- **Cross-Platform Runtime & Memory Discipline (Wave M1 + `5.9.0-opt-v1` / `v1.1`):** 4 MiB aligned transient allocator growth (no power-of-two doubling), 12-frame RT pool eviction, bounded IoStore in-flight I/O, TBDR fused `GBufferClear` into BasePass, direct additive Lumen diffuse indirect, immediate `VkShaderModule` purge after PSO creation, editor-only `UInterchange*UserData` cook stripping, and upstream MetalRHI / VulkanRHI / iOS crash fixes.
+- **High-End Mobile Nanite + Real-Time Lumen + HW-RT MegaLights (18 Real Phones):** Full `VULKAN_SM5_ANDROID` (`VK_KHR_ray_query` inline RT, Wave64 fix, write-only additive composite, `fp16` spatial denoising) and `METAL_SM6_IOS` / `METAL_SM5_IOS` optimizations bringing Nanite + Lumen + 28-light MegaLights to **iPhone 17 Pro (`46.3 FPS`)** & **Galaxy S25 (`21.4 ms` GPU, `1.22 GB`)**, Lumen + MegaLights to **Galaxy S23/S24 & iPhone 16 (`30–60 FPS`)**, and Real-Time Lumen GI down to 2020 4 GB **iPhone 12 (`30.2 FPS`)** & 2021 **Galaxy S21 (`30.5 FPS`)**, with automatic 53–60 FPS GLES 3.2 fallback on entry-level Android GPUs. See [docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md](docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md).
+
+---
+
+## 2. Cross-Platform Auto-Trim: Tree-Growing (`< 100 KB`) & Tree-Shaking (`Full UE 5.9`)
+
+One `< 0.3s` 5-layer static analyzer (`Engine/Extras/AgentTools/ue59_auto_trim.py`, scanning `Build.cs`, C++ headers, `.uproject`, `.uasset`, and cooked paks) drives two consistent deployment tiers across **Web (Wasm32)** and **Non-Web (Android ARM64, iOS ARM64, macOS, Windows, Linux, Meta Quest 3)**:
+
+- **Tier 1 — Tree-Growing (`UnrealNano`, `< 100 KB` engine code, Explicit Opt-In):** Starts from a minimal PBR seed (`36.6 KB` raw / `15.5 KB` Brotli-11 Wasm; `39.4 KB` native Android ARM64 `.so`; `52.9 KB` macOS `.dylib`; `~115 KB` iOS `.a`) and compiles in **only** statically proven `#ifdef UE59_FEAT_*` render passes (`SKINNING`, `LOD`, `SHADOWS`, `EMBED_BRIDGE`) plus zero-import Nano-Lite side-modules (`0 B` networking and `0` Android permissions offline, zero WebView, zero `libc++_shared.so`, Android 15+ 16 KB page-aligned). Ships real UE 5.9 skeletal meshes + 2K PBR maps + planar reflections + shadows in **`50.8 KB`** of Wasm engine code.
+- **Tier 2 — Tree-Shaking (`Full UE 5.9 C++`, Default):** Automatically generates and refreshes `<Project>/Config/TrimProfiles/Auto<Platform>Minimal.json` via `TargetRules.ApplyAutoTrimProfile()`, strips unused modular engine subsystems (`Sequencer`, `VR/XR`, `Media`, `Recast`, `Audio`, `Networking`, `Niagara`, etc.) while preserving all transitive `.uplugin` dependencies, and gates every `BuildCookRun` with a **post-cook soundness check (`--verify-cooked`)** against `AutoTrim.LinkedModules` & `bCompile*` receipt metadata. Cuts Web Wasm from `75.34 MiB` raw → `37.68 MiB` raw / **`8.31 MiB` Brotli-11 (`9.1×` smaller wire)** while keeping 100% UE 5.9 C++, Blueprints, and UMG.
+- **Full Developer & Agent Control:** JSON Schema ([`Engine/Config/Schemas/AutoTrim.schema.json`](Engine/Config/Schemas/AutoTrim.schema.json)), `Config/AutoTrim.json` pinning (`--pin`, `--unpin`, `--doctor`, `--status`, `--dry-run`, `--json`), and `-NoAutoTrim` escape hatch.
+
+### Verified Low-Spec Mobile & Web Benchmarks (`LowSpecBench`, Huawei Nova 11 SE · Adreno 610 · Android 12)
+
+| Configuration | Engine Binary Size | Process RAM (PSS) | Steady FPS (Range) | Notes |
+| --- | --- | --- | --- | --- |
+| **Baseline Full UE 5.9 (`AndroidLowSpec2021`)** | `70.02 MiB` `libUnreal.so` (`106.25 MiB` APK) · `75.34 MiB` raw Wasm | `316.2 MB` (`17,018` UObjects) | **53.1 FPS** (`45.0–58.4`, `18.96 ms`) | 6 animated characters + real-time CSM shadows |
+| **Tier 2 Tree-Shaken Full UE 5.9 (`AutoAndroidMinimal` / `AutoWebMinimal`)** | `67.75 MiB` `.so` (`101 MiB` APK) · **`8.31 MiB` Br-11 Wasm** (`37.68 MiB` raw) | **`285.9 MB`** (`-30.3 MB`, `15,374` UObjects) | **58.9 FPS** (`+5.8 FPS`, `56.2–60.1`) | 100% UE 5.9 C++ / BP / UMG · `0` crashes (`3,983+` frames) |
+| **Tier 1 Tree-Grown Pure-Native + Multi-LOD (`UE59_FEAT_LOD`)** | **`52.13 KB`** `libue59_core.so` (**`1,375×` smaller**) | **`47.3 MB`** (`14.4 MB` heap — **`6.7×` less**) | **56.0 wall / 60.5 internal FPS** (`25.5K` tris) | Zero WebView, zero `libc++_shared.so`, `0` offline perms, 16 KB aligned |
+
+*(Additional `AndroidLowSpec2021` hardware baselines: **Samsung Galaxy M32 / Mali-G57 MC3** `59.6 FPS` / `16.80 ms`; **Motorola Moto G71 5G / Adreno 619** `59.9 FPS` / `16.69 ms`. See [docs/WEB_AUTO_TREE_SHAKING.md](docs/WEB_AUTO_TREE_SHAKING.md) and [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md).)*
+
+---
+
+## 3. Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)
 
 > [!IMPORTANT]
-> **Use [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain) for all C++ builds (macOS, Linux, Android) and mobile shader cooks in this fork.**
+> **Use [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain) for all C++ builds (macOS, Linux, Android) and mobile shader cooks in this fork.** Every optimization preserves strict IEEE-754 semantics (`100%` numerical & visual parity).
 
 ```bash
-# Install pinned LLVM/Clang 24 + LLD + SPIRV-Tools/SPIRV-Cross into ~/.compiler-toolchain
+# Install pinned Angelo LLVM/Clang 24 + LLD + SPIRV-Tools/SPIRV-Cross into ~/.compiler-toolchain
 curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
   | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
 source "$HOME/.compiler-toolchain/env.sh"
 ```
 
-- **macOS & Linux:** UBT auto-detects `~/.compiler-toolchain/llvm` automatically (or set `COMPILER_TOOLCHAIN_LLVM_DIR`) and logs `Using Angelo compiler-toolchain ...`. Set `UE_REQUIRE_COMPILER_TOOLCHAIN=1` in CI to fail fast if missing (or `UE_DISABLE_COMPILER_TOOLCHAIN=1` to opt out).
-- **Android:** Overlay your Android NDK with `scripts/overlay-android-ndk.sh` and export `NDKROOT` / `ANDROID_NDK_ROOT`.
-- **Mobile Shaders:** `libAngeloSpirvOpt` runs automatically during Android Vulkan/GLES and iOS Metal shader cooks.
+- **macOS, Linux & Android:** UBT auto-detects `~/.compiler-toolchain/llvm` (and `~/android-ndk-angelo/<ver>` created via `scripts/overlay-android-ndk.sh`) — delivering **`1.42×`** faster C++20 compiles, **`1.50–2.43×`** faster linking (**`5.81×`** warm ThinLTO), **`-83.1%`** Shipping DWARF (`-gz=zstd` + debug tiering), **`-56.9%`** cold `.text` (`MobileColdFiles.txt` `-Oz` unity buckets), **`-32–34%`** UHT reflection code (`UE_MINSIZE`/`UE_COLD_NOINLINE`), `ClangTrimPaths` deterministic path sanitization, Selective ThinLTO (`-SelectiveThinLTO`), and IRPGO Machine Function Splitting + LLD balanced partitioning. Set `UE_REQUIRE_COMPILER_TOOLCHAIN=1` in CI to fail fast if missing (or `UE_DISABLE_COMPILER_TOOLCHAIN=1` for stock baselines).
+- **Mobile Shaders & Metal Cook:** `libAngeloSpirvOpt` runs automatically on Android Vulkan/GLES and iOS Metal shader cooks (`-10.58%` Android SPIR-V words, **`-22.5%` mobile GPU register pressure**, `-9.7%` iOS `.air`, **`9.16×`** faster Metal shader compilation, **`15.00×`** faster bindless `metal-pack`).
 
-See **[docs/COMPILER_TOOLCHAIN.md](docs/COMPILER_TOOLCHAIN.md)** for full setup, platform matrix, and verification details.
-
----
-
-## Unreal-as-a-Library (UEAL) — Android `.aar` + iOS `.xcframework` + React Native / Expo
-
-Embed live 3D Unreal Engine 5.9 scenes natively behind 2D UI inside existing **native Android (Kotlin/Java)**, **native iOS (Swift/Objective-C)**, **React Native**, or **Expo** applications (replacing Unity-as-a-Library), enabled opt-in via `-BuildAsLibrary` / `bBuildAsLibrary=True`:
-
-- **Generic C++ Runtime Module (`Engine/Source/Runtime/UnrealEmbed/`)**: Thread-safe bidirectional host bridge (`FUnrealEmbedBridge` + Blueprint-callable `UUnrealEmbedSubsystem`) with startup message buffering and built-in `ping`, `getMetrics`, `trimMemory`, and `setPause`.
-- **Android Self-Contained `.aar`**: Verified live on **Motorola Moto G71 5G (Android 11, Adreno 619, GLES 3.2)** inside Expo SDK 52 — **`46.92 MiB`** `.aar` (**`96.28 MiB`** full Expo Release `.apk`), **`59.2–60.6 FPS`** (`16.5–16.9 ms`), **`357–365 MB`** process RAM, **`11–39 ms`** JS↔UE ping RTT, and verified Pause→Unmount→Mount→Resume with automatic warm-remount `onReady` and memory trim.
-- **iOS Self-Contained `.xcframework` + `.podspec`**: Verified live on **iPhone 15 (iOS 17, Apple A16 GPU, Metal ES3.1)** inside Expo SDK 52 — **`122.26 MiB`** uncompressed `.xcframework` (bundling Apple `PrivacyInfo.xcprivacy`; **`61.85 MiB`** unsigned Expo Release `.ipa`), **`29.9–30.2 FPS`** (`33.1–33.4 ms`, default iOS 30 fps cap), **`166–204 MB`** process RAM (`-26 MB` auto-trim on detach), **`11–33 ms`** JS↔UE ping RTT, and verified Pause→Unmount→Mount→Resume with automatic warm-remount `onReady` and zero `AppDelegate` subclassing.
-- **Drop-In Expo Module & Runnable Demo**: [`Extras/UnrealEmbed/expo-unreal-embed/`](Extras/UnrealEmbed/expo-unreal-embed/) (Config Plugin applying the generated `.dependencies.gradle` sidecar & wiring `UnrealEngine.xcframework`) and [`Samples/UnrealEmbedExpo/`](Samples/UnrealEmbedExpo/).
-
-See [docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md) for build commands, API usage, architecture, and real-device screenshots for both Android and iOS.
+See **[docs/COMPILER_TOOLCHAIN.md](docs/COMPILER_TOOLCHAIN.md)** for full setup, Android NDK overlay commands, and UBT codegen/LTO flags.
 
 ---
 
-## Low-Spec Android Optimizations (`AndroidLowSpec2021`)
+## 4. Low-Spec PC & Full-UI Lite Editor (`LowSpecEditor` / `-LiteEditor`)
 
-Engine-level C++, UBT, RHI, shader, allocator, and device-profile optimizations targeting **entry-level 2021 Android devices** (2–3 GB RAM, Adreno 610 / Mali-G52 / Mali-G57 / PowerVR GE8320, Android 11+, GLES 3.2 primary) for **stylized/anime 3D character + world games**:
+Run the **full Unreal Editor UI** smoothly on **8–16 GB unified-memory laptops** (Intel Core Ultra / Arc / Iris Xe, AMD Radeon 780M/680M/Vega, 8–16 GB Apple Silicon) and **4–6 GB discrete GPUs** without downgrading to DX11 or sacrificing visual parity:
 
-- **Reusable TrimProfile (`Engine/Config/TrimProfiles/AndroidLowSpec2021.json`)**: Opt in from any project `Target.cs` via `ApplyTrimProfile("AndroidLowSpec2021");` — strips 90+ default plugins, single-RHI GLES 3.2 linking (strips `VulkanRHI` & `VKQuality`), removes 18 additional runtime bloat modules (Chaos Destruction/Dataflow, `BuildPatchServices`, `MassEntity`, `EyeTracker`, `MovieSceneCapture`, Vorbis/Opus/RadAudio), strips Shipping unwind tables while preserving ARM64 `x29` frame-pointer stack walking (`-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-omit-frame-pointer`), disables `bWithGCBarrier`, strips `UELibSampleRate` sinc tables (`LIBSAMPLERATE_WITHOUT_SINC=1`), keeps hot modules at `-O3`, and optimizes 70+ cold modules with `-Oz`/`-Os` + ThinLTO + `--icf=all`.
-- **Lean Rendering & Shaders**: Forward Shading + Lean HDR (`r.MobileHDR=1`, `PF_FloatR11G11B10`, `r.Mobile.PropagateAlpha=0`, `r.Mobile.TonemapSubpass=1`), opt-in `r.Shaders.MobileReducedGlobalShaders=1`, per-`ViewKey` 4-slot LUT cache for 3D UI portraits, and upstream fix for `FMobileMultiViewVertexShaderVS` crash on non-VR phones using `r.Mobile.TonemapSubpass=1`.
-- **2–3 GB RAM Survival & LMK Protection**: Halved Android `MallocBinned3` pool metadata (1024 → 512 MB), wired `FMallocBinned3::Trim()` OS page freeing, active Android `EngineMemoryWarningHandler` + Java `onLowMemory()` forwarding, fixed `EPlatformMemorySizeBucket::Tiniest` TextureLOD handling, wired `SRC_TotalPhysicalGB` device profile rules, dedicated `Android_Adreno6xx_Low` / `Android_Mali_G5x` / `Android_PowerVR_GE8xxx` / `Android_LowRAM_Entry` profiles, unified-RAM Vulkan 4 MB staging pages, and `VolumetricCloudComponent::OnCookEvent` gating (eliminating 32.7 MB of leaked `NeverStream` cloud textures).
-- **Sub-200 MiB APK Diet**: ASTC 8×8 + ASTC RDO (`bFinalUsesRDO=true`), Mermaid level 7, stripped desktop/debug startup textures & Slate editor assets — verified **`106.25 MiB`** self-contained APK (`70.02 MiB` stripped `libUnreal.so`, `24.61 MiB` cooked OBB; ~93 MiB APK / ~50–60 MiB Play Store download with `-distribution` R8).
+- **Automatic Adaptation (`≤ 16 GB` RAM or UMA / `≤ 6 GB` VRAM; 100% visual parity):** Caps D3D12 WDDM UMA reservation + background eviction, detects Linux Vulkan dedicated VRAM, sizes VSM/Lumen/Nanite/VT pools dynamically on demand, enforces a non-destructive High-DPI 2.8K/4K viewport guardrail (crisp native Slate UI, `≤ 1080p` 3D viewport), lazy-loads CEF3 `WebBrowser`, bounds `ShaderCompileWorker` RAM (`MEMORY_PRIORITY_LOW` + selective EcoQoS) & UBT parallel actions, caps thumbnail/Undo/DDC pools, debounces Material Editor live previews, and enables true Slate sleep + idle viewport throttling.
+- **Explicit `-LiteEditor`:** Trims Engine plugins from ~302–318 down to **~94–98 mounted plugins** while preserving 100% of `.uproject` plugins and core authoring tools, with composable `-LiteEditorPreset=<csv>` groups (`mobile`, `pcg`, `chaos`, `fab`, `metahuman`, etc.).
 
-### Verified Real-Device Benchmarks (`LowSpecBench`, 6 animated skeletal characters + real-time CSM shadows)
+See **[docs/LOW_SPEC_EDITOR.md](docs/LOW_SPEC_EDITOR.md)** for all CLI flags, presets, and `DefaultEngine.ini` configuration.
 
-| Device (Android) | GPU | Active Profile | Steady Mean FPS (Range) | Avg Frame Time | Process RAM (Peak) |
-|---|---|---|---|---|---|
-| **Huawei Nova 11 SE** (Android 12) | **Adreno 610** | `Android_Adreno6xx_Low` | **53.1 FPS** (`45.0–58.4`) | **18.96 ms** | **316 MB** (**318 MB**) |
-| **Samsung Galaxy M32** (Android 11) | **Mali-G57 MC3** | `Android_Mali_G5x` | **59.6 FPS** (`56.7–61.0`) | **16.80 ms** | **425 MB** (**430 MB**) |
-| **Motorola Moto G71 5G** (Android 11) | **Adreno 619** | `Android_Adreno6xx_Low` | **59.9 FPS** (`59.6–60.5`) | **16.69 ms** | **320 MB** (**322 MB**) |
+---
 
-See [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) for the complete changelog, ELF/APK breakdown, screenshots, and studio guidelines.
+## 5. Multi-Agent Editor, Parallel Linux Builds & Stability (`-AgentEditor` + Linux Concurrency)
+
+Built for **AI coding agents, automated verification, and multi-session cloud GPU servers**:
+
+- **Lightweight `-AgentEditor` & Standalone `AgentEditor`:** Single-viewport, UI-chrome-free Unreal Editor mode (~300 unused plugins culled) with full GPU rendering, PIE/SIE, CLI/JSON-RPC control, and a WebRTC/HTTP thin-client gateway ([`unreal-agent-editor` Skill](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md)).
+- **Multi-Session GPU Sharing & Safe Concurrent Saves:** Linux GPU rendering slot scheduler with 5 s idle scene eviction, `nvidia-smi` free-VRAM budgets, and `deadline_unix` cancellation (`-32022`) — verified running **10 concurrent `-AgentEditor` sessions across 6 games in `≤ 5.9 GB` VRAM**; fair-share Linux `ShaderCompileWorker` division (`r.ShaderCompiler.ShareWorkers`); Vulkan host-memory fallback & 2 s free-block trim; cross-platform **`AgentEditorSaveGuard`** preventing concurrent map/external-actor clobbering (`-32010`); and shader-ready `capture`/`start_pie` snapshots.
+- **Parallel Multi-Project Linux Builds & Cooks:** Reader/writer `EngineBuildLock` lets different projects build concurrently against a single shared engine (reusing shared engine `.o` objects via `UniqueIfNeeded` unless a target customizes engine flags like Auto-Trim), alongside concurrent `RunUAT.sh` cooks/packages with isolated `Log`/`Saved` folders, atomic cache/rules writes, and `MemAvailable`-based Linux compile parallelism.
+- **Linux & Cross-Platform Reliability Fixes:** PThread TLS/`dlopen` startup deadlock fix, LLM trace-thread startup crash fix, SkyAtmosphere/ShadowFiltering first-frame hang fix, immediate compute PSO abort on exit (`8.8 s → 0.5 s`), `TraceServer` inherited-pipe leak fix (`4.9 s → 0 s` post-cook hang), orphan Linux `ShaderCompileWorker` exit-with-parent, locale-invariant `DotnetDepends.sh` (`LC_ALL=C sort`), and `ConsoleVariableOptional` Cascade CVar cook fix for `DisableEnginePluginsByDefault` projects.
+
+---
+
+## 6. Unreal-as-a-Library (UEAL) & Meta Quest 3 / Horizon OS
+
+- **Unreal-as-a-Library (`-BuildAsLibrary` / `bBuildAsLibrary=True`):** Package any UE 5.9 project into a self-contained **Android `.aar`** or **iOS `.xcframework` + `.podspec`** with a thread-safe bidirectional C++/Blueprint bridge (`UnrealEmbed`) and drop-in **React Native / Expo module** ([`Extras/UnrealEmbed/expo-unreal-embed/`](Extras/UnrealEmbed/expo-unreal-embed/), [`Samples/UnrealEmbedExpo/`](Samples/UnrealEmbedExpo/)):
+  - **Android `.aar` (Moto G71 5G, Adreno 619, Expo SDK 52):** `46.92 MiB` `.aar` (`96.28 MiB` Expo APK), **`59.2–60.6 FPS`**, `11–39 ms` JS↔UE RTT, verified Pause→Unmount→Mount→Resume with warm-remount memory trim.
+  - **iOS `.xcframework` (iPhone 15, Apple A16, Expo SDK 52):** `122.26 MiB` uncompressed `.xcframework` (`61.85 MiB` Expo IPA), **`29.9–30.2 FPS`** (30 fps cap), `-26 MB` auto-trim on detach, zero `AppDelegate` subclassing.
+  - Full guide: **[docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md)**.
+- **Meta Quest 3 / Quest 3S (Horizon OS):** Native `OpenXRMetaQuest` plugin (`XR_FB_passthrough`, `XR_META_environment_depth`, `XR_FB_space_warp`), opt-in `MetaQuest3` TrimProfile (`Armv9A` without SVE/SVE2 for Snapdragon XR2 Gen 2), and Quest-isolated DeviceProfiles & Horizon OS packaging. Full guide: **[docs/META_QUEST_3.md](docs/META_QUEST_3.md)**.
+
+---
+
+## Documentation & Agent Skills Index
+
+- **Guides:** [Compiler Toolchain](docs/COMPILER_TOOLCHAIN.md) · [Cross-Platform Auto-Trim (Tree-Growing & Tree-Shaking)](docs/WEB_AUTO_TREE_SHAKING.md) · [Low-Spec PC & Lite Editor](docs/LOW_SPEC_EDITOR.md) · [Mobile Nanite / Lumen / MegaLights (18 Phones)](docs/MOBILE_NANITE_LUMEN_MEGALIGHTS_BENCHMARKS.md) · [Low-Spec Android Benchmarks](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) · [Unreal-as-a-Library (UEAL)](docs/UNREAL_AS_A_LIBRARY.md) · [Meta Quest 3 / Horizon OS](docs/META_QUEST_3.md)
+- **Built-In Agent Skills:** [`ue59-auto-trim`](Engine/Extras/AgentTools/Skills/ue59-auto-trim/SKILL.md) · [`web-auto-tree-shake`](Engine/Platforms/Wasm/Skills/web-auto-tree-shake/SKILL.md) · [`unreal-agent-editor`](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md) · [`unreal-build-diagnosis`](Engine/Extras/AgentTools/Skills/unreal-build-diagnosis/SKILL.md) · [`unreal-headless-run`](Engine/Extras/AgentTools/Skills/unreal-headless-run/SKILL.md) · [`unreal-log-triage`](Engine/Extras/AgentTools/Skills/unreal-log-triage/SKILL.md) · [`unreal-trim`](Engine/Extras/AgentTools/Skills/unreal-trim/SKILL.md) · [`web-deploy`](Engine/Platforms/Wasm/Skills/web-deploy/SKILL.md) · [`web-perf-hillclimb`](Engine/Platforms/Wasm/Skills/web-perf-hillclimb/SKILL.md) · [`web-texture-sets`](Engine/Platforms/Wasm/Skills/web-texture-sets/SKILL.md)
 
 ---
 

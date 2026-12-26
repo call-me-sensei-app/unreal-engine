@@ -23,11 +23,13 @@
 #include "VulkanChunkedPipelineCache.h"
 #include "VulkanBindlessDescriptorManager.h"
 #include "VulkanShaderObjectManager.h"
+#include "RHIHardwareProbeCache.h"
 
 static TAutoConsoleVariable<int32> GRHIAllowAsyncComputeCvar(
 	TEXT("r.Vulkan.AllowAsyncCompute"),
 	1,
-	TEXT("0 to disable async compute queue (default)\n")
+	TEXT("-1 to auto-enable via HardwareProbeCache (probes once with crash sentinel)\n")
+	TEXT("0 to disable async compute queue\n")
 	TEXT("1 to allow async compute queue if available"),
 	ECVF_ReadOnly
 );
@@ -335,6 +337,8 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 	int32 GfxQueueFamilyIndex = -1;
 	int32 ComputeQueueFamilyIndex = -1;
 	int32 TransferQueueFamilyIndex = -1;
+	bool bArmedDeviceInitSentinel = false;
+	FString ArmedSentinelFingerprint;
 	UE_LOGF(LogVulkanRHI, Display, "Found %d Queue Families", QueueFamilyProps.Num());
 	uint32 NumPriorities = 0;
 	for (int32 FamilyIndex = 0; FamilyIndex < QueueFamilyProps.Num(); ++FamilyIndex)
@@ -363,15 +367,46 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 			// - a new family index is available
 			// - Sync2 is available
 			// - maintenance9 is available
+			const int32 AsyncComputeMode = GRHIAllowAsyncComputeCvar.GetValueOnAnyThread();
+			const FRHIHardwareProbeResult ActiveProbe = FRHIHardwareProbeCache::GetActiveSessionResult();
+			// RDG render-pass merging (r.RDG.MergeRenderPasses=1) on tiled GPUs mutually excludes RDG Async Compute;
+			// skip creating an unused Launch-1 compute queue unless render-pass merging is explicitly disabled.
+			IConsoleVariable* MergeRenderPassesVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RDG.MergeRenderPasses"));
+			const bool bRDGMergeBlocksAsync = (!MergeRenderPassesVar || MergeRenderPassesVar->GetInt() != 0)
+				&& FDataDrivenShaderPlatformInfo::IsValid(GMaxRHIShaderPlatform)
+				&& RHIHasTiledGPU(GMaxRHIShaderPlatform);
+			const bool bLaunch1ProbeCandidate = (AsyncComputeMode < 0)
+				&& (ActiveProbe.Status == ERHIHardwareProbeStatus::NotRun)
+				&& !bRDGMergeBlocksAsync
+				&& FRHIHardwareProbeCache::ShouldAutoProbeEarly();
+			const bool bAutoAsyncAllowed = (AsyncComputeMode < 0)
+				&& !bRDGMergeBlocksAsync
+				&& (bLaunch1ProbeCandidate
+					|| (ActiveProbe.Status == ERHIHardwareProbeStatus::Passed && ActiveProbe.bAsyncComputeBeneficial));
 			if ((ComputeQueueFamilyIndex == -1) &&
-				(GRHIAllowAsyncComputeCvar.GetValueOnAnyThread() != 0 || GAllowPresentOnComputeQueue.GetValueOnAnyThread() != 0 || FParse::Param(FCommandLine::Get(), TEXT("ForceAsyncCompute"))) &&
+				(AsyncComputeMode > 0 || bAutoAsyncAllowed || GAllowPresentOnComputeQueue.GetValueOnAnyThread() != 0 || FParse::Param(FCommandLine::Get(), TEXT("ForceAsyncCompute"))) &&
 				!FParse::Param(FCommandLine::Get(), TEXT("DisableAsyncCompute")) &&
 				(GfxQueueFamilyIndex != FamilyIndex) && 
 				SupportsParallelRendering() &&
 				OptionalDeviceExtensions.HasKHRMaintenance9)
 			{
-				ComputeQueueFamilyIndex = FamilyIndex;
-				bIsValidQueue = true;
+				bool bAllowThisComputeQueue = true;
+				if (bLaunch1ProbeCandidate)
+				{
+					// Fail-closed: arm a dedicated device-init watchdog sentinel before vkCreateDevice with a second queue family.
+					// If we cannot durably persist the sentinel, do NOT risk an unprotected Launch-1 dual-queue device creation.
+					ArmedSentinelFingerprint = FRHIHardwareProbeCache::GetCanonicalFingerprint();
+					bArmedDeviceInitSentinel = FRHIHardwareProbeCache::BeginDeviceInitSentinel(ArmedSentinelFingerprint);
+					if (!bArmedDeviceInitSentinel)
+					{
+						bAllowThisComputeQueue = false;
+					}
+				}
+				if (bAllowThisComputeQueue)
+				{
+					ComputeQueueFamilyIndex = FamilyIndex;
+					bIsValidQueue = true;
+				}
 			}
 		}
 		
@@ -436,6 +471,14 @@ void FVulkanDevice::CreateDevice(TArray<const ANSICHAR*>& DeviceLayers, FVulkanD
 		FPlatformMisc::RequestExitWithStatus(true, 1);
 	}
 	VERIFYVULKANRESULT_EXPANDED(Result);
+
+	// vkCreateDevice succeeded cleanly: disarm the temporary device-init sentinel immediately so
+	// same-launch Engine micro-probing (or a skipped-probe exit) never mistakes it for a previous crash.
+	if (bArmedDeviceInitSentinel)
+	{
+		FRHIHardwareProbeCache::EndDeviceInitSentinel(ArmedSentinelFingerprint);
+		bArmedDeviceInitSentinel = false;
+	}
 
 	FVulkanPlatform::NotifyFoundDeviceLayersAndExtensions(Gpu, DeviceLayers, DeviceExtensions);
 

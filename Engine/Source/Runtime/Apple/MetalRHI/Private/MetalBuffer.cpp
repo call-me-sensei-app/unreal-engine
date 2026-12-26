@@ -210,6 +210,7 @@ FMetalSubBufferHeap::FMetalSubBufferHeap(FMetalDevice& MetalDevice, NS::UInteger
 		ParentHeap = NS::TransferPtr(Device.GetDevice()->newHeap(Desc));
         Desc->release();
 		check(ParentHeap);
+		Device.RegisterHeapResidency(ParentHeap.get());
 #if STATS || ENABLE_LOW_LEVEL_MEM_TRACKER
 		MetalLLM::LogAllocHeap(ParentHeap.get());
 #endif
@@ -233,6 +234,7 @@ FMetalSubBufferHeap::~FMetalSubBufferHeap()
 {
 	if (ParentHeap)
 	{
+		Device.UnregisterHeapResidency(ParentHeap.get());
 		DEC_MEMORY_STAT_BY(STAT_MetalBufferUnusedMemory, ParentHeap->size());
 		DEC_MEMORY_STAT_BY(STAT_MetalHeapBufferUnusedMemory, ParentHeap->size());
 		if (GMetalResourcePurgeOnDelete)
@@ -773,6 +775,7 @@ FMetalSubBufferMagazine::FMetalSubBufferMagazine(FMetalDevice& MetalDevice, NS::
 		ParentHeap = NS::TransferPtr(Device.GetDevice()->newHeap(Desc));
         Desc->release();
 		check(ParentHeap);
+		Device.RegisterHeapResidency(ParentHeap.get());
 		//METAL_FATAL_ASSERT(ParentHeap, TEXT("Failed to create heap of size %u and resource options %u"), Size, (uint32)Options);
 #if STATS || ENABLE_LOW_LEVEL_MEM_TRACKER
 		MetalLLM::LogAllocHeap(ParentHeap.get());
@@ -799,6 +802,7 @@ FMetalSubBufferMagazine::~FMetalSubBufferMagazine()
 {
 	if (ParentHeap)
 	{
+		Device.UnregisterHeapResidency(ParentHeap.get());
 		DEC_MEMORY_STAT_BY(STAT_MetalBufferUnusedMemory, ParentHeap->size());
 		DEC_MEMORY_STAT_BY(STAT_MetalMagazineBufferUnusedMemory, ParentHeap->size());
 	}
@@ -1631,6 +1635,7 @@ MTLHeapPtr FMetalResourceHeap::GetTextureHeap(MTL::TextureDescriptor* Desc, MTL:
 				{
 					FPlatformMemory::OnOutOfMemory(HeapTextureHeapSizes[HeapIndex], Size.align);
 				}
+				Device.RegisterHeapResidency(Result.get());
 #if STATS || ENABLE_LOW_LEVEL_MEM_TRACKER
 				MetalLLM::LogAllocHeap(Result.get());
 #endif
@@ -1748,11 +1753,19 @@ void FMetalResourceHeap::FreeBlock(const uint32 ResourceAllocationHandle)
 	{
 		const uint64 RetiredHeapSize = AllocatedBlock.Heap->size();
 		DEC_MEMORY_STAT_BY(STAT_MetalHeapBufferMemory, RetiredHeapSize);
-		FMetalDynamicRHI::Get().DeferredDelete([HeapPtr = AllocatedBlock.Heap]()
+		FMetalDevice* DevicePtr = &Device;
+		FMetalDynamicRHI::Get().DeferredDelete([DevicePtr, HeapPtr = AllocatedBlock.Heap]()
 		{
-			if (HeapPtr && GMetalResourcePurgeOnDelete)
+			if (HeapPtr)
 			{
-				HeapPtr->setPurgeableState(MTL::PurgeableStateEmpty);
+				if (GIsMetalInitialized && GDynamicRHI)
+				{
+					DevicePtr->UnregisterHeapResidency(HeapPtr.get());
+				}
+				if (GMetalResourcePurgeOnDelete)
+				{
+					HeapPtr->setPurgeableState(MTL::PurgeableStateEmpty);
+				}
 			}
 		});
 		AllocatedBlock.Heap = nullptr;
@@ -1851,11 +1864,19 @@ void FMetalResourceHeap::FreeBlock(const uint32 ResourceAllocationHandle)
 		DEC_MEMORY_STAT_BY(STAT_MetalHeapBufferMemory, RetiredHeapSize);
 		DEC_MEMORY_STAT_BY(STAT_MetalHeapBufferUnusedMemory, RetiredHeapSize);
 
-		FMetalDynamicRHI::Get().DeferredDelete([HeapPtr = CurrentBlock.Heap]()
+		FMetalDevice* DevicePtr = &Device;
+		FMetalDynamicRHI::Get().DeferredDelete([DevicePtr, HeapPtr = CurrentBlock.Heap]()
 		{
-			if (HeapPtr && GMetalResourcePurgeOnDelete)
+			if (HeapPtr)
 			{
-				HeapPtr->setPurgeableState(MTL::PurgeableStateEmpty);
+				if (GIsMetalInitialized && GDynamicRHI)
+				{
+					DevicePtr->UnregisterHeapResidency(HeapPtr.get());
+				}
+				if (GMetalResourcePurgeOnDelete)
+				{
+					HeapPtr->setPurgeableState(MTL::PurgeableStateEmpty);
+				}
 			}
 		});
 		CurrentBlock.Heap = nullptr;
@@ -1952,6 +1973,8 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 		{
 			FPlatformMemory::OnOutOfMemory(NewBlockSize, Alignment);
 		}
+
+		Device.RegisterHeapResidency(BlockHeap.get());
 
 		const uint64 ActualHeapSize = BlockHeap->size();
 		MemoryBlock NewBlock;

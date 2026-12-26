@@ -1,0 +1,29 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Apple MetalFX Upscaling",
+	"Description": "Native Apple Silicon MetalFX temporal and spatial upscaling via MTLFXTemporalScaler and MTLFXSpatialScaler on macOS and iOS.",
+	"Category": "Rendering",
+	"CreatedBy": "Hyperbond Studio / call-me-sensei-app",
+	"CreatedByURL": "https://github.com/call-me-sensei-app/unreal-engine",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": true,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "AppleMetalFX",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit",
+			"PlatformAllowList": [
+				"Mac",
+				"IOS"
+			]
+		}
+	]
+}

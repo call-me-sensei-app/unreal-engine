@@ -1560,6 +1560,26 @@ void FMetalCommandEncoder::FenceResource(MTL::Buffer* Resource, const MTL::Funct
 
 void FMetalCommandEncoder::UseHeaps(TArray<MTL::Heap*> const& Heaps, const MTL::FunctionType Function)
 {
+	if (Heaps.IsEmpty())
+	{
+		return;
+	}
+
+	MTL::Heap* const* HeapsData = Heaps.GetData();
+	int32 HeapsCount = Heaps.Num();
+
+	TArray<MTL::Heap*, TInlineAllocator<32>> FilteredHeaps;
+	if (Device.IsResidencySetEnabled())
+	{
+		Device.FilterNonResidentHeaps(Heaps, FilteredHeaps);
+		if (FilteredHeaps.IsEmpty())
+		{
+			return;
+		}
+		HeapsData = FilteredHeaps.GetData();
+		HeapsCount = FilteredHeaps.Num();
+	}
+
 	if (RenderCommandEncoder)
 	{
 		MTL::RenderStages RenderStage = (MTL::RenderStages)0;
@@ -1584,11 +1604,11 @@ void FMetalCommandEncoder::UseHeaps(TArray<MTL::Heap*> const& Heaps, const MTL::
 			break;
 		}
 
-		RenderCommandEncoder->useHeaps(Heaps.GetData(), Heaps.Num(), RenderStage);
+		RenderCommandEncoder->useHeaps(HeapsData, HeapsCount, RenderStage);
 	}
 	else if (ComputeCommandEncoder)
 	{
-		ComputeCommandEncoder->useHeaps(Heaps.GetData(), Heaps.Num());
+		ComputeCommandEncoder->useHeaps(HeapsData, HeapsCount);
 	}
 }
 

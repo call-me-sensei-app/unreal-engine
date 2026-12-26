@@ -22,6 +22,8 @@ struct IMetalDynamicRHI : public FDynamicRHI
 	virtual MTL::Device*      RHIGetDevice() = 0;
 
 	virtual void 			  RHIRunOnQueue(TFunction<void(MTL::CommandQueue*)>&& CodeToRun, bool bWaitForSubmission) = 0;
+	virtual void 			  RHIEncodeToCurrentCommandBuffer(FRHICommandListBase& RHICmdList, TFunctionRef<void(MTL::CommandBuffer*, MTL::Fence*)> Callback) = 0;
+	virtual void 			  RHIDeferredDelete(TFunction<void()>&& DeletionFunction) = 0;
 	virtual FTextureRHIRef	  RHICreateTexture2DFromCVMetalTexture(EPixelFormat Format, ETextureCreateFlags TexCreateFlags, const FClearValueBinding& ClearValueBinding, CVMetalTextureRef Resource) = 0;
 
 #if PLATFORM_IOS

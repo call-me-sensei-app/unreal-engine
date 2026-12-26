@@ -91,8 +91,8 @@ private:
 	friend struct FAndroidOpenGLFramePacer;
 	friend struct FAndroidVulkanFramePacer;
 
-	/* Actual current frame pace */
-	static int32 InternalFramePace;
+	/* Actual current frame pace (atomic for cross-thread access between GameThread ADPF/ThermalGovernor and RHI presentation) */
+	static TAtomic<int32> InternalFramePace;
 };
 
 typedef FAndroidPlatformRHIFramePacer FPlatformRHIFramePacer;

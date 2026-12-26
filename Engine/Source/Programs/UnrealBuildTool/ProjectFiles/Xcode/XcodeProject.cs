@@ -2267,6 +2267,22 @@ namespace UnrealBuildTool.XcodeProjectXcconfig
 				Xcconfig.AppendLine($"CURRENT_PROJECT_VERSION = $(UE_{Platform.ToString().ToUpperInvariant()}_BUILD_VERSION)");
 				Xcconfig.AppendLine($"MARKETING_VERSION = {MarketingVersion}");
 				Xcconfig.AppendLine($"INFOPLIST_KEY_LSApplicationCategoryType = {AppCategory}");
+				if ((Platform == UnrealTargetPlatform.Mac || Platform == UnrealTargetPlatform.IOS)
+					&& (UnrealData.TargetRules.Type == TargetType.Game || UnrealData.TargetRules.Type == TargetType.Client))
+				{
+					bool bSupportsGameMode = true;
+					string GameModeSection = (Platform == UnrealTargetPlatform.IOS)
+						? "/Script/IOSRuntimeSettings.IOSRuntimeSettings"
+						: "/Script/MacTargetPlatform.MacTargetSettings";
+					if (PlatformIni.TryGetValue(GameModeSection, "bSupportsGameMode", out bool bIniGameMode))
+					{
+						bSupportsGameMode = bIniGameMode;
+					}
+					if (bSupportsGameMode)
+					{
+						Xcconfig.AppendLine("INFOPLIST_KEY_LSSupportsGameMode = YES");
+					}
+				}
 			}
 
 			// always use default codesigning for Editor, which is for running locally

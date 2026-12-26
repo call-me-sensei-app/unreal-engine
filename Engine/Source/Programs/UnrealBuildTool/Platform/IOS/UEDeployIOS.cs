@@ -217,7 +217,7 @@ namespace UnrealBuildTool
 			return MinVersionToReturn;
 		}
 
-		public static void WritePlistFile(FileReference PlistFile, DirectoryReference? ProjectLocation, UnrealPluginLanguage? UPL, UnrealTargetConfiguration Config, string GameName, bool bIsUnrealGame, string ProjectName)
+		public static void WritePlistFile(FileReference PlistFile, DirectoryReference? ProjectLocation, UnrealPluginLanguage? UPL, UnrealTargetConfiguration Config, string GameName, bool bIsUnrealGame, string ProjectName, bool bBuildAsFramework = false)
 		{
 			ConfigHierarchy Ini = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, ProjectLocation, UnrealTargetPlatform.IOS);
 			// required capabilities
@@ -281,9 +281,9 @@ namespace UnrealBuildTool
 			// Add background fetch as background mode
 			Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bEnableBackgroundFetch", out bool bBackgroundFetch);
 
-			// Apple Game Mode (iOS 18+): opt-in by default for standalone iOS games unless explicitly disabled in INI
-			bool bSupportsGameMode = true;
-			if (Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bSupportsGameMode", out bool bIniSupportsGameMode))
+			// Apple Game Mode (iOS 18+): opt-in by default for standalone iOS app targets (never UEAL / embedded frameworks)
+			bool bSupportsGameMode = !bBuildAsFramework;
+			if (!bBuildAsFramework && Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bSupportsGameMode", out bool bIniSupportsGameMode))
 			{
 				bSupportsGameMode = bIniSupportsGameMode;
 			}
@@ -495,10 +495,18 @@ namespace UnrealBuildTool
 				}
 				Text.AppendLine("\t</array>");
 			}
-			if (bSupportsGameMode && (String.IsNullOrEmpty(ExtraData) || !ExtraData.Contains("GCSupportsGameMode", StringComparison.Ordinal)))
+			if (bSupportsGameMode)
 			{
-				Text.AppendLine("\t<key>GCSupportsGameMode</key>");
-				Text.AppendLine("\t<true/>");
+				if (String.IsNullOrEmpty(ExtraData) || !ExtraData.Contains("LSSupportsGameMode", StringComparison.Ordinal))
+				{
+					Text.AppendLine("\t<key>LSSupportsGameMode</key>");
+					Text.AppendLine("\t<true/>");
+				}
+				if (String.IsNullOrEmpty(ExtraData) || !ExtraData.Contains("GCSupportsGameMode", StringComparison.Ordinal))
+				{
+					Text.AppendLine("\t<key>GCSupportsGameMode</key>");
+					Text.AppendLine("\t<true/>");
+				}
 			}
 			Text.AppendLine("</dict>");
 			Text.AppendLine("</plist>");
@@ -558,7 +566,7 @@ namespace UnrealBuildTool
 				VersionUtilities.BuildDirectory = BuildDirectory;
 				VersionUtilities.GameName = GameName;
 
-				WritePlistFile(new FileReference(PListFile), DirRef, UPL, Config, GameName, bIsUnrealGame, ProjectName);
+				WritePlistFile(new FileReference(PListFile), DirRef, UPL, Config, GameName, bIsUnrealGame, ProjectName, bBuildAsFramework);
 
 				if (BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Mac && !bBuildAsFramework)
 				{

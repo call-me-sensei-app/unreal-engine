@@ -1,0 +1,58 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "/Engine/Private/Common.ush"
+
+Texture2D<float> SceneDepthTexture;
+Texture2D<float4> SceneVelocityTexture;
+
+int2 InputViewRectMin;
+int2 VelocityViewRectMin;
+int2 InputViewSize;
+float2 InvInputViewSize;
+uint bHasVelocityTexture;
+
+RWTexture2D<float> OutDepthTexture;
+RWTexture2D<float2> OutMotionTexture;
+
+[numthreads(8, 8, 1)]
+void MetalFXPrepareInputsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	if (int(DispatchThreadId.x) >= InputViewSize.x || int(DispatchThreadId.y) >= InputViewSize.y)
+	{
+		return;
+	}
+
+	const int2 SrcPixel = InputViewRectMin + int2(DispatchThreadId.xy);
+	const float DeviceZ = SceneDepthTexture.Load(int3(SrcPixel, 0));
+	OutDepthTexture[DispatchThreadId.xy] = DeviceZ;
+
+	// Compute camera motion in UE ScreenPos space ([-1, 1], +X right, +Y up)
+	const float2 ViewportUV = (float2(DispatchThreadId.xy) + 0.5f) * InvInputViewSize;
+	const float2 ScreenPos = ViewportUVToScreenPos(ViewportUV);
+	const float4 ThisClip = float4(ScreenPos, DeviceZ, 1.0f);
+	const float4 PrevClip = mul(ThisClip, View.ClipToPrevClip);
+	const float2 PrevScreenPos = (abs(PrevClip.w) > 1e-6f) ? (PrevClip.xy / PrevClip.w) : ScreenPos;
+	float2 VelocityScreenPos = ScreenPos - PrevScreenPos;
+
+	// Override with per-object dynamic velocity when written by the velocity pass
+	if (bHasVelocityTexture != 0u)
+	{
+		const int2 VelPixel = VelocityViewRectMin + int2(DispatchThreadId.xy);
+		const float4 EncodedVelocity = SceneVelocityTexture.Load(int3(VelPixel, 0));
+		if (EncodedVelocity.x > 0.0f)
+		{
+			VelocityScreenPos = DecodeVelocityFromTexture(EncodedVelocity).xy;
+		}
+	}
+
+	// Convert UE ScreenPos delta (Curr - Prev, +X right, +Y up) to MetalFX pixel motion vector
+	// pointing from current pixel to previous pixel (+X right, +Y down).
+	// Example: object moves +10px right and +10px down -> Vel.x = +20/W, Vel.y = -20/H
+	// -> MetalFX motion = (-10, -10) with motionVectorScale = (1, 1).
+	const float2 MetalFXMotionPixels = float2(
+		-0.5f * VelocityScreenPos.x * float(InputViewSize.x),
+		 0.5f * VelocityScreenPos.y * float(InputViewSize.y));
+
+	OutMotionTexture[DispatchThreadId.xy] = MetalFXMotionPixels;
+}

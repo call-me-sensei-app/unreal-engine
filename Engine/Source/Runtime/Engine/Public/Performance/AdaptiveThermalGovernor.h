@@ -88,12 +88,22 @@ public:
 	EThermalGovernorLevel GetCurrentLevel() const { return CurrentLevel; }
 	EThermalGovernorLevel GetRawSampleLevel() const { return LastRawLevel; }
 
+	/** Forces the internal level directly for automation tests without bypassing level tracking. */
+	void SetLevelForTesting(EThermalGovernorLevel TargetLevel)
+	{
+		CurrentLevel = TargetLevel;
+		LastRawLevel = TargetLevel;
+		PendingEscalationLevel = TargetLevel;
+		EscalationStartTime = -1.0;
+		CooldownStartTime = -1.0;
+	}
+
 	/** Computes the instantaneous raw thermal level implied by Sample (without hysteresis). */
 	static EThermalGovernorLevel EvaluateRawLevel(const FThermalGovernorSample& Sample, const FThermalGovernorConfig& Config);
 
 private:
 	/** Returns true if Sample is safely below the de-escalation boundary for CurrentLevel (including deadband). */
-	static bool IsBelowCooldownBoundary(EThermalGovernorLevel Level, const FThermalGovernorSample& Sample, const FThermalGovernorConfig& Config);
+	static bool IsBelowCooldownBoundary(EThermalGovernorLevel Level, EThermalGovernorLevel EffectiveRawLevel, const FThermalGovernorSample& Sample, const FThermalGovernorConfig& Config);
 
 	EThermalGovernorLevel CurrentLevel = EThermalGovernorLevel::Nominal;
 	EThermalGovernorLevel LastRawLevel = EThermalGovernorLevel::Nominal;
@@ -157,9 +167,10 @@ private:
 	struct FSavedCVar
 	{
 		IConsoleVariable* CVar = nullptr;
-		FString BaselineString;
 		float BaselineFloat = 0.0f;
 		int32 BaselineInt = 0;
+		float LastAppliedFloat = 0.0f;
+		int32 LastAppliedInt = 0;
 		bool bModified = false;
 	};
 
@@ -174,6 +185,8 @@ private:
 	FSavedCVar SavedWorkerSpinCycles;
 	FSavedCVar SavedLumenUpdateInterval;
 	FSavedCVar SavedApplePowerEfficientQoS;
+	FSavedCVar SavedVRSEnable;
+	FSavedCVar SavedVRSContrastAdaptiveShading;
 
 	int32 BaselineFramePace = 0;
 	bool bModifiedFramePace = false;

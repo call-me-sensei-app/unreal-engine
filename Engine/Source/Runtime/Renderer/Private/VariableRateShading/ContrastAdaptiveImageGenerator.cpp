@@ -557,9 +557,29 @@ bool FContrastAdaptiveImageGenerator::IsEnabled() const
 
 bool FContrastAdaptiveImageGenerator::IsSupportedByView(const FSceneView& View) const
 {
-	// See also the requirments under FVariableRateShadingImageManager::IsVRSCompatibleWithView
-	// :todo-cf: Revise this to account for fractional vs. palette format if CAS support is extended to mobile
-	return !IsMobilePlatform(View.GetShaderPlatform());
+	// See also the requirements under FVariableRateShadingImageManager::IsVRSCompatibleWithView.
+	// CAS reads the desktop/SM5 tonemapper luminance history (available on Desktop SM5/SM6 and VULKAN_SM5_ANDROID,
+	// not ES3.1 mobile forward) and outputs palette shading rates for 8x8 or 16x16 hardware VRS tiles.
+	if (IsMobilePlatform(View.GetShaderPlatform()))
+	{
+		return false;
+	}
+
+	if (GVRSImageManager.IsAttachmentVRSEnabled())
+	{
+		if (GRHIVariableRateShadingImageDataType != VRSImage_Palette)
+		{
+			return false;
+		}
+
+		const FIntPoint HardwareTileSize = FVariableRateShadingImageManager::GetSRITileSize(/*bSoftwareVRS=*/false);
+		if (HardwareTileSize.X != HardwareTileSize.Y || (HardwareTileSize.X != 8 && HardwareTileSize.X != 16))
+		{
+			return false;
+		}
+	}
+
+	return true;
 }
 
 FRDGTextureRef FContrastAdaptiveImageGenerator::GetDebugImage(FRDGBuilder& GraphBuilder, const FViewInfo& ViewInfo, FVariableRateShadingImageManager::EVRSImageType ImageType, bool bGetSoftwareImage)

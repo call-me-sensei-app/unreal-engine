@@ -793,10 +793,33 @@ public:
 		VkPhysicalDeviceFragmentShadingRateFeaturesKHR& FragmentShadingRateFeatures = GetDeviceExtensionProperties().FragmentShadingRateFeatures;
 		if (FragmentShadingRateFeatures.attachmentFragmentShadingRate == VK_TRUE)
 		{
-			GRHIVariableRateShadingImageTileMinWidth = FragmentShadingRateProperties.minFragmentShadingRateAttachmentTexelSize.width;
-			GRHIVariableRateShadingImageTileMinHeight = FragmentShadingRateProperties.minFragmentShadingRateAttachmentTexelSize.height;
-			GRHIVariableRateShadingImageTileMaxWidth = FragmentShadingRateProperties.maxFragmentShadingRateAttachmentTexelSize.width;
-			GRHIVariableRateShadingImageTileMaxHeight = FragmentShadingRateProperties.maxFragmentShadingRateAttachmentTexelSize.height;
+			const uint32 MinTileWidth = FragmentShadingRateProperties.minFragmentShadingRateAttachmentTexelSize.width;
+			const uint32 MinTileHeight = FragmentShadingRateProperties.minFragmentShadingRateAttachmentTexelSize.height;
+			const uint32 MaxTileWidth = FragmentShadingRateProperties.maxFragmentShadingRateAttachmentTexelSize.width;
+			const uint32 MaxTileHeight = FragmentShadingRateProperties.maxFragmentShadingRateAttachmentTexelSize.height;
+
+			uint32 SelectedTileWidth = MinTileWidth;
+			uint32 SelectedTileHeight = MinTileHeight;
+
+			// Vulkan guarantees every power-of-two texel size in [min, max] is valid.
+			// Prefer 8x8 (then 16x16) when supported so screen-space generators such as
+			// Contrast-Adaptive VRS (which specialize for 8x8 and 16x16 tiles) work on mobile GPUs
+			// that report smaller minimums (e.g. 4x4).
+			if (MinTileWidth <= 8 && MaxTileWidth >= 8 && MinTileHeight <= 8 && MaxTileHeight >= 8)
+			{
+				SelectedTileWidth = 8;
+				SelectedTileHeight = 8;
+			}
+			else if (MinTileWidth <= 16 && MaxTileWidth >= 16 && MinTileHeight <= 16 && MaxTileHeight >= 16)
+			{
+				SelectedTileWidth = 16;
+				SelectedTileHeight = 16;
+			}
+
+			GRHIVariableRateShadingImageTileMinWidth = SelectedTileWidth;
+			GRHIVariableRateShadingImageTileMinHeight = SelectedTileHeight;
+			GRHIVariableRateShadingImageTileMaxWidth = MaxTileWidth;
+			GRHIVariableRateShadingImageTileMaxHeight = MaxTileHeight;
 
 			if (FragmentShadingRateProperties.maxFragmentSize.width >= 4 && FragmentShadingRateProperties.maxFragmentSize.height >= 4)
 			{
@@ -804,9 +827,9 @@ public:
 				GRHISupportsLargerVariableRateShadingSizes = GRHISupportsPipelineVariableRateShading;
 			}
 
-			// todo: We don't currently care much about the other properties here, but at some point in the future we probably will.
-
-			UE_LOGF(LogVulkanRHI, Verbose, "Image-based Variable Rate Shading supported via KHRFragmentShadingRate extension. Selected VRS tile size %u by %u pixels per VRS image texel.", GRHIVariableRateShadingImageTileMinWidth, GRHIVariableRateShadingImageTileMinHeight);
+			UE_LOGF(LogVulkanRHI, Display, "Image-based Variable Rate Shading supported via KHRFragmentShadingRate extension. Selected VRS tile size %u by %u (hw range %ux%u..%ux%u).",
+				GRHIVariableRateShadingImageTileMinWidth, GRHIVariableRateShadingImageTileMinHeight,
+				MinTileWidth, MinTileHeight, MaxTileWidth, MaxTileHeight);
 		}
 	}
 

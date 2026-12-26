@@ -68,6 +68,17 @@ FAutoConsoleVariableRef GVarLumenScreenProbeGatherReferenceMode(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarMetalIOSSM6AllowAuditedFP16(
+	TEXT("r.Metal.IOS.SM6AllowAuditedFP16"),
+	0,
+	TEXT("Opt-in: allow native fp16 (CFLAG_AllowRealTypes) on METAL_SM6_IOS for audited half-ALU shaders free of Texture<half> DXIL/MSC ops (default 0 pending physical A19 Pro soak validation)."),
+	ECVF_ReadOnly);
+
+bool IsMetalIOSSM6AuditedFP16Allowed()
+{
+	return CVarMetalIOSSM6AllowAuditedFP16.GetValueOnAnyThread() != 0;
+}
+
 int32 GLumenScreenProbeTracingOctahedronResolution = 8;
 FAutoConsoleVariableRef GVarLumenScreenProbeTracingOctahedronResolution(
 	TEXT("r.Lumen.ScreenProbeGather.TracingOctahedronResolution"),
@@ -1321,7 +1332,7 @@ class FScreenProbeTemporalReprojectionCS : public FGlobalShader
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), GetGroupSize());
 
 		if (FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed
-			&& Parameters.Platform != SP_METAL_SM6_IOS)
+			&& (Parameters.Platform != SP_METAL_SM6_IOS || IsMetalIOSSM6AuditedFP16Allowed()))
 		{
 			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
 		}

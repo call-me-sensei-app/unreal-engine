@@ -13,7 +13,7 @@ Every optimization added by this toolchain preserves **strict IEEE-754 floating-
 ## 1. Install Once (Dev Machines & CI)
 
 > [!NOTE]
-> **Release Sync Policy:** Install commands track `--version latest` (resolved via GitHub Releases / `toolchain.json`). Whenever a new `call-me-sensei-app/compiler-toolchain` tag is cut, always push the tag/release and update both **`unreal-engine`** (including rebuilt `libAngeloSpirvOpt` binaries/DDC key if shader passes changed) and **`angelo`** so downstream users immediately get the new optimizations.
+> **Release Sync Policy:** Install commands track `--version latest` (resolved via GitHub Releases / `toolchain.json`). Minimum recommended release: **`v2026.12.5`** (LLVM `cf3a8bed1b8d`, fixing the Clang 24 `SLPVectorizer` 3+3 store-chain `MinVF >= 4` crash on `GeometryCore` for Linux x64 and Android ARM64). Whenever a new `call-me-sensei-app/compiler-toolchain` tag is cut, always push the tag/release and update both **`unreal-engine`** (including rebuilt `libAngeloSpirvOpt` binaries/DDC key if shader passes changed) and **`angelo`** so downstream users immediately get the new optimizations.
 
 Install the latest release (`llvm` + `shaders`) into the canonical default path `~/.compiler-toolchain`:
 

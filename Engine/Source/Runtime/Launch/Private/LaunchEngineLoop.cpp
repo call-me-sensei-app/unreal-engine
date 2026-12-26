@@ -63,6 +63,7 @@
 #if WITH_ENGINE
 #include "HAL/PlatformSplash.h"
 #include "Performance/AdaptiveThermalGovernor.h"
+#include "Performance/HardwareCapabilityProbe.h"
 #include "RenderTimer.h"
 #include "SceneInterface.h"
 #include "StereoRenderUtils.h"
@@ -5013,6 +5014,7 @@ int32 FEngineLoop::Init()
 
 #if WITH_ENGINE && !UE_SERVER
 	FAdaptiveThermalGovernor::Get().Init();
+	FHardwareCapabilityProbe::Get().InitAndRunIfNeeded();
 #endif
 
 	// Call init callbacks
@@ -6006,6 +6008,7 @@ void FEngineLoop::Tick()
 
 #if PLATFORM_ANDROID
 		const int64 AdpfFrameWorkStartNanos = bIdleMode ? 0 : FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+		int64 AdpfWaitExcludedNanos = 0;
 #endif
 
 		// @todo vreditor urgent: Temporary hack to allow world-to-meters to be set before
@@ -6116,7 +6119,19 @@ void FEngineLoop::Tick()
 
 		FAssetCompilingManager::Get().ProcessAsyncTasks(true);
 
-		FMoviePlayerProxy::BlockingForceFinished();
+		{
+#if PLATFORM_ANDROID
+			const int64 AdpfMovieWaitStartNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+#endif
+			FMoviePlayerProxy::BlockingForceFinished();
+#if PLATFORM_ANDROID
+			const int64 AdpfMovieWaitEndNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+			if (AdpfMovieWaitEndNanos > AdpfMovieWaitStartNanos)
+			{
+				AdpfWaitExcludedNanos += (AdpfMovieWaitEndNanos - AdpfMovieWaitStartNanos);
+			}
+#endif
+		}
 		// Tick the platform and input portion of Slate application, we need to do this before we run things
 		// concurrent with networking.
 		if (FSlateApplication::IsInitialized() && !bIdleMode)
@@ -6292,7 +6307,19 @@ void FEngineLoop::Tick()
 
 		// This could be perhaps moved down to get greater parallelism
 		// Sync game and render/RHI threads.
-		FFrameEndSync::Sync(FFrameEndSync::EFlushMode::EndFrame);
+		{
+#if PLATFORM_ANDROID
+			const int64 AdpfSyncStartNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+#endif
+			FFrameEndSync::Sync(FFrameEndSync::EFlushMode::EndFrame);
+#if PLATFORM_ANDROID
+			const int64 AdpfSyncEndNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+			if (AdpfSyncEndNanos > AdpfSyncStartNanos)
+			{
+				AdpfWaitExcludedNanos += (AdpfSyncEndNanos - AdpfSyncStartNanos);
+			}
+#endif
+		}
 
 		// tick core ticker, threads & deferred commands
 		{
@@ -6320,7 +6347,19 @@ void FEngineLoop::Tick()
 				GEngine->TickDeferredCommands();
 			}
 		}
-		FMoviePlayerProxy::BlockingForceFinished();
+		{
+#if PLATFORM_ANDROID
+			const int64 AdpfMovieWaitStartNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+#endif
+			FMoviePlayerProxy::BlockingForceFinished();
+#if PLATFORM_ANDROID
+			const int64 AdpfMovieWaitEndNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+			if (AdpfMovieWaitEndNanos > AdpfMovieWaitStartNanos)
+			{
+				AdpfWaitExcludedNanos += (AdpfMovieWaitEndNanos - AdpfMovieWaitStartNanos);
+			}
+#endif
+		}
 
 #if !UE_SERVER && (!defined(UE_WITH_MEDIA) || UE_WITH_MEDIA)
 		// tick media framework
@@ -6386,22 +6425,38 @@ void FEngineLoop::Tick()
 		if (!bIdleMode && AdpfFrameWorkStartNanos > 0)
 		{
 			const int64 AdpfWorkEndNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
-			const int64 ActualCpuNanos = AdpfWorkEndNanos - AdpfFrameWorkStartNanos;
+			// Exclude FFrameEndSync::Sync (RenderThread/VSync pacing wait) and movie-player waits so ADPF
+			// receives active CPU work time rather than sleeping time (which would over-clock big cores).
+			const int64 RawElapsedNanos = FMath::Max<int64>(0LL, AdpfWorkEndNanos - AdpfFrameWorkStartNanos);
+			const int64 ActualCpuNanos = FMath::Max<int64>(100'000LL, RawElapsedNanos - AdpfWaitExcludedNanos);
 			const uint32 GpuCycles = RHIGetGPUFrameCycles();
 			const int64 ActualGpuNanos = (GpuCycles > 0)
 				? static_cast<int64>(FPlatformTime::ToSeconds(GpuCycles) * 1e9)
 				: 0;
 
 			int64 TargetFrameNanos = 33'333'333LL; // 30 FPS safe fallback
+			bool bHaveTarget = false;
 #if WITH_APPLICATION_CORE
 			const int32 FramePaceFps = FPlatformRHIFramePacer::GetFramePace();
 			if (FramePaceFps > 0)
 			{
 				TargetFrameNanos = 1'000'000'000LL / static_cast<int64>(FramePaceFps);
+				bHaveTarget = true;
 			}
-			else
 #endif
-			if (GEngine)
+			if (!bHaveTarget)
+			{
+				if (IConsoleVariable* DrsBudgetVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicRes.FrameTimeBudget")))
+				{
+					const float BudgetMs = DrsBudgetVar->GetFloat();
+					if (BudgetMs >= 4.0f && BudgetMs <= 100.0f)
+					{
+						TargetFrameNanos = static_cast<int64>(static_cast<double>(BudgetMs) * 1e6);
+						bHaveTarget = true;
+					}
+				}
+			}
+			if (!bHaveTarget && GEngine)
 			{
 				const float MaxTickRate = GEngine->GetMaxTickRate(FApp::GetDeltaTime(), false);
 				if (MaxTickRate > 1.0f)

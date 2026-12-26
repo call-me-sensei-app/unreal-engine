@@ -73,7 +73,7 @@ TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyGPUFrameTim
 	ECVF_Default);
 
 IAndroidFramePacer* FAndroidPlatformRHIFramePacer::FramePacer = nullptr;
-int32 FAndroidPlatformRHIFramePacer::InternalFramePace = 0;
+TAtomic<int32> FAndroidPlatformRHIFramePacer::InternalFramePace{ 0 };
 
 void FAndroidPlatformRHIFramePacer::Init(IAndroidFramePacer* InFramePacer)
 {
@@ -95,14 +95,23 @@ bool FAndroidPlatformRHIFramePacer::IsEnabled()
 
 int32 FAndroidPlatformRHIFramePacer::GetFramePace()
 {
-	if (InternalFramePace == 0)
+	int32 Pace = InternalFramePace.Load();
+	if (Pace == 0)
 	{
 		// Internal frame pacing FPS is not set, fall back to generic framepacer based on RHI.SyncInterval
 		int32 SyncIntervalFramePace = FGenericPlatformRHIFramePacer::GetFramePaceFromSyncInterval();
-		InternalFramePace = SyncIntervalFramePace;
+		int32 ExpectedZero = 0;
+		if (InternalFramePace.CompareExchange(ExpectedZero, SyncIntervalFramePace))
+		{
+			Pace = SyncIntervalFramePace;
+		}
+		else
+		{
+			Pace = ExpectedZero;
+		}
 	}
 
-	return InternalFramePace;
+	return Pace;
 }
 
 int32 FAndroidPlatformRHIFramePacer::SetFramePace(int32 InFramePace)
@@ -113,9 +122,9 @@ int32 FAndroidPlatformRHIFramePacer::SetFramePace(int32 InFramePace)
 	FGenericPlatformRHIFramePacer::SetFramePaceToSyncInterval(InFramePace);
 
 	/* Update cvar if necessary */
-	if (InternalFramePace != NewFramePace)
+	if (InternalFramePace.Load() != NewFramePace)
 	{
-		InternalFramePace = NewFramePace;
+		InternalFramePace.Store(NewFramePace);
 	}
 
 	return NewFramePace;

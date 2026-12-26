@@ -56,7 +56,10 @@ half4 UnpackSharedShortRangeAO(uint Packed)
 
 #else
 
-typedef half TShortRangeAOPacked;
+// Use float for packed Texture2DArray SRV element type so DXIL/MetalShaderConverter
+// never emits Texture2DArray<half>::GatherRed on R8_UNORM (which triggered Metal 4 / A19 Pro GPU hangs),
+// while keeping all temporal filtering ALU and groupshared LDS tiles in native fp16 (TShortRangeAO = half).
+typedef float TShortRangeAOPacked;
 typedef UNORM float TShortRangeAOPackedWrite;
 typedef half TShortRangeAO;
 
@@ -65,14 +68,14 @@ half InitShortRangeAO()
 	return 1.0;
 }
 
-half PackSharedShortRangeAO(half AmbientOcclusion)
+float PackSharedShortRangeAO(half AmbientOcclusion)
 {
-	return AmbientOcclusion;
+	return float(AmbientOcclusion);
 }
 
-half  UnpackSharedShortRangeAO(half AmbientOcclusion)
+half UnpackSharedShortRangeAO(float AmbientOcclusion)
 {
-	return AmbientOcclusion;
+	return half(AmbientOcclusion);
 }
 
 #endif
@@ -474,7 +477,7 @@ void ScreenProbeTemporalReprojectionCS(
 			const TShortRangeAO HistoryShortRangeAO11 = UnpackSharedShortRangeAO(HistoryShortRangeAOGather4.w);
 			HistoryShortRangeAO = WeightedAverage(HistoryShortRangeAO00, HistoryShortRangeAO10, HistoryShortRangeAO01, HistoryShortRangeAO11, half4(FinalWeights));
 		#else
-			half4 HistoryShortRangeAOGather4 = ShortRangeAOHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+			half4 HistoryShortRangeAOGather4 = half4(ShortRangeAOHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy);
 			HistoryShortRangeAO = WeightedAverage(HistoryShortRangeAOGather4, half4(FinalWeights));
 		#endif
 

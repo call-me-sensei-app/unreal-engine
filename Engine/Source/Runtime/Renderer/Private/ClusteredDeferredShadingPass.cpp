@@ -172,7 +172,11 @@ class FClusteredShadingPS : public FGlobalShader
         OutEnvironment.SetDefine(TEXT("SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE"), PlatformSupportsSeparatedSubsurfaceDiffuse(Parameters.Platform) ? 1 : 0);
 		// Occupancy is very poor on this shader - this helps a bit in the mean time
 		OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
-		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform))
+		// ClusteredDeferredShadingPixelShader.usf executes pure half-ALU math with zero Texture<half> ops;
+		// gated by file-scope r.Metal.IOS.SM6AllowAuditedFP16 (default 0 pending physical A19 Pro soak validation).
+		extern bool IsMetalIOSSM6AuditedFP16Allowed();
+		const bool bAllowSM6IOSFP16 = (Parameters.Platform == SP_METAL_SM6_IOS) && IsMetalIOSSM6AuditedFP16Allowed();
+		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform) || bAllowSM6IOSFP16)
 			&& FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
 		{
 			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);

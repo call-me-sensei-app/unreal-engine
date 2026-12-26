@@ -1,0 +1,79 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "Common.ush"
+
+uint NumElements;
+uint NumIterations;
+StructuredBuffer<float> InDependency;
+RWStructuredBuffer<float> OutResults;
+
+[numthreads(64, 1, 1)]
+void HardwareProbeAluCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadId.x;
+	if (Index >= NumElements)
+	{
+		return;
+	}
+
+	const float Seed = float(Index & 1023u) * (1.0f / 1024.0f) + 0.125f;
+
+#if PROBE_USE_FP16 && PLATFORM_SUPPORTS_REAL_TYPES
+	// Exercises native fp16 FMA + reciprocal + normalized bent-normal math matching Lumen / Clustered Deferred
+	half4 V = half4(half(Seed), half(1.0f - Seed), half(0.5f + 0.25f * Seed), half(0.75f));
+	half4 K = half4(half(0.9921875f), half(0.99609375f), half(0.994140625f), half(0.998046875f));
+	half4 B = half4(half(0.00390625f), half(0.001953125f), half(0.0029296875f), half(0.0009765625f));
+
+	LOOP
+	for (uint Iter = 0u; Iter < NumIterations; ++Iter)
+	{
+		V = V * K + B;
+		half LenSq = dot(V.xyz, V.xyz);
+		half InvLen = rsqrt(max(LenSq, half(0.0001f)));
+		V.xyz = V.xyz * InvLen * half(0.5f) + half3(0.25f, 0.25f, 0.25f);
+		V.w = saturate(V.w * half(0.99f) + half(0.005f));
+	}
+
+	OutResults[Index] = float(dot(V, half4(0.25f, 0.25f, 0.25f, 0.25f)));
+#else
+	float4 V = float4(Seed, 1.0f - Seed, 0.5f + 0.25f * Seed, 0.75f);
+	float4 K = float4(0.9921875f, 0.99609375f, 0.994140625f, 0.998046875f);
+	float4 B = float4(0.00390625f, 0.001953125f, 0.0029296875f, 0.0009765625f);
+
+	LOOP
+	for (uint Iter = 0u; Iter < NumIterations; ++Iter)
+	{
+		V = V * K + B;
+		float LenSq = dot(V.xyz, V.xyz);
+		float InvLen = rsqrt(max(LenSq, 0.0001f));
+		V.xyz = V.xyz * InvLen * 0.5f + float3(0.25f, 0.25f, 0.25f);
+		V.w = saturate(V.w * 0.99f + 0.005f);
+	}
+
+	OutResults[Index] = dot(V, float4(0.25f, 0.25f, 0.25f, 0.25f));
+#endif
+}
+
+// Memory-latency / bandwidth-bound companion pass used to evaluate genuine GPU dual-queue overlap
+// against ALU-bound HardwareProbeAluCS (serializing via InDependency on the baseline path).
+[numthreads(64, 1, 1)]
+void HardwareProbeMemCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint Index = DispatchThreadId.x;
+	if (Index >= NumElements)
+	{
+		return;
+	}
+
+	float Acc = InDependency[Index & 63u] * 0.001f + float(Index & 255u) * 0.00390625f;
+	uint Cursor = Index;
+	LOOP
+	for (uint Iter = 0u; Iter < NumIterations; ++Iter)
+	{
+		Cursor = (Cursor * 1664525u + 1013904223u) & (NumElements - 1u);
+		OutResults[Cursor] = Acc;
+		Acc = Acc * 0.99609375f + 0.001953125f;
+	}
+	OutResults[Index] = Acc;
+}

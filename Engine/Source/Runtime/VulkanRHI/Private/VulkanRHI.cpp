@@ -27,6 +27,7 @@
 #include "RHICore.h"
 #include "VulkanResourceCollection.h"
 #include "RHIValidation.h"
+#include "RHIHardwareProbeCache.h"
 #include "RHIUtilities.h"
 #include "ShaderDiagnostics.h"
 #include "IHeadMountedDisplayModule.h"
@@ -883,6 +884,34 @@ void FVulkanDynamicRHI::InitInstance()
 		FVulkanPlatform::OverridePlatformHandlers(true);
 
 		GRHISupportsAsyncTextureCreation = false;
+
+		// Publish canonical per-(GPU, Driver, OS) fingerprint and load cached micro-probe verdict before Device->InitGPU().
+		{
+			const VkPhysicalDeviceProperties& DevProps = Device->GetDeviceProperties();
+			const FString DriverToken = FString::Printf(
+				TEXT("drv%u_api%u.%u.%u_%s"),
+				DevProps.driverVersion,
+				VK_VERSION_MAJOR(DevProps.apiVersion),
+				VK_VERSION_MINOR(DevProps.apiVersion),
+				VK_VERSION_PATCH(DevProps.apiVersion),
+				GRHIAdapterInternalDriverVersion.IsEmpty() ? TEXT("0") : *GRHIAdapterInternalDriverVersion);
+			const FString Fingerprint = FRHIHardwareProbeCache::BuildCanonicalFingerprint(
+				GetName(),
+				GRHIAdapterName,
+				DevProps.vendorID,
+				DevProps.deviceID,
+				DriverToken,
+				FPlatformMisc::GetOSVersion(),
+				static_cast<int32>(GMaxRHIShaderPlatform),
+				FPlatformMisc::NumberOfCores());
+			FRHIHardwareProbeCache::SetCanonicalFingerprint(Fingerprint);
+
+			FRHIHardwareProbeResult CachedProbeResult;
+			if (FRHIHardwareProbeCache::LoadForFingerprint(Fingerprint, CachedProbeResult))
+			{
+				FRHIHardwareProbeCache::SetActiveSessionResult(CachedProbeResult);
+			}
+		}
 
 		Device->InitGPU();
 

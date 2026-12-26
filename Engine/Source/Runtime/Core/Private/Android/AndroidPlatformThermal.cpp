@@ -17,6 +17,7 @@
 #include "Android/AndroidJavaEnv.h"
 #endif
 
+#include <android/api-level.h>
 #include <android/thermal.h>
 #include <atomic>
 #include <cmath>
@@ -76,7 +77,9 @@ namespace UE::Android
 			{
 				for (int i = 0; i < NumPeriods; ++i)
 				{
-					HeadroomForecasts[i] = -1.0f;
+					HeadroomForecasts[i].store(-1.0f, std::memory_order_relaxed);
+					LastPollTimes[i] = 0.0;
+					LastValidTimes[i] = 0.0;
 				}
 				InitNative();
 			}
@@ -100,7 +103,8 @@ namespace UE::Android
 
 			void InitNative()
 			{
-				if (FAndroidMisc::GetAndroidBuildVersion() < 30)
+				const int DeviceApiLevel = android_get_device_api_level();
+				if (DeviceApiLevel < 30)
 				{
 					return;
 				}
@@ -144,7 +148,7 @@ namespace UE::Android
 				}
 
 				// Query OEM-calibrated headroom thresholds once on Android 15+ (API 35)
-				if (FnGetHeadroomThresholds && FAndroidMisc::GetAndroidBuildVersion() >= 35)
+				if (FnGetHeadroomThresholds && DeviceApiLevel >= 35)
 				{
 					const FNativeThermalHeadroomThreshold* ThresholdArray = nullptr;
 					size_t Count = 0;
@@ -246,26 +250,32 @@ namespace UE::Android
 			{
 				const int Idx = static_cast<int>(ForecastPeriod);
 				const double CurrentTime = FPlatformTime::Seconds();
+				constexpr double StaleExpirySeconds = 15.0;
 
 				if (ThermalCS.TryLock())
 				{
-					if (LastPollTime == 0.0 || (CurrentTime - LastPollTime) >= MinPollIntervalSeconds)
+					// Per-period rate limit prevents FIVE_SEC stats polls from starving TEN_SEC governor polls
+					if (LastPollTimes[Idx] == 0.0 || (CurrentTime - LastPollTimes[Idx]) >= MinPollIntervalSeconds)
 					{
 						const float Reading = QueryHeadroomLocked(PeriodEnumToSeconds[Idx]);
 						if (!std::isnan(Reading) && Reading >= 0.0f)
 						{
-							HeadroomForecasts[Idx] = Reading;
+							HeadroomForecasts[Idx].store(Reading, std::memory_order_relaxed);
+							LastValidTimes[Idx] = CurrentTime;
 						}
-						LastPollTime = CurrentTime;
+						else if (LastValidTimes[Idx] > 0.0 && (CurrentTime - LastValidTimes[Idx]) >= StaleExpirySeconds)
+						{
+							HeadroomForecasts[Idx].store(-1.0f, std::memory_order_relaxed);
+						}
+						LastPollTimes[Idx] = CurrentTime;
 					}
-					const float Cached = HeadroomForecasts[Idx];
+					const float Cached = HeadroomForecasts[Idx].load(std::memory_order_relaxed);
 					ThermalCS.Unlock();
 					return Cached;
 				}
 
-				// Contended: return last known value safely without stalling GameThread
-				FScopeLock Lock(&ThermalCS);
-				return HeadroomForecasts[Idx];
+				// Truly lock-free contended fallback: never stalls GameThread on Binder IPC
+				return HeadroomForecasts[Idx].load(std::memory_order_relaxed);
 			}
 
 			FAndroidPlatformThermal::FThermalHeadroomThresholds GetThresholds() const
@@ -273,15 +283,31 @@ namespace UE::Android
 				return Thresholds;
 			}
 
-			EDeviceThermalState GetNativeStatus() const
+			EDeviceThermalState GetNativeStatus()
 			{
+				// If callback registration failed, periodically poll AThermal_getCurrentThermalStatus so status never freezes at boot value
+				if (NativeManager && FnGetCurrentStatus && !bListenerRegistered)
+				{
+					const double CurrentTime = FPlatformTime::Seconds();
+					if (ThermalCS.TryLock())
+					{
+						if (LastStatusPollTime == 0.0 || (CurrentTime - LastStatusPollTime) >= MinPollIntervalSeconds)
+						{
+							CachedNativeStatus.store(static_cast<int32>(ConvertAThermalStatus(FnGetCurrentStatus(NativeManager))), std::memory_order_relaxed);
+							LastStatusPollTime = CurrentTime;
+						}
+						ThermalCS.Unlock();
+					}
+				}
 				return static_cast<EDeviceThermalState>(CachedNativeStatus.load(std::memory_order_relaxed));
 			}
 
 		private:
 			FCriticalSection ThermalCS;
-			double LastPollTime = 0.0;
-			float HeadroomForecasts[NumPeriods];
+			double LastPollTimes[NumPeriods];
+			double LastValidTimes[NumPeriods];
+			double LastStatusPollTime = 0.0;
+			std::atomic<float> HeadroomForecasts[NumPeriods];
 			FAndroidPlatformThermal::FThermalHeadroomThresholds Thresholds;
 
 			AThermalManager* NativeManager = nullptr;

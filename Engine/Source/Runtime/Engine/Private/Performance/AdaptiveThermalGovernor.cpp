@@ -3,6 +3,7 @@
 
 #include "Performance/AdaptiveThermalGovernor.h"
 
+#include "DataDrivenShaderPlatformInfo.h"
 #include "Engine/Engine.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
@@ -13,7 +14,9 @@
 #include "Misc/AgentMode.h"
 #include "Misc/App.h"
 #include "Misc/CoreDelegates.h"
+#include "RHI.h"
 #include "RenderTimer.h"
+#include "RenderingThread.h"
 #include "UObject/UObjectGlobals.h"
 
 #if WITH_APPLICATION_CORE
@@ -110,6 +113,12 @@ namespace
 		TEXT("r.ThermalGovernor.AllowPowerEfficientThreads"),
 		1,
 		TEXT("Allow Level 2+ to hint ADPF PreferPowerEfficiency (Android 15+) and Level 3 to hint Apple PowerEfficientQoS (default 1)."),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarThermalGovernorEnableVRSOnThermal(
+		TEXT("r.ThermalGovernor.EnableVRSOnThermal"),
+		1,
+		TEXT("Allow Level 1+ to activate hardware Contrast-Adaptive VRS (r.VRS.Enable + r.VRS.ContrastAdaptiveShading) when the GPU supports 8x8/16x16 palette attachment VRS (default 1)."),
 		ECVF_Default);
 
 	static TAutoConsoleVariable<int32> CVarThermalGovernorAllowFramePaceStepDown(
@@ -236,10 +245,17 @@ EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::EvaluateRawLevel(
 
 bool FAdaptiveThermalGovernorStateMachine::IsBelowCooldownBoundary(
 	EThermalGovernorLevel Level,
+	EThermalGovernorLevel EffectiveRawLevel,
 	const FThermalGovernorSample& Sample,
 	const FThermalGovernorConfig& Config)
 {
 	if (Level == EThermalGovernorLevel::Nominal)
+	{
+		return false;
+	}
+
+	// Effective raw level (including GPU drift fallback) must be strictly lower than current Level
+	if (static_cast<uint8>(EffectiveRawLevel) >= static_cast<uint8>(Level))
 	{
 		return false;
 	}
@@ -350,7 +366,7 @@ EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::Update(
 	PendingEscalationLevel = CurrentLevel;
 
 	// 2. De-escalation path (one rung at a time, guarded by deadband + CooldownSeconds)
-	if (CurrentLevel != EThermalGovernorLevel::Nominal && IsBelowCooldownBoundary(CurrentLevel, Sample, Config))
+	if (CurrentLevel != EThermalGovernorLevel::Nominal && IsBelowCooldownBoundary(CurrentLevel, RawLevel, Sample, Config))
 	{
 		if (CooldownStartTime < 0.0)
 		{
@@ -410,13 +426,19 @@ void FAdaptiveThermalGovernor::Init()
 		FAndroidPlatformPerformanceHint::SetGameState(true, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
 	}
 
-	PreLoadMapHandle = FCoreUObjectDelegates::PreLoadMap.AddLambda([](const FString&)
+	PreLoadMapHandle = FCoreUObjectDelegates::PreLoadMap.AddLambda([this](const FString&)
 	{
-		FAndroidPlatformPerformanceHint::SetGameState(true, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
+		if (ShouldGovernCurrentSession())
+		{
+			FAndroidPlatformPerformanceHint::SetGameState(true, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
+		}
 	});
-	PostLoadMapHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddLambda([](UWorld*)
+	PostLoadMapHandle = FCoreUObjectDelegates::PostLoadMapWithWorld.AddLambda([this](UWorld*)
 	{
-		FAndroidPlatformPerformanceHint::SetGameState(false, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
+		if (ShouldGovernCurrentSession())
+		{
+			FAndroidPlatformPerformanceHint::SetGameState(false, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
+		}
 	});
 #endif
 }
@@ -460,8 +482,8 @@ bool FAdaptiveThermalGovernor::ShouldGovernCurrentSession() const
 		return false;
 	}
 
-	// Defer cleanly to XR runtimes (e.g. OpenXRMetaQuest AdaptiveScaler) whenever an active HMD is present
-	if (GEngine && GEngine->XRSystem.IsValid() && GEngine->XRSystem->IsHeadTrackingAllowed())
+	// Defer cleanly to XR runtimes (e.g. OpenXRMetaQuest AdaptiveScaler) whenever an XR system is present
+	if (GEngine && GEngine->XRSystem.IsValid())
 	{
 		return false;
 	}
@@ -525,14 +547,6 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 		return;
 	}
 
-#if PLATFORM_ANDROID
-	if (!bFirstGameplayFrameSignaled)
-	{
-		bFirstGameplayFrameSignaled = true;
-		FAndroidPlatformPerformanceHint::SetGameState(false, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
-	}
-#endif
-
 	if (!ShouldGovernCurrentSession())
 	{
 		if (bIsActive || StateMachine.GetCurrentLevel() != EThermalGovernorLevel::Nominal)
@@ -542,6 +556,14 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 		bIsActive = false;
 		return;
 	}
+
+#if PLATFORM_ANDROID
+	if (!bFirstGameplayFrameSignaled)
+	{
+		bFirstGameplayFrameSignaled = true;
+		FAndroidPlatformPerformanceHint::SetGameState(false, FAndroidPlatformPerformanceHint::EGameStateMode::GameplayInterruptible);
+	}
+#endif
 
 	bIsActive = true;
 
@@ -570,6 +592,11 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 			LastSample.GpuFrameTimeMs);
 		OnLevelChanged.Broadcast(OldLevel, NewLevel);
 	}
+	else if (NewLevel != EThermalGovernorLevel::Nominal)
+	{
+		// Reconcile live actuator toggle changes (e.g. r.ThermalGovernor.EnableVRSOnThermal=0) without waiting for another transition
+		ApplyLevel(NewLevel);
+	}
 }
 
 void FAdaptiveThermalGovernor::ResetToNominal()
@@ -586,7 +613,18 @@ void FAdaptiveThermalGovernor::ResetToNominal()
 
 void FAdaptiveThermalGovernor::ApplyLevelForTesting(EThermalGovernorLevel TargetLevel)
 {
+	const EThermalGovernorLevel OldLevel = StateMachine.GetCurrentLevel();
+	StateMachine.SetLevelForTesting(TargetLevel);
 	ApplyLevel(TargetLevel);
+	if (TargetLevel != OldLevel)
+	{
+		OnLevelChanged.Broadcast(OldLevel, TargetLevel);
+	}
+}
+
+namespace
+{
+	static const FName GThermalGovernorCVarTag(TEXT("AdaptiveThermalGovernor"));
 }
 
 void FAdaptiveThermalGovernor::SnapshotAndSetFloat(FSavedCVar& Slot, const TCHAR* Name, float NewValue)
@@ -600,20 +638,31 @@ void FAdaptiveThermalGovernor::SnapshotAndSetFloat(FSavedCVar& Slot, const TCHAR
 		return;
 	}
 
-	// Never override explicit developer console overrides
-	if ((Slot.CVar->GetFlags() & ECVF_SetByMask) > ECVF_SetByCode)
+	// Never override explicit command-line, code, or console overrides set by users/developers
+	const uint32 CurrentSetBy = Slot.CVar->GetFlags() & ECVF_SetByMask;
+	if (!Slot.bModified && CurrentSetBy >= ECVF_SetByCommandline)
+	{
+		return;
+	}
+	if (Slot.bModified && CurrentSetBy >= ECVF_SetByConsole)
 	{
 		return;
 	}
 
 	if (!Slot.bModified)
 	{
-		Slot.BaselineString = Slot.CVar->GetString();
 		Slot.BaselineFloat = Slot.CVar->GetFloat();
 		Slot.bModified = true;
 	}
+	else if (FMath::IsNearlyEqual(Slot.LastAppliedFloat, NewValue, 1e-4f))
+	{
+		return;
+	}
 
-	Slot.CVar->SetWithCurrentPriority(NewValue, NAME_None, ECVF_SetByCode);
+	// Layer cleanly using ECVF_SetByTemp with a dedicated tag so Unset() restores the exact underlying
+	// value, priority, tag history, and any intervening scalability/settings changes without SETBY_ERROR.
+	Slot.CVar->Set(NewValue, static_cast<EConsoleVariableFlags>(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), GThermalGovernorCVarTag);
+	Slot.LastAppliedFloat = NewValue;
 }
 
 void FAdaptiveThermalGovernor::SnapshotAndSetInt(FSavedCVar& Slot, const TCHAR* Name, int32 NewValue)
@@ -627,30 +676,35 @@ void FAdaptiveThermalGovernor::SnapshotAndSetInt(FSavedCVar& Slot, const TCHAR* 
 		return;
 	}
 
-	// Never override explicit developer console overrides
-	if ((Slot.CVar->GetFlags() & ECVF_SetByMask) > ECVF_SetByCode)
+	const uint32 CurrentSetBy = Slot.CVar->GetFlags() & ECVF_SetByMask;
+	if (!Slot.bModified && CurrentSetBy >= ECVF_SetByCommandline)
+	{
+		return;
+	}
+	if (Slot.bModified && CurrentSetBy >= ECVF_SetByConsole)
 	{
 		return;
 	}
 
 	if (!Slot.bModified)
 	{
-		Slot.BaselineString = Slot.CVar->GetString();
 		Slot.BaselineInt = Slot.CVar->GetInt();
 		Slot.bModified = true;
 	}
+	else if (Slot.LastAppliedInt == NewValue)
+	{
+		return;
+	}
 
-	Slot.CVar->SetWithCurrentPriority(NewValue, NAME_None, ECVF_SetByCode);
+	Slot.CVar->Set(NewValue, static_cast<EConsoleVariableFlags>(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag), GThermalGovernorCVarTag);
+	Slot.LastAppliedInt = NewValue;
 }
 
 void FAdaptiveThermalGovernor::RestoreSlot(FSavedCVar& Slot)
 {
 	if (Slot.bModified && Slot.CVar)
 	{
-		if ((Slot.CVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByCode)
-		{
-			Slot.CVar->SetWithCurrentPriority(*Slot.BaselineString, NAME_None, ECVF_SetByCode);
-		}
+		Slot.CVar->Unset(ECVF_SetByTemp, GThermalGovernorCVarTag);
 	}
 	Slot.bModified = false;
 }
@@ -660,7 +714,21 @@ void FAdaptiveThermalGovernor::RestoreAllActuators()
 	RestoreSlot(SavedDrsThrottlingMaxSP);
 	RestoreSlot(SavedWorkerSpinCycles);
 	RestoreSlot(SavedLumenUpdateInterval);
+	const bool bWasApplePowerEff = SavedApplePowerEfficientQoS.bModified;
 	RestoreSlot(SavedApplePowerEfficientQoS);
+#if PLATFORM_MAC || PLATFORM_IOS
+	if (bWasApplePowerEff && GIsThreadedRendering)
+	{
+		ENQUEUE_RENDER_COMMAND(RestoreAppleRenderThreadQoS)([](FRHICommandListImmediate&)
+		{
+			FPlatformProcess::SetupRenderThread();
+		});
+	}
+#else
+	(void)bWasApplePowerEff;
+#endif
+	RestoreSlot(SavedVRSEnable);
+	RestoreSlot(SavedVRSContrastAdaptiveShading);
 
 #if PLATFORM_ANDROID
 	if (bAppliedAdpfPowerEfficiency)
@@ -723,6 +791,27 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	// 2. Eliminate CPU worker busy-spin under any thermal pressure (Level 1+)
 	SnapshotAndSetInt(SavedWorkerSpinCycles, TEXT("TaskGraph.WorkerSpinCycles"), 0);
 
+	// 2b. Engage hardware Contrast-Adaptive VRS under thermal pressure (Level 1+) when supported by GPU & renderer.
+	// Exclude ES3.1 mobile forward platforms (where ContrastAdaptiveImageGenerator rejects IsMobilePlatform) so we
+	// never flip r.VRS.Enable=1 and trigger a needless static-mesh update hitch.
+	const bool bCanUseHardwareCASVRS =
+		(CVarThermalGovernorEnableVRSOnThermal.GetValueOnGameThread() != 0)
+		&& !IsMobilePlatform(GMaxRHIShaderPlatform)
+		&& GRHISupportsAttachmentVariableRateShading
+		&& (GRHIVariableRateShadingImageDataType == VRSImage_Palette)
+		&& (GRHIVariableRateShadingImageTileMinWidth == GRHIVariableRateShadingImageTileMinHeight)
+		&& (GRHIVariableRateShadingImageTileMinWidth == 8 || GRHIVariableRateShadingImageTileMinWidth == 16);
+	if (bCanUseHardwareCASVRS)
+	{
+		SnapshotAndSetInt(SavedVRSEnable, TEXT("r.VRS.Enable"), 1);
+		SnapshotAndSetInt(SavedVRSContrastAdaptiveShading, TEXT("r.VRS.ContrastAdaptiveShading"), 1);
+	}
+	else
+	{
+		RestoreSlot(SavedVRSEnable);
+		RestoreSlot(SavedVRSContrastAdaptiveShading);
+	}
+
 	// 3. Widen Lumen Surface Cache update stride if Lumen CVar is present
 	int32 TargetLumenInterval = 0;
 	if (NewLevel == EThermalGovernorLevel::EarlyHeadroom)
@@ -764,6 +853,7 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	}
 #endif
 
+	const bool bPrevApplePowerEff = SavedApplePowerEfficientQoS.bModified;
 	if (bAllowPowerEff && NewLevel == EThermalGovernorLevel::Emergency)
 	{
 		SnapshotAndSetInt(SavedApplePowerEfficientQoS, TEXT("r.AppleSilicon.PowerEfficientQoS"), 1);
@@ -772,8 +862,19 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	{
 		RestoreSlot(SavedApplePowerEfficientQoS);
 	}
+#if PLATFORM_MAC || PLATFORM_IOS
+	if (SavedApplePowerEfficientQoS.bModified != bPrevApplePowerEff && GIsThreadedRendering)
+	{
+		ENQUEUE_RENDER_COMMAND(UpdateAppleRenderThreadQoS)([](FRHICommandListImmediate&)
+		{
+			FPlatformProcess::SetupRenderThread();
+		});
+	}
+#else
+	(void)bPrevApplePowerEff;
+#endif
 
-	// 5. Smooth emergency frame-pace step-down (Level 3 only)
+	// 5. Smooth emergency frame-pace step-down (Level 3 only, only when baseline pace is known & strictly higher)
 #if WITH_APPLICATION_CORE
 	if (NewLevel == EThermalGovernorLevel::Emergency && CVarThermalGovernorAllowFramePaceStepDown.GetValueOnGameThread() != 0)
 	{
@@ -781,17 +882,28 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 		{
 			BaselineFramePace = FPlatformRHIFramePacer::GetFramePace();
 		}
-		const int32 EffectiveBasePace = (BaselineFramePace > 0) ? BaselineFramePace : 60;
 		const int32 RequestedEmergencyPace = FMath::Clamp(CVarThermalGovernorEmergencyFramePace.GetValueOnGameThread(), 20, 60);
-		if (EffectiveBasePace > RequestedEmergencyPace)
+		if (BaselineFramePace > RequestedEmergencyPace && !bModifiedFramePace)
 		{
-			FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
-			bModifiedFramePace = true;
+			const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
+			if (AppliedPace > 0 && AppliedPace < BaselineFramePace)
+			{
+				bModifiedFramePace = true;
+			}
+			else if (AppliedPace == 0 && BaselineFramePace > 0)
+			{
+				// Restore immediately if the platform rejected the requested emergency pace
+				FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
+				BaselineFramePace = 0;
+			}
 		}
 	}
 	else if (bModifiedFramePace)
 	{
-		FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
+		if (BaselineFramePace > 0)
+		{
+			FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
+		}
 		bModifiedFramePace = false;
 		BaselineFramePace = 0;
 	}

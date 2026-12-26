@@ -92,6 +92,13 @@ bool FAdaptiveThermalGovernorTransitionsTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("t=0 starts drift timer"), SM.Update(DriftSample, 0.0, DriftConfig), EThermalGovernorLevel::Nominal);
 	TestEqual(TEXT("t=10.5 drift triggers raw EarlyHeadroom and starts attack"), SM.Update(DriftSample, 10.5, DriftConfig), EThermalGovernorLevel::Nominal);
 	TestEqual(TEXT("t=13.0 drift completes attack -> EarlyHeadroom"), SM.Update(DriftSample, 13.0, DriftConfig), EThermalGovernorLevel::EarlyHeadroom);
+	// Sustained overload must NOT oscillate back to Nominal while GPU drift remains active
+	TestEqual(TEXT("t=20.0 sustained drift stays EarlyHeadroom"), SM.Update(DriftSample, 20.0, DriftConfig), EThermalGovernorLevel::EarlyHeadroom);
+	TestEqual(TEXT("t=40.0 sustained drift still stays EarlyHeadroom"), SM.Update(DriftSample, 40.0, DriftConfig), EThermalGovernorLevel::EarlyHeadroom);
+	// Once GPU frame time drops back within budget, cooldown returns to Nominal after CooldownSeconds
+	DriftSample.GpuFrameTimeMs = 12.0f;
+	TestEqual(TEXT("t=41.0 cool GPU starts cooldown"), SM.Update(DriftSample, 41.0, DriftConfig), EThermalGovernorLevel::EarlyHeadroom);
+	TestEqual(TEXT("t=57.0 cool GPU completes cooldown -> Nominal"), SM.Update(DriftSample, 57.0, DriftConfig), EThermalGovernorLevel::Nominal);
 
 	return true;
 }
@@ -114,7 +121,9 @@ bool FAdaptiveThermalGovernorCVarRestoreTest::RunTest(const FString& Parameters)
 	}
 
 	const FString OrigDrs = DrsThrottleVar->GetString();
+	const uint32 OrigDrsSetBy = DrsThrottleVar->GetFlags() & ECVF_SetByMask;
 	const FString OrigSpin = SpinVar->GetString();
+	const uint32 OrigSpinSetBy = SpinVar->GetFlags() & ECVF_SetByMask;
 	const FString OrigLumen = LumenVar ? LumenVar->GetString() : FString();
 
 	FAdaptiveThermalGovernor& Gov = FAdaptiveThermalGovernor::Get();
@@ -122,30 +131,35 @@ bool FAdaptiveThermalGovernorCVarRestoreTest::RunTest(const FString& Parameters)
 
 	// Apply Level 1 EarlyHeadroom
 	Gov.ApplyLevelForTesting(EThermalGovernorLevel::EarlyHeadroom);
-	if ((DrsThrottleVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByCode)
+	TestEqual(TEXT("ApplyLevelForTesting keeps GetCurrentLevel coherent"), Gov.GetCurrentLevel(), EThermalGovernorLevel::EarlyHeadroom);
+	if (OrigDrsSetBy < ECVF_SetByCommandline)
 	{
 		TestTrue(TEXT("Level 1 clamps DRS throttling ceiling <= 85"), DrsThrottleVar->GetFloat() > 0.0f && DrsThrottleVar->GetFloat() <= 85.0f);
 	}
-	if ((SpinVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByCode)
+	if (OrigSpinSetBy < ECVF_SetByCommandline)
 	{
 		TestEqual(TEXT("Level 1 zeroes WorkerSpinCycles"), SpinVar->GetInt(), 0);
 	}
-	if (LumenVar && (LumenVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByCode)
+	if (LumenVar && (LumenVar->GetFlags() & ECVF_SetByMask) < ECVF_SetByCommandline)
 	{
 		TestTrue(TEXT("Level 1 widens Lumen update interval >= 2"), LumenVar->GetInt() >= 2);
 	}
 
 	// Apply Level 2 PreCliff
 	Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
-	if ((DrsThrottleVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByCode)
+	TestEqual(TEXT("ApplyLevelForTesting advances to PreCliff"), Gov.GetCurrentLevel(), EThermalGovernorLevel::PreCliff);
+	if (OrigDrsSetBy < ECVF_SetByCommandline)
 	{
 		TestTrue(TEXT("Level 2 tightens DRS throttling ceiling <= 72"), DrsThrottleVar->GetFloat() > 0.0f && DrsThrottleVar->GetFloat() <= 72.0f);
 	}
 
-	// Return to Nominal -> exact baseline restoration
+	// Return to Nominal -> exact baseline value AND priority restoration via ECVF_SetByTemp Unset
 	Gov.ResetToNominal();
+	TestEqual(TEXT("Governor returns to Nominal"), Gov.GetCurrentLevel(), EThermalGovernorLevel::Nominal);
 	TestEqual(TEXT("DRS throttling ceiling restored exactly"), DrsThrottleVar->GetString(), OrigDrs);
+	TestEqual(TEXT("DRS throttling priority preserved"), static_cast<uint32>(DrsThrottleVar->GetFlags() & ECVF_SetByMask), OrigDrsSetBy);
 	TestEqual(TEXT("WorkerSpinCycles restored exactly"), SpinVar->GetString(), OrigSpin);
+	TestEqual(TEXT("WorkerSpinCycles priority preserved"), static_cast<uint32>(SpinVar->GetFlags() & ECVF_SetByMask), OrigSpinSetBy);
 	if (LumenVar)
 	{
 		TestEqual(TEXT("Lumen update interval restored exactly"), LumenVar->GetString(), OrigLumen);

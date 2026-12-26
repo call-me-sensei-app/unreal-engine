@@ -352,12 +352,12 @@ bool FVariableRateShadingImageManager::IsSoftwareVRSEnabledForFrame() const
 
 bool FVariableRateShadingImageManager::GetNeedStaticMeshUpdate() const
 {
-	return bNeedStaticMeshUpdate;
+	return bNeedStaticMeshUpdate.Load();
 }
 
 void FVariableRateShadingImageManager::SetNeedStaticMeshUpdate(bool bInNeedStaticMeshUpdate)
 {
-	bNeedStaticMeshUpdate = bInNeedStaticMeshUpdate;
+	bNeedStaticMeshUpdate.Store(bInNeedStaticMeshUpdate);
 }
 
 bool FVariableRateShadingImageManager::IsVRSCompatibleWithOutputType(const EDisplayOutputFormat& OutputFormat)

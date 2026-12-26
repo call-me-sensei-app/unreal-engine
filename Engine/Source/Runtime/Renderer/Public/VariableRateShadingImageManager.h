@@ -162,7 +162,7 @@ private:
 	bool bSoftwareVRSEnabledForFrame = false;
 	int32 VRSForceRateForFrame = -1;
 
-	bool bNeedStaticMeshUpdate = false;
+	TAtomic<bool> bNeedStaticMeshUpdate{ false };
 };
 
 ENUM_CLASS_FLAGS(FVariableRateShadingImageManager::EVRSSourceType);

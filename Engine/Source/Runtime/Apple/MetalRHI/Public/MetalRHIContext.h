@@ -284,6 +284,7 @@ public:
     FRHIViewport* CustomPresentViewport = nullptr;
 
 	FMetalCommandBuffer* GetCurrentCommandBuffer();
+	void EncodeToCurrentCommandBuffer(TFunctionRef<void(MTL::CommandBuffer*, MTL::Fence*)> Callback);
 	
 	void BeginRecursiveCommand()
 	{

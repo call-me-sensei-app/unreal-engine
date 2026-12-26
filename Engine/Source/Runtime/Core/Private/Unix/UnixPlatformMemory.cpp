@@ -30,8 +30,10 @@
 #include <sys/sysinfo.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <atomic>
 
 #include "GenericPlatform/OSAllocationPool.h"
+#include "HAL/IConsoleManager.h"
 #include "Misc/ScopeLock.h"
 
 #ifdef UE4_DO_ROOT_PRIVILEGE_CHECK
@@ -61,6 +63,70 @@ bool CORE_API GFullCrashCallstack = false;
 // Used to enable kernel shared memory from mmap'd memory
 bool CORE_API GUseKSM = false;
 bool CORE_API GKSMMergeAllPages = false;
+
+// Transparent Huge Pages (THP) hint for large >= 2 MiB OS slabs on Unix/Linux.
+static std::atomic<int32> GUnixUseHugePagesAtomic{ 1 };
+static TAutoConsoleVariable<int32> CVarUnixUseHugePages(
+	TEXT("Memory.UseHugePages"),
+	1,
+	TEXT("Hint MADV_HUGEPAGE on >= 2 MiB OS slabs (0: off, 1: on, default 1). Automatically skipped when KSM is enabled."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GUnixUseHugePagesAtomic.store(Var->GetInt(), std::memory_order_relaxed);
+	}),
+	ECVF_Default
+);
+
+static void ApplyUnixHugePageHint(void* Ptr, SIZE_T Size)
+{
+#ifdef MADV_HUGEPAGE
+	constexpr SIZE_T HugePageSize = 2 * 1024 * 1024;
+	if (!Ptr || Ptr == MAP_FAILED || Size < HugePageSize || GUnixUseHugePagesAtomic.load(std::memory_order_relaxed) == 0 || GUseKSM)
+	{
+		return;
+	}
+
+	static std::atomic<bool> bKernelSupportsTHP{ true };
+	if (!bKernelSupportsTHP.load(std::memory_order_relaxed))
+	{
+		return;
+	}
+
+	// Pass the full page-aligned slab so Linux sets VM_HUGEPAGE without splitting the VMA into 3 fragments.
+	static const SIZE_T SystemPageSize = []() -> SIZE_T
+	{
+		const long P = sysconf(_SC_PAGESIZE);
+		return (P > 0) ? static_cast<SIZE_T>(P) : 4096;
+	}();
+
+	const UPTRINT Addr = reinterpret_cast<UPTRINT>(Ptr);
+	if (Addr + Size < Addr)
+	{
+		return;
+	}
+	const UPTRINT PageMask = static_cast<UPTRINT>(SystemPageSize - 1);
+	const UPTRINT AlignedStart = (Addr + PageMask) & ~PageMask;
+	const UPTRINT End = Addr + Size;
+	if (AlignedStart < Addr || End <= AlignedStart)
+	{
+		return;
+	}
+	const SIZE_T AlignedSize = (End - AlignedStart) & ~PageMask;
+	if (AlignedSize >= HugePageSize)
+	{
+		if (madvise(reinterpret_cast<void*>(AlignedStart), AlignedSize, MADV_HUGEPAGE) != 0)
+		{
+			if (errno == ENOSYS)
+			{
+				bKernelSupportsTHP.store(false, std::memory_order_relaxed);
+			}
+		}
+	}
+#else
+	(void)Ptr;
+	(void)Size;
+#endif
+}
 
 // Used to enable or disable timing of ensures. Enabled by default
 bool CORE_API GTimeEnsures = true;
@@ -535,6 +601,8 @@ void* FUnixPlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 		}
 	}
 
+	ApplyUnixHugePageHint(Pointer, SizeInWholePages);
+
 #if (UE_PLATFORM_SANITY_CHECK_OS_ALLOCATIONS != 0)
 	// we're done with this allocation, fill in the descriptor with the info
 	if (LIKELY(DescriptorSize > 0))
@@ -673,6 +741,7 @@ void FUnixPlatformMemory::FPlatformVirtualMemoryBlock::Commit(size_t InOffset, s
 {
 	check(IsAligned(InOffset, GetCommitAlignment()) && IsAligned(InSize, GetCommitAlignment()));
 	check(InOffset >= 0 && InSize >= 0 && InOffset + InSize <= GetActualSize() && Ptr);
+	ApplyUnixHugePageHint(static_cast<uint8*>(Ptr) + InOffset, InSize);
 }
 
 void FUnixPlatformMemory::FPlatformVirtualMemoryBlock::Decommit(size_t InOffset, size_t InSize)

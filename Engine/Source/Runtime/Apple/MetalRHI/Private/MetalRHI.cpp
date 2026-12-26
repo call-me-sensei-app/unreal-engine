@@ -23,6 +23,7 @@
 #include "Misc/CoreDelegates.h"
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
+#include "RHIHardwareProbeCache.h"
 #include "RenderUtils.h"
 #if PLATFORM_IOS
 #include "IOS/IOSAppDelegate.h"
@@ -83,21 +84,35 @@ static TAutoConsoleVariable<int32> CVarUseIOSRHIThread(
 
 static TAutoConsoleVariable<int32> CVarMetalParallel(
 													TEXT("r.Metal.Parallel"),
-													PLATFORM_MAC,
+#if PLATFORM_MAC
+													1,
+#elif PLATFORM_IOS && !PLATFORM_TVOS && !PLATFORM_VISIONOS
+													-1,
+#else
+													0,
+#endif
 													TEXT("Controls Parallel Translate support for MacOS/IOS:\n")
-													TEXT("\t0: No Parallel support.\n")
-													TEXT("\t1: Parallel enabled.\n")
-													TEXT("Default is 1 on Mac, 0 on iOS/VisionOS."),
+													TEXT("\t-1: Auto via HardwareProbeCache on iOS SM5/SM6 (>=6 cores).\n")
+													TEXT("\t 0: No Parallel support.\n")
+													TEXT("\t 1: Parallel enabled.\n")
+													TEXT("Default is 1 on Mac, -1 (auto) on iOS, 0 on tvOS/VisionOS."),
 													ECVF_Default | ECVF_RenderThreadSafe
 													);
 
 static TAutoConsoleVariable<int32> CVarMetalAsyncCompute(
 													TEXT("r.Metal.AsyncCompute"),
-													PLATFORM_MAC,
-													TEXT("Enable dedicated Metal async compute MTLCommandQueue with MTL::Event cross-queue synchronization on Apple Silicon Macs (SM5+).\n")
-													TEXT("\t0: Disabled (single Direct queue).\n")
-													TEXT("\t1: Enabled (Direct + AsyncCompute queues).\n")
-													TEXT("Default is 1 on Mac, 0 on iOS/VisionOS."),
+#if PLATFORM_MAC
+													1,
+#elif PLATFORM_IOS && !PLATFORM_TVOS && !PLATFORM_VISIONOS
+													-1,
+#else
+													0,
+#endif
+													TEXT("Enable dedicated Metal async compute MTLCommandQueue with MTL::Event cross-queue synchronization on Apple Silicon (SM5+).\n")
+													TEXT("\t-1: Auto via HardwareProbeCache on iOS SM5/SM6.\n")
+													TEXT("\t 0: Disabled (single Direct queue).\n")
+													TEXT("\t 1: Enabled (Direct + AsyncCompute queues).\n")
+													TEXT("Default is 1 on Mac, -1 (auto) on iOS, 0 on tvOS/VisionOS."),
 													ECVF_ReadOnly);
 
 // If precaching is active we should not need the file cache.
@@ -589,10 +604,11 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		GRHISupportsRHIThread = FParse::Param(FCommandLine::Get(),TEXT("rhithread")) || (CVarUseIOSRHIThread.GetValueOnAnyThread() > 0);
 	}
 	
-	bool bSupportsParallel = CVarMetalParallel.GetValueOnAnyThread() || FParse::Param(FCommandLine::Get(),TEXT("rhiparallel"));
-	
-	GRHISupportsParallelRHIExecute = bSupportsParallel;
-	GRHIGlobals.ParallelRenderPasses.Supported = bSupportsParallel;
+	// Explicit parallel / async defaults are finalized in FMetalDynamicRHI::Init() after DynamicRHI.cpp
+	// populates GRHIAdapterInternalDriverVersion so the HardwareProbeCache fingerprint matches 100%.
+	const bool bExplicitParallel = (CVarMetalParallel.GetValueOnAnyThread() > 0) || FParse::Param(FCommandLine::Get(), TEXT("rhiparallel"));
+	GRHISupportsParallelRHIExecute = bExplicitParallel;
+	GRHIGlobals.ParallelRenderPasses.Supported = bExplicitParallel;
 	GRHIGlobals.ParallelRenderPasses.ParentWaitForChildTranslate = true;
 	GRHIGlobals.ParallelRenderPasses.ChildWaitForParentBegin = true;
 	GRHIGlobals.ParallelRenderPasses.UsesCustomContexts = true;
@@ -640,17 +656,6 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	GRHISupportsTextureStreaming = true;
 	GSupportsWideMRT = true;
 	GSupportsSeparateRenderTargetBlendState = (GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5);
-
-#if PLATFORM_MAC
-	if (CVarMetalAsyncCompute.GetValueOnAnyThread() != 0
-		&& !FParse::Param(FCommandLine::Get(), TEXT("nometalasynccompute"))
-		&& IsRHIDeviceApple()
-		&& GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
-	{
-		GSupportsEfficientAsyncCompute = true;
-		UE_LOGF(LogMetal, Display, "MetalRHI: Hardware two-queue AsyncCompute enabled (Direct + AsyncCompute MTLCommandQueue).");
-	}
-#endif
 
 	GRHISupportsPSOPrecaching = true;
 	GRHISupportsPipelineFileCache = !GRHISupportsPSOPrecaching || CVarEnableMetalPSOFileCacheWhenPrecachingActive.GetValueOnAnyThread();
@@ -1253,6 +1258,11 @@ void FMetalDynamicRHI::Shutdown()
 	RHIProcessDeleteQueue();
 	RHIBlockUntilGPUIdle();
 
+	if (Device)
+	{
+		Device->ShutdownResidencySet();
+	}
+
 	ShutdownSubmissionPipe();
 
 	GIsMetalInitialized = false;
@@ -1349,6 +1359,59 @@ uint64 FMetalDynamicRHI::RHIGetMinimumAlignmentForBufferBackedSRV(EPixelFormat F
 
 void FMetalDynamicRHI::Init()
 {
+	// Publish canonical fingerprint after DynamicRHI.cpp has populated GRHIAdapterInternalDriverVersion,
+	// then resolve cached per-(GPU, Driver, OS) probe verdicts for parallel translate & async compute.
+	{
+		const FString Fingerprint = FRHIHardwareProbeCache::BuildCanonicalFingerprint(
+			GetName(),
+			GRHIAdapterName,
+			GRHIVendorId,
+			GRHIDeviceId,
+			GRHIAdapterInternalDriverVersion.IsEmpty() ? TEXT("0") : GRHIAdapterInternalDriverVersion,
+			FPlatformMisc::GetOSVersion(),
+			static_cast<int32>(GMaxRHIShaderPlatform),
+			FPlatformMisc::NumberOfCores());
+		FRHIHardwareProbeCache::SetCanonicalFingerprint(Fingerprint);
+
+		FRHIHardwareProbeResult CachedProbeResult;
+		if (FRHIHardwareProbeCache::LoadForFingerprint(Fingerprint, CachedProbeResult))
+		{
+			FRHIHardwareProbeCache::SetActiveSessionResult(CachedProbeResult);
+		}
+
+		const int32 ParallelCVarVal = CVarMetalParallel.GetValueOnAnyThread();
+		const bool bAutoParallel = (ParallelCVarVal < 0)
+			&& (GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
+			&& (CachedProbeResult.Status == ERHIHardwareProbeStatus::Passed)
+			&& CachedProbeResult.bParallelRecordingBeneficial;
+		if (bAutoParallel)
+		{
+			GRHISupportsParallelRHIExecute = true;
+			GRHIGlobals.ParallelRenderPasses.Supported = true;
+			UE_LOGF(LogMetal, Display, "MetalRHI: Auto-enabled parallel command translation via HardwareProbeCache (%.2fx scaling).", CachedProbeResult.ParallelRecordSpeedup);
+		}
+
+		const int32 AsyncComputeCVarVal = CVarMetalAsyncCompute.GetValueOnAnyThread();
+		IConsoleVariable* MergeRenderPassesVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.RDG.MergeRenderPasses"));
+		const bool bRDGMergeBlocksAsync = (!MergeRenderPassesVar || MergeRenderPassesVar->GetInt() != 0)
+			&& FDataDrivenShaderPlatformInfo::IsValid(GMaxRHIShaderPlatform)
+			&& (RHIHasTiledGPU(GMaxRHIShaderPlatform) || IsMetalMobileSM6Platform(GMaxRHIShaderPlatform));
+		const bool bAutoAsyncCompute = (AsyncComputeCVarVal < 0)
+			&& !bRDGMergeBlocksAsync
+			&& (CachedProbeResult.Status == ERHIHardwareProbeStatus::Passed)
+			&& CachedProbeResult.bAsyncComputeBeneficial;
+		if (((AsyncComputeCVarVal > 0) || bAutoAsyncCompute)
+			&& !FParse::Param(FCommandLine::Get(), TEXT("nometalasynccompute"))
+			&& IsRHIDeviceApple()
+			&& GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
+		{
+			GSupportsEfficientAsyncCompute = true;
+			UE_LOGF(LogMetal, Display, "MetalRHI: Hardware two-queue AsyncCompute enabled (Direct + AsyncCompute MTLCommandQueue, mode=%s, overlap=%.1f%%).",
+				bAutoAsyncCompute ? "AutoProbe" : "Explicit",
+				CachedProbeResult.AsyncOverlapSpeedupPct);
+		}
+	}
+
 	// Eagerly create the Metal transient placement heap cache on SM5+ BEFORE InitPreRHIResources() so
 	// GRDGTransientResourceAllocator::InitRHI() receives the allocator instead of nullptr (avoiding 32 MiB
 	// minimum heap overhead on ES3.1 and eliminating render-thread lazy init vs RHI-thread GarbageCollect races).

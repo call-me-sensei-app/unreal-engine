@@ -336,3 +336,21 @@ void FMetalDynamicRHI::RHIRunOnQueue(TFunction<void(MTL::CommandQueue*)>&& CodeT
 		SubmissionEvent->Wait();
 	}
 }
+
+void FMetalDynamicRHI::RHIEncodeToCurrentCommandBuffer(FRHICommandListBase& RHICmdList, TFunctionRef<void(MTL::CommandBuffer*, MTL::Fence*)> Callback)
+{
+	FMetalRHICommandContext& Context = FMetalRHICommandContext::Get(RHICmdList);
+	Context.EncodeToCurrentCommandBuffer(Callback);
+}
+
+void FMetalDynamicRHI::RHIDeferredDelete(TFunction<void()>&& DeletionFunction)
+{
+	if (GIsMetalInitialized)
+	{
+		DeferredDelete(MoveTemp(DeletionFunction));
+	}
+	else if (DeletionFunction)
+	{
+		DeletionFunction();
+	}
+}

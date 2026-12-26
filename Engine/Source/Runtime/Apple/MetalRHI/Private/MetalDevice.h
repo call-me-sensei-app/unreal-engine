@@ -195,15 +195,33 @@ public:
 	{
 		Features |= EMetalFeaturesHeaps;
 	}
+
+	/** Queue-level MTLResidencySet management (macOS 15+ / iOS 18+). */
+	inline bool IsResidencySetEnabled() const { return bUseResidencySet.load(std::memory_order_acquire); }
+	void RegisterHeapResidency(MTL::Heap* InHeap);
+	void UnregisterHeapResidency(MTL::Heap* InHeap);
+	void FilterNonResidentHeaps(TArray<MTL::Heap*> const& InHeaps, TArray<MTL::Heap*, TInlineAllocator<32>>& OutNonResidentHeaps);
+	void ShutdownResidencySet();
 private:
 	FMetalDevice(MTL::Device* MetalDevices);
 	
+	void InitResidencySet();
+	void AttachResidencySetToQueue(MTL::CommandQueue* Queue);
 	void FlushFreeList(bool const bFlushFences = true);
 	
 private:
 	MTL::Device* Device;
 	
 	TArray<FMetalCommandQueue*, TInlineAllocator<(uint32)EMetalQueueType::Count>> CommandQueues;
+
+	/**
+	 * Queue-level MTLResidencySet (retained id<MTLResidencySet> on macOS 15+ / iOS 18+).
+	 * Declared BEFORE Heap so ResidencySetLock & ResidentHeaps strictly outlive FMetalResourceHeap teardown.
+	 */
+	void* QueueResidencySet = nullptr;
+	FRWLock ResidencySetLock;
+	TSet<MTL::Heap*> ResidentHeaps;
+	std::atomic<bool> bUseResidencySet{ false };
 	
 	/** A sempahore used to ensure that wait for previous frames to complete if more are in flight than we permit */
 	dispatch_semaphore_t FrameSemaphore;

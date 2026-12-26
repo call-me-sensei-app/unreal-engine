@@ -23,6 +23,7 @@
 #include "Android/AndroidDynamicRHI.h"
 #include "PSOMetrics.h"
 #include "../VulkanContext.h"
+#include "RHIHardwareProbeCache.h"
 #include "GenericPlatform/GenericPlatformCrashContext.h"
 
 #if USE_ANDROID_VULKAN_SWAPPY
@@ -147,8 +148,8 @@ static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowNullPixelShaderOnES31(
 
 static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowParallelRenderingTasks(
 	TEXT("r.Vulkan.Android.AllowParallelRenderingTasks"),
-	0,
-	TEXT("Opt-in: allow parallel rendering tasks on >=6-core SM5 Android Vulkan devices (default 0 to avoid big.LITTLE straggler contention)."),
+	-1,
+	TEXT("Allow parallel rendering tasks on >=6-core SM5 Android Vulkan devices (-1: auto via HardwareProbeCache [default], 0: off, 1: force on)."),
 	ECVF_ReadOnly);
 
 #define CHECK_VK_ENTRYPOINTS(Type,Func) if (VulkanDynamicAPI::Func == NULL) { bFoundAllEntryPoints = false; UE_LOGF(LogRHI, Warning, "Failed to find entry point for %ls", TEXT(#Func)); }
@@ -1008,9 +1009,29 @@ void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& D
 
 bool FVulkanAndroidPlatform::SupportParallelRenderingTasks()
 {
-	static const bool bEnable = (CVarAndroidVulkanAllowParallelRenderingTasks.GetValueOnAnyThread() != 0)
-		&& !RequiresMobileRenderer()
-		&& (FPlatformMisc::NumberOfCores() >= 6);
+	static const bool bEnable = []() -> bool
+	{
+		if (RequiresMobileRenderer() || (FPlatformMisc::NumberOfCores() < 6))
+		{
+			return false;
+		}
+		const int32 Mode = CVarAndroidVulkanAllowParallelRenderingTasks.GetValueOnAnyThread();
+		if (Mode > 0)
+		{
+			return true;
+		}
+		if (Mode < 0)
+		{
+			const FRHIHardwareProbeResult Probe = FRHIHardwareProbeCache::GetActiveSessionResult();
+			const bool bAutoEnabled = (Probe.Status == ERHIHardwareProbeStatus::Passed) && Probe.bParallelRecordingBeneficial;
+			if (bAutoEnabled)
+			{
+				UE_LOGF(LogVulkanRHI, Display, "VulkanRHI Android: Auto-enabled parallel rendering tasks via HardwareProbeCache (%.2fx speedup).", Probe.ParallelRecordSpeedup);
+			}
+			return bAutoEnabled;
+		}
+		return false;
+	}();
 	return bEnable;
 }
 

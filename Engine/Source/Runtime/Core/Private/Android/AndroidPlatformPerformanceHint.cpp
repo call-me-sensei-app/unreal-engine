@@ -22,6 +22,7 @@
 #include "Android/AndroidJavaEnv.h"
 #endif
 
+#include <android/api-level.h>
 #include <atomic>
 #include <dlfcn.h>
 #include <errno.h>
@@ -102,11 +103,15 @@ namespace
 		void Init()
 		{
 			FScopeLock Lock(&Mutex);
-			if (bInitialized)
+			if (bInitialized && !bShutDown)
 			{
 				return;
 			}
 			bInitialized = true;
+			bShutDown = false;
+			RetryAfterNanos = 0;
+			ConsecutiveFailures = 0;
+			bThreadsDirty = true;
 
 			if (!BackgroundDelegateHandle.IsValid())
 			{
@@ -149,6 +154,7 @@ namespace
 				ReusableWorkDuration = nullptr;
 			}
 
+			bInitialized = false;
 			bShutDown = true;
 		}
 
@@ -344,7 +350,16 @@ namespace
 		void OnBackgroundStateChanged(bool bInBackground)
 		{
 			bBackgroundedAtomic.store(bInBackground, std::memory_order_relaxed);
+#if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
+			if (!bInBackground)
+			{
+				// Invalidate cached GameManager game mode on resume so Battery/Performance changes take effect
+				InvalidateGameModeCache();
+			}
+#endif
 		}
+
+		static void InvalidateGameModeCache();
 
 		void ResolveSymbolsLocked()
 		{
@@ -354,7 +369,10 @@ namespace
 			}
 			bSymbolsResolved = true;
 
-			if (FAndroidMisc::GetAndroidBuildVersion() < 31)
+			// Native NDK APerformanceHint C API was introduced in Android 13 (API 33) (and dynamically resolved via dlsym).
+			// Use android_get_device_api_level() so JNI-disabled Android builds compile cleanly.
+			const int DeviceApiLevel = android_get_device_api_level();
+			if (DeviceApiLevel < 33)
 			{
 				return;
 			}
@@ -412,7 +430,7 @@ namespace
 
 			UE_LOG(LogAndroidPerformanceHint, Log,
 				TEXT("ADPF initialized (API %d, preferredUpdateRate=%.2f ms, setThreads=%d, workDurationV2=%d, powerEff=%d)."),
-				FAndroidMisc::GetAndroidBuildVersion(),
+				DeviceApiLevel,
 				static_cast<double>(PreferredUpdateRateNanos) * 1e-6,
 				FnSetThreads != nullptr ? 1 : 0,
 				FnReportActualWorkDuration2 != nullptr ? 1 : 0,
@@ -619,7 +637,7 @@ namespace
 				AndroidJavaEnv::CheckJavaException();
 			}
 
-			SetGameStateMethod = Env->GetMethodID(ActivityClass, "AndroidThunkJava_setGameState", "(ZI)V");
+			SetGameStateMethod = Env->GetMethodID(ActivityClass, "AndroidThunkJava_setGameState", "(ZI)Z");
 			if (!SetGameStateMethod)
 			{
 				AndroidJavaEnv::CheckJavaException();
@@ -628,6 +646,13 @@ namespace
 			Env->DeleteLocalRef(ActivityClass);
 		}
 	};
+
+	void FAndroidADPFState::InvalidateGameModeCache()
+	{
+		FAndroidGameManagerJniCache& Cache = FAndroidGameManagerJniCache::Get();
+		FScopeLock Lock(&Cache.Mutex);
+		Cache.bGameModeCached = false;
+	}
 #endif // USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
 } // namespace
 
@@ -688,7 +713,7 @@ bool FAndroidPlatformPerformanceHint::IsSessionActive()
 FAndroidPlatformPerformanceHint::EGameMode FAndroidPlatformPerformanceHint::GetGameMode()
 {
 #if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
-	if (FAndroidMisc::GetAndroidBuildVersion() < 31)
+	if (android_get_device_api_level() < 31)
 	{
 		return EGameMode::Unsupported;
 	}
@@ -738,7 +763,7 @@ FAndroidPlatformPerformanceHint::EGameMode FAndroidPlatformPerformanceHint::GetG
 void FAndroidPlatformPerformanceHint::SetGameState(bool bIsLoading, EGameStateMode Mode)
 {
 #if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
-	if (FAndroidMisc::GetAndroidBuildVersion() < 33)
+	if (android_get_device_api_level() < 33)
 	{
 		return;
 	}
@@ -764,8 +789,8 @@ void FAndroidPlatformPerformanceHint::SetGameState(bool bIsLoading, EGameStateMo
 		return;
 	}
 
-	Env->CallVoidMethod(Activity, Cache.SetGameStateMethod, static_cast<jboolean>(bIsLoading ? JNI_TRUE : JNI_FALSE), static_cast<jint>(ModeInt));
-	if (!AndroidJavaEnv::CheckJavaException())
+	const jboolean bDelivered = Env->CallBooleanMethod(Activity, Cache.SetGameStateMethod, static_cast<jboolean>(bIsLoading ? JNI_TRUE : JNI_FALSE), static_cast<jint>(ModeInt));
+	if (!AndroidJavaEnv::CheckJavaException() && bDelivered == JNI_TRUE)
 	{
 		Cache.bHasLastGameState = true;
 		Cache.bLastIsLoading = bIsLoading;

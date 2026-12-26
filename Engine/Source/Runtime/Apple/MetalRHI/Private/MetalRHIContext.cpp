@@ -760,6 +760,29 @@ FMetalCommandBuffer* FMetalRHICommandContext::GetCurrentCommandBuffer()
 	return CurrentEncoder.GetCommandBuffer();
 }
 
+void FMetalRHICommandContext::EncodeToCurrentCommandBuffer(TFunctionRef<void(MTL::CommandBuffer*, MTL::Fence*)> Callback)
+{
+	MTL_SCOPED_AUTORELEASE_POOL;
+
+	check(!bWithinRenderPass);
+
+	FMetalCommandBuffer* CommandBuffer = GetCurrentCommandBuffer();
+	check(CommandBuffer);
+
+	if (CurrentEncoder.IsAnyCommandEncoderActive())
+	{
+		CurrentEncoderFence = CurrentEncoder.EndEncoding();
+		StateCache.SetStateDirty();
+		StateCache.ResetBindings();
+	}
+
+	MTL::Fence* ActiveFence = CurrentEncoderFence ? CurrentEncoderFence->Get() : nullptr;
+	Callback(CommandBuffer->GetMTLCmdBuffer(), ActiveFence);
+
+	StateCache.SetStateDirty();
+	StateCache.ResetBindings();
+}
+
 void FMetalRHICommandContext::FlushProfilerStats()
 {
 	// Flush accumulated draw stats

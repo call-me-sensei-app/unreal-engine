@@ -246,6 +246,8 @@ public:
 	virtual void RHIEndRenderQueryBatch_TopOfPipe(FRHICommandListBase& RHICmdList, ERenderQueryType QueryType) final override;
 	
 	virtual void 				RHIRunOnQueue(TFunction<void(MTL::CommandQueue*)>&& CodeToRun, bool bWaitForSubmission) final override;
+	virtual void 				RHIEncodeToCurrentCommandBuffer(FRHICommandListBase& RHICmdList, TFunctionRef<void(MTL::CommandBuffer*, MTL::Fence*)> Callback) final override;
+	virtual void 				RHIDeferredDelete(TFunction<void()>&& DeletionFunction) final override;
 	
 	virtual FTextureRHIRef		RHICreateTexture2DFromCVMetalTexture(EPixelFormat Format, ETextureCreateFlags TexCreateFlags, const FClearValueBinding& ClearValueBinding, CVMetalTextureRef Resource) final override;
 	virtual IRHITransientResourceAllocator* RHICreateTransientResourceAllocator() final override;

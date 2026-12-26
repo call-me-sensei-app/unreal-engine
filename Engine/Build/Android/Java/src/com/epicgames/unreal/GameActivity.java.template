@@ -6428,25 +6428,24 @@ Trace.endSection();
 		}
 	}
 
-	private Object cachedGameManager = null;
-	private boolean cachedGameManagerLookedUp = false;
+	private volatile Object cachedGameManager = null;
+	private volatile boolean cachedGameManagerLookedUp = false;
 	private java.lang.reflect.Method cachedGetGameModeMethod = null;
 	private java.lang.reflect.Method cachedSetGameStateMethod = null;
 	private java.lang.reflect.Constructor<?> cachedGameStateCtor = null;
 
-	private Object getGameManagerCached()
+	private synchronized Object getGameManagerCached()
 	{
 		if (!cachedGameManagerLookedUp)
 		{
-			cachedGameManagerLookedUp = true;
 			if (Build.VERSION.SDK_INT >= 31)
 			{
 				try
 				{
-					cachedGameManager = getSystemService("game");
-					if (cachedGameManager != null)
+					Object gm = getSystemService("game");
+					if (gm != null)
 					{
-						Class<?> gmClass = cachedGameManager.getClass();
+						Class<?> gmClass = gm.getClass();
 						cachedGetGameModeMethod = gmClass.getMethod("getGameMode");
 						if (Build.VERSION.SDK_INT >= 33)
 						{
@@ -6454,6 +6453,7 @@ Trace.endSection();
 							cachedGameStateCtor = gsClass.getConstructor(boolean.class, int.class);
 							cachedSetGameStateMethod = gmClass.getMethod("setGameState", gsClass);
 						}
+						cachedGameManager = gm;
 					}
 				}
 				catch (Throwable t)
@@ -6461,6 +6461,7 @@ Trace.endSection();
 					Log.debug("[JAVA] GameManager reflection init skipped: " + t.getMessage());
 				}
 			}
+			cachedGameManagerLookedUp = true;
 		}
 		return cachedGameManager;
 	}
@@ -6489,7 +6490,7 @@ Trace.endSection();
 		return 0;
 	}
 
-	public void AndroidThunkJava_setGameState(boolean bIsLoading, int Mode)
+	public boolean AndroidThunkJava_setGameState(boolean bIsLoading, int Mode)
 	{
 		if (Build.VERSION.SDK_INT >= 33)
 		{
@@ -6500,6 +6501,7 @@ Trace.endSection();
 				{
 					Object gameState = cachedGameStateCtor.newInstance(bIsLoading, Mode);
 					cachedSetGameStateMethod.invoke(gm, gameState);
+					return true;
 				}
 			}
 			catch (Throwable t)
@@ -6507,6 +6509,7 @@ Trace.endSection();
 				Log.debug("[JAVA] AndroidThunkJava_setGameState failed: " + t.getMessage());
 			}
 		}
+		return false;
 	}
 
 	public void AndroidThunkJava_OpenIntentAction(String intentAction)

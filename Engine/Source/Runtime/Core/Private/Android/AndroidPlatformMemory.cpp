@@ -15,6 +15,7 @@
 #include <jni.h>
 #include <sys/sysinfo.h>
 #include <sys/mman.h>
+#include <atomic>
 #if !UE_BUILD_SHIPPING
 #include <linux/prctl.h> 
 #include <sys/prctl.h>
@@ -35,6 +36,102 @@ static FAutoConsoleVariableRef CVarAddSwapToTotalPhysical(
 	TEXT("When non zero, Total physical memory reporting will also include swap memory. (default)"),
 	ECVF_Default
 );
+
+// Transparent Huge Pages (THP) hint for large >= 2 MiB OS slabs.
+// -1 = Auto (enable only on >= 6 GiB RAM devices to protect 2-4 GiB devices from THP fragmentation),
+//  0 = Disable, 1 = Force enable.
+static std::atomic<int32> GAndroidUseHugePagesAtomic{ -1 };
+static TAutoConsoleVariable<int32> CVarAndroidUseHugePages(
+	TEXT("Memory.UseHugePages"),
+	-1,
+	TEXT("Hint MADV_HUGEPAGE on >= 2 MiB OS slabs (-1: auto >= 6 GiB RAM, 0: off, 1: on)."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GAndroidUseHugePagesAtomic.store(Var->GetInt(), std::memory_order_relaxed);
+	}),
+	ECVF_Default
+);
+
+static void ApplyAndroidHugePageHint(void* Ptr, SIZE_T Size)
+{
+#ifdef MADV_HUGEPAGE
+	constexpr SIZE_T HugePageSize = 2 * 1024 * 1024;
+	if (!Ptr || Ptr == MAP_FAILED || Size < HugePageSize)
+	{
+		return;
+	}
+
+	const int32 Mode = GAndroidUseHugePagesAtomic.load(std::memory_order_relaxed);
+	if (Mode == 0)
+	{
+		return;
+	}
+
+	static std::atomic<bool> bKernelSupportsTHP{ true };
+	if (!bKernelSupportsTHP.load(std::memory_order_relaxed))
+	{
+		return;
+	}
+
+	if (Mode < 0)
+	{
+		// Auto mode: query physical RAM once via sysconf (safe before FPlatformMemory::Init / early static allocs)
+		static const bool bHasSufficientRam = []() -> bool
+		{
+			const long Pages = sysconf(_SC_PHYS_PAGES);
+			const long PageSize = sysconf(_SC_PAGESIZE);
+			if (Pages <= 0 || PageSize <= 0)
+			{
+				return false;
+			}
+			const uint64 TotalBytes = static_cast<uint64>(Pages) * static_cast<uint64>(PageSize);
+			constexpr uint64 SixGiB = 6ULL * 1024ULL * 1024ULL * 1024ULL;
+			return TotalBytes >= SixGiB;
+		}();
+		if (!bHasSufficientRam)
+		{
+			return;
+		}
+	}
+
+	// Linux madvise(MADV_HUGEPAGE) requires only PAGE_SIZE alignment and sets VM_HUGEPAGE on the
+	// entire VMA without splitting a 4 MiB slab into 3 separate VMAs (preserving vm.max_map_count).
+	// The kernel automatically promotes PMD-aligned ranges inside the advised VMA.
+	static const SIZE_T SystemPageSize = []() -> SIZE_T
+	{
+		const long P = sysconf(_SC_PAGESIZE);
+		return (P > 0) ? static_cast<SIZE_T>(P) : 4096;
+	}();
+
+	const UPTRINT Addr = reinterpret_cast<UPTRINT>(Ptr);
+	if (Addr + Size < Addr)
+	{
+		return;
+	}
+	const UPTRINT PageMask = static_cast<UPTRINT>(SystemPageSize - 1);
+	const UPTRINT AlignedStart = (Addr + PageMask) & ~PageMask;
+	const UPTRINT End = Addr + Size;
+	if (AlignedStart < Addr || End <= AlignedStart)
+	{
+		return;
+	}
+	const SIZE_T AlignedSize = (End - AlignedStart) & ~PageMask;
+	if (AlignedSize >= HugePageSize)
+	{
+		if (madvise(reinterpret_cast<void*>(AlignedStart), AlignedSize, MADV_HUGEPAGE) != 0)
+		{
+			// Only disable globally on ENOSYS (kernel lacks syscall/flag); EINVAL can be mapping-specific.
+			if (errno == ENOSYS)
+			{
+				bKernelSupportsTHP.store(false, std::memory_order_relaxed);
+			}
+		}
+	}
+#else
+	(void)Ptr;
+	(void)Size;
+#endif
+}
 
 static int64 GetNativeHeapAllocatedSize()
 {
@@ -539,6 +636,10 @@ void* FAndroidPlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 
 			SIZE_T SizeToAlloc = FMath::Max<SIZE_T>(MinAllocSize, Align(Size, MemoryConstants.PageSize) + MemoryConstants.BinnedPageSize);
 			uint8* UnalignedBase = (uint8*)mmap(nullptr, SizeToAlloc, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+			if (UnalignedBase == MAP_FAILED)
+			{
+				FPlatformMemory::OnOutOfMemory(SizeToAlloc, MemoryConstants.BinnedPageSize);
+			}
 			SetMmapName(UnalignedBase, SizeToAlloc, "UE");
 			End = UnalignedBase + SizeToAlloc;
 			Base = Align(UnalignedBase, MemoryConstants.BinnedPageSize);
@@ -553,7 +654,7 @@ void* FAndroidPlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 				}
 			}
 
-
+			ApplyAndroidHugePageHint(Base, static_cast<SIZE_T>(End - Base));
 		}
 		Ptr = Base;
 		uint8* UnalignedBase = Align(Base + Size, MemoryConstants.PageSize);
@@ -578,6 +679,7 @@ void* FAndroidPlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 	{
 		Ptr = mmap(nullptr, Size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
 		SetMmapName(Ptr, Size, "UE");
+		ApplyAndroidHugePageHint(Ptr, Size);
 	}
 
 	LLM_IF_ENABLED(FLowLevelMemTracker::Get().OnLowLevelAlloc(ELLMTracker::Platform, Ptr, Size));
@@ -648,6 +750,7 @@ void FAndroidPlatformMemory::FPlatformVirtualMemoryBlock::Commit(size_t InOffset
 {
 	check(IsAligned(InOffset, GetCommitAlignment()) && IsAligned(InSize, GetCommitAlignment()));
 	check(InOffset >= 0 && InSize >= 0 && InOffset + InSize <= GetActualSize() && Ptr);
+	ApplyAndroidHugePageHint(static_cast<uint8*>(Ptr) + InOffset, InSize);
 }
 
 void FAndroidPlatformMemory::FPlatformVirtualMemoryBlock::Decommit(size_t InOffset, size_t InSize)

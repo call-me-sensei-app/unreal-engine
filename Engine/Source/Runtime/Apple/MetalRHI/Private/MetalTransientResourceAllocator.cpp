@@ -29,6 +29,7 @@ FMetalTransientHeap::FMetalTransientHeap(const FInitializer& Initializer, FMetal
 	if (Heap)
 	{
 		Heap->setLabel(NS::String::string("MetalTransientHeap", NS::UTF8StringEncoding));
+		Device.RegisterHeapResidency(Heap.get());
 	}
 }
 
@@ -45,13 +46,20 @@ FMetalTransientHeap::~FMetalTransientHeap()
 			// the heap early can decommit backing pages while child textures/bindless slots are still live
 			// (triggering kIOGPUCommandBufferCallbackErrorHang on iOS 26 / A19 Pro). ARC frees the heap
 			// cleanly as soon as the deferred release and all child references drop.
-			FMetalDynamicRHI::Get().DeferredDelete([OldHeap = MoveTemp(Heap)]() mutable
+			FMetalDevice* DevicePtr = &Device;
+			FMetalDynamicRHI::Get().DeferredDelete([DevicePtr, OldHeap = MoveTemp(Heap)]() mutable
 			{
+				if (OldHeap && GIsMetalInitialized && GDynamicRHI)
+				{
+					DevicePtr->UnregisterHeapResidency(OldHeap.get());
+				}
 				OldHeap.reset();
 			});
 		}
 		else
 		{
+			// When GIsMetalInitialized is false, FMetalDevice::ShutdownResidencySet() has already
+			// detached and released the residency set (and Device may already be torn down).
 			Heap.reset();
 		}
 	}

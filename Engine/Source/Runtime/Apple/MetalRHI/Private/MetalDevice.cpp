@@ -37,6 +37,13 @@ static FAutoConsoleVariableRef CVarMetalSupportsIntermediateBackBuffer(
 	GMetalSupportsIntermediateBackBuffer,
 	TEXT("When enabled (> 0) allocate an intermediate texture to use as the back-buffer & blit from there into the actual device back-buffer (Off by default (0))"), ECVF_ReadOnly);
 
+static int32 GMetalUseResidencySet = 1;
+static FAutoConsoleVariableRef CVarMetalUseResidencySet(
+	TEXT("r.Metal.UseResidencySet"),
+	GMetalUseResidencySet,
+	TEXT("Use queue-level MTLResidencySet (macOS 15+ / iOS 18+) to keep MetalRHI MTL::Heaps resident across encoders and eliminate redundant per-encoder useHeaps() calls (default 1)."),
+	ECVF_ReadOnly);
+
 #if PLATFORM_MAC
 static int32 GMetalCommandQueueSize = 5120; // This number is large due to texture streaming - currently each texture is its own command-buffer.
 // The whole MetalRHI needs to be changed to use MTLHeaps/MTLFences & reworked so that operations with the same synchronisation requirements are collapsed into a single blit command-encoder/buffer.
@@ -246,11 +253,13 @@ FMetalDevice::FMetalDevice(MTL::Device* MetalDevice)
 	Device->retain();
 		
 	EnumerateFeatureSupport();
+	InitResidencySet();
 	
 	for(uint32_t Idx = 0; Idx < (uint32_t)EMetalQueueType::Count; ++Idx)
 	{
 		CommandQueues.Add(new FMetalCommandQueue(*this, (EMetalQueueType)Idx, GMetalCommandQueueSize));
 		check(CommandQueues[Idx]);
+		AttachResidencySetToQueue(CommandQueues[Idx]->GetQueue());
 	}
 		
 	RuntimeDebuggingLevel = GMetalRuntimeDebugLevel;
@@ -299,6 +308,8 @@ FMetalDevice::~FMetalDevice()
 {
 	FRHICommandListImmediate& RHICmdList = FRHICommandListImmediate::Get();
 	RHICmdList.SubmitAndBlockUntilGPUIdle();
+
+	ShutdownResidencySet();
 	
 	for(uint32_t Idx = 0; Idx < (uint32_t)EMetalQueueType::Count; ++Idx)
 	{
@@ -464,6 +475,206 @@ void FMetalDevice::NotifyPresentFrame(const FRHIPresentArgs& InPresentArgs)
 void FMetalDevice::DrainHeap()
 {
 	Heap.Compact(false);
+}
+
+void FMetalDevice::InitResidencySet()
+{
+	if (!GMetalUseResidencySet)
+	{
+		return;
+	}
+
+#if (PLATFORM_MAC && defined(__MAC_15_0)) || (PLATFORM_IOS && defined(__IPHONE_18_0))
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+
+		id<MTLDevice> ObjCDevice = (__bridge id<MTLDevice>)Device;
+		if (!ObjCDevice)
+		{
+			return;
+		}
+
+		MTLResidencySetDescriptor* Desc = [[MTLResidencySetDescriptor alloc] init];
+		Desc.initialCapacity = 64;
+		Desc.label = @"UE_MetalRHI_HeapResidencySet";
+
+		NSError* Error = nil;
+		id<MTLResidencySet> ResidencySet = [ObjCDevice newResidencySetWithDescriptor:Desc error:&Error];
+#if !__has_feature(objc_arc)
+		[Desc release];
+#endif
+
+		if (ResidencySet)
+		{
+			[ResidencySet commit];
+#if __has_feature(objc_arc)
+			QueueResidencySet = (__bridge_retained void*)ResidencySet;
+#else
+			QueueResidencySet = (void*)ResidencySet;
+#endif
+			bUseResidencySet.store(true, std::memory_order_release);
+			UE_LOGF(LogMetal, Display, "MetalRHI: Queue-level MTLResidencySet enabled for MTL::Heap residency (placement heaps elide redundant useHeaps; automatic heaps retain hazard-tracked useHeaps).");
+		}
+		else
+		{
+			UE_LOGF(LogMetal, Warning, "MetalRHI: Failed to create MTLResidencySet (%ls); falling back to per-encoder useHeaps().",
+				Error ? *FString(Error.localizedDescription) : TEXT("unknown error"));
+		}
+	}
+#endif
+}
+
+void FMetalDevice::AttachResidencySetToQueue(MTL::CommandQueue* Queue)
+{
+	if (!bUseResidencySet.load(std::memory_order_acquire) || !QueueResidencySet || !Queue)
+	{
+		return;
+	}
+
+#if (PLATFORM_MAC && defined(__MAC_15_0)) || (PLATFORM_IOS && defined(__IPHONE_18_0))
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+		id<MTLCommandQueue> ObjCQueue = (__bridge id<MTLCommandQueue>)Queue;
+		id<MTLResidencySet> ResidencySet = (__bridge id<MTLResidencySet>)QueueResidencySet;
+		[ObjCQueue addResidencySet:ResidencySet];
+	}
+#endif
+}
+
+void FMetalDevice::ShutdownResidencySet()
+{
+#if (PLATFORM_MAC && defined(__MAC_15_0)) || (PLATFORM_IOS && defined(__IPHONE_18_0))
+	FRWScopeLock WriteLock(ResidencySetLock, SLT_Write);
+	bUseResidencySet.store(false, std::memory_order_release);
+	if (!QueueResidencySet)
+	{
+		ResidentHeaps.Empty();
+		return;
+	}
+
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+
+		id<MTLResidencySet> ResidencySet = (__bridge id<MTLResidencySet>)QueueResidencySet;
+		for (FMetalCommandQueue* Queue : CommandQueues)
+		{
+			if (Queue && Queue->GetQueue())
+			{
+				id<MTLCommandQueue> ObjCQueue = (__bridge id<MTLCommandQueue>)Queue->GetQueue();
+				[ObjCQueue removeResidencySet:ResidencySet];
+			}
+		}
+
+		[ResidencySet removeAllAllocations];
+		[ResidencySet commit];
+#if __has_feature(objc_arc)
+		id<MTLResidencySet> Owned = (__bridge_transfer id<MTLResidencySet>)QueueResidencySet;
+		(void)Owned;
+#else
+		[ResidencySet release];
+#endif
+	}
+
+	QueueResidencySet = nullptr;
+	ResidentHeaps.Empty();
+#endif
+}
+
+void FMetalDevice::RegisterHeapResidency(MTL::Heap* InHeap)
+{
+	if (!bUseResidencySet.load(std::memory_order_acquire) || !InHeap)
+	{
+		return;
+	}
+
+#if (PLATFORM_MAC && defined(__MAC_15_0)) || (PLATFORM_IOS && defined(__IPHONE_18_0))
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+		FRWScopeLock WriteLock(ResidencySetLock, SLT_Write);
+		if (!QueueResidencySet)
+		{
+			return;
+		}
+
+		bool bAlreadyPresent = false;
+		ResidentHeaps.Add(InHeap, &bAlreadyPresent);
+		if (!bAlreadyPresent)
+		{
+			id<MTLResidencySet> ResidencySet = (__bridge id<MTLResidencySet>)QueueResidencySet;
+			id<MTLHeap> ObjCHeap = (__bridge id<MTLHeap>)InHeap;
+			[ResidencySet addAllocation:ObjCHeap];
+			[ResidencySet commit];
+		}
+	}
+#endif
+}
+
+void FMetalDevice::UnregisterHeapResidency(MTL::Heap* InHeap)
+{
+	if (!bUseResidencySet.load(std::memory_order_acquire) || !InHeap)
+	{
+		return;
+	}
+
+#if (PLATFORM_MAC && defined(__MAC_15_0)) || (PLATFORM_IOS && defined(__IPHONE_18_0))
+	if (@available(macOS 15.0, iOS 18.0, *))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+		FRWScopeLock WriteLock(ResidencySetLock, SLT_Write);
+		if (!QueueResidencySet)
+		{
+			return;
+		}
+
+		if (ResidentHeaps.Remove(InHeap) > 0)
+		{
+			id<MTLResidencySet> ResidencySet = (__bridge id<MTLResidencySet>)QueueResidencySet;
+			id<MTLHeap> ObjCHeap = (__bridge id<MTLHeap>)InHeap;
+			[ResidencySet removeAllocation:ObjCHeap];
+			[ResidencySet commit];
+		}
+	}
+#endif
+}
+
+void FMetalDevice::FilterNonResidentHeaps(TArray<MTL::Heap*> const& InHeaps, TArray<MTL::Heap*, TInlineAllocator<32>>& OutNonResidentHeaps)
+{
+	OutNonResidentHeaps.Reset();
+	if (!bUseResidencySet.load(std::memory_order_acquire))
+	{
+		OutNonResidentHeaps.Append(InHeaps);
+		return;
+	}
+
+	FRWScopeLock ReadLock(ResidencySetLock, SLT_ReadOnly);
+	if (!QueueResidencySet)
+	{
+		OutNonResidentHeaps.Append(InHeaps);
+		return;
+	}
+
+	OutNonResidentHeaps.Reserve(InHeaps.Num());
+	for (MTL::Heap* CandidateHeap : InHeaps)
+	{
+		if (!CandidateHeap)
+		{
+			continue;
+		}
+		// Only elide per-encoder useHeaps() for MTL::HeapTypePlacement heaps (e.g. FMetalTransientHeap and
+		// FMetalResourceHeap placement blocks), where FMetalStateCache::CacheOrSkipResourceResidencyUpdate()
+		// unconditionally emits explicit per-resource useResources() for hazard tracking.
+		// Retain useHeaps() for MTL::HeapTypeAutomatic heaps so read-only automatic-heap resources never
+		// lose their sole encoder-level read hazard declaration while still benefiting from queue residency.
+		const bool bCanElideUseHeap = (CandidateHeap->type() == MTL::HeapTypePlacement) && ResidentHeaps.Contains(CandidateHeap);
+		if (!bCanElideUseHeap)
+		{
+			OutNonResidentHeaps.Add(CandidateHeap);
+		}
+	}
 }
 
 void FMetalDevice::DrainUnusedPools()

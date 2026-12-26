@@ -12,12 +12,15 @@
 #if PLATFORM_IOS
 #include "CoreGlobals.h"
 #include "IOS/IOSPlatformProcess.h"
+#elif PLATFORM_MAC
+#include "CoreGlobals.h"
+#include "Mac/MacPlatformProcess.h"
 #endif
 
 #include <atomic>
 
 CORE_API std::atomic<int32> GAppleSiliconThreadQoS{
-#if PLATFORM_IOS
+#if PLATFORM_IOS || (PLATFORM_MAC && !WITH_EDITOR)
 	1
 #else
 	0
@@ -27,7 +30,7 @@ CORE_API std::atomic<int32> GAppleSiliconThreadQoS{
 CORE_API std::atomic<int32> GAppleSiliconPowerEfficientQoS{ 0 };
 
 static int32 GAppleSiliconThreadQoSRef =
-#if PLATFORM_IOS
+#if PLATFORM_IOS || (PLATFORM_MAC && !WITH_EDITOR)
 	1;
 #else
 	0;
@@ -38,7 +41,7 @@ static int32 GAppleSiliconPowerEfficientQoSRef = 0;
 static FAutoConsoleVariableRef CVarAppleSiliconThreadQoS(
 	TEXT("r.AppleSilicon.ThreadQoS"),
 	GAppleSiliconThreadQoSRef,
-	TEXT("When non-zero, maps EThreadPriority to Darwin QoS classes via pthread_attr_set_qos_class_np and pthread_set_qos_class_self_np instead of pthread_setschedparam (default 1 on iOS)."),
+	TEXT("When non-zero, maps EThreadPriority to Darwin QoS classes via pthread_attr_set_qos_class_np and pthread_set_qos_class_self_np instead of pthread_setschedparam (default 1 on iOS and non-Editor macOS)."),
 	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
 	{
 		GAppleSiliconThreadQoS.store(Var ? Var->GetInt() : GAppleSiliconThreadQoSRef, std::memory_order_relaxed);
@@ -56,6 +59,11 @@ static FAutoConsoleVariableRef CVarAppleSiliconPowerEfficientQoS(
 		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
 		{
 			FIOSPlatformProcess::SetupGameThread();
+		}
+#elif PLATFORM_MAC
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
+		{
+			FMacPlatformProcess::SetupGameThread();
 		}
 #endif
 	}),

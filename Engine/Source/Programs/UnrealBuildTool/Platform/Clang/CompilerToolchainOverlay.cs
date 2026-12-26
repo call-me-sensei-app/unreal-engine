@@ -495,7 +495,7 @@ namespace UnrealBuildTool
 				throw new BuildException(
 					$"UE_REQUIRE_COMPILER_TOOLCHAIN=1 is set, but call-me-sensei-app/compiler-toolchain ({Feature}) was not detected. "
 					+ "Install it with: curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh "
-					+ "| bash -s -- --version v2026.12.1 --components llvm,shaders --prefix \"$HOME/.compiler-toolchain\" "
+					+ "| bash -s -- --version latest --components llvm,shaders --prefix \"$HOME/.compiler-toolchain\" "
 					+ "(or set COMPILER_TOOLCHAIN_LLVM_DIR / NDKROOT overlay — see docs/COMPILER_TOOLCHAIN.md).");
 			}
 		}

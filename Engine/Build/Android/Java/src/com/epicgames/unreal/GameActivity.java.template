@@ -6428,6 +6428,87 @@ Trace.endSection();
 		}
 	}
 
+	private Object cachedGameManager = null;
+	private boolean cachedGameManagerLookedUp = false;
+	private java.lang.reflect.Method cachedGetGameModeMethod = null;
+	private java.lang.reflect.Method cachedSetGameStateMethod = null;
+	private java.lang.reflect.Constructor<?> cachedGameStateCtor = null;
+
+	private Object getGameManagerCached()
+	{
+		if (!cachedGameManagerLookedUp)
+		{
+			cachedGameManagerLookedUp = true;
+			if (Build.VERSION.SDK_INT >= 31)
+			{
+				try
+				{
+					cachedGameManager = getSystemService("game");
+					if (cachedGameManager != null)
+					{
+						Class<?> gmClass = cachedGameManager.getClass();
+						cachedGetGameModeMethod = gmClass.getMethod("getGameMode");
+						if (Build.VERSION.SDK_INT >= 33)
+						{
+							Class<?> gsClass = Class.forName("android.app.GameState");
+							cachedGameStateCtor = gsClass.getConstructor(boolean.class, int.class);
+							cachedSetGameStateMethod = gmClass.getMethod("setGameState", gsClass);
+						}
+					}
+				}
+				catch (Throwable t)
+				{
+					Log.debug("[JAVA] GameManager reflection init skipped: " + t.getMessage());
+				}
+			}
+		}
+		return cachedGameManager;
+	}
+
+	public int AndroidThunkJava_getGameMode()
+	{
+		if (Build.VERSION.SDK_INT >= 31)
+		{
+			try
+			{
+				Object gm = getGameManagerCached();
+				if (gm != null && cachedGetGameModeMethod != null)
+				{
+					Object result = cachedGetGameModeMethod.invoke(gm);
+					if (result instanceof Integer)
+					{
+						return ((Integer) result).intValue();
+					}
+				}
+			}
+			catch (Throwable t)
+			{
+				Log.debug("[JAVA] AndroidThunkJava_getGameMode failed: " + t.getMessage());
+			}
+		}
+		return 0;
+	}
+
+	public void AndroidThunkJava_setGameState(boolean bIsLoading, int Mode)
+	{
+		if (Build.VERSION.SDK_INT >= 33)
+		{
+			try
+			{
+				Object gm = getGameManagerCached();
+				if (gm != null && cachedSetGameStateMethod != null && cachedGameStateCtor != null)
+				{
+					Object gameState = cachedGameStateCtor.newInstance(bIsLoading, Mode);
+					cachedSetGameStateMethod.invoke(gm, gameState);
+				}
+			}
+			catch (Throwable t)
+			{
+				Log.debug("[JAVA] AndroidThunkJava_setGameState failed: " + t.getMessage());
+			}
+		}
+	}
+
 	public void AndroidThunkJava_OpenIntentAction(String intentAction)
 	{
 		Intent intent = new Intent(intentAction, null);

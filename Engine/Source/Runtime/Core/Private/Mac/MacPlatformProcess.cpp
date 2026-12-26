@@ -1685,3 +1685,25 @@ void FMacPlatformProcess::SetThreadAffinityMask(uint64 AffinityMask)
 		thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_AFFINITY_POLICY, (integer_t*)&AP, THREAD_AFFINITY_POLICY_COUNT);
 	}
 }
+
+void FMacPlatformProcess::SetupGameThread()
+{
+	if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
+	{
+		const qos_class_t TargetClass = (GAppleSiliconPowerEfficientQoS.load(std::memory_order_relaxed) != 0)
+			? QOS_CLASS_DEFAULT
+			: QOS_CLASS_USER_INTERACTIVE;
+		(void)pthread_set_qos_class_self_np(TargetClass, 0);
+	}
+}
+
+void FMacPlatformProcess::SetupRenderThread()
+{
+	if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
+	{
+		const qos_class_t TargetClass = (GAppleSiliconPowerEfficientQoS.load(std::memory_order_relaxed) != 0)
+			? QOS_CLASS_DEFAULT
+			: QOS_CLASS_USER_INTERACTIVE;
+		(void)pthread_set_qos_class_self_np(TargetClass, -1);
+	}
+}

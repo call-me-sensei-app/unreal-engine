@@ -9,6 +9,9 @@
 #include "HAL/RunnableThread.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "RenderingThread.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformPerformanceHint.h"
+#endif
 
 TOptional<ERHIThreadMode> GPendingRHIThreadMode;
 
@@ -88,6 +91,9 @@ public:
 #endif
 		{
 			FTaskTagScope Scope(ETaskTag::ERhiThread);
+#if PLATFORM_ANDROID
+			FAndroidPlatformPerformanceHint::RegisterCurrentThread(FAndroidPlatformPerformanceHint::EThreadRole::RHIThread);
+#endif
 
 			FMemory::SetupTLSCachesOnCurrentThread();
 			{
@@ -97,6 +103,9 @@ public:
 				FTaskGraphInterface::Get().ProcessThreadUntilRequestReturn(ENamedThreads::RHIThread);
 			}
 			FMemory::ClearAndDisableTLSCachesOnCurrentThread();
+#if PLATFORM_ANDROID
+			FAndroidPlatformPerformanceHint::UnregisterThread(FAndroidPlatformPerformanceHint::EThreadRole::RHIThread);
+#endif
 		}
 
 #if CSV_PROFILER_STATS

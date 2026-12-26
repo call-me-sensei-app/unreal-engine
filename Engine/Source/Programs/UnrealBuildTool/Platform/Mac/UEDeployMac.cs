@@ -62,6 +62,27 @@ namespace UnrealBuildTool
 				Replace("${MACOSX_DEPLOYMENT_TARGET}", MacToolChainSettings.MinMacDeploymentVersion(TargetType), StringComparison.Ordinal).
 				Replace("${BUNDLE_VERSION}", BundleVersion, StringComparison.Ordinal);
 
+			// Enable macOS 14+ Game Mode automatically for standalone Game/Client targets (keep Editor/Program/Server untouched)
+			if (!bBuildingEditor
+				&& (TargetType == TargetType.Game || TargetType == TargetType.Client)
+				&& !PListData.Contains("LSSupportsGameMode", StringComparison.Ordinal))
+			{
+				ConfigHierarchy MacIni = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, DirRef, UnrealTargetPlatform.Mac);
+				bool bSupportsGameMode = true;
+				if (MacIni.GetBool("/Script/MacTargetPlatform.MacTargetSettings", "bSupportsGameMode", out bool bIniSupportsGameMode))
+				{
+					bSupportsGameMode = bIniSupportsGameMode;
+				}
+				if (bSupportsGameMode)
+				{
+					int DictCloseIndex = PListData.LastIndexOf("</dict>", StringComparison.Ordinal);
+					if (DictCloseIndex >= 0)
+					{
+						PListData = PListData.Insert(DictCloseIndex, "\t<key>LSSupportsGameMode</key>\n\t<true/>\n");
+					}
+				}
+			}
+
 			if (!Directory.Exists(IntermediateDirectory))
 			{
 				Directory.CreateDirectory(IntermediateDirectory);

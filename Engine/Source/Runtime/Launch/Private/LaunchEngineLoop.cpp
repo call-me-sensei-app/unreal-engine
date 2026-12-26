@@ -62,6 +62,7 @@
 #include "ProfilingDebugging/BootProfiling.h"
 #if WITH_ENGINE
 #include "HAL/PlatformSplash.h"
+#include "Performance/AdaptiveThermalGovernor.h"
 #include "RenderTimer.h"
 #include "SceneInterface.h"
 #include "StereoRenderUtils.h"
@@ -69,6 +70,10 @@
 #endif
 #if WITH_APPLICATION_CORE
 #include "HAL/PlatformApplicationMisc.h"
+#include "HAL/PlatformFramePacer.h"
+#endif
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformPerformanceHint.h"
 #endif
 #include "HAL/ThreadManager.h"
 #include "ProfilingDebugging/ExternalProfiler.h"
@@ -4993,6 +4998,23 @@ int32 FEngineLoop::Init()
 		GEngine->Init(this);
 	}
 
+#if PLATFORM_ANDROID
+	FAndroidPlatformPerformanceHint::Init();
+#if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
+	{
+		extern bool AndroidThunkCpp_IsXRImmersiveHMDApplication();
+		if (AndroidThunkCpp_IsXRImmersiveHMDApplication())
+		{
+			FAndroidPlatformPerformanceHint::SetDisabledForXR(true);
+		}
+	}
+#endif
+#endif
+
+#if WITH_ENGINE && !UE_SERVER
+	FAdaptiveThermalGovernor::Get().Init();
+#endif
+
 	// Call init callbacks
 	{
 		SCOPED_BOOT_TIMING("FCoreDelegates::OnPostEngineInit");
@@ -5179,6 +5201,13 @@ void FEngineLoop::Exit()
 
 		FPreLoadScreenManager::Destroy();
 	}
+
+#if WITH_ENGINE && !UE_SERVER
+	FAdaptiveThermalGovernor::Get().Shutdown();
+#endif
+#if PLATFORM_ANDROID
+	FAndroidPlatformPerformanceHint::Shutdown();
+#endif
 
 	// shutdown visual logger and flush all data
 #if ENABLE_VISUAL_LOG
@@ -5975,6 +6004,10 @@ void FEngineLoop::Tick()
 			}
 		}
 
+#if PLATFORM_ANDROID
+		const int64 AdpfFrameWorkStartNanos = bIdleMode ? 0 : FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+#endif
+
 		// @todo vreditor urgent: Temporary hack to allow world-to-meters to be set before
 		// input is polled for motion controller devices each frame.
 		extern ENGINE_API float GNewWorldToMetersScale;
@@ -6344,6 +6377,46 @@ void FEngineLoop::Tick()
 					EndFrameRenderThread(RHICmdList, CurrentFrameCounter);
 				});
 		}
+
+#if WITH_ENGINE && !UE_SERVER
+		FAdaptiveThermalGovernor::Get().Tick(FApp::GetDeltaTime());
+#endif
+
+#if PLATFORM_ANDROID
+		if (!bIdleMode && AdpfFrameWorkStartNanos > 0)
+		{
+			const int64 AdpfWorkEndNanos = FAndroidPlatformPerformanceHint::GetMonotonicTimeNanos();
+			const int64 ActualCpuNanos = AdpfWorkEndNanos - AdpfFrameWorkStartNanos;
+			const uint32 GpuCycles = RHIGetGPUFrameCycles();
+			const int64 ActualGpuNanos = (GpuCycles > 0)
+				? static_cast<int64>(FPlatformTime::ToSeconds(GpuCycles) * 1e9)
+				: 0;
+
+			int64 TargetFrameNanos = 33'333'333LL; // 30 FPS safe fallback
+#if WITH_APPLICATION_CORE
+			const int32 FramePaceFps = FPlatformRHIFramePacer::GetFramePace();
+			if (FramePaceFps > 0)
+			{
+				TargetFrameNanos = 1'000'000'000LL / static_cast<int64>(FramePaceFps);
+			}
+			else
+#endif
+			if (GEngine)
+			{
+				const float MaxTickRate = GEngine->GetMaxTickRate(FApp::GetDeltaTime(), false);
+				if (MaxTickRate > 1.0f)
+				{
+					TargetFrameNanos = static_cast<int64>(1e9 / static_cast<double>(MaxTickRate));
+				}
+			}
+
+			FAndroidPlatformPerformanceHint::ReportFrameWork(
+				AdpfFrameWorkStartNanos,
+				ActualCpuNanos,
+				ActualGpuNanos,
+				TargetFrameNanos);
+		}
+#endif
 
 		// Set CPU utilization stats.
 		const FCPUTime CPUTime = FPlatformTime::GetCPUTime();

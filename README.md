@@ -70,7 +70,7 @@ One `< 0.3s` 5-layer static analyzer (`Engine/Extras/AgentTools/ue59_auto_trim.p
 ```bash
 # Install pinned Angelo LLVM/Clang 24 + LLD + SPIRV-Tools/SPIRV-Cross into ~/.compiler-toolchain
 curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
-  | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+  | bash -s -- --version latest --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
 source "$HOME/.compiler-toolchain/env.sh"
 ```
 

@@ -1846,6 +1846,18 @@ bool FMacPlatformMisc::IsRunningOnBattery()
 	return GMacAppInfo.RunningOnBattery;
 }
 
+EDeviceThermalState FMacPlatformMisc::GetDeviceThermalState()
+{
+	switch ([[NSProcessInfo processInfo] thermalState])
+	{
+	case NSProcessInfoThermalStateNominal:  return EDeviceThermalState::None;
+	case NSProcessInfoThermalStateFair:     return EDeviceThermalState::Light;
+	case NSProcessInfoThermalStateSerious:  return EDeviceThermalState::Moderate;
+	case NSProcessInfoThermalStateCritical: return EDeviceThermalState::Severe;
+	default:                                return EDeviceThermalState::Unsupported;
+	}
+}
+
 int32 FMacPlatformMiscEx::VersionCompare(const NSOperatingSystemVersion& VersionA, const NSOperatingSystemVersion& VersionB)
 {
 	NSInteger ValuesA[3] = { VersionA.majorVersion, VersionA.minorVersion, VersionA.patchVersion };

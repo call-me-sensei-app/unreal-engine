@@ -105,6 +105,9 @@ struct CORE_API FMacPlatformMisc : public FApplePlatformMisc
 	 */
 	static bool IsRunningOnBattery();
 
+	/** Returns the macOS thermal state via NSProcessInfo.thermalState. */
+	static EDeviceThermalState GetDeviceThermalState();
+
 	static IPlatformChunkInstall* GetPlatformChunkInstall();
 
 	/**

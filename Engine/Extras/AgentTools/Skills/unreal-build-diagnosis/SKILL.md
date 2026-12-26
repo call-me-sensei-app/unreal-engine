@@ -14,7 +14,7 @@ description: Build Unreal Engine 5.9 C++ (engine, programs, projects and plugins
 - **Install if missing:**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
-    | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+    | bash -s -- --version latest --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
   source "$HOME/.compiler-toolchain/env.sh"
   ```
 - See `docs/COMPILER_TOOLCHAIN.md` for all platform knobs and shader optimizer details.

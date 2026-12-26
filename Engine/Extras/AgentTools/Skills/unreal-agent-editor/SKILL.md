@@ -181,7 +181,7 @@ If a log reports missing classes or packages such as:
 ```bash
 # Install once into ~/.compiler-toolchain (UBT auto-detects ~/.compiler-toolchain/llvm automatically):
 curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
-  | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+  | bash -s -- --version latest --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
 source "$HOME/.compiler-toolchain/env.sh"
 
 # Build (auto-uses ~/.compiler-toolchain/llvm; or override via COMPILER_TOOLCHAIN_LLVM_DIR=...):

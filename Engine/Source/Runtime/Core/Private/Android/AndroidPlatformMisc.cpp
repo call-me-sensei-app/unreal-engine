@@ -24,6 +24,7 @@
 #include <sys/un.h>
 
 #include "Android/AndroidPlatformCrashContext.h"
+#include "Android/AndroidPlatformThermal.h"
 #include "Android/AndroidStats.h"
 #include "HAL/PlatformMallocCrash.h"
 #include "Android/AndroidJavaMessageBox.h"
@@ -3395,6 +3396,11 @@ float FAndroidMisc::GetDeviceTemperature()
 
 EDeviceThermalState FAndroidMisc::GetDeviceThermalState()
 {
+	const EDeviceThermalState NativeState = FAndroidPlatformThermal::GetNativeThermalStatus();
+	if (NativeState != EDeviceThermalState::Unsupported)
+	{
+		return NativeState;
+	}
 	return FAndroidStats::GetThermalStatus();
 }
 

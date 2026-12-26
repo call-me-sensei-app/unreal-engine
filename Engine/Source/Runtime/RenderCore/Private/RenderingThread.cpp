@@ -32,6 +32,9 @@
 #include "Stats/StatsData.h"
 #include "Stats/StatsSystem.h"
 #include "TickableObjectRenderThread.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformPerformanceHint.h"
+#endif
 
 //
 // Globals
@@ -352,6 +355,9 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		}
 
 		FMemory::ClearAndDisableTLSCachesOnCurrentThread();
+#if PLATFORM_ANDROID
+		FAndroidPlatformPerformanceHint::UnregisterThread(FAndroidPlatformPerformanceHint::EThreadRole::RenderThread);
+#endif
 		return 0;
 	}
 };

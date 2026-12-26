@@ -12,11 +12,14 @@ Every optimization added by this toolchain preserves **strict IEEE-754 floating-
 
 ## 1. Install Once (Dev Machines & CI)
 
-Install the prebuilt pinned release (`llvm` + `shaders`) into the canonical default path `~/.compiler-toolchain`:
+> [!NOTE]
+> **Release Sync Policy:** Install commands track `--version latest` (resolved via GitHub Releases / `toolchain.json`). Whenever a new `call-me-sensei-app/compiler-toolchain` tag is cut, always push the tag/release and update both **`unreal-engine`** (including rebuilt `libAngeloSpirvOpt` binaries/DDC key if shader passes changed) and **`angelo`** so downstream users immediately get the new optimizations.
+
+Install the latest release (`llvm` + `shaders`) into the canonical default path `~/.compiler-toolchain`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
-  | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+  | bash -s -- --version latest --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
 source "$HOME/.compiler-toolchain/env.sh"
 ```
 

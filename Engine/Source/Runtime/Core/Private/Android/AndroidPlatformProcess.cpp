@@ -11,6 +11,7 @@
 #include "Android/AndroidPlatformRunnableThread.h"
 #include "Android/AndroidPlatformAffinity.h"
 #include "Android/AndroidPlatformMisc.h"
+#include "Android/AndroidPlatformPerformanceHint.h"
 #include "Async/TaskGraphInterfaces.h"
 
 #include <sys/syscall.h>
@@ -174,6 +175,17 @@ FString FAndroidPlatformProcess::GetGameBundleId()
 void FAndroidPlatformProcess::SetThreadName(const TCHAR* ThreadName)
 {
 	pthread_setname_np(pthread_self(), TCHAR_TO_ANSI(ThreadName));
+}
+
+void FAndroidPlatformProcess::SetupGameThread()
+{
+	FAndroidPlatformPerformanceHint::Init();
+	FAndroidPlatformPerformanceHint::RegisterCurrentThread(FAndroidPlatformPerformanceHint::EThreadRole::GameThread);
+}
+
+void FAndroidPlatformProcess::SetupRenderThread()
+{
+	FAndroidPlatformPerformanceHint::RegisterCurrentThread(FAndroidPlatformPerformanceHint::EThreadRole::RenderThread);
 }
 
 bool FAndroidPlatformProcess::GetPerFrameProcessorUsage(uint32 ProcessId, float& ProcessUsageFraction, float& IdleUsageFraction)

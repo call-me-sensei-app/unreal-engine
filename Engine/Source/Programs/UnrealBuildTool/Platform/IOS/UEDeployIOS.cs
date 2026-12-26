@@ -281,6 +281,13 @@ namespace UnrealBuildTool
 			// Add background fetch as background mode
 			Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bEnableBackgroundFetch", out bool bBackgroundFetch);
 
+			// Apple Game Mode (iOS 18+): opt-in by default for standalone iOS games unless explicitly disabled in INI
+			bool bSupportsGameMode = true;
+			if (Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bSupportsGameMode", out bool bIniSupportsGameMode))
+			{
+				bSupportsGameMode = bIniSupportsGameMode;
+			}
+
 			// bEnableSplitView reaches iPadOS 15-26 as UIRequiresFullScreen~ipad, which opts the iPad app out of Split View. The key
 			// is iPad only because iOS 27 ignores it and logs a system warning for it: iPhones, where it never applied, are spared
 			// the warning, and iPads on 27 log it until the minimum iOS version reaches 27. The runtime gets the setting as
@@ -487,6 +494,11 @@ namespace UnrealBuildTool
 					Text.AppendLine("\t\t<string>fetch</string>");
 				}
 				Text.AppendLine("\t</array>");
+			}
+			if (bSupportsGameMode && (String.IsNullOrEmpty(ExtraData) || !ExtraData.Contains("GCSupportsGameMode", StringComparison.Ordinal)))
+			{
+				Text.AppendLine("\t<key>GCSupportsGameMode</key>");
+				Text.AppendLine("\t<true/>");
 			}
 			Text.AppendLine("</dict>");
 			Text.AppendLine("</plist>");

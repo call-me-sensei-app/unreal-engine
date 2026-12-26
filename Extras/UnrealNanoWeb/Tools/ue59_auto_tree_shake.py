@@ -42,6 +42,8 @@ from xml.sax.saxutils import escape as xml_escape
 
 TOOLS_DIR = Path(__file__).resolve().parent
 NANO_ROOT = TOOLS_DIR.parent
+RUNTIME_CORE = NANO_ROOT / "Runtime" / "core"
+RUNTIME_INCLUDE = NANO_ROOT / "Runtime" / "include"
 RUNTIME_MODULES = NANO_ROOT / "Runtime" / "modules"
 RUNTIME_JS = NANO_ROOT / "Runtime" / "js"
 PBR_SHOWCASE = NANO_ROOT / "Showcase" / "UE59StudioPBR"
@@ -59,6 +61,7 @@ OUT_MARKER_FILE = ".ue59_auto_trim_bundle"
 VALID_MODES = ("standalone", "shared-core", "off")
 VALID_TARGETS = ("wasm", "android", "macos", "ios", "linux")
 VALID_UBT_PLATFORMS = ("Wasm", "Android", "IOS", "Mac", "Win64", "Linux")
+VALID_TIER1_RUNTIMES = ("pbr", "scene")
 
 ALLOWED_CONFIG_KEYS = {
     "$schema",
@@ -72,6 +75,7 @@ ALLOWED_CONFIG_KEYS = {
     "StrictRuntimeChecks",
     "AllowTier1Nano",
     "Tier1ShowcaseOverride",
+    "Tier1Runtime",
     "ExtraAndroidPermissions",
     "BaseProfiles",
     "TrackABaseProfile",
@@ -665,6 +669,7 @@ def load_project_config(
         "StrictRuntimeChecks": True,
         "AllowTier1Nano": False,
         "Tier1ShowcaseOverride": False,
+        "Tier1Runtime": "pbr",
         "ExtraAndroidPermissions": [],
         "BaseProfiles": dict(DEFAULT_BASE_PROFILES),
         "TrackABaseProfile": DEFAULT_BASE_PROFILES.get(platform, "WebLowSpecAndroid"),
@@ -705,6 +710,9 @@ def load_project_config(
             fail_config(f"'{bkey}' in config must be a JSON boolean (got {type(cfg[bkey]).__name__})")
     if not isinstance(cfg["Mode"], str):
         fail_config(f"'Mode' in config must be a string ({', '.join(VALID_MODES)})")
+    if not isinstance(cfg["Tier1Runtime"], str) or cfg["Tier1Runtime"].strip().lower() not in VALID_TIER1_RUNTIMES:
+        fail_config(f"Invalid 'Tier1Runtime': {cfg['Tier1Runtime']!r}. Valid runtimes: {', '.join(VALID_TIER1_RUNTIMES)}")
+    cfg["Tier1Runtime"] = cfg["Tier1Runtime"].strip().lower()
     if not isinstance(cfg["TrackABaseProfile"], str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', cfg["TrackABaseProfile"]):
         fail_config(f"Invalid 'TrackABaseProfile': {cfg['TrackABaseProfile']!r} (must be a plain profile name, no path separators)")
     for lkey in ("ForceInclude", "ForceStrip", "ForceIncludePlugins", "ForceStripPlugins", "ExtraAndroidPermissions"):
@@ -1950,22 +1958,67 @@ def validate_target_toolchain(target: str):
         find_angelo_llvm()
 
 
-def compile_core_wasm(cd: dict, out_dir: Path):
+def resolve_tier1_side_module(feat: str, runtime: str, proj_dir: Optional[Path] = None) -> Tuple[str, str]:
+    """Resolves (wasm_filename, cpp_source_path) for a Tier 1 side-module, honoring runtime defaults and project-local NanoModules."""
+    rule = FEATURE_RULES[feat]
+    wasm_name = rule["wasm_name"]
+    src_path = rule["src"]
+    if runtime == "scene":
+        if feat == "SECONDARY_MOTION":
+            wasm_name = "nano_cloth.wasm"
+            src_path = str(RUNTIME_MODULES / "nano_cloth.cpp")
+        elif feat == "NIAGARA_VFX":
+            wasm_name = "nano_vfx_billboards.wasm"
+            src_path = str(RUNTIME_MODULES / "nano_vfx_billboards.cpp")
+    if proj_dir is not None:
+        local_cand = proj_dir / "Source" / "NanoModules" / (Path(wasm_name).stem + ".cpp")
+        if local_cand.is_file():
+            src_path = str(local_cand)
+    return wasm_name, src_path
+
+
+def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
     emxx, _, wasm_opt = find_emsdk()
-    exported = [
-        "_ue59_init", "_ue59_load_mesh", "_ue59_upload_tex_rgba",
-        "_ue59_resize", "_ue59_pointer_drag", "_ue59_set_zoom",
-        "_ue59_set_preset", "_ue59_set_wetness", "_ue59_frame",
-        "_malloc", "_free",
-    ]
-    if cd["UE59_FEAT_SKINNING"]:
-        exported += ["_ue59_load_anim", "_ue59_set_anims"]
-    if cd.get("UE59_FEAT_LOD"):
-        exported += ["_ue59_load_mesh_lod", "_ue59_set_lod_bias"]
-    if cd["UE59_FEAT_MOTES"]:
-        exported += ["_ue59_set_motes"]
-    if cd["UE59_FEAT_EMBED_BRIDGE"]:
-        exported += ["_ue59_emit_metrics"]
+    if runtime == "scene":
+        src_cpp = RUNTIME_CORE / "ue59_scene_core.cpp"
+        out_js = out_dir / "ue59_scene_core.js"
+        out_wasm = out_dir / "ue59_scene_core.wasm"
+        export_name = "CreateUE59Scene"
+        exported = [
+            "_ue59s_init", "_ue59s_resize", "_ue59s_dispose",
+            "_ue59s_upload_mesh", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
+            "_ue59s_set_material", "_ue59s_set_instance", "_ue59s_set_instance_visible",
+            "_ue59s_clear_instances", "_ue59s_set_sky", "_ue59s_set_backdrop",
+            "_ue59s_set_sun", "_ue59s_set_shadow_bounds", "_ue59s_set_point_light",
+            "_ue59s_set_spot_light", "_ue59s_set_camera", "_ue59s_project",
+            "_ue59s_render", "_ue59s_get_stats",
+            "_malloc", "_free",
+        ]
+        if cd.get("UE59_FEAT_MOTES"):
+            exported += ["_ue59s_set_vfx_buffers"]
+        rt_methods = ["stringToNewUTF8", "HEAPU8", "HEAPU16", "HEAPF32", "HEAP32"]
+    else:
+        src_cpp = PBR_SHOWCASE / "ue59_pbr_core.cpp"
+        out_js = out_dir / "ue59_core.js"
+        out_wasm = out_dir / "ue59_core.wasm"
+        export_name = "CreateUE59PBR"
+        exported = [
+            "_ue59_init", "_ue59_load_mesh", "_ue59_upload_tex_rgba",
+            "_ue59_resize", "_ue59_pointer_drag", "_ue59_set_zoom",
+            "_ue59_set_preset", "_ue59_set_wetness", "_ue59_frame",
+            "_malloc", "_free",
+        ]
+        if cd["UE59_FEAT_SKINNING"]:
+            exported += ["_ue59_load_anim", "_ue59_set_anims"]
+        if cd.get("UE59_FEAT_LOD"):
+            exported += ["_ue59_load_mesh_lod", "_ue59_set_lod_bias"]
+        if cd["UE59_FEAT_MOTES"]:
+            exported += ["_ue59_set_motes"]
+        if cd["UE59_FEAT_EMBED_BRIDGE"]:
+            exported += ["_ue59_emit_metrics"]
+        rt_methods = ["stringToNewUTF8", "HEAPU8"]
+        if cd["UE59_FEAT_EMBED_BRIDGE"]:
+            rt_methods.append("UTF8ToString")
 
     env = os.environ.copy()
     jbin = find_java_bin_dir()
@@ -1973,14 +2026,9 @@ def compile_core_wasm(cd: dict, out_dir: Path):
         env["PATH"] = jbin + os.pathsep + env.get("PATH", "")
 
     define_flags = [f"-D{k}={v}" for k, v in cd.items()]
-    out_js = out_dir / "ue59_core.js"
-    out_wasm = out_dir / "ue59_core.wasm"
-    rt_methods = ["stringToNewUTF8", "HEAPU8"]
-    if cd["UE59_FEAT_EMBED_BRIDGE"]:
-        rt_methods.append("UTF8ToString")
 
     cmd = [
-        str(emxx), str(PBR_SHOWCASE / "ue59_pbr_core.cpp"), "-o", str(out_js),
+        str(emxx), str(src_cpp), "-o", str(out_js),
         "-std=c++20", "-Oz", "-flto", "-fno-exceptions", "-fno-rtti", "-fno-math-errno",
         "-mbulk-memory", "-mnontrapping-fptoint", "-msign-ext",
         *define_flags,
@@ -1988,7 +2036,8 @@ def compile_core_wasm(cd: dict, out_dir: Path):
         "-sMALLOC=emmalloc", "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2", "-sUSE_WEBGL2=1",
         "-sINITIAL_MEMORY=16777216", "-sALLOW_MEMORY_GROWTH=1", "-sMAXIMUM_MEMORY=134217728",
         "-sSTACK_SIZE=65536", "-sENVIRONMENT=web", "-sMODULARIZE=1",
-        "-sEXPORT_NAME=CreateUE59PBR", "-sABORTING_MALLOC=0", "-sASSERTIONS=0",
+        f"-sEXPORT_NAME={export_name}", "-sABORTING_MALLOC=0", "-sASSERTIONS=0",
+        *(["-sEXPORT_ES6=1"] if runtime == "scene" else []),
         "-sEXPORTED_FUNCTIONS=" + json.dumps(exported),
         "-sEXPORTED_RUNTIME_METHODS=" + json.dumps(rt_methods),
     ]
@@ -2199,10 +2248,11 @@ def native_lib_filename(base_stem: str, target: str) -> str:
     return f"{base_stem}.wasm"
 
 
-def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
+def compile_core_native(cd: dict, out_dir: Path, target: str, runtime: str = "pbr") -> Path:
     define_flags = [f"-D{k}={v}" for k, v in cd.items()]
-    src = str(PBR_SHOWCASE / "ue59_pbr_core.cpp")
-    out_p = out_dir / native_lib_filename("ue59_core", target)
+    src = str((RUNTIME_CORE / "ue59_scene_core.cpp") if runtime == "scene" else (PBR_SHOWCASE / "ue59_pbr_core.cpp"))
+    stem = "ue59_scene_core" if runtime == "scene" else "ue59_core"
+    out_p = out_dir / native_lib_filename(stem, target)
     common = [
         "-std=c++20", "-Oz", "-flto=thin", "-fno-exceptions", "-fno-rtti", "-fno-math-errno",
         "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
@@ -2214,7 +2264,7 @@ def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
             str(clangxx), "-shared", "-fPIC", "-nostdlib++", *common,
             "-fno-unwind-tables", "-fno-asynchronous-unwind-tables",
             "-fuse-ld=lld", "-Wl,--gc-sections", "-Wl,--icf=all", "-Wl,-s",
-            "-Wl,-z,max-page-size=16384", "-Wl,-soname,libue59_core.so",
+            "-Wl,-z,max-page-size=16384", f"-Wl,-soname,lib{stem}.so",
             src, "-lGLESv3", "-llog", "-lm", "-o", str(out_p),
         ])
         if llvm_strip.exists():
@@ -2222,7 +2272,7 @@ def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
     elif target == "macos":
         clangxx, _, _ = find_angelo_llvm()
         sdk = _macos_sdk_path("macosx")
-        obj_p = out_dir / "ue59_core.o"
+        obj_p = out_dir / f"{stem}.o"
         run_cmd([
             str(clangxx), "-c", "-fPIC", *common,
             "-isysroot", sdk, "-mmacosx-version-min=13.0",
@@ -2231,7 +2281,7 @@ def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
         run_cmd([
             str(clangxx), "-dynamiclib", "-nostdlib++", "-flto=thin",
             "-isysroot", sdk, "-mmacosx-version-min=13.0",
-            "-fuse-ld=lld", "-Wl,-dead_strip", "-Wl,-install_name,@rpath/libue59_core.dylib",
+            "-fuse-ld=lld", "-Wl,-dead_strip", f"-Wl,-install_name,@rpath/lib{stem}.dylib",
             str(obj_p), "-framework", "OpenGL", "-o", str(out_p),
         ])
         obj_p.unlink(missing_ok=True)
@@ -2240,7 +2290,7 @@ def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
     elif target == "ios":
         clangxx, _, llvm_ar = find_angelo_llvm()
         sdk = _macos_sdk_path("iphoneos")
-        obj_p = out_dir / "ue59_core.o"
+        obj_p = out_dir / f"{stem}.o"
         # Do NOT pass -flto=thin into a static .a archive: emit real ARM64 Mach-O machine code so Xcode ld links it!
         ios_flags = [f for f in common if f != "-flto=thin"]
         run_cmd([
@@ -2255,7 +2305,7 @@ def compile_core_native(cd: dict, out_dir: Path, target: str) -> Path:
         run_cmd([
             str(clangxx), "-shared", "-fPIC", "-nostdlib++", *common,
             "-fuse-ld=lld", "-Wl,--gc-sections", "-Wl,--icf=all", "-Wl,-s",
-            "-Wl,-soname,libue59_core.so",
+            f"-Wl,-soname,lib{stem}.so",
             src, "-lGLESv2", "-lm", "-o", str(out_p),
         ])
         if llvm_strip.exists():
@@ -2270,6 +2320,7 @@ def compile_side_native(src: str, out_dir: Path, stem: str, target: str) -> Path
     common = [
         "-std=c++20", "-Oz", "-flto=thin", "-fno-exceptions", "-fno-rtti", "-fno-math-errno",
         "-fvisibility=hidden", "-ffunction-sections", "-fdata-sections",
+        f"-I{RUNTIME_INCLUDE}",
     ]
     if target == "android":
         _, clangxx, llvm_strip = find_angelo_android_ndk()
@@ -2442,20 +2493,24 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
     cd = analysis["coreDefines"]
     ubt_plat = TARGET_TO_UBT_PLATFORM[target]
     profile_stem = auto_profile_name_for_platform(ubt_plat)
+    runtime = analysis["config"].get("Tier1Runtime", "pbr")
+    proj_dir = Path(analysis["uproject"]).parent
 
     if target == "wasm":
         _, clangxx, wasm_opt = find_emsdk()
-        compile_core_wasm(cd, out_dir)
+        compile_core_wasm(cd, out_dir, runtime=runtime)
 
         for feat in analysis["sideModules"]:
             rule = FEATURE_RULES[feat]
-            side_out = out_dir / rule["wasm_name"]
+            wasm_name, src_cpp = resolve_tier1_side_module(feat, runtime, proj_dir)
+            side_out = out_dir / wasm_name
             run_cmd([
                 str(clangxx), "--target=wasm32", "-std=c++20", "-Oz", "-flto", "-nostdlib",
                 "-fno-exceptions", "-fno-rtti", "-fno-builtin", "-fvisibility=hidden",
                 "-mbulk-memory", "-mnontrapping-fptoint", "-msign-ext",
+                f"-I{RUNTIME_INCLUDE}",
                 "-Wl,--no-entry", "-Wl,--export-dynamic", "-Wl,--strip-all", "-Wl,--gc-sections", "-Wl,--lto-O3",
-                rule["src"], "-o", str(side_out),
+                src_cpp, "-o", str(side_out),
             ])
             if wasm_opt.exists():
                 run_cmd([
@@ -2466,29 +2521,32 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
             if "js_companion" in rule and Path(rule["js_companion"]).exists():
                 shutil.copy2(rule["js_companion"], out_dir / Path(rule["js_companion"]).name)
 
-        emit_tailored_loader(analysis, out_dir)
+        if runtime == "pbr":
+            emit_tailored_loader(analysis, out_dir)
         emit_android_manifest(analysis, out_dir)
 
-        net_script = "<script src='nano_net_transport.js'></script>" if "NETWORKING" in analysis["sideModules"] else ""
-        safe_title = xml_escape(analysis["project"])
-        (out_dir / "index.html").write_text(
-            f"<!doctype html><html><head><meta charset='utf-8'><title>{safe_title} — UE 5.9 Auto-Grown</title>"
-            f"<style>html,body,#canvas{{margin:0;width:100%;height:100%;overflow:hidden;background:#05070c}}</style></head>"
-            f"<body><canvas id='canvas'></canvas><script src='ue59_core.js'></script>{net_script}<script src='auto_loader.js'></script></body></html>\n",
-            encoding="utf-8",
-        )
+        if runtime == "pbr":
+            net_script = "<script src='nano_net_transport.js'></script>" if "NETWORKING" in analysis["sideModules"] else ""
+            safe_title = xml_escape(analysis["project"])
+            (out_dir / "index.html").write_text(
+                f"<!doctype html><html><head><meta charset='utf-8'><title>{safe_title} — UE 5.9 Auto-Grown</title>"
+                f"<style>html,body,#canvas{{margin:0;width:100%;height:100%;overflow:hidden;background:#05070c}}</style></head>"
+                f"<body><canvas id='canvas'></canvas><script src='ue59_core.js'></script>{net_script}<script src='auto_loader.js'></script></body></html>\n",
+                encoding="utf-8",
+            )
         runtime_files = sorted(
             p for p in out_dir.iterdir()
             if p.is_file() and p.suffix in (".wasm", ".js", ".html") and not p.name.endswith(".br")
         )
     else:
-        compile_core_native(cd, out_dir, target)
+        compile_core_native(cd, out_dir, target, runtime=runtime)
         for feat in analysis["sideModules"]:
-            rule = FEATURE_RULES[feat]
-            stem = Path(rule["wasm_name"]).stem
-            compile_side_native(rule["src"], out_dir, stem, target)
+            wasm_name, src_cpp = resolve_tier1_side_module(feat, runtime, proj_dir)
+            stem = Path(wasm_name).stem
+            compile_side_native(src_cpp, out_dir, stem, target)
         emit_native_grown_header(analysis, out_dir, target)
-        shutil.copy2(PBR_SHOWCASE / "ue59_pbr_abi.h", out_dir / "ue59_pbr_abi.h")
+        abi_hdr = (RUNTIME_INCLUDE / "ue59_scene_abi.h") if runtime == "scene" else (PBR_SHOWCASE / "ue59_pbr_abi.h")
+        shutil.copy2(abi_hdr, out_dir / abi_hdr.name)
         if target == "android":
             emit_android_manifest(
                 analysis, out_dir,
@@ -2512,6 +2570,7 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
     manifest = {
         "project": analysis["project"],
         "target": target,
+        "tier1Runtime": runtime,
         "ubtPlatform": ubt_plat,
         "autoTreeShaken": analysis["mode"] != "off",
         "mode": analysis["mode"],

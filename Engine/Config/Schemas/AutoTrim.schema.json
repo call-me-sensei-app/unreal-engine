@@ -119,6 +119,12 @@
       "default": false,
       "description": "Allows Tier 1 standalone showcase builds even when the project contains UE C++/BP modules."
     },
+    "Tier1Runtime": {
+      "type": "string",
+      "enum": ["pbr", "scene"],
+      "default": "pbr",
+      "description": "Tier 1 UnrealNano core runtime: 'pbr' (character showcase core) or 'scene' (generic instanced 3D mini-game scene renderer)."
+    },
     "ExtraAndroidPermissions": {
       "type": "array",
       "default": [],

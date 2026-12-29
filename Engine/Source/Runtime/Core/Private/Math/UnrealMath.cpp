@@ -15,6 +15,7 @@
 #include "Math/Vector.h"
 #include "Math/Vector2D.h"
 #include "Math/Vector4.h"
+#include <limits>
 
 DEFINE_LOG_CATEGORY(LogUnrealMath);
 
@@ -637,99 +638,141 @@ namespace Math
 	//////////////////////////////////////////////////////////////////////////
 	// FQuat
 
+	namespace UnrealMathPrivate
+	{
+		template<typename T>
+		static TRotator<T> QuatToRotatorImpl(const TQuat<T>& Quat, T PoleThreshold, T MinSafeNormSq, T RadToDeg)
+		{
+			Quat.DiagnosticCheckNaN();
+
+			// Half-angle decomposition matching TRotator<T>::Quaternion():
+			//   X + Z = (cP + sP) * sin((Y - R) / 2),  W - Y = (cP + sP) * cos((Y - R) / 2)
+			//   Z - X = (cP - sP) * sin((Y + R) / 2),  W + Y = (cP - sP) * cos((Y + R) / 2)
+			// where r+ = hypot(X + Z, W - Y) = sqrt(2) * cos(pi/4 - P/2)
+			//   and r- = hypot(Z - X, W + Y) = sqrt(2) * sin(pi/4 - P/2).
+			// This is scale-invariant (tolerant of minor normalization drift), avoids asin()
+			// quadratic precision loss and domain overflow near Pitch = +-90 deg, and preserves
+			// the surviving azimuth angle (Yaw - Roll at +90, Yaw + Roll at -90) without
+			// first-order error near either pole.
+			T XPZ = Quat.X + Quat.Z;
+			T WMY = Quat.W - Quat.Y;
+			T ZMX = Quat.Z - Quat.X;
+			T WPY = Quat.W + Quat.Y;
+
+			T RP2 = XPZ * XPZ + WMY * WMY;
+			T RM2 = ZMX * ZMX + WPY * WPY;
+			const T NormSum = RP2 + RM2;
+
+			if (UNLIKELY(!FMath::IsFinite(NormSum) || NormSum < MinSafeNormSq))
+			{
+				if (Quat.ContainsNaN())
+				{
+#if ENABLE_NAN_DIAGNOSTIC
+					logOrEnsureNanError(TEXT("TQuat<T>::Rotator(): Non-finite input Quat = %s"), *Quat.ToString());
+					return TRotator<T>::ZeroRotator;
+#else
+					const T QuietNaN = std::numeric_limits<T>::quiet_NaN();
+					return TRotator<T>(QuietNaN, QuietNaN, QuietNaN);
+#endif
+				}
+
+				const T MaxComp = FMath::Max(
+					FMath::Max(FMath::Abs(Quat.X), FMath::Abs(Quat.Y)),
+					FMath::Max(FMath::Abs(Quat.Z), FMath::Abs(Quat.W)));
+				if (MaxComp == T(0.0))
+				{
+					return TRotator<T>::ZeroRotator;
+				}
+
+				// Divide directly by MaxComp to avoid 1/MaxComp overflow on subnormals under strict IEEE-754
+				// (note: /fp:fast on some targets may lower division to a reciprocal multiply).
+				const T SX = Quat.X / MaxComp;
+				const T SY = Quat.Y / MaxComp;
+				const T SZ = Quat.Z / MaxComp;
+				const T SW = Quat.W / MaxComp;
+				XPZ = SX + SZ;
+				WMY = SW - SY;
+				ZMX = SZ - SX;
+				WPY = SW + SY;
+				RP2 = XPZ * XPZ + WMY * WMY;
+				RM2 = ZMX * ZMX + WPY * WPY;
+			}
+
+			const T PoleThresholdSq = PoleThreshold * PoleThreshold;
+
+			auto WrapAngle = [](T Angle) -> T
+			{
+				if (Angle > T(180.0))
+				{
+					Angle -= T(360.0);
+				}
+				else if (Angle <= T(-180.0))
+				{
+					Angle += T(360.0);
+				}
+				return Angle;
+			};
+
+			T Pitch, Yaw, Roll;
+			if (RM2 < PoleThresholdSq * RP2)
+			{
+				// North pole (Pitch = +90 deg): only Yaw - Roll is determined; set Roll = 0.
+				Pitch = T(90.0);
+				Yaw = WrapAngle(T(2.0) * FMath::Atan2(XPZ, WMY) * RadToDeg);
+				Roll = T(0.0);
+			}
+			else if (RP2 < PoleThresholdSq * RM2)
+			{
+				// South pole (Pitch = -90 deg): only Yaw + Roll is determined; set Roll = 0.
+				Pitch = T(-90.0);
+				Yaw = WrapAngle(T(2.0) * FMath::Atan2(ZMX, WPY) * RadToDeg);
+				Roll = T(0.0);
+			}
+			else
+			{
+				const T RP = FMath::Sqrt(RP2);
+				const T RM = FMath::Sqrt(RM2);
+				const T HalfYawMinusRoll = FMath::Atan2(XPZ, WMY);
+				const T HalfYawPlusRoll = FMath::Atan2(ZMX, WPY);
+				Pitch = T(2.0) * FMath::Atan2(RP - RM, RP + RM) * RadToDeg;
+				Yaw = WrapAngle((HalfYawPlusRoll + HalfYawMinusRoll) * RadToDeg);
+				Roll = WrapAngle((HalfYawPlusRoll - HalfYawMinusRoll) * RadToDeg);
+			}
+
+			TRotator<T> RotatorFromQuat(Pitch, Yaw, Roll);
+
+#if ENABLE_NAN_DIAGNOSTIC
+			if (RotatorFromQuat.ContainsNaN())
+			{
+				logOrEnsureNanError(TEXT("TQuat<T>::Rotator(): Rotator result %s contains NaN! Quat = %s, RP2 = %.9f, RM2 = %.9f"),
+					*RotatorFromQuat.ToString(), *Quat.ToString(), (double)RP2, (double)RM2);
+				RotatorFromQuat = TRotator<T>::ZeroRotator;
+			}
+#endif
+
+			return RotatorFromQuat;
+		}
+	}
+
 	template<>
 	FRotator3f FQuat4f::Rotator() const
 	{
-		DiagnosticCheckNaN();
-		const float SingularityTest = Z * X - W * Y;
-		const float YawY = 2.f * (W * Z + X * Y);
-		const float YawX = (1.f - 2.f * (FMath::Square(Y) + FMath::Square(Z)));
-
-		// reference 
-		// http://en.wikipedia.org/wiki/Conversion_between_quaternions_and_Euler_angles
-		// http://www.euclideanspace.com/maths/geometry/rotations/conversions/quaternionToEuler/
-
-		// this value was found from experience, the above websites recommend different values
-		// but that isn't the case for us, so I went through different testing, and finally found the case 
-		// where both of world lives happily. 
-		const float SINGULARITY_THRESHOLD = 0.4999995f;
-		const float RAD_TO_DEG = (180.f / UE_PI);
-		float Pitch, Yaw, Roll;
-
-		if (SingularityTest < -SINGULARITY_THRESHOLD)
-		{
-			Pitch = -90.f;
-			Yaw = FRotator3f::NormalizeAxis(-2.0f * FMath::Atan2(X, W) * RAD_TO_DEG);
-			Roll = 0.f;
-		}
-		else if (SingularityTest > SINGULARITY_THRESHOLD)
-		{
-			Pitch = 90.f;
-			Yaw = FRotator3f::NormalizeAxis(2.0f * FMath::Atan2(X, W) * RAD_TO_DEG);
-			Roll = 0.f;
-		}
-		else
-		{
-			Pitch = (FMath::FastAsin(2.f * SingularityTest) * RAD_TO_DEG);
-			Yaw = (FMath::Atan2(YawY, YawX) * RAD_TO_DEG);
-			Roll = (FMath::Atan2(-2.f * (W*X + Y*Z), (1.f - 2.f * (FMath::Square(X) + FMath::Square(Y)))) * RAD_TO_DEG);
-		}
-
-		FRotator3f RotatorFromQuat = FRotator3f(Pitch, Yaw, Roll);
-
-#if ENABLE_NAN_DIAGNOSTIC
-		if (RotatorFromQuat.ContainsNaN())
-		{
-			logOrEnsureNanError(TEXT("TQuat<T>::Rotator(): Rotator result %s contains NaN! Quat = %s, YawY = %.9f, YawX = %.9f"), *RotatorFromQuat.ToString(), *this->ToString(), YawY, YawX);
-			RotatorFromQuat = FRotator3f::ZeroRotator;
-		}
-#endif
-
-		return RotatorFromQuat;
+		// Cutoff half-width ~2e-6 rad (~1.15e-4 deg, <= 0.002 mm/m). Just outside the cutoff,
+		// float32 Euler yaw/roll split can still drift (inherent to 24-bit mantissa), while
+		// 3D orientation accuracy stays within ~2e-6 rad.
+		return UnrealMathPrivate::QuatToRotatorImpl<float>(*this, 1e-6f, 1e-16f, 180.0f / UE_PI);
 	}
 
 	template<>
 	FRotator3d FQuat4d::Rotator() const
 	{
-		DiagnosticCheckNaN();
-		const double SingularityTest = Z * X - W * Y;
-		const double YawY = 2.0 * (W * Z + X * Y);
-		const double YawX = (1.0 - 2.0 * (FMath::Square(Y) + FMath::Square(Z)));
-
-		const double SINGULARITY_THRESHOLD = 0.4999995;
-		const double RAD_TO_DEG = (180.0 / UE_DOUBLE_PI);
-		double Pitch, Yaw, Roll;
-
-		if (SingularityTest < -SINGULARITY_THRESHOLD)
-		{
-			Pitch = -90.0;
-			Yaw = FRotator3d::NormalizeAxis(-2.0 * FMath::Atan2(X, W) * RAD_TO_DEG);
-			Roll = 0.0;
-		}
-		else if (SingularityTest > SINGULARITY_THRESHOLD)
-		{
-			Pitch = 90.0;
-			Yaw = FRotator3d::NormalizeAxis(2.0 * FMath::Atan2(X, W) * RAD_TO_DEG);
-			Roll = 0.0;
-		}
-		else
-		{
-			Pitch = (FMath::Asin(2.0 * SingularityTest) * RAD_TO_DEG); // Note: not FastAsin like float implementation
-			Yaw = (FMath::Atan2(YawY, YawX) * RAD_TO_DEG);
-			Roll = (FMath::Atan2(-2.0 * (W * X + Y * Z), (1.0 - 2.0 * (FMath::Square(X) + FMath::Square(Y)))) * RAD_TO_DEG);
-		}
-
-		FRotator3d RotatorFromQuat = FRotator3d(Pitch, Yaw, Roll);
-
-#if ENABLE_NAN_DIAGNOSTIC
-		if (RotatorFromQuat.ContainsNaN())
-		{
-			logOrEnsureNanError(TEXT("TQuat<T>::Rotator(): Rotator result %s contains NaN! Quat = %s, YawY = %.9f, YawX = %.9f"), *RotatorFromQuat.ToString(), *this->ToString(), YawY, YawX);
-			RotatorFromQuat = FRotator3d::ZeroRotator;
-		}
-#endif
-
-		return RotatorFromQuat;
+		// Cutoff half-width ~1e-6 rad (~5.73e-5 deg, <= 0.001 mm/m): below SceneComponent's 1e-4 deg
+		// rotator tolerance, yet wide enough to keep float32-promoted exact poles (including non-FMA x64
+		// and parent composition) and double NetSerialize poles in the stable Pitch=+-90, Roll=0 branch
+		// and prevent Q->R->Q->R FRotator::Equals jitter near the poles. Heavily quantized formats
+		// (e.g. FQuatFixed48NoW, and FQuat4f::NetSerialize when W is near 0 or doubles loaded from that
+		// legacy float format) carry much larger error and can still fall outside any tight pole band.
+		return UnrealMathPrivate::QuatToRotatorImpl<double>(*this, 5e-7, 1e-100, 180.0 / UE_DOUBLE_PI);
 	}
 
 	template<typename T>

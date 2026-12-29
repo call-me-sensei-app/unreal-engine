@@ -5193,4 +5193,334 @@ TEST_CASE_NAMED(FBoxTest, "System::Core::Math::Box Test", "[ApplicationContextMa
 	}
 }
 
+TEST_CASE_NAMED(FQuatRotatorNearPoleTest, "System::Core::Math::Quat Rotator Near Pole", "[ApplicationContextMask][SmokeFilter]")
+{
+	auto MaxBasisErrorD = [](const FQuat4d& A, const FQuat4d& B) -> double
+	{
+		const FQuat4d NA = A.GetNormalized();
+		const FQuat4d NB = B.GetNormalized();
+		return FMath::Max3(
+			(NA.GetAxisX() - NB.GetAxisX()).Size(),
+			(NA.GetAxisY() - NB.GetAxisY()).Size(),
+			(NA.GetAxisZ() - NB.GetAxisZ()).Size());
+	};
+
+	auto MaxBasisErrorF = [](const FQuat4f& A, const FQuat4f& B) -> float
+	{
+		const FQuat4f NA = A.GetNormalized();
+		const FQuat4f NB = B.GetNormalized();
+		return FMath::Max3(
+			(NA.GetAxisX() - NB.GetAxisX()).Size(),
+			(NA.GetAxisY() - NB.GetAxisY()).Size(),
+			(NA.GetAxisZ() - NB.GetAxisZ()).Size());
+	};
+
+	// 1. Reported near-pole wheel sample 792, its negation, and neighboring controls 791/793.
+	{
+		const FQuat4d ReportedQ(-0.48469590532100792, 0.51416238928093982, -0.48538166981241720, -0.51488984397060444);
+		const FRotator3d ReportedRot = ReportedQ.Rotator();
+		const FQuat4d ReportedBack = ReportedRot.Quaternion();
+		CHECK_MESSAGE(TEXT("Sample 792 double round-trip basis error"), MaxBasisErrorD(ReportedQ, ReportedBack) < 1e-12);
+
+		const FQuat4d NegReportedQ(-ReportedQ.X, -ReportedQ.Y, -ReportedQ.Z, -ReportedQ.W);
+		const FQuat4d NegReportedBack = NegReportedQ.Rotator().Quaternion();
+		CHECK_MESSAGE(TEXT("Sample -792 double sign equivalence"), MaxBasisErrorD(ReportedBack, NegReportedBack) < 1e-13);
+
+		const FQuat4f ReportedQf((float)ReportedQ.X, (float)ReportedQ.Y, (float)ReportedQ.Z, (float)ReportedQ.W);
+		const FQuat4f ReportedBackf = ReportedQf.Rotator().Quaternion();
+		CHECK_MESSAGE(TEXT("Sample 792 float round-trip basis error"), MaxBasisErrorF(ReportedQf, ReportedBackf) < 1e-5f);
+
+		struct FWheelSample
+		{
+			double Heading;
+			double Steer;
+			double Spin;
+		};
+		const FWheelSample WheelSamples[] = {
+			{ 2.1648011207580566, -0.6459434628486633, 4.597162246704102 },
+			{ 2.155949115753174,  -0.6441360116004944, 4.713802814483643 },
+			{ 2.1472220420837402, -0.6424955725669861, 4.830509185791016 },
+		};
+		for (const FWheelSample& Sample : WheelSamples)
+		{
+			const FQuat4d Q = FQuat4d(FVector3d::ZAxisVector, Sample.Heading)
+				* FQuat4d(FVector3d::ZAxisVector, Sample.Steer)
+				* FQuat4d(FVector3d::YAxisVector, Sample.Spin);
+			const double A = Sample.Heading + Sample.Steer;
+			const double C = FMath::Cos(A), S = FMath::Sin(A);
+			const double H = FMath::Sin(Sample.Spin), R = FMath::Cos(Sample.Spin);
+			const FVector3d RefX(C * R, S * R, -H);
+			const FVector3d RefY(-S, C, 0.0);
+			const FVector3d RefZ(C * H, S * H, R);
+
+			const FQuat4d Back = Q.Rotator().Quaternion();
+			const double BasisErr = FMath::Max3(
+				(Back.GetAxisX() - RefX).Size(),
+				(Back.GetAxisY() - RefY).Size(),
+				(Back.GetAxisZ() - RefZ).Size());
+			CHECK_MESSAGE(TEXT("Wheel sample matches independent trig basis"), BasisErr < 1e-12);
+		}
+	}
+
+	// 2. Old 0.4999995 boundary sweep across all 4 cardinals and both poles, plus signed twins.
+	{
+		const double HalfPi = UE_DOUBLE_HALF_PI;
+		const double OldEdge = FMath::Acos(0.999999);
+		for (int32 Cardinal = 0; Cardinal < 4; ++Cardinal)
+		{
+			const double Azimuth = Cardinal * HalfPi;
+			for (int32 Pole : { -1, 1 })
+			{
+				for (int32 Offset : { -2, -1, 0, 1, 2 })
+				{
+					const double Spin = HalfPi * Pole + 0.55 * Offset * OldEdge;
+					const FQuat4d Q = FQuat4d(FVector3d::ZAxisVector, Azimuth) * FQuat4d(FVector3d::YAxisVector, Spin);
+					const FQuat4d NegQ(-Q.X, -Q.Y, -Q.Z, -Q.W);
+					const FQuat4d Back = Q.Rotator().Quaternion();
+					const FQuat4d NegBack = NegQ.Rotator().Quaternion();
+					CHECK_MESSAGE(TEXT("Cardinal near-pole round-trip"), MaxBasisErrorD(Q, Back) < 1e-12);
+					CHECK_MESSAGE(TEXT("Cardinal near-pole signed equivalence"), MaxBasisErrorD(Back, NegBack) < 1e-13);
+				}
+			}
+		}
+	}
+
+	// 3. Basis continuity and explicit branch verification on both sides of both pole cutoffs
+	//    (double and float), with nonzero Roll, constructed directly in radians so float32 Pitch
+	//    near +-90 deg does not quantize away the straddling offsets.
+	{
+		auto MakeQuatFromRadD = [](double PitchRad, double YawRad, double RollRad) -> FQuat4d
+		{
+			double SP, CP, SY, CY, SR, CR;
+			FMath::SinCos(&SP, &CP, 0.5 * PitchRad);
+			FMath::SinCos(&SY, &CY, 0.5 * YawRad);
+			FMath::SinCos(&SR, &CR, 0.5 * RollRad);
+			return FQuat4d(
+				CR * SP * SY - SR * CP * CY,
+				-CR * SP * CY - SR * CP * SY,
+				CR * CP * SY - SR * SP * CY,
+				CR * CP * CY + SR * SP * SY);
+		};
+
+		const double DoubleCutoffRad = 1.0e-6; // 2 * PoleThreshold (5e-7)
+		const double InsideMults[] = { 0.0, 0.5, 0.9 };
+		const double OutsideMults[] = { 1.1, 2.0, 100.0, 1000.0 };
+		const double Yaws[] = { -179.5, -90.0, -23.4, 0.0, 45.0, 86.62, 137.25, 180.0 };
+		const double Rolls[] = { -135.0, -37.0, 0.0, 29.5, 90.0, 179.0 };
+
+		for (double PoleDeg : { -90.0, 90.0 })
+		{
+			const double PoleRad = FMath::DegreesToRadians(PoleDeg);
+			for (double Mult : InsideMults)
+			{
+				const double DeltaRad = DoubleCutoffRad * Mult;
+				const double PitchRad = (PoleDeg > 0.0) ? (PoleRad - DeltaRad) : (PoleRad + DeltaRad);
+				for (double YawDeg : Yaws)
+				{
+					for (double RollDeg : Rolls)
+					{
+						const FQuat4d Q = MakeQuatFromRadD(PitchRad, FMath::DegreesToRadians(YawDeg), FMath::DegreesToRadians(RollDeg));
+						const FQuat4d NegQ(-Q.X, -Q.Y, -Q.Z, -Q.W);
+						const FRotator3d R1 = Q.Rotator();
+						const FRotator3d R2 = NegQ.Rotator();
+						CHECK_MESSAGE(TEXT("Double inside pole branch Pitch"), R1.Pitch == PoleDeg);
+						CHECK_MESSAGE(TEXT("Double inside pole branch Roll == 0"), R1.Roll == 0.0);
+						CHECK_MESSAGE(TEXT("Double inside pole branch Yaw range"), R1.Yaw > -180.0 && R1.Yaw <= 180.0);
+						const FQuat4d Back1 = R1.Quaternion();
+						const FQuat4d Back2 = R2.Quaternion();
+						CHECK_MESSAGE(TEXT("Double inside pole basis bound"), MaxBasisErrorD(Q, Back1) < 1.1e-6);
+						CHECK_MESSAGE(TEXT("Double inside pole sign equivalence"), MaxBasisErrorD(Back1, Back2) < 1e-13);
+						CHECK_MESSAGE(TEXT("Double inside pole Q->R->Q->R stability"), Back1.Rotator().Equals(R1, 1e-4));
+					}
+				}
+			}
+
+			for (double Mult : OutsideMults)
+			{
+				const double DeltaRad = DoubleCutoffRad * Mult;
+				const double PitchRad = (PoleDeg > 0.0) ? (PoleRad - DeltaRad) : (PoleRad + DeltaRad);
+				for (double YawDeg : Yaws)
+				{
+					for (double RollDeg : Rolls)
+					{
+						const FQuat4d Q = MakeQuatFromRadD(PitchRad, FMath::DegreesToRadians(YawDeg), FMath::DegreesToRadians(RollDeg));
+						const FQuat4d NegQ(-Q.X, -Q.Y, -Q.Z, -Q.W);
+						const FRotator3d R1 = Q.Rotator();
+						const FRotator3d R2 = NegQ.Rotator();
+						CHECK_MESSAGE(TEXT("Double outside general branch Pitch"), FMath::Abs(R1.Pitch) < 90.0);
+						CHECK_MESSAGE(TEXT("Double outside range Yaw"), R1.Yaw > -180.0 && R1.Yaw <= 180.0);
+						CHECK_MESSAGE(TEXT("Double outside range Roll"), R1.Roll > -180.0 && R1.Roll <= 180.0);
+						const FQuat4d Back1 = R1.Quaternion();
+						const FQuat4d Back2 = R2.Quaternion();
+						CHECK_MESSAGE(TEXT("Double outside general basis accuracy"), MaxBasisErrorD(Q, Back1) < 1e-12);
+						CHECK_MESSAGE(TEXT("Double outside sign equivalence"), MaxBasisErrorD(Back1, Back2) < 1e-13);
+						CHECK_MESSAGE(TEXT("Double outside Q->R->Q->R stability"), Back1.Rotator().Equals(R1, 1e-4));
+					}
+				}
+			}
+		}
+
+		// Float cutoff straddling: construct in double then cast to float so deltas ~2e-6 rad remain distinct.
+		const double FloatCutoffRad = 2.0e-6; // 2 * PoleThreshold (1e-6f)
+		const double FloatInsideMults[] = { 0.0, 0.5 };
+		const double FloatOutsideMults[] = { 1.5, 5.0, 100.0, 1000.0 };
+		for (double PoleDeg : { -90.0, 90.0 })
+		{
+			const double PoleRad = FMath::DegreesToRadians(PoleDeg);
+			for (double Mult : FloatInsideMults)
+			{
+				const double DeltaRad = FloatCutoffRad * Mult;
+				const double PitchRad = (PoleDeg > 0.0) ? (PoleRad - DeltaRad) : (PoleRad + DeltaRad);
+				for (double YawDeg : { -120.0, 0.0, 86.62, 180.0 })
+				{
+					for (double RollDeg : { -37.0, 0.0, 65.0 })
+					{
+						const FQuat4d Qd = MakeQuatFromRadD(PitchRad, FMath::DegreesToRadians(YawDeg), FMath::DegreesToRadians(RollDeg));
+						const FQuat4f Q((float)Qd.X, (float)Qd.Y, (float)Qd.Z, (float)Qd.W);
+						const FQuat4f NegQ(-Q.X, -Q.Y, -Q.Z, -Q.W);
+						const FRotator3f R1 = Q.Rotator();
+						const FRotator3f R2 = NegQ.Rotator();
+						CHECK_MESSAGE(TEXT("Float inside pole branch Pitch"), R1.Pitch == (float)PoleDeg);
+						CHECK_MESSAGE(TEXT("Float inside pole branch Roll == 0"), R1.Roll == 0.0f);
+						CHECK_MESSAGE(TEXT("Float inside range Yaw"), R1.Yaw > -180.0f && R1.Yaw <= 180.0f);
+						const FQuat4f Back1 = R1.Quaternion();
+						const FQuat4f Back2 = R2.Quaternion();
+						CHECK_MESSAGE(TEXT("Float inside pole basis bound"), MaxBasisErrorF(Q, Back1) < 2e-5f);
+						CHECK_MESSAGE(TEXT("Float inside sign equivalence"), MaxBasisErrorF(Back1, Back2) < 2e-5f);
+					}
+				}
+			}
+
+			for (double Mult : FloatOutsideMults)
+			{
+				const double DeltaRad = FloatCutoffRad * Mult;
+				const double PitchRad = (PoleDeg > 0.0) ? (PoleRad - DeltaRad) : (PoleRad + DeltaRad);
+				for (double YawDeg : { -120.0, 0.0, 86.62, 180.0 })
+				{
+					for (double RollDeg : { -37.0, 0.0, 65.0 })
+					{
+						const FQuat4d Qd = MakeQuatFromRadD(PitchRad, FMath::DegreesToRadians(YawDeg), FMath::DegreesToRadians(RollDeg));
+						const FQuat4f Q((float)Qd.X, (float)Qd.Y, (float)Qd.Z, (float)Qd.W);
+						const FQuat4f NegQ(-Q.X, -Q.Y, -Q.Z, -Q.W);
+						const FRotator3f R1 = Q.Rotator();
+						const FRotator3f R2 = NegQ.Rotator();
+						CHECK_MESSAGE(TEXT("Float outside general branch Pitch"), FMath::Abs(R1.Pitch) < 90.0f);
+						CHECK_MESSAGE(TEXT("Float outside range Yaw"), R1.Yaw > -180.0f && R1.Yaw <= 180.0f);
+						CHECK_MESSAGE(TEXT("Float outside range Roll"), R1.Roll > -180.0f && R1.Roll <= 180.0f);
+						const FQuat4f Back1 = R1.Quaternion();
+						const FQuat4f Back2 = R2.Quaternion();
+						CHECK_MESSAGE(TEXT("Float outside general basis accuracy"), MaxBasisErrorF(Q, Back1) < 2e-5f);
+						CHECK_MESSAGE(TEXT("Float outside sign equivalence"), MaxBasisErrorF(Back1, Back2) < 2e-5f);
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Exact singularities with nonzero Roll (from Rotator, RotationMatrix, and promoted float32
+	//    poles including parent composition and ~1e-7 non-FMA x64 rounding perturbation).
+	{
+		const FQuat4f ParentF = FRotator3f(23.5f, -61.25f, 41.75f).Quaternion();
+		for (double PoleDeg : { -90.0, 90.0 })
+		{
+			for (double YawDeg : { -180.0, -73.5, 0.0, 34.25, 45.0, 128.75, 180.0 })
+			{
+				for (double RollDeg : { -110.0, 0.0, 30.0, 90.0 })
+				{
+					const double ExpectedYaw = FRotator3d::NormalizeAxis(PoleDeg > 0.0 ? (YawDeg - RollDeg) : (YawDeg + RollDeg));
+					const FRotator3d ExpectedRot(PoleDeg, ExpectedYaw, 0.0);
+
+					const FQuat4d QFromRot = FRotator3d(PoleDeg, YawDeg, RollDeg).Quaternion();
+					const FRotator3d OutFromRot = QFromRot.Rotator();
+					CHECK_MESSAGE(TEXT("Exact pole Pitch"), OutFromRot.Pitch == PoleDeg);
+					CHECK_MESSAGE(TEXT("Exact pole Roll == 0"), OutFromRot.Roll == 0.0);
+					CHECK_MESSAGE(TEXT("Exact pole Yaw convention"), OutFromRot.Equals(ExpectedRot, 1e-11));
+					CHECK_MESSAGE(TEXT("Exact pole basis match"), MaxBasisErrorD(QFromRot, OutFromRot.Quaternion()) < 1e-13);
+
+					const FQuat4d QFromMat = FRotationMatrix44d(FRotator3d(PoleDeg, YawDeg, RollDeg)).ToQuat();
+					const FRotator3d OutFromMat = QFromMat.Rotator();
+					CHECK_MESSAGE(TEXT("Exact pole from matrix Pitch"), OutFromMat.Pitch == PoleDeg);
+					CHECK_MESSAGE(TEXT("Exact pole from matrix Roll == 0"), OutFromMat.Roll == 0.0);
+					CHECK_MESSAGE(TEXT("Exact pole from matrix basis match"), MaxBasisErrorD(QFromMat, OutFromMat.Quaternion()) < 1e-13);
+
+					// Float32 composed through a parent and back, then promoted to double.
+					const FQuat4f LocalF = FRotator3f((float)PoleDeg, (float)YawDeg, (float)RollDeg).Quaternion();
+					const FQuat4f RoundTripF = ParentF.Inverse() * (ParentF * LocalF);
+					const FQuat4d PromotedD((double)RoundTripF.X, (double)RoundTripF.Y, (double)RoundTripF.Z, (double)RoundTripF.W);
+					const FRotator3d OutPromoted = PromotedD.Rotator();
+					CHECK_MESSAGE(TEXT("Promoted float32 pole Pitch"), OutPromoted.Pitch == PoleDeg);
+					CHECK_MESSAGE(TEXT("Promoted float32 pole Roll == 0"), OutPromoted.Roll == 0.0);
+					CHECK_MESSAGE(TEXT("Promoted float32 pole Yaw"), OutPromoted.Equals(ExpectedRot, 1e-3));
+
+					// Simulated non-FMA float32 quantization noise (~1.5e-7) promoted to double.
+					const FQuat4d PerturbedD(QFromRot.X + 1.5e-7, QFromRot.Y - 1.0e-7, QFromRot.Z - 1.0e-7, QFromRot.W + 1.5e-7);
+					const FRotator3d OutPerturbed = PerturbedD.Rotator();
+					CHECK_MESSAGE(TEXT("Perturbed float32-noise pole Pitch"), OutPerturbed.Pitch == PoleDeg);
+					CHECK_MESSAGE(TEXT("Perturbed float32-noise pole Roll == 0"), OutPerturbed.Roll == 0.0);
+				}
+			}
+		}
+	}
+
+	// 5. Angle conventions, degenerate/zero quaternions, and extreme scale invariance (overflow/underflow safety).
+	{
+		CHECK_MESSAGE(TEXT("Identity double"), FQuat4d::Identity.Rotator() == FRotator3d::ZeroRotator);
+		CHECK_MESSAGE(TEXT("-Identity double"), FQuat4d(0.0, 0.0, 0.0, -1.0).Rotator() == FRotator3d::ZeroRotator);
+		CHECK_MESSAGE(TEXT("Zero quat double"), FQuat4d(0.0, 0.0, 0.0, 0.0).Rotator() == FRotator3d::ZeroRotator);
+		CHECK_MESSAGE(TEXT("Identity float"), FQuat4f::Identity.Rotator() == FRotator3f::ZeroRotator);
+		CHECK_MESSAGE(TEXT("Zero quat float"), FQuat4f(0.0f, 0.0f, 0.0f, 0.0f).Rotator() == FRotator3f::ZeroRotator);
+
+		const FRotator3d Flipped = FRotator3d(150.0, 0.0, 0.0).Quaternion().Rotator();
+		CHECK_MESSAGE(TEXT("Pitch 150 canonicalizes to (30, 180, 180)"), Flipped.Equals(FRotator3d(30.0, 180.0, 180.0), 1e-11));
+
+		// Pure yaw and pure roll keep Pitch == 0 exactly.
+		CHECK_MESSAGE(TEXT("Pure yaw Pitch == 0"), FQuat4d(FVector3d::ZAxisVector, 1.2345).Rotator().Pitch == 0.0);
+		CHECK_MESSAGE(TEXT("Pure roll Pitch == 0"), FQuat4d(FVector3d::XAxisVector, -0.9876).Rotator().Pitch == 0.0);
+
+		// Scale invariance across minor normalization drift and extreme finite scales (no overflow NaN or false pole).
+		const FQuat4d NearPoleQ(-0.48469590532100792, 0.51416238928093982, -0.48538166981241720, -0.51488984397060444);
+		for (double Scale : { 1e-300, 1e-160, 0.9999, 1.0001, 2.0, 1e155, 1e200, 1e300 })
+		{
+			const FQuat4d ScaledQ(NearPoleQ.X * Scale, NearPoleQ.Y * Scale, NearPoleQ.Z * Scale, NearPoleQ.W * Scale);
+			const FRotator3d ScaledRot = ScaledQ.Rotator();
+			CHECK_MESSAGE(TEXT("Near-pole double extreme scale finite"), !ScaledRot.ContainsNaN());
+			CHECK_MESSAGE(TEXT("Near-pole double extreme scale invariance"), MaxBasisErrorD(NearPoleQ, ScaledRot.Quaternion()) < 1e-12);
+		}
+
+		const FQuat4f GenericQf = FRotator3f(25.0f, -70.0f, 40.0f).Quaternion();
+		for (float Scale : { 3e-23f, 1e-35f, 0.999f, 2.0f, 2e19f, 1e25f, 1e35f })
+		{
+			const FQuat4f ScaledQf(GenericQf.X * Scale, GenericQf.Y * Scale, GenericQf.Z * Scale, GenericQf.W * Scale);
+			const FRotator3f ScaledRotf = ScaledQf.Rotator();
+			CHECK_MESSAGE(TEXT("Float extreme scale finite"), !ScaledRotf.ContainsNaN());
+			CHECK_MESSAGE(TEXT("Float extreme scale invariance"), MaxBasisErrorF(GenericQf, ScaledRotf.Quaternion()) < 2e-5f);
+		}
+
+		// Subnormal finite inputs stay finite and do not overflow 1/MaxComp under strict IEEE-754.
+		{
+			const FQuat4d SubD(NearPoleQ.X * 1e-320, NearPoleQ.Y * 1e-320, NearPoleQ.Z * 1e-320, NearPoleQ.W * 1e-320);
+			CHECK_MESSAGE(TEXT("Subnormal double finite"), !SubD.Rotator().ContainsNaN());
+			const FQuat4f SubF(GenericQf.X * 1e-42f, GenericQf.Y * 1e-42f, GenericQf.Z * 1e-42f, GenericQf.W * 1e-42f);
+			CHECK_MESSAGE(TEXT("Subnormal float finite"), !SubF.Rotator().ContainsNaN());
+		}
+
+#if !ENABLE_NAN_DIAGNOSTIC
+		// Non-finite inputs must remain non-finite rather than silently snapping to a finite pole.
+		{
+			const double InfD = std::numeric_limits<double>::infinity();
+			const double NanD = std::numeric_limits<double>::quiet_NaN();
+			CHECK_MESSAGE(TEXT("Double Inf input stays non-finite"), FQuat4d(InfD, 0.0, 0.0, 1.0).Rotator().ContainsNaN());
+			CHECK_MESSAGE(TEXT("Double Inf pole pair stays non-finite"), FQuat4d(InfD, 0.0, InfD, 0.0).Rotator().ContainsNaN());
+			CHECK_MESSAGE(TEXT("Double NaN input stays non-finite"), FQuat4d(NanD, 0.0, 0.0, 1.0).Rotator().ContainsNaN());
+
+			const float InfF = std::numeric_limits<float>::infinity();
+			const float NanF = std::numeric_limits<float>::quiet_NaN();
+			CHECK_MESSAGE(TEXT("Float Inf input stays non-finite"), FQuat4f(InfF, 0.0f, 0.0f, 1.0f).Rotator().ContainsNaN());
+			CHECK_MESSAGE(TEXT("Float Inf pole pair stays non-finite"), FQuat4f(InfF, 0.0f, InfF, 0.0f).Rotator().ContainsNaN());
+			CHECK_MESSAGE(TEXT("Float NaN input stays non-finite"), FQuat4f(NanF, 0.0f, 0.0f, 1.0f).Rotator().ContainsNaN());
+		}
+#endif
+	}
+}
+
 #endif //WITH_TESTS

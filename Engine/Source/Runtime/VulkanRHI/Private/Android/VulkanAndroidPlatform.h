@@ -328,7 +328,7 @@ public:
 	void ScheduleNextFrame(uint32 InPresentID, int32 FramePace, int32 RefreshRate); // Call right before present
 
 private:
-	void UpdateSyncDuration(int32 FramePace, int32 RefreshRate);
+	void UpdateSyncDuration(int32 FramePace, int32 RefreshRate, uint64 Now);
 
 	uint64 PredictLastScheduledFramePresentTime(uint32 CurrentPresentID) const;
 	uint64 CalculateMinPresentTime(uint64 CpuPresentTime) const;
@@ -350,6 +350,7 @@ private:
 
 	VkPresentTimesInfoGOOGLE PresentTimesInfo;
 	VkPresentTimeGOOGLE PresentTime;
+	uint64 NextRefreshQueryTime = 0;
 	uint64 RefreshDuration = 0;
 	uint64 HalfRefreshDuration = 0;
 

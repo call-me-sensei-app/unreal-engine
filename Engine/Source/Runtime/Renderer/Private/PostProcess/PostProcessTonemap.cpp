@@ -16,6 +16,9 @@
 #include "PostProcess/PostProcessing.h"
 #include "ClearQuad.h"
 #include "PipelineStateCache.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformMisc.h"
+#endif
 #include "Rendering/Texture2DResource.h"
 #include "Math/Halton.h"
 #include "SystemTextures.h"
@@ -1132,6 +1135,53 @@ FScreenPassTexture AddTonemapPass(FRDGBuilder& GraphBuilder, const FViewInfo& Vi
 		FRHIBlendState* BlendState = bShouldWriteAlphaChannel ? FScreenPassPipelineState::FDefaultBlendState::GetRHI() : TStaticBlendStateWriteMask<CW_RGB>::GetRHI();
 
 		FRHIDepthStencilState* DepthStencilState = FScreenPassPipelineState::FDefaultDepthStencilState::GetRHI();
+
+#if PLATFORM_ANDROID && UE_WITH_PSO_PRECACHING
+		// The adaptive shading policy can change after startup. Warm the alternate
+		// raster permutation from the actual view and output, without allocating
+		// a luminance texture or changing this frame's drawing policy.
+		if (GRHISupportsAttachmentVariableRateShading && View.GetFeatureLevel() >= ERHIFeatureLevel::SM5 &&
+			IsVulkanPlatform(View.GetShaderPlatform()) && FAndroidMisc::IsEmbeddedMode() &&
+			PipelineStateCache::IsPSOPrecachingEnabled() && !View.UsesMobileMultiViewShaders() &&
+			FVariableRateShadingImageManager::IsVRSCompatibleWithView(View))
+		{
+			auto Alternate = DesktopPermutationVector;
+			Alternate.Set<TonemapperPermutation::FTonemapperOutputLuminance>(!bOutputLuminance);
+			Alternate = TonemapperPermutation::RemapPermutation(Alternate, View.GetFeatureLevel());
+			if (View.ShaderMap->HasShader(&FTonemapPS::GetStaticType(), Alternate.ToDimensionValueId()))
+			{
+				TShaderMapRef<FTonemapPS> AlternatePS(View.ShaderMap, Alternate);
+				FGraphicsPipelineStateInitializer Init;
+				Init.BlendState = BlendState;
+				Init.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+				Init.DepthStencilState = DepthStencilState;
+				Init.BoundShaderState.VertexDeclarationRHI = GFilterVertexDeclaration.VertexDeclarationRHI;
+				Init.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+				Init.BoundShaderState.PixelShaderRHI = AlternatePS.GetPixelShader();
+				Init.PrimitiveType = PT_TriangleList;
+				Init.NumSamples = Output.Texture->Desc.NumSamples;
+				Init.MultiViewCount = View.GetMultiViewCount();
+				Init.RenderTargetsEnabled = bOutputLuminance ? 1 : 2;
+				Init.RenderTargetFormats[0] = UE_PIXELFORMAT_TO_UINT8(Output.Texture->Desc.Format);
+				Init.RenderTargetFlags[0] = Output.Texture->Desc.Flags;
+				if (!bOutputLuminance)
+				{
+					Init.RenderTargetFormats[1] = PF_R8;
+					Init.RenderTargetFlags[1] = TexCreate_RenderTargetable;
+				}
+				Init.StatePrecachePSOHash = RHIComputeStatePrecachePSOHash(Init);
+				// Cached global shader requests live until RHI shutdown. A repeated
+				// cached request would take another reference on every frame.
+				if (PipelineStateCache::CheckPipelineStateInCache(Init) == EPSOPrecacheResult::Missed)
+				{
+					FPSOPrecacheRequestParams Params;
+					Params.InMemoryMode = EPSOPrecacheInMemoryMode::Cached;
+					Params.CollectorName = TEXT("EmbeddedTonemap");
+					PipelineStateCache::PrecacheGraphicsPipelineState(Init, Params);
+				}
+			}
+		}
+#endif
 
 		EScreenPassDrawFlags DrawFlags = EScreenPassDrawFlags::AllowHMDHiddenAreaMask;
 

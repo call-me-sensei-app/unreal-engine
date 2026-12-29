@@ -288,9 +288,14 @@ namespace
 
 			ApplyPowerEfficiencyLocked();
 
-			// Rate-limit reports to honor the device's preferred ADPF update interval
+			// The Android client batches work samples at its preferred rate. Filtering
+			// them here as well loses frames, including the over-target sample
+			// immediately after an on-time report. Feed every valid embedded
+			// frame to the legacy client. Preserve the timestamped path on API 35+.
+			static const int DeviceApi = android_get_device_api_level();
+			const bool bEmbeddedLegacy = DeviceApi >= 31 && DeviceApi < 35 && FAndroidMisc::IsEmbeddedMode();
 			const int64 MinIntervalNanos = FMath::Max<int64>(PreferredUpdateRateNanos, 1'000'000LL);
-			if (LastReportMonoNanos > 0 && (NowNanos - LastReportMonoNanos) < MinIntervalNanos)
+			if (!bEmbeddedLegacy && LastReportMonoNanos > 0 && (NowNanos - LastReportMonoNanos) < MinIntervalNanos)
 			{
 				return;
 			}

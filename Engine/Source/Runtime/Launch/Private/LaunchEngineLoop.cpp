@@ -72,9 +72,13 @@
 #if WITH_APPLICATION_CORE
 #include "HAL/PlatformApplicationMisc.h"
 #include "HAL/PlatformFramePacer.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidEmbeddedFrameTiming.h"
+#endif
 #endif
 #if PLATFORM_ANDROID
 #include "Android/AndroidPlatformPerformanceHint.h"
+#include <android/api-level.h>
 #endif
 #include "HAL/ThreadManager.h"
 #include "ProfilingDebugging/ExternalProfiler.h"
@@ -5737,11 +5741,26 @@ static inline void BeginFrameRenderThread(FRHICommandListImmediate& RHICmdList, 
 
 	{
 		SCOPED_NAMED_EVENT_TEXT("FCoreDelegates::OnBeginFrameRT", CoreDelegatesColor);
+#if PLATFORM_ANDROID && WITH_APPLICATION_CORE
+		if (IsInActualRenderingThread())
+		{
+			UE::Android::FEmbeddedFrameTiming::UpdateRenderPriority();
+			UE::Android::FEmbeddedFrameTiming::SampleRenderWork(false, CurrentFrameCounter);
+		}
+#endif
 		FCoreDelegates::OnBeginFrameRT.Broadcast();
 	}
 
 	RHICmdList.EnqueueLambda([CurrentFrameCounter](FRHICommandListImmediate& InRHICmdList)
 	{
+#if PLATFORM_ANDROID && WITH_APPLICATION_CORE
+		if (IsRunningRHIInDedicatedThread() && IsInRHIThread())
+		{
+			UE::Android::FEmbeddedFrameTiming::UpdateRenderPriority();
+			UE::Android::FEmbeddedFrameTiming::SampleRenderWork(true, CurrentFrameCounter);
+		}
+		UE::Android::FEmbeddedFrameTiming::BeginRHIFrame(CurrentFrameCounter);
+#endif
 		UEngine::SetRenderSubmitLatencyMarkerStart(CurrentFrameCounter);
 	});
 
@@ -5796,6 +5815,10 @@ static inline void EndFrameRenderThread(FRHICommandListImmediate& RHICmdList, ui
 
 void FEngineLoop::Tick()
 {
+#if PLATFORM_ANDROID && WITH_APPLICATION_CORE
+	// Wait before sampling input, computing delta time or starting ADPF work accounting.
+	UE::Android::FEmbeddedFrameTiming::PaceGameThread(GFrameCounter);
+#endif
 	SCOPED_NAMED_EVENT_TEXT("FEngineLoop::Tick", FrameColor);
 	SCOPE_STALL_COUNTER(FEngineLoop::Tick, 2.0);
 
@@ -6441,7 +6464,16 @@ void FEngineLoop::Tick()
 			// Exclude FFrameEndSync::Sync (RenderThread/VSync pacing wait) and movie-player waits so ADPF
 			// receives active CPU work time rather than sleeping time (which would over-clock big cores).
 			const int64 RawElapsedNanos = FMath::Max<int64>(0LL, AdpfWorkEndNanos - AdpfFrameWorkStartNanos);
-			const int64 ActualCpuNanos = FMath::Max<int64>(100'000LL, RawElapsedNanos - AdpfWaitExcludedNanos);
+			const int64 GameWorkNanos = FMath::Max<int64>(100'000LL, RawElapsedNanos - AdpfWaitExcludedNanos);
+			// Android 15+ reports a timestamped CPU/GPU pair, so keep that
+			// path tied to its original work period.
+#if WITH_APPLICATION_CORE
+			const int64 ActualCpuNanos = android_get_device_api_level() < 35
+				? UE::Android::FEmbeddedFrameTiming::ConsumeCpuWork(GameWorkNanos)
+				: GameWorkNanos;
+#else
+			const int64 ActualCpuNanos = GameWorkNanos;
+#endif
 			const uint32 GpuCycles = RHIGetGPUFrameCycles();
 			const int64 ActualGpuNanos = (GpuCycles > 0)
 				? static_cast<int64>(FPlatformTime::ToSeconds(GpuCycles) * 1e9)

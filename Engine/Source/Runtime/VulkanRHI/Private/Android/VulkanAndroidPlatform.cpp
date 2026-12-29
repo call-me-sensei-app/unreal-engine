@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include "Android/AndroidWindow.h"
 #include "Android/AndroidPlatformFramePacer.h"
+#include "Android/AndroidEmbeddedFrameTiming.h"
 #include "Math/UnrealMathUtility.h"
 #include "Android/AndroidApplication.h"
 #include "Android/AndroidPlatformMisc.h"
@@ -183,7 +184,8 @@ static uint64 TimeNanoseconds()
 
 void FGDTimingFramePacer::ScheduleNextFrame(uint32 InPresentID, int32 InFramePace, int32 InRefreshRate)
 {
-	UpdateSyncDuration(InFramePace, InRefreshRate);
+	const uint64 CpuPresentTime = TimeNanoseconds();
+	UpdateSyncDuration(InFramePace, InRefreshRate, CpuPresentTime);
 	if (SyncDuration == 0)
 	{
 		if (GPrintVulkanVsyncDebug != 0)
@@ -192,8 +194,6 @@ void FGDTimingFramePacer::ScheduleNextFrame(uint32 InPresentID, int32 InFramePac
 		}
 		return;
 	}
-
-	const uint64 CpuPresentTime = TimeNanoseconds();
 
 	PresentTime.presentID = InPresentID; // Still need to pass ID for proper history values
 
@@ -207,12 +207,36 @@ void FGDTimingFramePacer::ScheduleNextFrame(uint32 InPresentID, int32 InFramePac
 		return;
 	}
 
-	const uint64 CpuTargetPresentTimeMin = CalculateMinPresentTime(CpuPresentTime);
+	// The host compositor can delay feedback by several images. Extrapolating every
+	// outstanding ID from a late latch permanently adds that delay to the cadence.
+	// Advance the requested timeline instead, using feedback only for vsync phase.
+	const bool bEmbedded = FAndroidMisc::IsEmbeddedMode();
+	const uint64 CpuTargetPresentTimeMin = bEmbedded ? CpuPresentTime : CalculateMinPresentTime(CpuPresentTime);
 	const uint64 CpuTargetPresentTimeMax = CalculateMaxPresentTime(CpuPresentTime);
-	const uint64 GpuTargetPresentTime = (PredictLastScheduledFramePresentTime(InPresentID) + SyncDuration);
+	const uint64 GpuTargetPresentTime = bEmbedded
+		? LastScheduledPresentTime + SyncDuration
+		: PredictLastScheduledFramePresentTime(InPresentID) + SyncDuration;
 
-	const uint64 TargetPresentTime = CalculateNearestVsTime(LastKnownFrameInfo.ActualPresentTime, FMath::Clamp(GpuTargetPresentTime, CpuTargetPresentTimeMin, CpuTargetPresentTimeMax));
+	// The desired timestamp precedes the target vsync by half a refresh.
+	// Rounding a stale CPU floor to the nearest vsync
+	// can therefore hand Android an already expired request. Rebase only when
+	// that slot is lost. Keep an on-time queue on its existing phase.
+	const bool bTwoRefreshes = bEmbedded && SyncDuration == 2 * RefreshDuration;
+	const uint64 Clamped = FMath::Clamp(GpuTargetPresentTime, CpuTargetPresentTimeMin, CpuTargetPresentTimeMax);
+	const bool bSingleRefresh60 = bEmbedded && InFramePace == 60 && SyncDuration == RefreshDuration;
+	const uint64 Candidate = (bTwoRefreshes || bSingleRefresh60) &&
+		CalculateNearestVsTime(LastKnownFrameInfo.ActualPresentTime, Clamped) <= CpuPresentTime + HalfRefreshDuration
+		? CpuPresentTime + SyncDuration
+		: Clamped;
+	// Keep a fractional cadence (e.g. 60 fps at 90 Hz) on the requested clock.
+	const uint64 TargetPresentTime = bEmbedded && SyncDuration % RefreshDuration != 0
+		? Candidate
+		: CalculateNearestVsTime(LastKnownFrameInfo.ActualPresentTime, Candidate);
 	LastScheduledPresentTime = TargetPresentTime;
+	if (bSingleRefresh60 || (bTwoRefreshes && InFramePace == 60))
+	{
+		UE::Android::FEmbeddedFrameTiming::Publish(TargetPresentTime, SyncDuration, RefreshDuration);
+	}
 
 	PresentTime.desiredPresentTime = (TargetPresentTime - HalfRefreshDuration);
 
@@ -229,31 +253,69 @@ void FGDTimingFramePacer::ScheduleNextFrame(uint32 InPresentID, int32 InFramePac
 	}
 }
 
-void FGDTimingFramePacer::UpdateSyncDuration(int32 InFramePace, int32 InRefreshRate)
+void FGDTimingFramePacer::UpdateSyncDuration(int32 InFramePace, int32 InRefreshRate, uint64 Now)
 {
-	if (FramePace == InFramePace)
+	// Embedded hosts bypass Swappy, so its cached rate is only a fallback.
+	// Query the live swapchain at startup and periodically to catch host mode
+	// changes and resume, even when the requested frame pace stays constant.
+	const bool bEmbedded = FAndroidMisc::IsEmbeddedMode();
+	uint64 Period = RefreshDuration;
+	if (bEmbedded)
+	{
+		if (Now >= NextRefreshQueryTime || InFramePace != FramePace)
+		{
+			NextRefreshQueryTime = Now + 500000000ull;
+			VkRefreshCycleDurationGOOGLE Cycle{};
+			if (VulkanDynamicAPI::vkGetRefreshCycleDurationGOOGLE &&
+				VulkanDynamicAPI::vkGetRefreshCycleDurationGOOGLE(Device, SwapChain, &Cycle) == VK_SUCCESS &&
+				Cycle.refreshDuration > 0)
+			{
+				// Drivers report small period fluctuations at a fixed display mode.
+				// Keep its phase stable rather than restarting the queue on every sample.
+				const uint64 Difference = Cycle.refreshDuration > Period
+					? Cycle.refreshDuration - Period : Period - Cycle.refreshDuration;
+				if (Difference > Period / 100)
+				{
+					Period = Cycle.refreshDuration;
+				}
+			}
+		}
+	}
+	else if (InFramePace == FramePace)
 	{
 		return;
 	}
-	
-	// It's possible we have requested a change in native refresh rate that has yet to take effect. However if we base the schedule for the next
-	// frame on our intend native refresh rate, the exact number of vsyncs the extension has to wait is irrelevant and should never present earler
-	// than intended.
-	RefreshDuration = InRefreshRate > 0 ? FMath::DivideAndRoundNearest(1000000000ull, (uint64)InRefreshRate) : 0;
-	ensure(RefreshDuration > 0);
-	if (RefreshDuration == 0)
-	{
-		RefreshDuration = 16666667;
-	}
-	HalfRefreshDuration = (RefreshDuration / 2);
 
+	if (Period == 0 || !bEmbedded)
+	{
+		Period = InRefreshRate > 0 ? FMath::DivideAndRoundNearest(1000000000ull, (uint64)InRefreshRate) : 16666667ull;
+	}
+	if (FramePace == InFramePace && RefreshDuration == Period)
+	{
+		return;
+	}
+	if (bEmbedded)
+	{
+		UE::Android::FEmbeddedFrameTiming::Reset();
+		// Do not replay timestamps from the previous cadence after a mode switch.
+		LastScheduledPresentTime = 0;
+		PresentTime.desiredPresentTime = 0;
+	}
+	RefreshDuration = Period;
+	HalfRefreshDuration = RefreshDuration / 2;
 
 	FramePace = InFramePace;
 	SyncDuration = InFramePace > 0 ? FMath::DivideAndRoundNearest(1000000000ull, (uint64)FramePace) : 0;
 
 	if (SyncDuration > 0)
 	{
-		SyncDuration = (FMath::Max((SyncDuration + HalfRefreshDuration) / RefreshDuration, 1llu) * RefreshDuration);
+		const uint64 Aligned = FMath::Max((SyncDuration + HalfRefreshDuration) / RefreshDuration, 1llu) * RefreshDuration;
+		const uint64 Difference = Aligned > SyncDuration ? Aligned - SyncDuration : SyncDuration - Aligned;
+		// Permit fractional refresh modes such as 59.94 Hz without quantizing 60 fps down to 45 at 90 Hz.
+		if (!bEmbedded || Difference <= SyncDuration / 100)
+		{
+			SyncDuration = Aligned;
+		}
 	}
 }
 
@@ -422,6 +484,19 @@ void FVulkanAndroidPlatform::FreeVulkanLibrary()
 
 void FVulkanAndroidPlatform::InitDevice(FVulkanDevice* InDevice)
 {
+	// Embedded desktop-renderer stages reuse the same materials across host routes.
+	// Keep their precached PSOs alive with the material, respecting project overrides.
+	if (FAndroidMisc::IsEmbeddedMode() && GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5 &&
+		GRHISupportsPSOPrecaching && InDevice->GetVendorId() == EGpuVendorId::Qualcomm)
+	{
+		IConsoleVariable* Active = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecache.KeepInMemoryForActiveMaterials"));
+		IConsoleVariable* UntilUsed = IConsoleManager::Get().FindConsoleVariable(TEXT("r.PSOPrecache.KeepInMemoryUntilUsed"));
+		if (Active && UntilUsed && !UntilUsed->GetInt() && (Active->GetFlags() & ECVF_SetByMask) == ECVF_SetByConstructor)
+		{
+			Active->Set(1, ECVF_SetByCode);
+		}
+	}
+
 #if USE_ANDROID_VULKAN_SWAPPY
 	if (FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit)
 	{

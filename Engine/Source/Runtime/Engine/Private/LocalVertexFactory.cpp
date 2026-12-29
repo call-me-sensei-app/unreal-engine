@@ -6,6 +6,9 @@
 =============================================================================*/
 
 #include "LocalVertexFactory.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformMisc.h"
+#endif
 #include "MeshBatch.h"
 #include "MeshDrawShaderBindings.h"
 #include "SkeletalRenderPublic.h"
@@ -382,7 +385,19 @@ void FLocalVertexFactory::ValidateCompiledResult(const FVertexFactoryType* Type,
 void FLocalVertexFactory::GetPSOPrecacheVertexFetchElements(EVertexInputStreamType VertexInputStreamType, FVertexDeclarationElementList& Elements)
 {
 	uint8 StreamIndex = 0;
-	Elements.Add(FVertexElement(StreamIndex++, 0, VET_Float3, 0, 0, false));
+	uint16 PositionStride = 0;
+#if PLATFORM_ANDROID
+	// Manual fetch leaves the packed float3 position in the vertex input.
+	// Vulkan bakes its stride into the pipeline even though the precache
+	// hash omits it. Keep the primitive ID and custom declarations intact.
+	if (VertexInputStreamType == EVertexInputStreamType::Default &&
+		IsVulkanPlatform(GMaxRHIShaderPlatform) && RHISupportsManualVertexFetch(GMaxRHIShaderPlatform) &&
+		FAndroidMisc::IsEmbeddedMode())
+	{
+		PositionStride = sizeof(FVector3f);
+	}
+#endif
+	Elements.Add(FVertexElement(StreamIndex++, 0, VET_Float3, 0, PositionStride, false));
 
 	switch (VertexInputStreamType)
 	{

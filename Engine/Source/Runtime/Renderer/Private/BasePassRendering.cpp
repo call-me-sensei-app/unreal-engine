@@ -60,6 +60,9 @@
 #include "PSOPrecache.h"
 #include "PSOPrecacheMaterial.h"
 #include "PSOPrecacheSettings.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformMisc.h"
+#endif
 #include "ReflectionEnvironment.h"
 #include "RenderCore.h"
 #include "RendererInterface.h"
@@ -1750,6 +1753,9 @@ void FBasePassMeshProcessor::CollectPSOInitializersForLMPolicy(
 		SetTranslucentRenderState(DrawRenderState, MaterialResource, GShaderPlatformForFeatureLevel[FeatureLevel], TranslucencyPassType, bAVBOITBasePass);
 	}
 
+#if PLATFORM_ANDROID && UE_WITH_PSO_PRECACHING
+	const int32 FirstBasePassPSO = PSOInitializers.Num();
+#endif
 	// Setup the render target info for basepass
 	FGraphicsPipelineRenderTargetsInfo RenderTargetsInfo;
 	RenderTargetsInfo.NumSamples = 1;
@@ -1906,6 +1912,28 @@ void FBasePassMeshProcessor::CollectPSOInitializersForLMPolicy(
 			PSOCollectorIndex,
 			PSOInitializers);
 	}	
+#if PLATFORM_ANDROID && UE_WITH_PSO_PRECACHING
+	// A full-resolution base or translucency pass can acquire a shading-rate
+	// image after registration. Collect both layouts with the same material
+	// lifetime, even when the current frame has no image.
+	if (!PreCacheParams.bCanvasMaterial && FeatureLevel >= ERHIFeatureLevel::SM5 &&
+		GRHISupportsAttachmentVariableRateShading && IsVulkanPlatform(GetFeatureLevelShaderPlatform(FeatureLevel)) &&
+		FAndroidMisc::IsEmbeddedMode() && GetPSOPrecacheMode() == EPSOPrecacheMode::PSO)
+	{
+		const int32 End = PSOInitializers.Num();
+		for (int32 Index = FirstBasePassPSO; Index < End; ++Index)
+		{
+			const FPSOPrecacheData& Source = PSOInitializers[Index];
+			if (Source.Type == FPSOPrecacheData::EType::Graphics &&
+				Source.GraphicsPSOInitializer.RenderTargetsEnabled && !Source.GraphicsPSOInitializer.bHasFragmentDensityAttachment)
+			{
+				FPSOPrecacheData Variant = Source;
+				Variant.GraphicsPSOInitializer.bHasFragmentDensityAttachment = true;
+				PSOInitializers.Add(MoveTemp(Variant));
+			}
+		}
+	}
+#endif
 }
 
 template<typename LightMapPolicyType>

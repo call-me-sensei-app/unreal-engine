@@ -1,6 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+using System;
+using System.Collections.Concurrent;
 using System.IO;
 using EpicGames.Core;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
@@ -12,6 +14,41 @@ namespace UnrealBuildTool.Tests
 	[TestClass]
 	public class BuildCacheTests
 	{
+		[TestMethod]
+		[DataRow("Sample.cpp", 500, true)]
+		[DataRow("Sample.mm", 1000, true)]
+		[DataRow("Sample.cpp", 0, false)]
+		[DataRow("Sample.cpp", -500, false)]
+		[DataRow("Sample.rsp", 500, false)]
+		[DataRow("Sample.rsp", 1500, true)]
+		public void CompilePrerequisiteTimestamp(string name, int deltaMs, bool shouldRebuild)
+		{
+			using SafeTestDirectory root = TestDirs.Create();
+			string input = Path.Combine(root.TemporaryDirectory, name);
+			string output = Path.Combine(root.TemporaryDirectory, "Sample.o");
+			File.WriteAllText(input, "source");
+			File.WriteAllText(output, "object");
+			DateTime built = DateTime.UtcNow.AddMinutes(1);
+			File.SetLastWriteTimeUtc(output, built);
+			File.SetLastWriteTimeUtc(input, built.AddMilliseconds(deltaMs));
+
+			Action compile = new(ActionType.Compile)
+			{
+				CommandPath = new FileReference(Path.Combine(root.TemporaryDirectory, "compiler")),
+				bUseActionHistory = false,
+				PrerequisiteItems = { FileItem.GetItemByPath(input) },
+				ProducedItems = { FileItem.GetItemByPath(output) },
+			};
+			LinkedAction action = new(compile, null);
+			TestLogger logger = new();
+			ActionGraph.Link([action], logger);
+			ActionHistory history = new();
+			history.Mount(new DirectoryReference(root.TemporaryDirectory));
+			ConcurrentDictionary<LinkedAction, bool> outdated = new();
+			ActionGraph.GatherAllOutdatedActions([action], history, outdated, new CppDependencyCache(), false, logger);
+			Assert.AreEqual(shouldRebuild, outdated[action]);
+		}
+
 		[TestMethod]
 		public void DependencyArchiveSurvivesSave()
 		{

@@ -771,10 +771,8 @@ namespace UnrealBuildTool
 
 					if (PrerequisiteItem.Exists)
 					{
-						// allow a 1 second slop for network copies
 						TimeSpan TimeDifference = PrerequisiteItem.LastWriteTimeUtc - LastExecutionTimeUtc;
-						bool bPrerequisiteItemIsNewerThanLastExecution = TimeDifference.TotalSeconds > 1;
-						if (bPrerequisiteItemIsNewerThanLastExecution)
+						if (TimeDifference.TotalSeconds > 1 || (TimeDifference > TimeSpan.Zero && IsCompileSource(RootAction, PrerequisiteItem)))
 						{
 							Logger.LogTrace("{StatusDescription}: Prerequisite {PrerequisiteItem} is newer than the last execution of the action: {Message}", RootAction.StatusDescription, PrerequisiteItem.Location,
 									$"{PrerequisiteItem.LastWriteTimeUtc.ToLocalTime().ToString(CultureInfo.CurrentCulture)} vs {LastExecutionTimeUtc.LocalDateTime.ToString(CultureInfo.CurrentCulture)}");
@@ -909,6 +907,13 @@ namespace UnrealBuildTool
 			}
 
 			return false;
+		}
+
+		static bool IsCompileSource(LinkedAction Action, FileItem Input)
+		{
+			return (Action.ActionType is ActionType.Compile or ActionType.CompileModuleInterface) &&
+				(Input.HasExtension(".cpp") || Input.HasExtension(".c") || Input.HasExtension(".cc") || Input.HasExtension(".cxx") ||
+				 Input.HasExtension(".m") || Input.HasExtension(".mm") || Input.HasExtension(".ixx"));
 		}
 
 		/// <summary>

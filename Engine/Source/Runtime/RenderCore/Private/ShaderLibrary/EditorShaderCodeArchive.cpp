@@ -1145,7 +1145,7 @@ bool FEditorShaderCodeArchive::SaveToDisk(const FString& OutputDir, const FStrin
 				}
 				if (DecompressedCount > 0)
 				{
-					UE_LOG(LogShaderLibrary, Display, TEXT("Stored %d loose WebGPU shaders uncompressed in %s-%s for HTTP Brotli cross-compression."),
+					UE_LOG(LogShaderLibrary, Display, TEXT("Stored %d loose WebGPU/WebGL2 shaders uncompressed in %s-%s for HTTP Brotli cross-compression."),
 						DecompressedCount, *LibraryName, *FormatAndPlatformName.ToString());
 				}
 			}

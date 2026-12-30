@@ -92,6 +92,10 @@ public:
 	template <typename TWork>
 	void Enqueue(TWork&& Work)
 	{
+		if (bStop.load(std::memory_order_acquire))
+		{
+			return;
+		}
 		if (IsExecutorThread())
 		{
 			Work();
@@ -103,9 +107,10 @@ public:
 
 	void EnqueueAndWait(TUniqueFunction<void()>&& Work);
 	bool IsExecutorThread() const;
+	bool IsStopped() const { return bStop.load(std::memory_order_acquire); }
 	void YieldAfterCurrent() { bYieldAfterCurrent = true; }
 	void DrainFromEventLoop();
-	void OnFrameResume();
+	void OnFrameResume(uint64 Gen);
 
 private:
 	void WakeUp();
@@ -114,6 +119,7 @@ private:
 	std::atomic<bool> bStop{ false };
 	bool bYieldAfterCurrent = false;
 	bool bWaitingForFrame = false;
+	uint64 YieldGeneration = 0;
 };
 
 extern FWebGL2Executor GWebGL2Executor;
@@ -164,6 +170,7 @@ struct FWebGL2FormatInfo
 	bool bStencil = false;
 	bool bRenderable = false;
 	bool bInteger = false;
+	bool bSignedInteger = false;
 	bool bFloat32 = false;
 	bool bBGRA8Swizzle = false;
 	bool bA8Expand = false;
@@ -201,16 +208,23 @@ public:
 	EResourceLockMode LockMode = RLM_WriteOnly;
 	TArray<uint8> LockMemory;
 
-	// Cached 2D buffer texture (emulates Buffer<T> via 1024-wide 2D texelFetch!)
-	GLuint BufferTexture = 0;
-	EPixelFormat BufferTextureFormat = PF_Unknown;
-	uint32 BufferTextureOffset = 0;
-	uint64 BufferTextureVersion = ~0ull;
-	uint32 BufferTextureWidth = 0;
-	uint32 BufferTextureHeight = 0;
+	// Cached 2D buffer textures per (ViewFormat, Offset, Size) so multiple SRVs on one buffer never alias
+	struct FCachedBufferTexture
+	{
+		GLuint Texture = 0;
+		EPixelFormat Format = PF_Unknown;
+		uint32 Offset = 0;
+		uint32 Size = 0;
+		uint32 Width = 0;
+		uint32 Height = 0;
+		uint64 Version = ~0ull;
+	};
+	TArray<FCachedBufferTexture, TInlineAllocator<2>> BufferTextures;
 
 	void EnsureGLBuffer();
 	GLuint EnsureBufferTexture(EPixelFormat ViewFormat, uint32 OffsetBytes, uint32 SizeBytes);
+	void TakeOwnershipFrom(FWebGL2Buffer& Other) { TakeOwnership(Other); }
+	void ReleaseOwnershipOfDesc() { ReleaseOwnership(); }
 };
 
 class FWebGL2Texture : public FRHITexture
@@ -304,6 +318,7 @@ public:
 
 struct FWebGL2ShaderData
 {
+	uint64 ShaderId = 0;
 	FRHIShader* RHIShader = nullptr;
 	EWebGL2ShaderStage Stage = EWebGL2ShaderStage::Vertex;
 	bool bIsStub = false;
@@ -358,7 +373,7 @@ public:
 	// Executor-ordered copy of FRHIUniformBuffer::ResourceTable so RHIUpdateUniformBuffer never races with in-flight draws
 	TArray<TRefCountPtr<FRHIResource>> ExecutorResourceTable;
 
-	void Fill(const void* Contents);
+	void Fill(const void* Contents, FRHICommandListBase* RHICmdList = nullptr, bool bInitialCreate = false);
 };
 
 class FWebGL2GraphicsPipelineState : public FRHIGraphicsPipelineState
@@ -572,5 +587,7 @@ extern FWebGL2DynamicRHI* GWebGL2RHI;
 
 // Helper functions shared between WebGL2Resources.cpp & WebGL2Commands.cpp
 void WebGL2ForgetTextureInFboCache(GLuint Texture);
-void WebGL2ForgetShaderInProgramCache(FWebGL2ShaderData* Shader);
+void WebGL2ForgetShaderInProgramCache(uint64 ShaderId);
+void WebGL2ShutdownExecState();
+void WebGL2RestoreActiveFbo();
 void WebGL2UploadSubresource(FWebGL2Texture* Texture, uint32 MipIndex, uint32 ArraySlice, FIntVector Origin, FIntVector Size, const uint8* Data, uint32 RowPitch, uint32 NumRows);

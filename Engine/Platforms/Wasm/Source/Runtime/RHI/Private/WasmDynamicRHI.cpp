@@ -6,9 +6,11 @@
 
 #include "DynamicRHI.h"
 #include "RHI.h"
+#include "HAL/FileManager.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 
 FDynamicRHI* PlatformCreateDynamicRHI()
@@ -28,6 +30,12 @@ FDynamicRHI* PlatformCreateDynamicRHI()
 			return WebGPUModule->CreateRHI(ERHIFeatureLevel::ES3_1);
 		}
 #if WITH_WEBGL2_RHI
+		const FString WebGL2CachePath = FPaths::EngineDir() / TEXT("GlobalShaderCache-SP_WEBGL2.bin");
+		if (!IFileManager::Get().FileExists(*WebGL2CachePath))
+		{
+			UE_LOG(LogRHI, Fatal, TEXT("WebGPU is unavailable in this browser and this build was not cooked with SP_WEBGL2 fallback shaders (%s missing)"), *WebGL2CachePath);
+			return nullptr;
+		}
 		UE_LOGF(LogRHI, Warning, "WebGPU unavailable in this browser; falling back automatically to WebGL2RHI");
 #endif
 	}

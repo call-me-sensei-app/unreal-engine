@@ -6,6 +6,7 @@
 #include "Misc/Crc.h"
 #include "PipelineStateCache.h"
 #include "RHICommandList.h"
+#include "RHICoreStats.h"
 #include "RHIStaticStates.h"
 
 namespace
@@ -44,10 +45,10 @@ namespace
 
 	struct FProgramKey
 	{
-		FWebGL2ShaderData* VS = nullptr;
-		FWebGL2ShaderData* PS = nullptr;
-		bool operator==(const FProgramKey& O) const { return VS == O.VS && PS == O.PS; }
-		friend uint32 GetTypeHash(const FProgramKey& K) { return HashCombine(GetTypeHash(UPTRINT(K.VS)), GetTypeHash(UPTRINT(K.PS))); }
+		uint64 VSId = 0;
+		uint64 PSId = 0;
+		bool operator==(const FProgramKey& O) const { return VSId == O.VSId && PSId == O.PSId; }
+		friend uint32 GetTypeHash(const FProgramKey& K) { return HashCombine(GetTypeHash(K.VSId), GetTypeHash(K.PSId)); }
 	};
 
 	struct FFboKey
@@ -61,8 +62,33 @@ namespace
 		uint8 DepthMip = 0;
 		uint16 DepthSlice = 0;
 		bool bHasStencil = false;
-		bool operator==(const FFboKey& O) const { return FMemory::Memcmp(this, &O, sizeof(FFboKey)) == 0; }
-		friend uint32 GetTypeHash(const FFboKey& K) { return FCrc::MemCrc32(&K, sizeof(FFboKey)); }
+		bool operator==(const FFboKey& O) const
+		{
+			if (NumColors != O.NumColors || DepthTex != O.DepthTex || DepthMip != O.DepthMip
+				|| DepthSlice != O.DepthSlice || bHasStencil != O.bHasStencil)
+			{
+				return false;
+			}
+			for (uint8 i = 0; i < NumColors; ++i)
+			{
+				if (ColorTex[i] != O.ColorTex[i] || ColorMip[i] != O.ColorMip[i] || ColorSlice[i] != O.ColorSlice[i])
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		friend uint32 GetTypeHash(const FFboKey& K)
+		{
+			uint32 H = HashCombine(GetTypeHash(K.NumColors), GetTypeHash(K.DepthTex));
+			H = HashCombine(H, HashCombine(GetTypeHash(K.DepthMip), HashCombine(GetTypeHash(K.DepthSlice), GetTypeHash(K.bHasStencil))));
+			for (uint8 i = 0; i < K.NumColors; ++i)
+			{
+				H = HashCombine(H, GetTypeHash(K.ColorTex[i]));
+				H = HashCombine(H, HashCombine(GetTypeHash(K.ColorMip[i]), GetTypeHash(K.ColorSlice[i])));
+			}
+			return H;
+		}
 	};
 
 	struct FStageBindings
@@ -91,6 +117,7 @@ namespace
 		GLuint GlobalsUbo[2] = { 0, 0 }; // VS & PS loose packed globals UBOs
 		uint32 GlobalsUboSize[2] = { 0, 0 };
 		GLuint ZeroUbo = 0;
+		GLuint EmptyFS = 0;
 
 		// Current render pass
 		bool bInRenderPass = false;
@@ -255,7 +282,7 @@ namespace
 			return nullptr;
 		}
 		FWebGL2ExecState& S = Exec();
-		FProgramKey Key{ VS, PS };
+		FProgramKey Key{ VS->ShaderId, PS ? PS->ShaderId : 0ull };
 		if (FWebGL2Program* Found = S.ProgramCache.Find(Key))
 		{
 			return Found->bValid ? Found : nullptr;
@@ -275,15 +302,14 @@ namespace
 		else
 		{
 			// Depth-only pass without a pixel shader: use a minimal empty ES 3.0 fragment shader
-			static GLuint EmptyFS = 0;
-			if (!EmptyFS)
+			if (!S.EmptyFS)
 			{
-				EmptyFS = glCreateShader(GL_FRAGMENT_SHADER);
+				S.EmptyFS = glCreateShader(GL_FRAGMENT_SHADER);
 				const char* EmptySrc = "#version 300 es\nprecision highp float;\nvoid main(){}\n";
-				glShaderSource(EmptyFS, 1, &EmptySrc, nullptr);
-				glCompileShader(EmptyFS);
+				glShaderSource(S.EmptyFS, 1, &EmptySrc, nullptr);
+				glCompileShader(S.EmptyFS);
 			}
-			PsObj = EmptyFS;
+			PsObj = S.EmptyFS;
 		}
 		if (!VsObj || !PsObj)
 		{
@@ -432,18 +458,18 @@ namespace
 			FWebGL2UniformBuffer* UB = static_cast<FWebGL2UniformBuffer*>(ResolveStageUB(Shader, Bindings, BufferIndex));
 			if (!UB || !UB->ExecutorResourceTable.IsValidIndex(ResIndex)) continue;
 			FRHIResource* Res = UB->ExecutorResourceTable[ResIndex].GetReference();
-			if (!Res) continue;
 			if (Kind == ESlotKind::Texture)
 			{
 				SetSlot(Bindings.Textures, BindIndex, Res);
 			}
 			else if (Kind == ESlotKind::Sampler)
 			{
-				SetSlot(Bindings.Samplers, BindIndex, static_cast<FRHISamplerState*>(Res));
+				SetSlot(Bindings.Samplers, BindIndex, Res ? static_cast<FRHISamplerState*>(Res) : nullptr);
 			}
-			else if (Kind == ESlotKind::UniformBlock && Res->GetType() == RRT_ShaderResourceView)
+			else if (Kind == ESlotKind::UniformBlock)
 			{
-				SetSlot(Bindings.UniformBlocks, BindIndex, static_cast<FRHIShaderResourceView*>(Res));
+				FRHIShaderResourceView* SRV = (Res && Res->GetType() == RRT_ShaderResourceView) ? static_cast<FRHIShaderResourceView*>(Res) : nullptr;
+				SetSlot(Bindings.UniformBlocks, BindIndex, SRV);
 			}
 		}
 	}
@@ -585,6 +611,7 @@ namespace
 		OutProg = GetOrLinkProgram(S.PSO->VertexShader.GetReference(), S.PSO->PixelShader.GetReference());
 		if (!OutProg || !OutProg->bValid)
 		{
+			GWebGL2RejectedDrawCount.fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
 
@@ -734,12 +761,15 @@ namespace
 				{
 					Buf->EnsureGLBuffer();
 				}
-				const uint64 TotalOffset = uint64(BlockSRV->GetDesc().Buffer.SRV.OffsetInBytes) + uint64(BlockSRV->UniformBlockDynamicOffset);
-				if (Buf && Buf->Buffer)
+				const uint64 RawOffset = uint64(BlockSRV->GetDesc().Buffer.SRV.OffsetInBytes) + uint64(BlockSRV->UniformBlockDynamicOffset);
+				const uint64 AlignMask = uint64(FMath::Max(1, GWebGL2.UniformBufferOffsetAlignment));
+				const bool bOffsetAligned = (RawOffset % AlignMask) == 0;
+				if (Buf && Buf->Buffer && bOffsetAligned)
 				{
-					const uint64 MinEnd = TotalOffset + uint64(U.UniformSize);
+					const uint64 MinEnd = RawOffset + uint64(U.UniformSize);
 					if (Buf->AllocatedSize < MinEnd)
 					{
+						const uint64 OldSize = Buf->StatsSize;
 						const uint64 NewSize = Align(MinEnd, 256ull);
 						GLuint NewBuf = 0;
 						glGenBuffers(1, &NewBuf);
@@ -757,8 +787,14 @@ namespace
 						glDeleteBuffers(1, &Buf->Buffer);
 						Buf->Buffer = NewBuf;
 						Buf->AllocatedSize = NewSize;
+						if (OldSize != NewSize)
+						{
+							if (OldSize) { UE::RHICore::UpdateGlobalBufferStats(Buf->GetDesc(), OldSize, false); }
+							Buf->StatsSize = NewSize;
+							UE::RHICore::UpdateGlobalBufferStats(Buf->GetDesc(), NewSize, true);
+						}
 					}
-					glBindBufferRange(GL_UNIFORM_BUFFER, U.BindingPoint, Buf->Buffer, GLintptr(TotalOffset), GLsizeiptr(U.UniformSize));
+					glBindBufferRange(GL_UNIFORM_BUFFER, U.BindingPoint, Buf->Buffer, GLintptr(RawOffset), GLsizeiptr(U.UniformSize));
 				}
 				else
 				{
@@ -984,13 +1020,13 @@ void WebGL2ForgetTextureInFboCache(GLuint Texture)
 #endif
 }
 
-void WebGL2ForgetShaderInProgramCache(FWebGL2ShaderData* Shader)
+void WebGL2ForgetShaderInProgramCache(uint64 ShaderId)
 {
 #if PLATFORM_WASM
 	FWebGL2ExecState& S = Exec();
 	for (auto It = S.ProgramCache.CreateIterator(); It; ++It)
 	{
-		if (It.Key().VS == Shader || It.Key().PS == Shader)
+		if (It.Key().VSId == ShaderId || It.Key().PSId == ShaderId)
 		{
 			if (It.Value().Program)
 			{
@@ -1000,6 +1036,46 @@ void WebGL2ForgetShaderInProgramCache(FWebGL2ShaderData* Shader)
 		}
 	}
 #endif
+}
+
+void WebGL2RestoreActiveFbo()
+{
+#if PLATFORM_WASM
+	FWebGL2ExecState& S = Exec();
+	glBindFramebuffer(GL_FRAMEBUFFER, (S.bInRenderPass && S.ActiveFbo) ? S.ActiveFbo : 0);
+#endif
+}
+
+void WebGL2ShutdownExecState()
+{
+	FWebGL2ExecState& S = Exec();
+#if PLATFORM_WASM
+	if (GWebGL2.Context > 0)
+	{
+		for (auto& Pair : S.ProgramCache)
+		{
+			if (Pair.Value.Program) { glDeleteProgram(Pair.Value.Program); }
+		}
+		for (auto& Pair : S.FboCache)
+		{
+			if (Pair.Value) { glDeleteFramebuffers(1, &Pair.Value); }
+		}
+		for (auto& Pair : S.DummyTextures)
+		{
+			if (Pair.Value) { glDeleteTextures(1, &Pair.Value); }
+		}
+		if (S.SharedVao) { glDeleteVertexArrays(1, &S.SharedVao); }
+		if (S.NearestClampSampler) { glDeleteSamplers(1, &S.NearestClampSampler); }
+		if (S.ShadowCompareSampler) { glDeleteSamplers(1, &S.ShadowCompareSampler); }
+		for (int32 i = 0; i < 2; ++i)
+		{
+			if (S.GlobalsUbo[i]) { glDeleteBuffers(1, &S.GlobalsUbo[i]); }
+		}
+		if (S.ZeroUbo) { glDeleteBuffers(1, &S.ZeroUbo); }
+		if (S.EmptyFS) { glDeleteShader(S.EmptyFS); }
+	}
+#endif
+	S = FWebGL2ExecState{};
 }
 
 // ----------------------------------------------------------------------------------------------------------------------
@@ -1294,7 +1370,19 @@ void FWebGL2CommandContext::RHIBeginRenderPass(const FRHIRenderPassInfo& InInfo,
 			if (Key.DepthTex)
 			{
 				const GLenum Attach = Key.bHasStencil ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
-				glFramebufferTexture2D(GL_FRAMEBUFFER, Attach, GL_TEXTURE_2D, Key.DepthTex, 0);
+				const FRHITextureDesc& DD = DepthTex->GetDesc();
+				if (DD.IsTextureCube())
+				{
+					glFramebufferTexture2D(GL_FRAMEBUFFER, Attach, GL_TEXTURE_CUBE_MAP_POSITIVE_X + (Key.DepthSlice % 6), Key.DepthTex, Key.DepthMip);
+				}
+				else if (DD.IsTextureArray() || DD.IsTexture3D())
+				{
+					glFramebufferTextureLayer(GL_FRAMEBUFFER, Attach, Key.DepthTex, Key.DepthMip, Key.DepthSlice);
+				}
+				else
+				{
+					glFramebufferTexture2D(GL_FRAMEBUFFER, Attach, GL_TEXTURE_2D, Key.DepthTex, Key.DepthMip);
+				}
 			}
 			const GLenum Status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
 			if (Status != GL_FRAMEBUFFER_COMPLETE)
@@ -1304,6 +1392,11 @@ void FWebGL2CommandContext::RHIBeginRenderPass(const FRHIRenderPassInfo& InInfo,
 				{
 					WebGL2PrintErrorLine(FString::Printf(TEXT("WebGL2 incomplete FBO status 0x%04x (colors=%d depth=%d)"), uint32(Status), MaxC, Key.DepthTex ? 1 : 0));
 				}
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				glDeleteFramebuffers(1, &Fbo);
+				S.bInRenderPass = false;
+				S.ActiveFbo = 0;
+				return;
 			}
 			S.FboCache.Add(Key, Fbo);
 		}
@@ -1332,7 +1425,12 @@ void FWebGL2CommandContext::RHIBeginRenderPass(const FRHIRenderPassInfo& InInfo,
 			if (Colors[i].Load == ERenderTargetLoadAction::EClear)
 			{
 				const FWebGL2FormatInfo& CFmt = WebGL2GetFormat(Colors[i].Tex->GetDesc().Format);
-				if (CFmt.bInteger)
+				if (CFmt.bSignedInteger)
+				{
+					const GLint Val[4] = { 0, 0, 0, 0 };
+					glClearBufferiv(GL_COLOR, i, Val);
+				}
+				else if (CFmt.bInteger)
 				{
 					const GLuint Val[4] = { 0, 0, 0, 0 };
 					glClearBufferuiv(GL_COLOR, i, Val);
@@ -1559,11 +1657,24 @@ void FWebGL2CommandContext::RHICopyBufferRegion(FRHIBuffer* DestBuffer, uint64 D
 		Src->EnsureGLBuffer();
 		if (Dst->Buffer && Src->Buffer)
 		{
-			glBindBuffer(GL_COPY_READ_BUFFER, Src->Buffer);
-			glBindBuffer(GL_COPY_WRITE_BUFFER, Dst->Buffer);
-			glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GLintptr(SrcOffset), GLintptr(DstOffset), GLsizeiptr(NumBytes));
-			glBindBuffer(GL_COPY_READ_BUFFER, 0);
-			glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+			// WebGL2 spec §5.1 forbids binding GL_ELEMENT_ARRAY_BUFFER to GL_COPY_READ/WRITE_BUFFER
+			const bool bSrcIsIndex = (Src->Target == GL_ELEMENT_ARRAY_BUFFER);
+			const bool bDstIsIndex = (Dst->Target == GL_ELEMENT_ARRAY_BUFFER);
+			if (!bSrcIsIndex && !bDstIsIndex)
+			{
+				glBindBuffer(GL_COPY_READ_BUFFER, Src->Buffer);
+				glBindBuffer(GL_COPY_WRITE_BUFFER, Dst->Buffer);
+				glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GLintptr(SrcOffset), GLintptr(DstOffset), GLsizeiptr(NumBytes));
+				glBindBuffer(GL_COPY_READ_BUFFER, 0);
+				glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+			}
+			else if (Src->CpuShadow.Num() >= int32(SrcOffset + NumBytes) && DstOffset < Dst->AllocatedSize)
+			{
+				const uint64 CopyLen = FMath::Min<uint64>(NumBytes, Dst->AllocatedSize - DstOffset);
+				glBindBuffer(Dst->Target, Dst->Buffer);
+				glBufferSubData(Dst->Target, GLintptr(DstOffset), GLsizeiptr(CopyLen), Src->CpuShadow.GetData() + SrcOffset);
+				glBindBuffer(Dst->Target, 0);
+			}
 		}
 		if (Dst->bNeedsCpuShadow && Src->CpuShadow.Num() >= int32(SrcOffset + NumBytes))
 		{

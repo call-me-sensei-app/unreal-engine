@@ -331,6 +331,9 @@ async function deleteDataCache() {
   const opfsProbe = window.ueCompat && window.ueCompat.opfs ? window.ueCompat.opfs() : Promise.resolve({ ok: true, why: '' });
   gpuProbe.then((gpu) => {
     const a = gpu.adapter;
+    if (gpu.webgl2) {
+      ueSteps.set('browser', advice ? 'warn' : 'done', (who.name + ' ' + who.version).trim() + ', WebGL2 fallback');
+    }
     const name = a ? [a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') : (gpu.webgl2 ? (gpu.renderer || 'WebGL2 fallback') : '');
     // (a site stop, such as the phone build on a desktop GPU, is no fault of this GPU)
     const unusable = gpu.message && gpu.kind !== 'site';

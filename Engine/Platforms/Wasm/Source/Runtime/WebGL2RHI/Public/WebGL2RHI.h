@@ -11,6 +11,7 @@
 
 /** Uncaptured WebGL2 GL/shader errors so far (0 is the verification pass condition) */
 extern WEBGL2RHI_API std::atomic<int32> GWebGL2ErrorCount;
+extern WEBGL2RHI_API std::atomic<uint64> GWebGL2RejectedDrawCount;
 
 class FWebGL2DynamicRHIModule : public IDynamicRHIModule
 {

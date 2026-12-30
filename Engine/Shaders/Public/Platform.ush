@@ -470,7 +470,7 @@
 #elif ES3_1_PROFILE
 	#define FEATURE_LEVEL FEATURE_LEVEL_ES3_1
 
-	#if COMPILER_GLSL_ES3_1
+	#if COMPILER_GLSL_ES3_1 || COMPILER_WEBGL2
 		#define FCOLOR_COMPONENT_SWIZZLE .bgra  
 		#define FMANUALFETCH_COLOR_COMPONENT_SWIZZLE .bgra
 	#else 
@@ -478,7 +478,7 @@
 		#define FMANUALFETCH_COLOR_COMPONENT_SWIZZLE .bgra
 	#endif
 
-	#if COMPILER_GLSL || COMPILER_GLSL_ES3_1
+	#if COMPILER_GLSL || COMPILER_GLSL_ES3_1 || COMPILER_WEBGL2
 		// A8 textures when sampled have their component in R
 		#define A8_SAMPLE_MASK .r
 	#endif

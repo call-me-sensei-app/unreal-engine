@@ -456,6 +456,7 @@ namespace UnrealBuildTool
 		/// <summary>The target receipt property that says whether the build has ICU ("true" or "false"); Core's rules add it, and the
 		/// Wasm staging (WasmPlatform.Automation.cs) reads it by this name</summary>
 		const string WasmICUReceiptProperty = "WasmICU";
+		const string WasmWebGL2FallbackReceiptProperty = "WasmWebGL2Fallback";
 
 		public override void ModifyModuleRulesForActivePlatform(string ModuleName, ModuleRules Rules, ReadOnlyTargetRules Target)
 		{
@@ -473,6 +474,7 @@ namespace UnrealBuildTool
 				Rules.PrivateIncludePaths.Add(DirectoryReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "system", "lib").FullName);
 				// Staging reads this from the receipt (WasmPlatform.Automation.cs): a build without ICU uses only the invariant culture
 				Rules.AdditionalPropertiesForReceipt.Add(WasmICUReceiptProperty, Target.bCompileICU ? "true" : "false");
+				Rules.AdditionalPropertiesForReceipt.Add(WasmWebGL2FallbackReceiptProperty, Target.WasmPlatform.bCompileWebGL2Fallback ? "true" : "false");
 			}
 			// Here, while UBT sets up the modules of a build, and not in ValidateTarget, which also runs for targets UBT does not build
 			// (-TargetType=, -Clean). An exception from here reaches the user as it is, before UHT or any compile

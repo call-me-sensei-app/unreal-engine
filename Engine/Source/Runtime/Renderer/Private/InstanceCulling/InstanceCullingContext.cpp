@@ -283,6 +283,8 @@ void FInstanceCullingContext::ResetCommands(int32 MaxNumCommands)
 	const bool bWebGL2CpuUpload = bUsesUniformBufferView && IsWebGL2ShaderPlatform(ShaderPlatform);
 	CpuBatchedPrimitives.Empty(bWebGL2CpuUpload ? MaxNumCommands : 0);
 	CpuBatchedInstances.Empty(bWebGL2CpuUpload ? MaxNumCommands : 0);
+	CpuDrawInstanceCounts.Empty(bWebGL2CpuUpload ? MaxNumCommands : 0);
+	CpuDynamicPrimitiveCollector = nullptr;
 	TotalInstances = 0U;
 	TotalUniquePrimitives = 0U;
 	bHasAnyIndirectDraw = false;
@@ -1926,6 +1928,10 @@ void FInstanceCullingContext::SetupDrawCommands(
 				DrawCmd.InstanceDataByteOffset = StepInstanceDataOffsetBytes(CurrentNumDraws);
 				DrawCmd.PrimitiveDataByteOffset = TotalUniquePrimitives * BATCHED_PRIMITIVE_DATA_STRIDE;
 				InstanceIdOffsets.Emplace(GetInstanceIdNumElements());
+				if (bWebGL2CpuUpload)
+				{
+					CpuDrawInstanceCounts.Add(bSupportsGPUSceneInstancing ? 0u : MeshDrawCommand->NumInstances);
+				}
 			}
 			
 			// Record the last bucket ID (may be -1)
@@ -2005,7 +2011,10 @@ void FInstanceCullingContext::SetupDrawCommands(
 					{
 						const uint32 RunStart = VisibleMeshDrawCommand.RunArray[RunIdx * 2];
 						const uint32 RunEndIncl = VisibleMeshDrawCommand.RunArray[RunIdx * 2 + 1];
-						PushCpuInstances(RunStart, (RunEndIncl + 1u) - RunStart);
+						if (RunEndIncl >= RunStart)
+						{
+							PushCpuInstances(RunStart, (RunEndIncl - RunStart) + 1u);
+						}
 					}
 				}
 			}
@@ -2065,9 +2074,11 @@ void FInstanceCullingContext::SetupDrawCommands(
 			}
 
 			const uint32 NumInstancesAdded = TotalInstances - InstanceOffset;
-			if (bWebGL2CpuUpload && !bCompactedIntoPreviousDraw && MeshDrawCommand->NumInstances == 1 && NumInstancesAdded > 1)
+			if (bWebGL2CpuUpload && CpuDrawInstanceCounts.Num() > 0)
 			{
-				MeshDrawCommandInfos.Last().IndirectArgsOffsetOrNumInstances = FMath::Min(NumInstancesAdded, MaxInstanceBatchSize);
+				// Track exact total visible instances for this draw command (including compacted auto-instanced draws)
+				// so SubmitDrawCommands submits exact per-batch counts (e.g. 64 + 1 for 65 instances) and skips 0-instance draws.
+				CpuDrawInstanceCounts.Last() += NumInstancesAdded;
 			}
 			if (bCompactDrawInstances && NumInstancesAdded > 0)
 			{
@@ -2171,6 +2182,42 @@ void FInstanceCullingContext::SubmitDrawCommands(
 			, VisibleMeshDrawCommand.MeshDrawCommand->NumInstances * InstanceFactor
 		);
 #endif
+		const bool bWebGL2CpuBatches = !DrawCommandInfo.bUseIndirect && CpuDrawInstanceCounts.IsValidIndex(DrawCommandIndex);
+		if (bWebGL2CpuBatches)
+		{
+			const uint32 TotalCmdInstances = CpuDrawInstanceCounts[DrawCommandIndex] * InInstanceFactor;
+			if (TotalCmdInstances == 0u)
+			{
+				continue;
+			}
+			const uint32 BatchCap = FMath::Max<uint32>(1u, DrawCommandInfo.BatchDataStride / BATCHED_INSTANCE_DATA_STRIDE);
+			FMeshDrawCommand CpuCmdCopy;
+			const FMeshDrawCommand* CmdToSubmit = VisibleMeshDrawCommand.MeshDrawCommand;
+			if (CmdToSubmit->NumInstances != 1u)
+			{
+				CpuCmdCopy = *CmdToSubmit;
+				CpuCmdCopy.NumInstances = 1u;
+				CmdToSubmit = &CpuCmdCopy;
+			}
+			uint32 Remaining = TotalCmdInstances;
+			const uint32 FirstBatchCount = FMath::Min(Remaining, BatchCap);
+			const bool bAllowSkipDrawCommand = true;
+			if (FMeshDrawCommand::SubmitDrawBegin(*CmdToSubmit, GraphicsMinimalPipelineStateSet, SceneArgs, FirstBatchCount, RHICmdList, StateCache, bAllowSkipDrawCommand))
+			{
+				FMeshDrawCommand::SubmitDrawEnd(*CmdToSubmit, SceneArgs, FirstBatchCount, RHICmdList);
+				Remaining -= FirstBatchCount;
+				for (uint32 BatchIdx = 1; BatchIdx < DrawCommandInfo.NumBatches && Remaining > 0u; ++BatchIdx)
+				{
+					SceneArgs.PrimitiveIdOffset += DrawCommandInfo.BatchDataStride;
+					SceneArgs.BatchedInstanceDataOffset += DrawCommandInfo.BatchDataStride;
+					SceneArgs.IndirectArgsByteOffset += sizeof(FRHIDrawIndexedIndirectParameters);
+					const uint32 BatchCount = FMath::Min(Remaining, BatchCap);
+					FMeshDrawCommand::SubmitDrawEnd(*CmdToSubmit, SceneArgs, BatchCount, RHICmdList);
+					Remaining -= BatchCount;
+				}
+			}
+			continue;
+		}
 		const bool bAllowSkipDrawCommand = true;
 		if (FMeshDrawCommand::SubmitDrawBegin(*VisibleMeshDrawCommand.MeshDrawCommand, GraphicsMinimalPipelineStateSet, SceneArgs, InstanceFactor, RHICmdList, StateCache, bAllowSkipDrawCommand))
 		{

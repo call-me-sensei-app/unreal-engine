@@ -5,8 +5,13 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Misc/ConfigCacheIni.h"
+#if WITH_CURL
 #include "Curl/CurlHttp.h"
 #include "Curl/CurlHttpManager.h"
+#else
+#include "HttpManager.h"
+#include "NullHttp.h"
+#endif
 #include "Http.h"
 #include "WinHttp/Support/WinHttpTypes.h" // Always include for OS proxy settings
 
@@ -78,24 +83,36 @@ void FWindowsPlatformHttp::Init()
 
 	FGenericPlatformHttp::Init();
 
+#if WITH_CURL
 	FCurlHttpManager::InitCurl();
+#endif
 }
 
 void FWindowsPlatformHttp::Shutdown()
 {
+#if WITH_CURL
 	FCurlHttpManager::ShutdownCurl();
+#endif
 
 	FGenericPlatformHttp::Shutdown();
 }
 
 FHttpManager * FWindowsPlatformHttp::CreatePlatformHttpManager()
 {
+#if WITH_CURL
 	return new FCurlHttpManager();
+#else
+	return new FHttpManager();
+#endif
 }
 
 IHttpRequest* FWindowsPlatformHttp::ConstructRequest()
 {
+#if WITH_CURL
 	return new FCurlHttpRequest();
+#else
+	return new FNullHttpRequest();
+#endif
 }
 
 FString FWindowsPlatformHttp::GetMimeType(const FString& FilePath)
@@ -200,7 +217,11 @@ FString FWindowsPlatformHttp::GetConfiguredProxyAddress()
 
 bool FWindowsPlatformHttp::VerifyPeerSslCertificate(bool verify)
 {
+#if WITH_CURL
 	bool bPreviousValue = FCurlHttpManager::CurlRequestOptions.bVerifyPeer;
 	FCurlHttpManager::CurlRequestOptions.bVerifyPeer = verify;
 	return bPreviousValue;
+#else
+	return false;
+#endif
 }

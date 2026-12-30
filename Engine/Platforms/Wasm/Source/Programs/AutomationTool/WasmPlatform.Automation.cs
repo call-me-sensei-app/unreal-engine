@@ -3600,7 +3600,14 @@ public class WasmPlatform : Platform
 			}
 			else
 			{
-				bWebGL2Tier = bOn && bFiles;
+				// Only advertise WebGL2 fallback if the staged executable was also compiled with WebGL2RHI
+				bool bHasReceiptProp = SC.StageTargets.Any(x => x.Receipt.AdditionalProperties.Any(p => p.Name == "WasmWebGL2Fallback"));
+				bool bCompiledWebGL2 = !bHasReceiptProp || SC.StageTargets.Any(x => x.Receipt.AdditionalProperties.Any(p => p.Name == "WasmWebGL2Fallback" && String.Equals(p.Value, "true", StringComparison.OrdinalIgnoreCase)));
+				if (bOn && bFiles && !bCompiledWebGL2)
+				{
+					Logger.LogWarning("Wasm: SP_WEBGL2 shaders were cooked but the executable was built with -NoWasmWebGL2Fallback (WITH_WEBGL2_RHI=0); leaving webgl2 tier out of wasm-tiers.json");
+				}
+				bWebGL2Tier = bOn && bFiles && bCompiledWebGL2;
 			}
 		}
 		string Json = BuildTiersJson(bDeferredTier ? DeferredTierRequirements(Params, SC) : null, bDesktopTier ? DesktopTierRequirements : null, bWebGL2Tier);
@@ -3612,7 +3619,9 @@ public class WasmPlatform : Platform
 		{
 			string Html = System.IO.File.ReadAllText(StagedIndex.FullName);
 			string Cleaned = System.Text.RegularExpressions.Regex.Replace(Html, @"<meta\s+name=""ue-webgl2-fallback""[^>]*>\r?\n?", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-			string Updated = bWebGL2Tier ? Cleaned.Replace("</head>", "<meta name=\"ue-webgl2-fallback\" content=\"1\">\n</head>") : Cleaned;
+			string Updated = bWebGL2Tier
+				? System.Text.RegularExpressions.Regex.Replace(Cleaned, @"</head>", "<meta name=\"ue-webgl2-fallback\" content=\"1\">\n</head>", System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+				: Cleaned;
 			if (!String.Equals(Updated, Html, StringComparison.Ordinal))
 			{
 				System.IO.File.WriteAllText(StagedIndex.FullName, Updated, new UTF8Encoding(false));

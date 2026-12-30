@@ -610,7 +610,7 @@ namespace WebGL2Compiler
 	// so ESSL 300 packs only referenced UBO members starting at offset 0 instead of their C++ struct offsets.
 	// Use SPIRV-Reflect's exact Member.absolute_offset to sort and pad every layout(std140) uniform block
 	// to match UE's exact C++ uniform buffer layout byte-for-byte.
-	static void PadStd140UniformBlockLines(
+	static bool PadStd140UniformBlockLines(
 		TArray<FString>& Lines,
 		int32 HeaderLineIdx,
 		int32 OpenBraceLine,
@@ -622,7 +622,7 @@ namespace WebGL2Compiler
 		OutNewCloseBraceLine = CloseBraceLine;
 		if (!Binding || OpenBraceLine < 0 || CloseBraceLine <= OpenBraceLine + 1)
 		{
-			return;
+			return true;
 		}
 
 		TMap<FString, const SpvReflectBlockVariable*> MemberMap;
@@ -636,7 +636,7 @@ namespace WebGL2Compiler
 		}
 		if (MemberMap.Num() == 0)
 		{
-			return;
+			return true;
 		}
 
 		const bool bBlockRowMajor = Lines[HeaderLineIdx].Contains(TEXT("row_major"));
@@ -732,7 +732,7 @@ namespace WebGL2Compiler
 
 		if (!bAllResolved || Recs.Num() == 0)
 		{
-			return;
+			return Recs.Num() == 0;
 		}
 
 		Recs.Sort([](const FMemberRec& A, const FMemberRec& B)
@@ -747,6 +747,10 @@ namespace WebGL2Compiler
 		for (const FMemberRec& Rec : Recs)
 		{
 			const uint32 Natural = Align(Cursor, Rec.Align);
+			if (Natural > Rec.TargetOffset)
+			{
+				return false;
+			}
 			if (Natural < Rec.TargetOffset)
 			{
 				while ((Cursor % 16u) != 0 && Cursor + 4u <= Rec.TargetOffset)
@@ -772,6 +776,10 @@ namespace WebGL2Compiler
 					NewBody.Add(FString::Printf(TEXT("    uint _uepad_%d;"), PadIdx++));
 					Cursor += 4u;
 				}
+				if (Align(Cursor, Rec.Align) != Rec.TargetOffset)
+				{
+					return false;
+				}
 			}
 			NewBody.Add(Rec.OriginalLine);
 			Cursor = Rec.TargetOffset + Rec.OccupiedBytes;
@@ -782,6 +790,7 @@ namespace WebGL2Compiler
 		Lines.Insert(NewBody, OpenBraceLine + 1);
 		OutNewCloseBraceLine = OpenBraceLine + 1 + NewBody.Num();
 		InOutBlockSize = FMath::Max(InOutBlockSize, Align(Cursor, 16u));
+		return true;
 	}
 
 	static uint16 AppendBindingName(TArray<ANSICHAR>& NamesBlob, const FString& Name)
@@ -1232,7 +1241,13 @@ void CompileWebGL2Shader(const FShaderCompilerInput& Input, const FShaderPreproc
 
 					uint32 PaddedBlockSize = Info->Size;
 					int32 NewCloseBraceLine = CloseBraceLine;
-					PadStd140UniformBlockLines(Lines, LineIdx, OpenBraceLine, CloseBraceLine, Info->Binding, PaddedBlockSize, NewCloseBraceLine);
+					if (!PadStd140UniformBlockLines(Lines, LineIdx, OpenBraceLine, CloseBraceLine, Info->Binding, PaddedBlockSize, NewCloseBraceLine))
+					{
+						FinishWebGL2Stub(Input, Output, Stage, PriorErrorCount,
+							*FString::Printf(TEXT("UBO std140 padding unresolved for '%s'"), *BlockName),
+							bHasFinalBindings, KeptResourceTable, KeptCounts);
+						return;
+					}
 
 					FWebGL2ShaderBinding& Entry = ShaderBindings.AddDefaulted_GetRef();
 					Entry.Kind = EWebGL2BindingKind::UniformBuffer;

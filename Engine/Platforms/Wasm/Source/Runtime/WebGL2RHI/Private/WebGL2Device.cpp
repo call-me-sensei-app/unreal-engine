@@ -17,6 +17,7 @@
 DEFINE_LOG_CATEGORY(LogWebGL2);
 
 WEBGL2RHI_API std::atomic<int32> GWebGL2ErrorCount{ 0 };
+WEBGL2RHI_API std::atomic<uint64> GWebGL2RejectedDrawCount{ 0 };
 FWebGL2Executor GWebGL2Executor;
 FWebGL2DeviceState GWebGL2;
 FWebGL2DynamicRHI* GWebGL2RHI = nullptr;
@@ -69,13 +70,21 @@ bool FWebGL2Executor::IsExecutorThread() const
 void FWebGL2Executor::WakeUp()
 {
 #if PLATFORM_WASM
+	if (bStop.load(std::memory_order_acquire))
+	{
+		return;
+	}
 	if (!bDrainScheduled.exchange(true))
 	{
-		emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+		const int Ok = emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void*)
 			{
 				emscripten_set_timeout([](void*) { GWebGL2Executor.DrainFromEventLoop(); }, 0.0, nullptr);
 			}, nullptr);
+		if (!Ok)
+		{
+			bDrainScheduled.store(false);
+		}
 	}
 #endif
 }
@@ -83,7 +92,7 @@ void FWebGL2Executor::WakeUp()
 void FWebGL2Executor::DrainFromEventLoop()
 {
 	bDrainScheduled.store(false);
-	if (bWaitingForFrame || bStop.load())
+	if (bWaitingForFrame || bStop.load(std::memory_order_acquire))
 	{
 		return;
 	}
@@ -92,22 +101,28 @@ void FWebGL2Executor::DrainFromEventLoop()
 	while (Queue.Dequeue(Work))
 	{
 		Work();
+		if (bStop.load(std::memory_order_acquire))
+		{
+			return;
+		}
 		if (bYieldAfterCurrent)
 		{
 			bYieldAfterCurrent = false;
 			bWaitingForFrame = true;
+			const uint64 Gen = ++YieldGeneration;
 #if PLATFORM_WASM
 			// Yield to browser compositor so the presented WebGL2 canvas frame displays cleanly.
-			// Use setTimeout fallback in case requestAnimationFrame is throttled on hidden/headless tabs.
-			emscripten_request_animation_frame([](double, void*) -> EM_BOOL
+			// Generation token guarantees stale 100ms timeouts never resume a later frame early.
+			void* GenCookie = reinterpret_cast<void*>(UPTRINT(Gen));
+			emscripten_request_animation_frame([](double, void* UserData) -> EM_BOOL
 			{
-				GWebGL2Executor.OnFrameResume();
+				GWebGL2Executor.OnFrameResume(uint64(UPTRINT(UserData)));
 				return EM_FALSE;
-			}, nullptr);
-			emscripten_set_timeout([](void*)
+			}, GenCookie);
+			emscripten_set_timeout([](void* UserData)
 			{
-				GWebGL2Executor.OnFrameResume();
-			}, 100.0, nullptr);
+				GWebGL2Executor.OnFrameResume(uint64(UPTRINT(UserData)));
+			}, 100.0, GenCookie);
 #endif
 			return;
 		}
@@ -119,9 +134,9 @@ void FWebGL2Executor::DrainFromEventLoop()
 	}
 }
 
-void FWebGL2Executor::OnFrameResume()
+void FWebGL2Executor::OnFrameResume(uint64 Gen)
 {
-	if (!bWaitingForFrame)
+	if (!bWaitingForFrame || Gen != YieldGeneration || bStop.load(std::memory_order_acquire))
 	{
 		return;
 	}
@@ -134,6 +149,10 @@ void FWebGL2Executor::OnFrameResume()
 
 void FWebGL2Executor::EnqueueAndWait(TUniqueFunction<void()>&& Work)
 {
+	if (bStop.load(std::memory_order_acquire))
+	{
+		return;
+	}
 	if (IsExecutorThread())
 	{
 		Work();
@@ -204,7 +223,7 @@ void WebGL2SetupPixelFormats()
 
 #if PLATFORM_WASM
 	auto Set = [](EPixelFormat PF, GLenum Internal, GLenum Srgb, GLenum UploadFmt, GLenum UploadType,
-		bool bRenderable, bool bCompressed = false, bool bDepth = false, bool bStencil = false, bool bInt = false, bool bF32 = false)
+		bool bRenderable, bool bCompressed = false, bool bDepth = false, bool bStencil = false, bool bInt = false, bool bF32 = false, bool bSignedInt = false)
 	{
 		FWebGL2FormatInfo& F = GWebGL2Formats[PF];
 		F.InternalFormat = Internal;
@@ -216,6 +235,7 @@ void WebGL2SetupPixelFormats()
 		F.bDepth = bDepth;
 		F.bStencil = bStencil;
 		F.bInteger = bInt;
+		F.bSignedInteger = bSignedInt;
 		F.bFloat32 = bF32;
 	};
 
@@ -264,15 +284,15 @@ void WebGL2SetupPixelFormats()
 	// Integer formats
 	Set(PF_R8_UINT, GL_R8UI, 0, GL_RED_INTEGER, GL_UNSIGNED_BYTE, true, false, false, false, true);
 	Set(PF_R8G8_UINT, GL_RG8UI, 0, GL_RG_INTEGER, GL_UNSIGNED_BYTE, true, false, false, false, true);
-	Set(PF_R8_SINT, GL_R8I, 0, GL_RED_INTEGER, GL_BYTE, true, false, false, false, true);
+	Set(PF_R8_SINT, GL_R8I, 0, GL_RED_INTEGER, GL_BYTE, true, false, false, false, true, false, true);
 	Set(PF_R16_UINT, GL_R16UI, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, true, false, false, false, true);
-	Set(PF_R16_SINT, GL_R16I, 0, GL_RED_INTEGER, GL_SHORT, true, false, false, false, true);
+	Set(PF_R16_SINT, GL_R16I, 0, GL_RED_INTEGER, GL_SHORT, true, false, false, false, true, false, true);
 	Set(PF_R16G16_UINT, GL_RG16UI, 0, GL_RG_INTEGER, GL_UNSIGNED_SHORT, true, false, false, false, true);
-	Set(PF_R16G16_SINT, GL_RG16I, 0, GL_RG_INTEGER, GL_SHORT, true, false, false, false, true);
+	Set(PF_R16G16_SINT, GL_RG16I, 0, GL_RG_INTEGER, GL_SHORT, true, false, false, false, true, false, true);
 	Set(PF_R16G16B16A16_UINT, GL_RGBA16UI, 0, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, true, false, false, false, true);
-	Set(PF_R16G16B16A16_SINT, GL_RGBA16I, 0, GL_RGBA_INTEGER, GL_SHORT, true, false, false, false, true);
+	Set(PF_R16G16B16A16_SINT, GL_RGBA16I, 0, GL_RGBA_INTEGER, GL_SHORT, true, false, false, false, true, false, true);
 	Set(PF_R32_UINT, GL_R32UI, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, true, false, false, false, true);
-	Set(PF_R32_SINT, GL_R32I, 0, GL_RED_INTEGER, GL_INT, true, false, false, false, true);
+	Set(PF_R32_SINT, GL_R32I, 0, GL_RED_INTEGER, GL_INT, true, false, false, false, true, false, true);
 	Set(PF_R32G32_UINT, GL_RG32UI, 0, GL_RG_INTEGER, GL_UNSIGNED_INT, true, false, false, false, true);
 	Set(PF_R32G32B32A32_UINT, GL_RGBA32UI, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, true, false, false, false, true);
 
@@ -324,11 +344,18 @@ void WebGL2SetupPixelFormats()
 		{
 			EPixelFormatCapabilities Caps = EPixelFormatCapabilities::Texture2D | EPixelFormatCapabilities::Texture3D
 				| EPixelFormatCapabilities::TextureCube | EPixelFormatCapabilities::TextureMipmaps
-				| EPixelFormatCapabilities::TextureLoad | EPixelFormatCapabilities::TextureSample
-				| EPixelFormatCapabilities::TextureFilterable;
+				| EPixelFormatCapabilities::TextureLoad | EPixelFormatCapabilities::TextureSample;
+			if (!GL.bInteger && (!GL.bFloat32 || GWebGL2.bFloatLinear))
+			{
+				Caps |= EPixelFormatCapabilities::TextureFilterable;
+			}
 			if (GL.bRenderable && !GL.bDepth)
 			{
-				Caps |= EPixelFormatCapabilities::RenderTarget | EPixelFormatCapabilities::TextureBlendable;
+				Caps |= EPixelFormatCapabilities::RenderTarget;
+				if (!GL.bInteger && (!GL.bFloat32 || GWebGL2.bFloatBlend))
+				{
+					Caps |= EPixelFormatCapabilities::TextureBlendable;
+				}
 			}
 			if (GL.bDepth || GL.bStencil)
 			{
@@ -480,7 +507,7 @@ void FWebGL2DynamicRHI::Init()
 	GRHINeedsExtraDeletionLatency = true;
 	GRHISupportsParallelRHIExecute = false;
 	GRHISupportsMultithreadedResources = true;
-	GRHISupportsAsyncTextureCreation = true;
+	GRHISupportsAsyncTextureCreation = false;
 	GRHISupportsFirstInstance = true;
 	GRHISupportsDynamicResolution = false;
 	GSupportsShaderFramebufferFetch = false;
@@ -488,7 +515,7 @@ void FWebGL2DynamicRHI::Init()
 	GSupportsTimestampRenderQueries = false;
 	GSupportsVolumeTextureRendering = false;
 	GRHISupportsExactOcclusionQueries = false;
-	GRHISupportsTextureStreaming = true;
+	GRHISupportsTextureStreaming = false; // WebGL2 lacks GPU-to-GPU compressed mip copies for streaming reallocations
 	GRHIRequiresWholeBlockTextureSizes = true;
 	GRHISupportsMSAADepthSampleAccess = false;
 	GSupportsRenderTargetFormat_PF_FloatRGBA = GWebGL2.bColorBufferFloat || GWebGL2.bColorBufferHalfFloat;
@@ -523,9 +550,9 @@ void FWebGL2DynamicRHI::Init()
 
 void FWebGL2DynamicRHI::Shutdown()
 {
-	GIsRHIInitialized = false;
 	GWebGL2Executor.EnqueueAndWait([]()
 	{
+		WebGL2ShutdownExecState();
 #if PLATFORM_WASM
 		if (GWebGL2.Context > 0)
 		{
@@ -534,6 +561,7 @@ void FWebGL2DynamicRHI::Shutdown()
 		}
 #endif
 	});
+	GIsRHIInitialized = false;
 	GWebGL2Executor.Stop();
 	delete Context;
 	Context = nullptr;
@@ -542,10 +570,17 @@ void FWebGL2DynamicRHI::Shutdown()
 
 void FWebGL2DynamicRHI::RHIBlockUntilGPUIdle()
 {
+	if (!GIsRHIInitialized || GWebGL2Executor.IsStopped())
+	{
+		return;
+	}
 	GWebGL2Executor.EnqueueAndWait([]()
 	{
 #if PLATFORM_WASM
-		glFlush();
+		if (GWebGL2.Context > 0)
+		{
+			glFinish();
+		}
 #endif
 	});
 }

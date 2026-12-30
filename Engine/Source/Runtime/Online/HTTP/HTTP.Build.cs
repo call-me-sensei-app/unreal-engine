@@ -46,7 +46,7 @@ public class HTTP : ModuleRules
 		}
 	}
 
-	protected virtual bool bPlatformSupportsXCurl { get { return Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) && Target.WindowsPlatform.bUseXCurl; } }
+	protected virtual bool bPlatformSupportsXCurl { get { return Target.bCompileNetworking && Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) && Target.WindowsPlatform.bUseXCurl; } }
 	protected virtual bool bPlatformSupportsCurlMultiSocket { get { return !bPlatformSupportsXCurl; } }
 	protected virtual bool bPlatformSupportsVerbConnect { get { return !bPlatformSupportsXCurl; } }
 	protected virtual bool bPlatformSupportsVerbTrace { get { return true; } }

@@ -521,7 +521,7 @@ FScreenPassTexture MegaLights::AddVisualizePass(
 	}
 
 	return MoveTemp(Output);
-}		
+}
 #if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
 #undef UE_DISABLE_SHADER_REGISTRATION
 #define UE_DISABLE_SHADER_REGISTRATION 0

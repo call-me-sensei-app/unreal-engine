@@ -224,12 +224,25 @@ window.ueCompat = (() => {
   const noPthread = setting('ue-no-pthread', '0') === '1';
   const webgl2FallbackEnabled = () => setting('ue-webgl2-fallback', '0') === '1';
   let webgl2SupportCached = null;
-  function hasWebGL2() {
-    if (webgl2SupportCached !== null) return webgl2SupportCached;
+  let webgl2FeaturesCached = null;
+  function probeWebGL2Context() {
+    if (webgl2SupportCached !== null) return { ok: webgl2SupportCached, features: webgl2FeaturesCached };
+    const feats = new Set();
     try {
       const c = document.createElement('canvas');
       const gl = c.getContext('webgl2');
       if (gl) {
+        if (gl.getExtension('WEBGL_compressed_texture_s3tc') && gl.getExtension('EXT_texture_compression_rgtc') && gl.getExtension('EXT_texture_compression_bptc')) {
+          feats.add('texture-compression-bc');
+          feats.add('texture-compression-bc-sliced-3d');
+        }
+        if (gl.getExtension('WEBGL_compressed_texture_astc')) {
+          feats.add('texture-compression-astc');
+          feats.add('texture-compression-astc-sliced-3d');
+        }
+        if (gl.getExtension('WEBGL_compressed_texture_etc')) {
+          feats.add('texture-compression-etc2');
+        }
         const lose = gl.getExtension('WEBGL_lose_context');
         if (lose) lose.loseContext();
         webgl2SupportCached = true;
@@ -239,7 +252,20 @@ window.ueCompat = (() => {
     } catch (e) {
       webgl2SupportCached = false;
     }
-    return webgl2SupportCached;
+    webgl2FeaturesCached = feats;
+    return { ok: webgl2SupportCached, features: webgl2FeaturesCached };
+  }
+  function hasWebGL2() { return probeWebGL2Context().ok; }
+  function pickWebGL2TextureSet(forcedSet) {
+    if (!textureSets.length) return { ok: true, set: null };
+    const { ok, features } = probeWebGL2Context();
+    if (!ok) return { ok: false, set: null };
+    const candidates = forcedSet ? textureSets.filter((s) => s.name === forcedSet) : textureSets;
+    const fits = (s) => s.features.every((f) => features.has(f));
+    const handheldNow = browser().mobile;
+    const astcFirst = handheldNow && !forcedSet ? candidates.find((s) => s.features.includes('texture-compression-astc') && fits(s)) || null : null;
+    const chosen = astcFirst || candidates.find(fits) || null;
+    return { ok: !!chosen, set: chosen };
   }
   function tests() {
     const b = browser();
@@ -284,7 +310,7 @@ window.ueCompat = (() => {
       { id: 'secure_context', pass: !!window.isSecureContext,
         message: 'Open the game over https or from localhost: browsers turn off WebGPU and shared memory on plain http pages.' },
       { id: 'webassembly', pass: typeof WebAssembly === 'object', message: line('This browser has no WebAssembly.') },
-      { id: 'apple_version', pass: !appleOld || (canFallbackWebGL2 && (!navigator.gpu || wantsWebGL2)), message: appleUpdate(b, version) },
+      { id: 'apple_version', pass: !appleOld || canFallbackWebGL2, message: appleUpdate(b, version) },
       // (Safari's and iOS's hint for a build that is not lowered states the Memory64 fact itself)
       { id: 'memory64', pass: lowered || validates(memory64), message: !lowered && (b.os === 'iOS' || b.name === 'Safari') ? browserHint : line('This browser has no 64-bit WebAssembly memory (Memory64).') },
       { id: 'threads', pass: noPthread || validates(lowered ? memory32Threads : memory64Threads), message: line('This browser cannot share WebAssembly memory between threads.') },
@@ -303,7 +329,7 @@ window.ueCompat = (() => {
             : line('This browser has no WebGPU.') },
       { id: 'mobile', pass: !(policy.mobile === 'block' && b.mobile),
         message: 'This game needs a desktop or laptop computer: phones and tablets are not supported.' },
-      { id: 'chromium_version', pass: !chromiumOld || (canFallbackWebGL2 && (!navigator.gpu || wantsWebGL2)),
+      { id: 'chromium_version', pass: !chromiumOld || canFallbackWebGL2,
         message: 'This browser is too old for the game (its engine is Chromium ' + chromium + '; the game needs ' + MIN_CHROMIUM + ' or later). ' + updateChromium },
     ];
   }
@@ -450,40 +476,50 @@ window.ueCompat = (() => {
   function probe() {
     if (probed) return probed;
     probed = (async () => {
-      const canWebGL2Fallback = async () => {
-        if (!hasWebGL2()) return false;
-        if (webgl2FallbackEnabled()) return true;
-        const s = await tiers().catch(() => ({}));
-        return stageHas(s).webgl2;
-      };
-      if (!navigator.gpu) {
-        resolveSet(null);
-        if (await canWebGL2Fallback()) {
-          const seen = rendering();
-          console.log('WEB_COMPAT no WebGPU API: auto-falling back to WebGL2' + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
-          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+      const forcedSetEarly = new URLSearchParams(location.search).get('textures');
+      const tryWebGL2Fallback = async (reason) => {
+        if (!hasWebGL2()) return null;
+        let allowed = webgl2FallbackEnabled();
+        if (!allowed) {
+          const s = await tiers().catch(() => ({}));
+          allowed = stageHas(s).webgl2;
         }
+        if (!allowed) return null;
+        const pickedSet = pickWebGL2TextureSet(forcedSetEarly);
+        if (!pickedSet.ok) return null;
+        resolveSet(pickedSet.set);
+        const seen = rendering();
+        console.log('WEB_COMPAT ' + reason + ': auto-falling back to WebGL2' + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
+        return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+      };
+      // Old Chromium (< MIN_CHROMIUM) or old Safari/iOS WebGPU engines bypass WebGPU and route straight to WebGL2 when staged
+      const bNow = browser();
+      const appleOldNow = ((bNow.name === 'Safari' && bNow.os === 'macOS') || bNow.os === 'iOS') && bNow.webkit > 0 && bNow.webkit < 26;
+      const chromNow = bNow.os !== 'iOS' && bNow.name !== 'Firefox' && bNow.name !== 'Safari' ? Number((bNow.ua.match(/Chrome\/(\d+)/) || [])[1]) || 0 : 0;
+      const chromOldNow = chromNow > 0 && chromNow < MIN_CHROMIUM;
+      if (appleOldNow || chromOldNow) {
+        const fb = await tryWebGL2Fallback(chromOldNow ? ('Chromium ' + chromNow + ' < ' + MIN_CHROMIUM) : ('Safari/iOS ' + bNow.webkit + ' < 26'));
+        if (fb) return fb;
+      }
+      if (!navigator.gpu) {
+        const fb = await tryWebGL2Fallback('no WebGPU API');
+        if (fb) return fb;
+        resolveSet(null);
         return { message: 'This browser has no WebGPU.', adapter: null };
       }
       let adapter = null;
       try {
         adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       } catch (e) {
+        const fb = await tryWebGL2Fallback('WebGPU adapter error (' + e + ')');
+        if (fb) return fb;
         resolveSet(null);
-        if (await canWebGL2Fallback()) {
-          const seen = rendering();
-          console.log('WEB_COMPAT WebGPU adapter error (' + e + '): auto-falling back to WebGL2');
-          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
-        }
         return { message: 'The browser refused a WebGPU adapter: ' + e, adapter: null };
       }
       if (!adapter) {
+        const fb = await tryWebGL2Fallback('no WebGPU adapter');
+        if (fb) return fb;
         resolveSet(null);
-        if (await canWebGL2Fallback()) {
-          const seen = rendering();
-          console.log('WEB_COMPAT no WebGPU adapter: auto-falling back to WebGL2' + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
-          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
-        }
         // the browser's GPU page; none for a browser that is not Chromium or Firefox (Safari, an unknown one)
         const page = browser().name === 'Firefox' ? 'about:support' : browser().name === 'Edge' ? 'edge://gpu'
           : /^(Chrome|Chromium)$/.test(browser().name) ? 'chrome://gpu' : '';
@@ -605,10 +641,9 @@ window.ueCompat = (() => {
       }
       // ?bench=: the bench page prepares its script before the game starts (wasm-bench.js)
       if (!message && window.ueBench) message = await window.ueBench.wait;
-      if (message && !forcedSet && !window.ueBench && await canWebGL2Fallback()) {
-        const seen = rendering();
-        console.log('WEB_COMPAT WebGPU unusable (' + message + '): auto-falling back to WebGL2');
-        return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+      if (message && !forcedSet && !window.ueBench) {
+        const fb = await tryWebGL2Fallback('WebGPU unusable (' + message + ')');
+        if (fb) return fb;
       }
       return { message, adapter: summary, ...(kind ? { kind } : {}) };
     })();
@@ -987,8 +1022,9 @@ window.ueCompat = (() => {
     const { sm5, deferred, webgl2 } = stageHas(stage);
     const unknown = keepUnknown && !!stage && !!stage.unread;
     if (choice === 'webgl2') {
-      if (webgl2 || unknown) return { tier: 'webgl2', why: label };
-      return { tier: 'forward', why: 'this build has no WebGL2 fallback renderer' };
+      if (!webgl2 && !unknown) return { tier: 'forward', why: 'this build has no WebGL2 fallback renderer' };
+      if (!hasWebGL2()) return { tier: 'forward', why: 'this browser has no WebGL2 context' };
+      return { tier: 'webgl2', why: label };
     }
     const fell = gpuFallback();
     if (choice !== 'forward' && fell) return { tier: 'forward', why: fallbackWhy(fell) };
@@ -1029,7 +1065,11 @@ window.ueCompat = (() => {
     const deferredTier = (why) => (deferredShort.length ? forward(why + '; the GPU lacks the deferred renderer\'s ' + deferredShort.join(', '))
       : { tier: 'deferred', preset: mobileStep ? mobileStep.preset : null, why });
     const desktop = (why) => ({ tier: 'desktop', preset: (desktopTiers.find(t => ms <= t.ms) || desktopTiers[desktopTiers.length - 1]).preset, why });
-    if (choice === 'webgl2' && webgl2) return { tier: 'webgl2', preset: null, why: query.get('tier') ? '?tier=webgl2' : 'chosen in the menu' };
+    if (choice === 'webgl2') {
+      if (!webgl2) return forward('this build has no WebGL2 fallback renderer');
+      if (!hasWebGL2()) return forward('this browser has no WebGL2 context');
+      return { tier: 'webgl2', preset: null, why: query.get('tier') ? '?tier=webgl2' : 'chosen in the menu' };
+    }
     if (!sm5 && !deferred) return forward('this build has the forward renderer only');
     const fell = gpuFallback();
     if (fell) return forward(fallbackWhy(fell));
@@ -1133,6 +1173,11 @@ window.ueCompat = (() => {
       return switches.concat(workerCap((own.unread || runningTier(switches) === 'desktop') && !setNoDesktop ? 'desktop' : 'deferred'));
     }
     const stage = await tiers();
+    if (gpu.webgl2 && stageHas(stage).webgl2) {
+      picked = { ...picked, tier: 'webgl2', why: 'no WebGPU adapter (auto WebGL2 fallback)' };
+      console.log('WEB_TIER ' + JSON.stringify(picked));
+      return tierArgs({ tier: 'webgl2' }, stage);
+    }
     // ?tier= as the player's pick resolves it (resolveChoice), with the RHI's requirements alone for the desktop tier (a harness
     // asks for the tier, not for the page's GPU class): ?tier=desktop on a stage or texture set ("@nodesktop") without the desktop
     // tier, or on an adapter short of it, runs deferred where the stage has it, outside Firefox, else forward; ?tier=deferred on an
@@ -1171,11 +1216,6 @@ window.ueCompat = (() => {
         if (gpu && gpu.webgl2 && stageHas(stage).webgl2) return ['-WebGL2', '-WebGPUNoSM5', '-WebGPUNoMobileDeferred'];
         return gpuFallback() || (set && set.mobileOnly) ? forwardArgs() : setNoDesktop ? ['-WebGPUNoSM5'] : [];
       }
-      if (set && set.mobileOnly) {
-        picked = { source: forced ? 'forced' : 'none', screen_percentage: forced, tier: 'forward', why: 'the ' + set.name + ' texture set has the forward renderer only' };
-        console.log('WEB_TIER ' + JSON.stringify(picked));
-        return (forced ? ['-WebScreenPercentage=' + forced] : []).concat(forwardArgs(), workerCap('forward'));
-      }
       if (ueHarnessRun && query.get('gpucheck') !== '1' && !benchMode) {
         if (forced) { picked = { source: 'forced', screen_percentage: forced }; return ['-WebScreenPercentage=' + forced].concat(await harnessTierArgs()); }
         return harnessTierArgs();
@@ -1186,9 +1226,9 @@ window.ueCompat = (() => {
       const { sm5, deferred, webgl2 } = stageHas(stage);
       const resolution = benchMode || query.get('gpucheck') === '1' || (document.querySelector('meta[name=ue-gpucheck]') || {}).content === '1';
       const spArgs = (sp) => (forced ? ['-WebScreenPercentage=' + forced] : resolution && sp ? ['-WebScreenPercentage=' + sp] : []);
-      // Auto WebGL2 fallback (or explicit ?tier=webgl2): skip WebGPU gpuBench completely and pass -WebGL2
+      // Auto WebGL2 fallback (or explicit ?tier=webgl2): check BEFORE set.mobileOnly so WebGL2 fallback is never hijacked into WebGPU forward
       const asked = chosenTier();
-      if (asked === 'webgl2' && webgl2) {
+      if (asked === 'webgl2' && webgl2 && hasWebGL2()) {
         const tier = { tier: 'webgl2', preset: null, why: query.get('tier') ? '?tier=webgl2' : 'chosen in the menu' };
         picked = { source: forced ? 'forced' : 'none', ...(forced ? { screen_percentage: forced } : {}), ...tier };
         console.log('WEB_TIER ' + JSON.stringify(picked));
@@ -1202,6 +1242,11 @@ window.ueCompat = (() => {
           console.log('WEB_TIER ' + JSON.stringify(picked));
           return spArgs(null).concat(tierArgs(tier, stage));
         }
+      }
+      if (set && set.mobileOnly) {
+        picked = { source: forced ? 'forced' : 'none', screen_percentage: forced, tier: 'forward', why: 'the ' + set.name + ' texture set has the forward renderer only' };
+        console.log('WEB_TIER ' + JSON.stringify(picked));
+        return (forced ? ['-WebScreenPercentage=' + forced] : []).concat(forwardArgs(), workerCap('forward'));
       }
       // No GPU check where nothing reads it: a forward-only stage, a tab after its GPU fallback, and a phone or tablet that asks
       // for no other tier (forward)

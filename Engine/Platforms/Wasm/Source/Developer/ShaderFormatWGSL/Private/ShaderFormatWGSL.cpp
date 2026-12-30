@@ -58,7 +58,7 @@ static const FName NAME_SF_WEBGPU_SM5(TEXT("SF_WEBGPU_SM5"));
 static const FName NAME_SF_WEBGPU_ES3_1_DEFERRED(TEXT("SF_WEBGPU_ES3_1_DEFERRED"));
 // The WebGL2 (ESSL 300) mobile forward fallback tier, SP_WEBGL2. Compiled by ShaderFormatWebGL2.cpp via SPIRV-Cross Essl 300.
 static const FName NAME_SF_WEBGL2(TEXT("SF_WEBGL2"));
-static const FGuid UE_SHADER_WEBGL2_VER = FGuid("A7E4C912-3B58-4F21-9D60-1E8A4B3C0005");
+static const FGuid UE_SHADER_WEBGL2_VER = FGuid("A7E4C912-3B58-4F21-9D60-1E8A4B3C0006");
 extern void CompileWebGL2Shader(const FShaderCompilerInput& Input, const FShaderPreprocessOutput& PreprocessOutput, FShaderCompilerOutput& Output);
 
 // Change to recompile every SF_WEBGPU_ES3_1 shader

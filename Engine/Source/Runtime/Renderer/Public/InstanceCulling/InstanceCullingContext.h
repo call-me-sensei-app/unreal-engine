@@ -372,6 +372,7 @@ public:
 	TArray<uint32, SceneRenderingAllocator> InstanceIdOffsets;
 	TArray<FCpuBatchedPrimitiveEntry, SceneRenderingAllocator> CpuBatchedPrimitives;
 	TArray<FCpuBatchedInstanceEntry, SceneRenderingAllocator> CpuBatchedInstances;
+	TArray<uint32, SceneRenderingAllocator> CpuDrawInstanceCounts;
 	const FGPUScenePrimitiveCollector* CpuDynamicPrimitiveCollector = nullptr;
 
 	TArray<FCompactionData, SceneRenderingAllocator> DrawCommandCompactionData;

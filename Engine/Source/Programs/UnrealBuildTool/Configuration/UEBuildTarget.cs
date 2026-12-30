@@ -2889,7 +2889,16 @@ namespace UnrealBuildTool
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileFreeType", Rules.bCompileFreeType ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHarfBuzz", Rules.bCompileHarfBuzz ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileICU", Rules.bCompileICU ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileUMG", Rules.bCompileUMG ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileCinematicCamera", Rules.bCompileCinematicCamera ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMobileForwardOnlyRenderer", Rules.bCompileMobileForwardOnlyRenderer ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileNanite", Rules.bCompileNanite ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVirtualShadowMaps", Rules.bCompileVirtualShadowMaps ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVirtualTexturing", Rules.bCompileVirtualTexturing ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHairStrands", Rules.bCompileHairStrands ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMegaLights", Rules.bCompileMegaLights ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileSubstrate", Rules.bCompileSubstrate ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHeterogeneousVolumes", Rules.bCompileHeterogeneousVolumes ? "true" : "false"));
 				bool bIsLibraryTarget = (Rules.Platform == UnrealTargetPlatform.IOS && Rules.IOSPlatform.bBuildAsLibrary)
 					|| (Rules.Platform == UnrealTargetPlatform.Android && Rules.AndroidPlatform.bBuildAsLibrary)
 					|| Rules.bShouldCompileAsDLL;
@@ -3183,18 +3192,21 @@ namespace UnrealBuildTool
 			// Cache module dependencies for StableTopologicalSort
 			UEBuildModule.CacheDependenciesForStableTopologicalSort(ModulesToGenerateHeadersFor);
 
-			// Prepare cached data for UHT header generation
-			using (UbtTracer.StartActiveSpan("UHTExecution.SetupUObjectModules()"))
+			// Prepare cached data for UHT header generation (only when CoreUObject is compiled in)
+			if (Rules.bCompileAgainstCoreUObject)
 			{
-				UHTExecution.SetupUObjectModules(
-					ModulesToGenerateHeadersFor,
-					Rules.Platform,
-					ProjectDescriptor,
-					Makefile.UObjectModules,
-					Makefile.UObjectModuleHeaders,
-					Makefile.ExecutableFile.Directory,
-					Rules.GeneratedCodeVersion,
-					MetadataCache);
+				using (UbtTracer.StartActiveSpan("UHTExecution.SetupUObjectModules()"))
+				{
+					UHTExecution.SetupUObjectModules(
+						ModulesToGenerateHeadersFor,
+						Rules.Platform,
+						ProjectDescriptor,
+						Makefile.UObjectModules,
+						Makefile.UObjectModuleHeaders,
+						Makefile.ExecutableFile.Directory,
+						Rules.GeneratedCodeVersion,
+						MetadataCache);
+				}
 			}
 
 			if (Rules.NativePointerMemberBehaviorOverride != null)
@@ -7242,7 +7254,17 @@ namespace UnrealBuildTool
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_MEDIA={0}", Rules.bCompileMedia ? 1 : 0));
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_AUDIO={0}", Rules.bCompileAudio ? 1 : 0));
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_NETWORKING={0}", Rules.bCompileNetworking ? 1 : 0));
-			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_MOBILE_FORWARD_ONLY_RENDERER={0}", Rules.bCompileMobileForwardOnlyRenderer ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_UMG={0}", Rules.bCompileUMG ? 1 : 0));
+			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_CINEMATIC_CAMERA={0}", Rules.bCompileCinematicCamera ? 1 : 0));
+
+			// Opt-in desktop renderer subsystem pruning (only emit =0 when disabled to avoid invalidating stock/Editor caches)
+			if (!Rules.bCompileNanite) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_NANITE=0"); }
+			if (!Rules.bCompileVirtualShadowMaps) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VIRTUAL_SHADOW_MAPS=0"); }
+			if (!Rules.bCompileVirtualTexturing) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VIRTUAL_TEXTURING=0"); }
+			if (!Rules.bCompileHairStrands) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_HAIR_STRANDS=0"); }
+			if (!Rules.bCompileMegaLights) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MEGALIGHTS=0"); }
+			if (!Rules.bCompileSubstrate) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_SUBSTRATE=0"); }
+			if (!Rules.bCompileHeterogeneousVolumes) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_HETEROGENEOUS_VOLUMES=0"); }
 
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_FNAME_OUTLINE_NUMBER={0}", Rules.bFNameOutlineNumber ? 1 : 0));
 

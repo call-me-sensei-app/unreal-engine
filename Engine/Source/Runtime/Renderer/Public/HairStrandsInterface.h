@@ -541,16 +541,32 @@ enum class EHairStrandsShaderType
 	All
 };
 
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_INLINE:UE_COMPILE_HAIR_STRANDS */
+FORCEINLINE bool IsHairStrandsSupported(EHairStrandsShaderType Type, EShaderPlatform Platform) { return false; }
+#else
 RENDERER_API bool IsHairStrandsSupported(EHairStrandsShaderType Type, EShaderPlatform Platform);
+#endif
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_INLINE:UE_COMPILE_HAIR_STRANDS */
+FORCEINLINE bool IsHairStrandsEnabled(EHairStrandsShaderType Type, EShaderPlatform Platform = EShaderPlatform::SP_NumPlatforms) { return false; }
+#else
 RENDERER_API bool IsHairStrandsEnabled(EHairStrandsShaderType Type, EShaderPlatform Platform = EShaderPlatform::SP_NumPlatforms);
+#endif
 
 RENDERER_API bool IsHairRayTracingEnabled();
 
 // Return true if hair simulation is enabled.
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_INLINE:UE_COMPILE_HAIR_STRANDS */
+FORCEINLINE bool IsHairStrandsSimulationEnable() { return false; }
+#else
 RENDERER_API bool IsHairStrandsSimulationEnable();
+#endif
 
 // Return true if hair binding is enabled (i.e., hair can be attached to skeletal mesh)
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_INLINE:UE_COMPILE_HAIR_STRANDS */
+FORCEINLINE bool IsHairStrandsBindingEnable() { return false; }
+#else
 RENDERER_API bool IsHairStrandsBindingEnable();
+#endif
 
 // Return true if strand reordering for compute raster continuous LOD is enabled
 RENDERER_API bool IsHairStrandContinuousDecimationReorderingEnabled();

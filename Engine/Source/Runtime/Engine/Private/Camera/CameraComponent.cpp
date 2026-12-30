@@ -4,7 +4,9 @@
 #include "Camera/CameraComponent.h"
 
 #include "Camera/CameraTypes.h"
+#if UE_WITH_CINEMATIC_CAMERA
 #include "CineCameraActor.h"
+#endif
 #include "SceneView.h"
 #include "UObject/ConstructorHelpers.h"
 #include "Engine/World.h"
@@ -436,6 +438,7 @@ void UCameraComponent::GetCameraView(float DeltaTime, FMinimalViewInfo& DesiredV
 			}
 		}
 	}
+#if UE_WITH_CINEMATIC_CAMERA
 	else if (TObjectPtr<ACineCameraActor> Cam = Cast<ACineCameraActor>(GetOwner()))
 	{
 		// TODO maybe we should do the lookat logic here instead?  Maybe with some blend amount if that can be determined.
@@ -445,6 +448,7 @@ void UCameraComponent::GetCameraView(float DeltaTime, FMinimalViewInfo& DesiredV
 			SetWorldRotation(Cam->LookatTrackingSettings.LastLookatTrackingRotation);
 		}
 	}
+#endif
 
 	if (bUseAdditiveOffset)
 	{

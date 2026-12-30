@@ -4,10 +4,13 @@
 #include "Subsystems/SubsystemBlueprintLibrary.h"
 
 #include "AudioDevice.h"
+#if UE_WITH_UMG
 #include "Blueprint/UserWidget.h"
+#endif
 #include "Components/ActorComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/GameInstance.h"
+#include "Engine/LocalPlayer.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
 #include "Subsystems/EngineSubsystem.h"
@@ -35,11 +38,14 @@
 {
 	const ULocalPlayer* LocalPlayer = nullptr;
 
+#if UE_WITH_UMG
 	if (const UUserWidget* UserWidget = Cast<UUserWidget>(ContextObject))
 	{
 		LocalPlayer = UserWidget->GetOwningLocalPlayer();
 	}
-	else if (const APlayerController* PlayerController = Cast<APlayerController>(ContextObject))
+	else
+#endif
+	if (const APlayerController* PlayerController = Cast<APlayerController>(ContextObject))
 	{
 		LocalPlayer = Cast<ULocalPlayer>(PlayerController->Player);
 	}

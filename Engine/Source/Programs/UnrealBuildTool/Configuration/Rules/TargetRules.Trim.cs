@@ -194,11 +194,47 @@ namespace UnrealBuildTool
 		public bool bCompileNetworking { get; set; } = true;
 
 		/// <summary>
+		/// Modular runtime component switch: include UMG (and its transitive MovieScene/MovieSceneTracks/Constraints/TimeManagement deps). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileUMG { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include CinematicCamera (and its transitive MovieScene/MovieSceneTracks deps). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileCinematicCamera { get; set; } = true;
+
+		/// <summary>
 		/// When true, compiles out desktop FDeferredShadingSceneRenderer instantiation so mobile forward-only targets
 		/// (e.g. low-spec Android / Wasm) do not carry unused desktop renderer code.
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileMobileForwardOnlyRenderer { get; set; } = false;
+
+		/// <summary>
+		/// Modular renderer subsystem switches (all default true for full stock/Editor parity; set false to dead-strip via LTO).
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileNanite { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileVirtualShadowMaps { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileVirtualTexturing { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileHairStrands { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileMegaLights { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileSubstrate { get; set; } = true;
+
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileHeterogeneousVolumes { get; set; } = true;
 
 		/// <summary>
 		/// Default dependency filter: drops a dependency on a plugin in <see cref="DisablePlugins"/> when
@@ -902,7 +938,16 @@ namespace UnrealBuildTool
 		public bool bCompileHarfBuzz => Inner.bCompileHarfBuzz;
 		public bool bCompileAudio => Inner.bCompileAudio;
 		public bool bCompileNetworking => Inner.bCompileNetworking;
+		public bool bCompileUMG => Inner.bCompileUMG;
+		public bool bCompileCinematicCamera => Inner.bCompileCinematicCamera;
 		public bool bCompileMobileForwardOnlyRenderer => Inner.bCompileMobileForwardOnlyRenderer;
+		public bool bCompileNanite => Inner.bCompileNanite;
+		public bool bCompileVirtualShadowMaps => Inner.bCompileVirtualShadowMaps;
+		public bool bCompileVirtualTexturing => Inner.bCompileVirtualTexturing;
+		public bool bCompileHairStrands => Inner.bCompileHairStrands;
+		public bool bCompileMegaLights => Inner.bCompileMegaLights;
+		public bool bCompileSubstrate => Inner.bCompileSubstrate;
+		public bool bCompileHeterogeneousVolumes => Inner.bCompileHeterogeneousVolumes;
 #pragma warning restore CS1591
 	}
 }

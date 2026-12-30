@@ -1796,6 +1796,10 @@ UEnum* UTexture::GetPixelFormatEnum()
 		FTopLevelAssetPath PixelFormatEnumPath(TEXT("/Script/CoreUObject"), TEXT("EPixelFormat"));
 		check(IsInGameThread());
 		PixelFormatEnum = FindObject<UEnum>(PixelFormatEnumPath);
+		if (PixelFormatEnum == nullptr)
+		{
+			PixelFormatEnum = StaticEnum<EPixelFormat>();
+		}
 		check(PixelFormatEnum);
 	}
 	return PixelFormatEnum;

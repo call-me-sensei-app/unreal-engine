@@ -53,8 +53,16 @@ enum class EStochasticLightingMode
 // Public MegaLights interface
 namespace MegaLights
 {
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS /* UE_OPTIN_INLINE:UE_COMPILE_MEGALIGHTS */
+	FORCEINLINE bool IsEnabled(const FSceneViewFamily& ViewFamily) { return false; }
+#else
 	bool IsEnabled(const FSceneViewFamily& ViewFamily);
+#endif
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS /* UE_OPTIN_INLINE:UE_COMPILE_MEGALIGHTS */
+	FORCEINLINE bool IsEnabledInProject(EShaderPlatform ShaderPlatform) { return false; }
+#else
 	bool IsEnabledInProject(EShaderPlatform ShaderPlatform);
+#endif
 
 	bool IsUsingClosestHZB(const FSceneViewFamily& ViewFamily);
 	bool IsUsingLightFunctions(const FSceneViewFamily& ViewFamily);
@@ -64,7 +72,11 @@ namespace MegaLights
 
 	EStochasticLightingMode GetStochasticLightingMode(const FSceneViewFamily& ViewFamily, uint8 LightType, bool bLightAllowsMegaLights, TEnumAsByte<EMegaLightsShadowMethod::Type> ShadowMethod);
 	bool UseHardwareRayTracing(const FSceneViewFamily& ViewFamily);
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS /* UE_OPTIN_INLINE:UE_COMPILE_MEGALIGHTS */
+	FORCEINLINE bool ShouldCompileShaders(EShaderPlatform ShaderPlatform) { return false; }
+#else
 	bool ShouldCompileShaders(EShaderPlatform ShaderPlatform);
+#endif
 	bool ShouldCompileShadersForReferenceMode(EShaderPlatform ShaderPlatform, bool HasEditorOnlyData);
 	bool ShouldCompileShadersForDebugMode(EShaderPlatform ShaderPlatform, bool HasEditorOnlyData);
 

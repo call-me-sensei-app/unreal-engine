@@ -32,9 +32,10 @@ public class HTTP : ModuleRules
 	{
 		get
 		{
-			return (Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) && !Target.WindowsPlatform.bUseXCurl) ||
+			return Target.bCompileNetworking && (
+				(Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) && !Target.WindowsPlatform.bUseXCurl) ||
 				Target.IsInPlatformGroup(UnrealPlatformGroup.Unix) ||
-				Target.IsInPlatformGroup(UnrealPlatformGroup.Android);
+				Target.IsInPlatformGroup(UnrealPlatformGroup.Android));
 		}
 	}
 	protected virtual bool bPlatformCurlReuseConnectionEnabledByDefault
@@ -91,9 +92,10 @@ public class HTTP : ModuleRules
 	{
 		get
 		{
-			return Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) ||
+			return Target.bCompileNetworking && (
+				Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) ||
 				Target.IsInPlatformGroup(UnrealPlatformGroup.Unix) ||
-				Target.IsInPlatformGroup(UnrealPlatformGroup.Android);
+				Target.IsInPlatformGroup(UnrealPlatformGroup.Android));
 		}
 	}
 

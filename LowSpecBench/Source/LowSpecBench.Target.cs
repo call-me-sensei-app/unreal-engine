@@ -11,7 +11,15 @@ public class LowSpecBenchTarget : TargetRules
 		Type = TargetType.Game;
 		DefaultBuildSettings = BuildSettingsVersion.V8;
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_9;
-		ApplyAutoTrimProfile();
+		string OverrideProfile = System.Environment.GetEnvironmentVariable("UE_TRIM_PROFILE");
+		if (!string.IsNullOrEmpty(OverrideProfile))
+		{
+			ApplyTrimProfile(OverrideProfile);
+		}
+		else
+		{
+			ApplyAutoTrimProfile();
+		}
 		bWriteSizeReport = true;
 		ExtraModuleNames.Add("LowSpecBench");
 	}

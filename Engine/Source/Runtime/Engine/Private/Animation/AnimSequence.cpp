@@ -46,7 +46,9 @@
 #include "Animation/AnimStreamable.h"
 #include "ProfilingDebugging/CookStats.h"
 #include "Animation/AnimationPoseData.h"
+#if WITH_EDITORONLY_DATA
 #include "ITimeManagementModule.h"
+#endif
 #include "Animation/SkeletonRemappingRegistry.h"
 #include "Animation/SkeletonRemapping.h"
 #include "Animation/Skeleton.h"

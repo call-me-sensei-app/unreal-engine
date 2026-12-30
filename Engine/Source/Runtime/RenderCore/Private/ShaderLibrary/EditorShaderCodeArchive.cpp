@@ -22,6 +22,7 @@
 #include "Serialization/CompactBinarySerialization.h"
 #include "Serialization/CompactBinaryWriter.h"
 #include "Shader.h"
+#include "ShaderCodeArchive.h"
 #include "ShaderCodeLibrary.h"
 #include "ShaderCompilerCore.h"
 #include "ShaderLibrary/ShaderCodeLibraryUtilities.h"
@@ -1118,6 +1119,35 @@ bool FEditorShaderCodeArchive::SaveToDisk(const FString& OutputDir, const FStrin
 			default:
 				checkNoEntry();
 				break;
+			}
+			// UE_UNCOMPRESS_LOOSE_WEBGPU_ARCHIVE: for loose WebGPU .ushaderbytecode archives (e.g. desktop SM5 global shaders),
+			// store raw uncompressed WGSL so HTTP Brotli-11 cross-compresses across shaders (~10-15x vs ~1.4x on Oodle)
+			// and browsers skip per-shader Oodle decompression at runtime.
+			if (FormatAndPlatformName.ToString().Contains(TEXT("WEBGPU")))
+			{
+				int32 DecompressedCount = 0;
+				for (int32 ShaderIdx = 0; ShaderIdx < ShaderCode.Num(); ++ShaderIdx)
+				{
+					FShaderCodeEntry& Entry = SerializedShaders.ShaderEntries[ShaderIdx];
+					if (Entry.IsCompressed())
+					{
+						const uint32 UncompSize = Entry.GetUncompressedSize();
+						FUniqueBuffer UncompBuf = FUniqueBuffer::Alloc(UncompSize);
+						ShaderCodeArchive::DecompressShaderWithOodle(
+							static_cast<uint8*>(UncompBuf.GetData()),
+							UncompSize,
+							static_cast<const uint8*>(ShaderCode[ShaderIdx].GetData()),
+							Entry.Size);
+						ShaderCode[ShaderIdx] = UncompBuf.MoveToShared();
+						Entry.Size = UncompSize;
+						++DecompressedCount;
+					}
+				}
+				if (DecompressedCount > 0)
+				{
+					UE_LOG(LogShaderLibrary, Display, TEXT("Stored %d loose WebGPU shaders uncompressed in %s-%s for HTTP Brotli cross-compression."),
+						DecompressedCount, *LibraryName, *FormatAndPlatformName.ToString());
+				}
 			}
 			SerializedShaders.Finalize();
 

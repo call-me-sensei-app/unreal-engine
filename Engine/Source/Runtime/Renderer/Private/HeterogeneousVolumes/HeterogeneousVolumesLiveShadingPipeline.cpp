@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 #include "CoreMinimal.h"
 #include "BlueNoise.h"
 #include "Containers/ArrayView.h"
@@ -3632,3 +3639,9 @@ void RenderVolumetricShadowMaskForLight(
 		ScreenShadowMaskTexture = VolumetricShadowMaskTexture;
 	}
 }
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif

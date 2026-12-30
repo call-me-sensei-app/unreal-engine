@@ -1,0 +1,2 @@
+# Native UFUNCTIONs called dynamically by LowSpecBench
+HandleEmbedHostMessage

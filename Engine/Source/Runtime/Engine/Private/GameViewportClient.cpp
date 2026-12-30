@@ -47,7 +47,9 @@
 #include "Components/BrushComponent.h"
 #include "Engine/GameEngine.h"
 #include "Logging/MessageLog.h"
+#if UE_WITH_UMG
 #include "Blueprint/UserWidget.h"
+#endif
 #include "GameFramework/GameUserSettings.h"
 #include "Engine/CoreSettings.h"
 #include "Engine/UserInterfaceSettings.h"
@@ -1181,6 +1183,7 @@ void UGameViewportClient::AddSoftwareCursor(EMouseCursor::Type Cursor, const FSo
 
 void UGameViewportClient::SetSoftwareCursorFromClassPath(EMouseCursor::Type Cursor, const FSoftClassPath & CursorClass)
 {
+#if UE_WITH_UMG
 	if (CursorClass.IsValid())
 	{
 		if (UClass* Class = CursorClass.TryLoadClass<UUserWidget>())
@@ -1197,6 +1200,7 @@ void UGameViewportClient::SetSoftwareCursorFromClassPath(EMouseCursor::Type Curs
 	{
 		FMessageLog("PIE").Warning(LOCTEXT("SetSoftwareCursorFromClassPath:InvalidClass", "UGameViewportClient::SetSoftwareCursorFromClassPath: Invalid class specified."));
 	}
+#endif
 }
 
 void UGameViewportClient::SetSoftwareCursorWidget(EMouseCursor::Type InCursorType, TSharedPtr<SWidget> CursorWidgetPtr)
@@ -1213,6 +1217,7 @@ void UGameViewportClient::SetSoftwareCursorWidget(EMouseCursor::Type InCursorTyp
 
 void UGameViewportClient::SetSoftwareCursorWidget(EMouseCursor::Type InCursorType, class UUserWidget* UserWidget)
 {
+#if UE_WITH_UMG
 	if (UserWidget)
 	{
 		SetSoftwareCursorWidget(InCursorType, UserWidget->TakeWidget());
@@ -1221,6 +1226,9 @@ void UGameViewportClient::SetSoftwareCursorWidget(EMouseCursor::Type InCursorTyp
 	{
 		CursorWidgets.Remove(InCursorType);
 	}
+#else
+	CursorWidgets.Remove(InCursorType);
+#endif
 }
 
 TSharedPtr<SWidget> UGameViewportClient::GetSoftwareCursorWidget(EMouseCursor::Type Cursor) const
@@ -1243,11 +1251,13 @@ bool UGameViewportClient::HasSoftwareCursor(EMouseCursor::Type Cursor) const
 
 void UGameViewportClient::AddCursorWidget(EMouseCursor::Type Cursor, class UUserWidget* CursorWidget)
 {
+#if UE_WITH_UMG
 	// We set it only when it's not null to be on parity with the behavior we had before deprecation.
 	if (CursorWidget)
 	{
 		SetSoftwareCursorWidget(Cursor, CursorWidget->TakeWidget());
 	}
+#endif
 }
 
 TOptional<TSharedRef<SWidget>> UGameViewportClient::MapCursor(FViewport* InViewport, const FCursorReply& CursorReply)

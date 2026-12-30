@@ -6,7 +6,9 @@
 #include "CoreTypes.h"
 #include "CoreMinimal.h"
 #include "Features/IModularFeature.h"
+#if WITH_COREUOBJECT
 #include "UObject/SoftObjectPtr.h"
+#endif
 
 enum EShaderPlatform : uint16;
 
@@ -38,5 +40,7 @@ public:
 	 * Returns a default mesh deformer. 
 	 * This can allow a mesh deformer plugin to automatically replace the UE fixed function animation path.
 	 */
+#if WITH_COREUOBJECT
 	virtual TObjectPtr<class UMeshDeformer> GetDefaultMeshDeformer(FDefaultMeshDeformerSetup const& Setup) = 0;
+#endif
 };

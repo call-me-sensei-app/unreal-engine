@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 #include "MegaLights.h"
 #include "MegaLightsInternal.h"
 #include "MegaLights/MegaLightsViewFamilyConfig.h"
@@ -503,10 +510,15 @@ namespace MegaLights
 	constexpr int32 VisibleLightHashSize = 4;
 	constexpr int32 HiddenLightHashSize = 2;
 
+#if !defined(UE_COMPILE_MEGALIGHTS) || UE_COMPILE_MEGALIGHTS /* UE_OPTIN_CPP */
 	bool ShouldCompileShaders(EShaderPlatform ShaderPlatform)
 	{
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return false;
+#endif
 		return ShouldCompileMegaLightsShaders(ShaderPlatform);
 	}
+#endif
 
 	bool IsRequested(const FSceneViewFamily& ViewFamily)
 	{
@@ -522,8 +534,12 @@ namespace MegaLights
 		return CVarMegaLightsAllowWithoutHardwareRayTracing.GetValueOnRenderThread() != 0;
 	}
 
+#if !defined(UE_COMPILE_MEGALIGHTS) || UE_COMPILE_MEGALIGHTS /* UE_OPTIN_CPP */
 	bool IsEnabled(const FSceneViewFamily& ViewFamily)
 	{
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return false;
+#endif
 		const bool bHasTracingBackend = IsHardwareRayTracingSupported(ViewFamily)
 			|| (IsAllowWithoutHardwareRayTracing()
 				&& GRHISupportsWaveOperations
@@ -533,13 +549,19 @@ namespace MegaLights
 			&& bHasTracingBackend
 			&& !LumenPT::IsEnabledForDirectLighting(ViewFamily);
 	}
+#endif
 
+#if !defined(UE_COMPILE_MEGALIGHTS) || UE_COMPILE_MEGALIGHTS /* UE_OPTIN_CPP */
 	bool IsEnabledInProject(EShaderPlatform ShaderPlatform)
 	{
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return false;
+#endif
 		return ShouldCompileShaders(ShaderPlatform)
 			&& CVarMegaLightsAllowed.GetValueOnRenderThread() != 0
 			&& CVarMegaLightsProjectSetting.GetValueOnRenderThread() != 0;
 	}
+#endif
 
 	EPixelFormat GetLightingDataFormat()
 	{
@@ -667,12 +689,18 @@ namespace MegaLights
 
 	bool ShouldCompileShadersForReferenceMode(EShaderPlatform InPlatform, bool bHasEditorOnlyData)
 	{
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return false;
+#endif
 		// Only compile reference mode on PC platform
 		return IsPCPlatform(InPlatform) && bHasEditorOnlyData;
 	}
 
 	bool ShouldCompileShadersForDebugMode(EShaderPlatform InPlatform, bool bHasEditorOnlyData)
 	{
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return false;
+#endif
 		// Keep ShaderPrint debug permutations on PC/Editor, strip them from cooked mobile shader libraries
 		return IsPCPlatform(InPlatform) || bHasEditorOnlyData;
 	}
@@ -2680,3 +2708,9 @@ namespace MegaLights
 		return bHasWarning;
 	}
 }
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif

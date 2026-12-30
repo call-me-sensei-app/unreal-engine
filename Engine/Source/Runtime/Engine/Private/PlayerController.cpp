@@ -1259,6 +1259,7 @@ AHUD* APlayerController::GetHUD() const
 	return MyHUD;
 }
 
+#if UE_WITH_UMG
 void APlayerController::SetMouseCursorWidget(EMouseCursor::Type Cursor, class UUserWidget* CursorWidget)
 {
 	ULocalPlayer* LocalPlayer = Cast<ULocalPlayer>(Player);
@@ -1267,6 +1268,7 @@ void APlayerController::SetMouseCursorWidget(EMouseCursor::Type Cursor, class UU
 		LocalPlayer->ViewportClient->SetSoftwareCursorWidget(Cursor, CursorWidget);
 	}
 }
+#endif
 
 void APlayerController::GetViewportSize(int32& SizeX, int32& SizeY) const
 {

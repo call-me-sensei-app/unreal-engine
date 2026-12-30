@@ -4,7 +4,16 @@
 #pragma once
 
 #include "Misc/EnumRange.h"
+#if WITH_COREUOBJECT
 #include "VirtualTextureEnum.generated.h"
+#else
+#ifndef UENUM
+#define UENUM(...)
+#endif
+#ifndef UMETA
+#define UMETA(...)
+#endif
+#endif
 
 /** Enumeration of the priority assigned to a given virtual texture producer. Must match EVTProducerPriority in RenderCore (they are duplicate because RenderCore cannot declare UENUMs) */
 UENUM()

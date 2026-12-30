@@ -471,9 +471,21 @@ RENDERCORE_API void QuantizeSceneBufferSize(const FIntPoint& InBufferSize, FIntP
 /**
 * Checks if virtual texturing enabled and supported
 */
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_TEXTURING */
+FORCEINLINE bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform) { return false; }
+#else
 RENDERCORE_API bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform);
+#endif
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_TEXTURING */
+FORCEINLINE bool UseVirtualTexturing(const ITargetPlatformSettings* InTargetPlatform) { return false; }
+#else
 RENDERCORE_API bool UseVirtualTexturing(const ITargetPlatformSettings* InTargetPlatform);
+#endif
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_TEXTURING */
+FORCEINLINE bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform, const ITargetPlatformSettings* InTargetPlatform) { return false; }
+#else
 RENDERCORE_API bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform, const ITargetPlatformSettings* InTargetPlatform);
+#endif
 
 RENDERCORE_API bool NaniteUsesVisBufferAtomics32(EShaderPlatform Platform);
 RENDERCORE_API bool NaniteAtomicsSupported(EShaderPlatform Platform);
@@ -493,15 +505,31 @@ RENDERCORE_API bool UseNaniteBindlessRasterization(EShaderPlatform Platform);
 RENDERCORE_API bool UseNaniteFastTileClear();
 RENDERCORE_API bool UseNaniteTessellation();
 
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE /* UE_OPTIN_INLINE:UE_COMPILE_NANITE */
+FORCEINLINE bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSetting = true) { return false; }
+#else
 RENDERCORE_API bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSetting = true);
+#endif
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE /* UE_OPTIN_INLINE:UE_COMPILE_NANITE */
+FORCEINLINE bool DoesRuntimeSupportNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport, bool bCheckForProjectSetting) { return false; }
+#else
 RENDERCORE_API bool DoesRuntimeSupportNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport, bool bCheckForProjectSetting);
+#endif
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE /* UE_OPTIN_INLINE:UE_COMPILE_NANITE */
+FORCEINLINE bool DoesTargetPlatformSupportNanite(const ITargetPlatform* TargetPlatform) { return false; }
+#else
 RENDERCORE_API bool DoesTargetPlatformSupportNanite(const ITargetPlatform* TargetPlatform);
+#endif
 RENDERCORE_API bool DoesMaterialQualitySupportNanite(EShaderPlatform ShaderPlatform, int32 MaterialQualityLevel);
 
 /**
  * Returns true if Nanite rendering should be used for the given shader platform.
  */
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE /* UE_OPTIN_INLINE:UE_COMPILE_NANITE */
+FORCEINLINE bool UseNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport = true, bool bCheckForProjectSetting = true) { return false; }
+#else
 RENDERCORE_API bool UseNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport = true, bool bCheckForProjectSetting = true);
+#endif
 
 /**
 * Returns true if Nanite Fallback Meshes are enabled for the given shader platform.
@@ -517,30 +545,50 @@ RENDERCORE_API bool DoesPlatformSupportClassicShadowMaps(EShaderPlatform Platfor
  * Returns true if Virtual Shadow Maps should be used for the given shader platform.
  * Note: Virtual Shadow Maps require Nanite support.
  */
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_SHADOW_MAPS */
+FORCEINLINE bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform) { return false; }
+#else
 RENDERCORE_API bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform);
+#endif
 
 /**
  * Returns true if Virtual Shadow Maps should be used for the given shader platform.
  * Note: Virtual Shadow Maps require Nanite support.
  */
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_SHADOW_MAPS */
+FORCEINLINE bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform, const FStaticFeatureLevel FeatureLevel) { return false; }
+#else
 RENDERCORE_API bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform, const FStaticFeatureLevel FeatureLevel);
+#endif
 
 /**
 * Returns true if Virtual Shadow Mapsare supported for the given shader platform.
 * Note: Virtual Shadow Maps require Nanite platform support.
 */
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_SHADOW_MAPS */
+FORCEINLINE bool DoesPlatformSupportVirtualShadowMaps(EShaderPlatform Platform) { return false; }
+#else
 RENDERCORE_API bool DoesPlatformSupportVirtualShadowMaps(EShaderPlatform Platform);
+#endif
 
 /**
 * Returns true if non-Nanite virtual shadow maps are enabled by CVar r.Shadow.Virtual.NonNanite.ProjectEnabled
 * and the runtime supports Nanite/virtual shadow maps.
 */
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_SHADOW_MAPS */
+FORCEINLINE bool DoesPlatformSupportNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform) { return false; }
+#else
 RENDERCORE_API bool DoesPlatformSupportNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform);
+#endif
 
 /**
 * Similar to DoesPlatformSupportNonNaniteVirtualShadowMaps, but checks if nanite and virtual shadow maps are enabled (at runtime).
 */
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_SHADOW_MAPS */
+FORCEINLINE bool UseNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform, FStaticFeatureLevel FeatureLevel) { return false; }
+#else
 RENDERCORE_API bool UseNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform, FStaticFeatureLevel FeatureLevel);
+#endif
 
 /** Returns if water should evaluate virtual shadow maps a second time for the water surface. This is for a platform so can be used at cook time. */
 RENDERCORE_API bool IsWaterVirtualShadowMapFilteringEnabled(const FStaticShaderPlatform Platform);
@@ -548,12 +596,20 @@ RENDERCORE_API bool IsWaterVirtualShadowMapFilteringEnabled(const FStaticShaderP
 /*
  * Detect (at runtime) if the runtime supports heterogeneous volumes.
  */
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool DoesRuntimeSupportHeterogeneousVolumes(EShaderPlatform Platform) { return false; }
+#else
 RENDERCORE_API bool DoesRuntimeSupportHeterogeneousVolumes(EShaderPlatform Platform);
+#endif
 
 /**
  * Returns true if Heterogeneous Volumes should be used for the given shader platform.
  */
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool DoesPlatformSupportHeterogeneousVolumes(EShaderPlatform Platform) { return false; }
+#else
 RENDERCORE_API bool DoesPlatformSupportHeterogeneousVolumes(EShaderPlatform Platform);
+#endif
 
 /**
  * Returns true if SparseVolumeTextures are supported on the given shader platform.
@@ -578,7 +634,11 @@ RENDERCORE_API bool IsUsingSingleLayerWaterFallback(FStaticShaderPlatform Platfo
 /**
 *	Checks if virtual texturing lightmap enabled and supported
 */
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_INLINE:UE_COMPILE_VIRTUAL_TEXTURING */
+FORCEINLINE bool UseVirtualTextureLightmap(const FStaticShaderPlatform Platform, const ITargetPlatformSettings* TargetPlatform = nullptr) { return false; }
+#else
 RENDERCORE_API bool UseVirtualTextureLightmap(const FStaticShaderPlatform Platform, const ITargetPlatformSettings* TargetPlatform = nullptr);
+#endif
 
 /**
 *	Checks if platform uses a Nanite landscape mesh
@@ -747,7 +807,11 @@ RENDERCORE_API bool RenderRectLightsAsSpotLights(const FStaticFeatureLevel Featu
 
 namespace Substrate
 {
+#if defined(UE_COMPILE_SUBSTRATE) && !UE_COMPILE_SUBSTRATE /* UE_OPTIN_INLINE:UE_COMPILE_SUBSTRATE */
+	FORCEINLINE bool IsSubstrateEnabled() { return false; }
+#else
 	RENDERCORE_API bool IsSubstrateEnabled();
+#endif
 	RENDERCORE_API bool IsSubstrateBlendableGBufferEnabled(EShaderPlatform InPlatform);
 	RENDERCORE_API bool IsStochasticLightingEnabled(EShaderPlatform InPlatform);
 	RENDERCORE_API bool IsRoughDiffuseEnabled();

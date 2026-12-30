@@ -1844,6 +1844,15 @@ struct FShaderCompiledShaderInitializerType
 	ShaderClass::GetShaderBindingLayout \
 	SHADER_TYPE_EDITOR_VTABLE(ShaderClass)
 
+#ifndef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#endif
+#define UE_SHADER_TYPE_REG_IMPL_0(TemplatePrefix, ShaderClass) \
+	TemplatePrefix FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+#define UE_SHADER_TYPE_REG_IMPL_1(TemplatePrefix, ShaderClass)
+#define UE_SHADER_TYPE_REG_CAT(A, B) A##B
+#define UE_SHADER_TYPE_REG_EXPAND(Flag, TemplatePrefix, ShaderClass) UE_SHADER_TYPE_REG_CAT(UE_SHADER_TYPE_REG_IMPL_, Flag)(TemplatePrefix, ShaderClass)
+
 #if !UE_BUILD_DOCS
 /** A macro to implement a shader type. */
 #define IMPLEMENT_SHADER_TYPE(TemplatePrefix,ShaderClass,SourceFilename,FunctionName,Frequency) \
@@ -1866,7 +1875,7 @@ struct FShaderCompiledShaderInitializerType
 		); \
 		return StaticType; \
 	} \
-	TemplatePrefix FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+	UE_SHADER_TYPE_REG_EXPAND(UE_DISABLE_SHADER_REGISTRATION, TemplatePrefix, ShaderClass)
 
 /** A macro to implement a shader type. Shader name is got from GetDebugName(), which is helpful for templated shaders. */
 #define IMPLEMENT_SHADER_TYPE_WITH_DEBUG_NAME(TemplatePrefix,ShaderClass,SourceFilename,FunctionName,Frequency) \
@@ -1889,7 +1898,7 @@ struct FShaderCompiledShaderInitializerType
 		); \
 		return StaticType; \
 	} \
-	TemplatePrefix FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+	UE_SHADER_TYPE_REG_EXPAND(UE_DISABLE_SHADER_REGISTRATION, TemplatePrefix, ShaderClass)
 
 /** A macro to implement a templated shader type, the function name and the source filename comes from the class. */
 #define IMPLEMENT_SHADER_TYPE2_WITH_TEMPLATE_PREFIX(TemplatePrefix,ShaderClass,Frequency) \
@@ -1912,7 +1921,7 @@ struct FShaderCompiledShaderInitializerType
 		); \
 		return StaticType; \
 	} \
-	TemplatePrefix FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+	UE_SHADER_TYPE_REG_EXPAND(UE_DISABLE_SHADER_REGISTRATION, TemplatePrefix, ShaderClass)
 
 #define IMPLEMENT_SHADER_TYPE2(ShaderClass,Frequency) \
 	IMPLEMENT_SHADER_TYPE2_WITH_TEMPLATE_PREFIX(template<>, ShaderClass, Frequency)
@@ -1937,7 +1946,7 @@ struct FShaderCompiledShaderInitializerType
 		); \
 		return StaticType; \
 	} \
-	FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+	UE_SHADER_TYPE_REG_EXPAND(UE_DISABLE_SHADER_REGISTRATION, , ShaderClass)
 #endif // !UE_BUILD_DOCS
 
 #define IMPLEMENT_SHADER_TYPE4_WITH_TEMPLATE_PREFIX(TemplatePrefix,RequiredAPI,ShaderClass,Frequency) \
@@ -1960,7 +1969,7 @@ struct FShaderCompiledShaderInitializerType
 		); \
 		return StaticType; \
 	} \
-	TemplatePrefix FShaderTypeRegistration ShaderClass::ShaderTypeRegistration{TFunctionRef<::FShaderType&()>{ShaderClass::GetStaticType}};
+	UE_SHADER_TYPE_REG_EXPAND(UE_DISABLE_SHADER_REGISTRATION, TemplatePrefix, ShaderClass)
 
 #if WITH_EDITOR
 

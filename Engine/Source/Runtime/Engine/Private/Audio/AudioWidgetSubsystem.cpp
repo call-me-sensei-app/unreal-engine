@@ -7,7 +7,9 @@
 #include "AssetRegistry/AssetRegistryHelpers.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Blueprint/BlueprintSupport.h"
+#if UE_WITH_UMG
 #include "Blueprint/UserWidget.h"
+#endif
 #include "Engine/Blueprint.h"
 #include "Modules/ModuleManager.h"
 #include "UObject/CoreRedirects.h"
@@ -25,6 +27,7 @@ TArray<UUserWidget*> UAudioWidgetSubsystem::CreateUserWidgets(
 	TFunction<bool(UBlueprint*)> BlueprintFilterFunction) const
 {
 	TArray<UUserWidget*> UserWidgets;
+#if UE_WITH_UMG
 	UClass* InterfaceClass = InWidgetInterface ? InWidgetInterface.Get() : UInterface::StaticClass();
 	if (!ensure(InterfaceClass))
 	{
@@ -60,6 +63,7 @@ TArray<UUserWidget*> UAudioWidgetSubsystem::CreateUserWidgets(
 			}
 		}
 	}
+#endif
 
 	return UserWidgets;
 }

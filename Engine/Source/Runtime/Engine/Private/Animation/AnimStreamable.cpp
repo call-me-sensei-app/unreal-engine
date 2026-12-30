@@ -24,9 +24,11 @@
 #include "Animation/AnimCurveCompressionCodec.h"
 #include "Animation/VariableFrameStrippingSettings.h"
 #include "BonePose.h"
+#if WITH_EDITORONLY_DATA
 #include "CommonFrameRates.h"
-#include "ContentStreaming.h"
 #include "ITimeManagementModule.h"
+#endif
+#include "ContentStreaming.h"
 #include "ProfilingDebugging/CookStats.h"
 #include "Animation/AnimationPoseData.h"
 #include "UObject/UE5MainStreamObjectVersion.h"

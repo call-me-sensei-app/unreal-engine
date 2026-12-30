@@ -415,7 +415,16 @@ public:
 	public: \
 		using FExtension = SceneExtensionClassName
 
-/** Use this macro in the implementation source file of your extension. */
-#define IMPLEMENT_SCENE_EXTENSION(ClassName) \
-	int32 ClassName::GetExtensionID() { return ExtensionRegistration.GetExtensionID();  } \
+#ifndef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif
+#define UE_SCENE_EXT_REG_IMPL_0(ClassName) \
+	int32 ClassName::GetExtensionID() { return ExtensionRegistration.GetExtensionID(); } \
 	TSceneExtensionRegistration<ClassName> ClassName::ExtensionRegistration
+#define UE_SCENE_EXT_REG_IMPL_1(ClassName) \
+	int32 ClassName::GetExtensionID() { return INDEX_NONE; }
+#define UE_SCENE_EXT_REG_CAT(A, B) A##B
+#define UE_SCENE_EXT_REG_EXPAND(Flag, ClassName) UE_SCENE_EXT_REG_CAT(UE_SCENE_EXT_REG_IMPL_, Flag)(ClassName)
+
+/** Use this macro in the implementation source file of your extension. */
+#define IMPLEMENT_SCENE_EXTENSION(ClassName) UE_SCENE_EXT_REG_EXPAND(UE_DISABLE_SCENE_EXTENSION_REGISTRATION, ClassName)

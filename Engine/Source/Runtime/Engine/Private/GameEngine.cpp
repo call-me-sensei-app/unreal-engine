@@ -41,7 +41,7 @@
 
 #include "Slate/SceneViewport.h"
 
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 #include "IMovieSceneCapture.h"
 #include "MovieSceneCaptureModule.h"
 #endif
@@ -215,7 +215,7 @@ UGameEngine::UGameEngine(const FObjectInitializer& ObjectInitializer)
 
 TSharedRef<SViewport> UGameEngine::CreateGameViewportWidget()
 {
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	bool bRenderDirectlyToWindow = (!StartupMovieCaptureHandle.IsValid() || IMovieSceneCaptureModule::Get().IsStereoAllowed()) && GIsDumpingMovie == 0;
 #else
 	bool bRenderDirectlyToWindow = (GIsDumpingMovie == 0);

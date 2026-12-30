@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 #include "HairStrandsForwardRaster.h"
 
 #include "Shader.h"
@@ -737,3 +744,10 @@ void AddHairStrandsForwardRasterPass(
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("HairStrands::VisibilityComputeRaster(Debug)"), DebugComputeShader, Parameters, FIntVector(FMath::DivideAndRoundUp(Common.BinTileRes.X, 8), FMath::DivideAndRoundUp(Common.BinTileRes.Y, 8), 1));
 	}
 }
+
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif

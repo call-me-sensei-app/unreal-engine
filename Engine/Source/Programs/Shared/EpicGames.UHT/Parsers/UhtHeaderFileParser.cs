@@ -1094,6 +1094,19 @@ namespace EpicGames.UHT.Parsers
 					{
 						return notPresent ? UhtCompilerDirective.Unrecognized : UhtCompilerDirective.WithTests;
 					}
+					else if (define.IsValue("UE_WITH_UMG"))
+					{
+						bool bHasUMG = false;
+						foreach (UhtModule Mod in HeaderFile.Session.Modules)
+						{
+							if (String.Equals(Mod.ShortName, "UMG", StringComparison.OrdinalIgnoreCase))
+							{
+								bHasUMG = true;
+								break;
+							}
+						}
+						return (notPresent ? !bHasUMG : bHasUMG) ? UhtCompilerDirective.OneBlock : UhtCompilerDirective.ZeroBlock;
+					}
 					else if (define.IsValue("CPP"))
 					{
 						return notPresent ? UhtCompilerDirective.NotCPPBlock : UhtCompilerDirective.CPPBlock;

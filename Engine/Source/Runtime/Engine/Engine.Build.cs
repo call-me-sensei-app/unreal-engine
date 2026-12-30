@@ -164,13 +164,11 @@ public class Engine : ModuleRules
 				"BuildSettings",
 				"Networking",
 				"Landscape",
-				"UMG",
 				"Projects",
 				"TypedElementFramework",
 				"TypedElementRuntime",
 				"MaterialShaderQualitySettings",
 				"MoviePlayerProxy",
-				"CinematicCamera",
 				"Analytics",
 				"AudioMixer",
 				"AudioMixerCore",
@@ -187,6 +185,14 @@ public class Engine : ModuleRules
 		if (bIncludeAppFramework)
 		{
 			PrivateDependencyModuleNames.Add("AppFramework");
+		}
+		if (Target.bCompileUMG)
+		{
+			PrivateDependencyModuleNames.Add("UMG");
+		}
+		if (Target.bCompileCinematicCamera)
+		{
+			PrivateDependencyModuleNames.Add("CinematicCamera");
 		}
 
 		if (Target.bBuildWithEditorOnlyData && Target.bBuildEditor)
@@ -276,12 +282,18 @@ public class Engine : ModuleRules
 			[
 				"GameplayTags",
 				"Landscape",
-				"UMG",
 				"MaterialShaderQualitySettings",
-				"CinematicCamera",
 				"AudioMixer",
 				"MaterialUtilities",
 			]);
+		if (Target.bCompileUMG)
+		{
+			CircularlyReferencedDependentModules.Add("UMG");
+		}
+		if (Target.bCompileCinematicCamera)
+		{
+			CircularlyReferencedDependentModules.Add("CinematicCamera");
+		}
 		
 
 		if (Target.bCompileAgainstEditor)
@@ -308,6 +320,10 @@ public class Engine : ModuleRules
 			{
 				DynamicallyLoadedModuleNames.Add("MovieSceneCapture");
 			}
+		}
+		else
+		{
+			PrivateDefinitions.Add("UE_WITHOUT_MOVIESCENE_CAPTURE=1");
 		}
 		if (Target.bCompileVR)
 		{

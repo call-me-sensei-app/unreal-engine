@@ -7,7 +7,9 @@
 #include "AssetRegistry/AssetData.h"
 #include "Audio/SoundEffectPresetWidgetInterface.h"
 #include "Audio/SoundSubmixWidgetInterface.h"
+#if UE_WITH_UMG
 #include "Blueprint/UserWidget.h"
+#endif
 #include "Sound/SoundEffectPreset.h"
 #include "Sound/SoundSubmix.h"
 #include "Subsystems/EngineSubsystem.h"
@@ -20,6 +22,7 @@
 
 
 // Forward Declarations
+class UUserWidget;
 class UWorld;
 
 UCLASS(MinimalAPI)

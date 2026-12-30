@@ -21,6 +21,15 @@ public class ShaderRuntime : ModuleRules
 			"RHI"
 		]);
 
-		AddEngineThirdPartyPrivateStaticDependencies(Target, "GPUReshapeUE");
+		bool bWithD3D = Target.Platform.IsInGroup(UnrealPlatformGroup.Windows) || Target.bBuildEditor;
+		PrivateDefinitions.Add("UE_SHADER_RUNTIME_WITH_D3D=" + (bWithD3D ? "1" : "0"));
+		if (bWithD3D)
+		{
+			AddEngineThirdPartyPrivateStaticDependencies(Target, "GPUReshapeUE");
+		}
+		else
+		{
+			SkipSourceDirectories.Add("Private/D3D");
+		}
 	}
 }

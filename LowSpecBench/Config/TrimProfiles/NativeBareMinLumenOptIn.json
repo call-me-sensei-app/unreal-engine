@@ -1,0 +1,101 @@
+{
+  "Description": "Bare-min real UE 5.9 Native Deferred + Software Lumen GI + Step 4 Opt-In Renderer (Nanite/VSM/VT/Hair/MegaLights/Substrate/HetVol=false)",
+  "bAllowEnginePluginsEnabledByDefault": false,
+  "EnablePlugins": [
+    "ACLPlugin"
+  ],
+  "bDisabledPluginsOverrideDependencies": true,
+  "bExcludeEngineTestModules": true,
+  "bCompileICU": false,
+  "bCompileCEF3": false,
+  "bWithServerCode": false,
+  "bCompileRecast": false,
+  "bCompileNavmeshSegmentLinks": false,
+  "bCompileNavmeshClusterLinks": false,
+  "bCompileChaosVisualDebuggerSupport": false,
+  "bCompileRewindDebuggerSupport": false,
+  "bWithPerfCounters": false,
+  "bCompileAsioSSLSupport": false,
+  "bCompileIoStoreOnDemand": false,
+  "bEnableTraceSecureConnection": false,
+  "bCompileWithAccessibilitySupport": false,
+  "bCompileFreeType": false,
+  "bCompileHarfBuzz": false,
+  "bCompileSequencer": false,
+  "bCompileVR": false,
+  "bCompileMedia": false,
+  "bCompileAudio": false,
+  "bCompileNetworking": false,
+  "bCompileUMG": false,
+  "bCompileCinematicCamera": false,
+  "bCompileMobileForwardOnlyRenderer": false,
+  "bUseLoggingInShipping": false,
+  "bNoStaticDestructors": true,
+  "bEnableConstInitUObject": false,
+  "UHTTypeDenyListFile": "Config/TrimProfiles/WebMinimalDenyTypes.txt",
+  "UHTFunctionKeepListFile": "Config/TrimProfiles/WebMinimalKeepFunctions.txt",
+  "bWithGCBarrier": false,
+  "OptimizationLevel": "Size",
+  "bIdenticalCodeFolding": true,
+  "Platforms": {
+    "Android": {
+      "EnablePlugins": [
+        "AndroidDeviceProfileSelector"
+      ],
+      "GlobalDefinitions": [
+        "AGGRESSIVE_MEMORY_SAVING=1",
+        "UE_PACK_FUOBJECT_ITEM=1",
+        "UE_ANDROID_LEAN_AUDIO_DECODERS=1",
+        "UE_ANDROID_LEAN_RUNTIME=1",
+        "LIBSAMPLERATE_WITHOUT_SINC=1",
+        "UE_ANDROID_NO_UNWIND_TABLES=1"
+      ],
+      "Shipping": {
+        "bAllowLTCG": true,
+        "bPreferThinLTO": true
+      }
+    },
+    "IOS": {
+      "EnablePlugins": [
+        "IOSDeviceProfileSelector"
+      ],
+      "GlobalDefinitions": [
+        "AGGRESSIVE_MEMORY_SAVING=1",
+        "UE_PACK_FUOBJECT_ITEM=1",
+        "UE_MOBILE_LEAN_AUDIO_DECODERS=1",
+        "UE_MOBILE_LEAN_RUNTIME=1",
+        "LIBSAMPLERATE_WITHOUT_SINC=1"
+      ],
+      "Shipping": {
+        "bAllowLTCG": true,
+        "bPreferThinLTO": true
+      }
+    },
+    "Mac": {
+      "GlobalDefinitions": [
+        "AGGRESSIVE_MEMORY_SAVING=1",
+        "UE_PACK_FUOBJECT_ITEM=1",
+        "LIBSAMPLERATE_WITHOUT_SINC=1"
+      ],
+      "Shipping": {
+        "bAllowLTCG": true,
+        "bPreferThinLTO": true
+      }
+    }
+  },
+  "Shipping": {
+    "bUseAdaptiveUnityBuild": false,
+    "bUseGameplayDebugger": false,
+    "bDisableDebugInfoForGeneratedCode": true,
+    "GlobalDefinitions": [
+      "UE_WITH_CVAR_HELP_TEXT=0"
+    ]
+  },
+  "bCompileNanite": false,
+  "bCompileVirtualShadowMaps": false,
+  "bCompileVirtualTexturing": false,
+  "bCompileHairStrands": false,
+  "bCompileMegaLights": false,
+  "bCompileSubstrate": false,
+  "bCompileHeterogeneousVolumes": false
+}

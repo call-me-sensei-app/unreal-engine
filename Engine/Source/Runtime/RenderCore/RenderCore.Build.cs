@@ -10,7 +10,11 @@ public class RenderCore : ModuleRules
 {
 	public RenderCore(ReadOnlyTargetRules Target) : base(Target)
 	{
-		PublicDependencyModuleNames.AddRange(new string[] { "RHI", "CoreUObject" });
+		PublicDependencyModuleNames.Add("RHI");
+		if (Target.bCompileAgainstCoreUObject)
+		{
+			PublicDependencyModuleNames.Add("CoreUObject");
+		}
 
 		PrivateIncludePathModuleNames.AddRange(new string[] { "Shaders", "TargetPlatform" });
 
@@ -44,8 +48,12 @@ public class RenderCore : ModuleRules
 			"Projects",
 			"ApplicationCore",
 			"TraceLog",
-			"StateStream",
 		});
+
+		if (Target.bCompileAgainstCoreUObject)
+		{
+			PrivateDependencyModuleNames.Add("StateStream");
+		}
 		
 		PublicIncludePathModuleNames.AddRange(new string[] { "RHI" });
 

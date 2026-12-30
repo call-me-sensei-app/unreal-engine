@@ -9,12 +9,12 @@
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
 #include "HAL/PlatformTLS.h"
-#if PLATFORM_IOS
-#include "CoreGlobals.h"
-#include "IOS/IOSPlatformProcess.h"
-#elif PLATFORM_MAC
+#if PLATFORM_MAC
 #include "CoreGlobals.h"
 #include "Mac/MacPlatformProcess.h"
+#elif PLATFORM_IOS
+#include "CoreGlobals.h"
+#include "IOS/IOSPlatformProcess.h"
 #endif
 
 #include <atomic>
@@ -55,15 +55,15 @@ static FAutoConsoleVariableRef CVarAppleSiliconPowerEfficientQoS(
 	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
 	{
 		GAppleSiliconPowerEfficientQoS.store(Var ? Var->GetInt() : GAppleSiliconPowerEfficientQoSRef, std::memory_order_relaxed);
-#if PLATFORM_IOS
-		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
-		{
-			FIOSPlatformProcess::SetupGameThread();
-		}
-#elif PLATFORM_MAC
+#if PLATFORM_MAC
 		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
 		{
 			FMacPlatformProcess::SetupGameThread();
+		}
+#elif PLATFORM_IOS
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
+		{
+			FIOSPlatformProcess::SetupGameThread();
 		}
 #endif
 	}),

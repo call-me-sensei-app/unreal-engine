@@ -1260,6 +1260,12 @@ static bool BuildBlitCopyCachedShadowMapInfo(
 	{
 		return false;
 	}
+	// WebGPU forbids partial-subresource CopyTextureToTexture on depth/stencil textures (Depth32Float);
+	// fall back to the shader depth copy path so atlas and CSM-scissored shadow copies stay spec-valid.
+	if (SceneRenderer && IsWebGPUShaderPlatform(SceneRenderer->ShaderPlatform))
+	{
+		return false;
+	}
 	if (Shadow->CacheMode != SDCM_MovablePrimitivesOnly)
 	{
 		return false;

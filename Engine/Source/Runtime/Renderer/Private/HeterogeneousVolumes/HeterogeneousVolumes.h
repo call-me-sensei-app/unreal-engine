@@ -35,11 +35,27 @@ struct FVolumetricMeshBatch;
 // External API
 //
 
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool ShouldRenderHeterogeneousVolumes(const FScene* Scene) { return false; }
+#else
 bool ShouldRenderHeterogeneousVolumes(const FScene* Scene);
+#endif
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool ShouldRenderHeterogeneousVolumesForAnyView(const TArrayView<FViewInfo>& Views) { return false; }
+#else
 bool ShouldRenderHeterogeneousVolumesForAnyView(const TArrayView<FViewInfo>& Views);
+#endif
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool ShouldRenderHeterogeneousVolumesForView(const FViewInfo& View) { return false; }
+#else
 bool ShouldRenderHeterogeneousVolumesForView(const FViewInfo& View);
+#endif
 bool ShouldRenderHeterogeneousVolumesAsHoldoutForView(const FViewInfo& View);
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_INLINE:UE_COMPILE_HETEROGENEOUS_VOLUMES */
+FORCEINLINE bool ShouldRenderHeterogeneousVolumesForView(const TArrayView<FViewInfo>& Views, int32 ViewIndex) { return false; }
+#else
 bool ShouldRenderHeterogeneousVolumesForView(const TArrayView<FViewInfo>& Views, int32 ViewIndex);
+#endif
 bool DoesMaterialShaderSupportHeterogeneousVolumes(const FMaterialShaderParameters& Parameters);
 bool DoesMaterialShaderSupportHeterogeneousVolumes(const FMaterial& Material);
 bool ShouldRenderMeshBatchWithHeterogeneousVolumes(

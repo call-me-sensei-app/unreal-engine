@@ -1213,6 +1213,7 @@ public:
 		return Cast<T>(MyHUD);
 	}
 
+#if UE_WITH_UMG
 	/**
 	 * Sets the Widget for the Mouse Cursor to display 
 	 * @param Cursor - the cursor to set the widget for
@@ -1220,6 +1221,7 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category="Game|Player")
 	ENGINE_API void SetMouseCursorWidget(EMouseCursor::Type Cursor, UPARAM(Required) class UUserWidget* CursorWidget);
+#endif
 
 	/** Set the view target
 	 * @param A - new actor to set as view target

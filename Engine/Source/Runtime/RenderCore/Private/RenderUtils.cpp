@@ -1399,15 +1399,24 @@ RENDERCORE_API void QuantizeSceneBufferSize(const FIntPoint& InBufferSize, FIntP
 	OutBufferSize.Y = (InBufferSize.Y + DividableBy - 1) & Mask;
 }
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_CPP */
 RENDERCORE_API bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return false;
+#endif
 	// Use FTargetPlatformCachedIniValue because the setting affects texture builds and must match across the target's shader platforms.
 	static FTargetPlatformCachedIniValue<int32> PerTargetCVar(TEXT("r.VirtualTextures"));
 	return PerTargetCVar.Get(InShaderPlatform) != 0;
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_CPP */
 RENDERCORE_API bool UseVirtualTexturing(const ITargetPlatformSettings* InTargetPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return false;
+#endif
 	if (InTargetPlatform != nullptr)
 	{	
 		static FTargetPlatformCachedIniValue<int32> PerTargetCVar(TEXT("r.VirtualTextures"));
@@ -1415,14 +1424,24 @@ RENDERCORE_API bool UseVirtualTexturing(const ITargetPlatformSettings* InTargetP
 	}
 	return UseVirtualTexturing(GMaxRHIShaderPlatform);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_CPP */
 RENDERCORE_API bool UseVirtualTexturing(const FStaticShaderPlatform InShaderPlatform, const ITargetPlatformSettings* InTargetPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return false;
+#endif
 	return InTargetPlatform != nullptr ? UseVirtualTexturing(InTargetPlatform) : UseVirtualTexturing(InShaderPlatform);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING /* UE_OPTIN_CPP */
 RENDERCORE_API bool UseVirtualTextureLightmap(const FStaticShaderPlatform InShaderPlatform, const ITargetPlatformSettings* InTargetPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return false;
+#endif
 	static FTargetPlatformCachedIniValue<int32> PerTargetCVar(TEXT("r.VirtualTexturedLightmaps"));
 
 	if (InTargetPlatform != nullptr)
@@ -1432,6 +1451,7 @@ RENDERCORE_API bool UseVirtualTextureLightmap(const FStaticShaderPlatform InShad
 
 	return UseVirtualTexturing(InShaderPlatform) && PerTargetCVar.Get(InShaderPlatform) != 0;
 }
+#endif
 
 RENDERCORE_API bool UseNaniteLandscapeMesh(EShaderPlatform ShaderPlatform)
 {
@@ -1486,8 +1506,12 @@ RENDERCORE_API bool PlatformSupportsVelocityRendering(const FStaticShaderPlatfor
 	return true;
 }
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE /* UE_OPTIN_CPP */
 bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSetting)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return false;
+#endif
 	// Nanite allowed for this project
 	static FShaderPlatformCachedIniValue<int32> CVarPlatformNaniteProjectEnabled(TEXT("r.Nanite.ProjectEnabled"));
 	bool bIsNaniteProjectEnable = CVarPlatformNaniteProjectEnabled.Get(Platform) != 0;
@@ -1506,6 +1530,7 @@ bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSe
 	const bool bFullCheck = bValidPlatform && bSupportNanite;
 	return bFullCheck;
 }
+#endif
 
 bool NaniteUsesVisBufferAtomics32(EShaderPlatform Platform)
 {
@@ -1683,8 +1708,12 @@ bool UseNaniteTessellation()
 	return bTessellation && bProgrammable && bComputeRaster;
 }
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE /* UE_OPTIN_CPP */
 bool DoesRuntimeSupportNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport, bool bCheckForProjectSetting)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return false;
+#endif
 	// Does the platform support Nanite?
 	const bool bSupportedPlatform = DoesPlatformSupportNanite(ShaderPlatform, bCheckForProjectSetting);
 
@@ -1693,9 +1722,14 @@ bool DoesRuntimeSupportNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtom
 
 	return bSupportedPlatform && (!bCheckForAtomicSupport || NaniteAtomicsSupported(ShaderPlatform)) && !bForwardShadingEnabled;
 }
+#endif
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE /* UE_OPTIN_CPP */
 bool DoesTargetPlatformSupportNanite(const ITargetPlatform* TargetPlatform)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return false;
+#endif
 	if (TargetPlatform != nullptr)
 	{
 		TArray<FName> DesiredShaderFormats;
@@ -1712,6 +1746,7 @@ bool DoesTargetPlatformSupportNanite(const ITargetPlatform* TargetPlatform)
 
 	return false;
 }
+#endif
 
 bool DoesMaterialQualitySupportNanite(EShaderPlatform ShaderPlatform, int32 MaterialQualityLevel)
 {
@@ -1736,12 +1771,17 @@ bool DoesMaterialQualitySupportNanite(EShaderPlatform ShaderPlatform)
 	return DoesMaterialQualitySupportNanite(ShaderPlatform, MaterialQualityLevel);
 }
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE /* UE_OPTIN_CPP */
 bool UseNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtomicSupport /*= true*/, bool bCheckForProjectSetting /*= true*/)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return false;
+#endif
 	static const auto EnableNaniteCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Nanite"));
 	const bool bNaniteEnabled = (EnableNaniteCVar != nullptr) ? (EnableNaniteCVar->GetInt() != 0) : true;
 	return bNaniteEnabled && DoesMaterialQualitySupportNanite(ShaderPlatform) && DoesRuntimeSupportNanite(ShaderPlatform, bCheckForAtomicSupport, bCheckForProjectSetting);
 }
+#endif
 
 bool AreNaniteFallbackMeshesEnabledForPlatform(const FStaticShaderPlatform Platform)
 {
@@ -1756,41 +1796,66 @@ bool DoesPlatformSupportClassicShadowMaps(EShaderPlatform Platform)
 	return bIsProjectEnable;
 }
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_CPP */
 bool DoesPlatformSupportVirtualShadowMaps(EShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return false;
+#endif
 	// VSM allowed for this project/platform
 	static FShaderPlatformCachedIniValue<int32> CVarPlatformVSMProjectEnabled(TEXT("r.Shadow.Virtual.ProjectEnabled"));
 	bool bIsProjectEnable = CVarPlatformVSMProjectEnabled.Get(Platform) != 0;
 
 	return bIsProjectEnable && DoesPlatformSupportNanite(Platform);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_CPP */
 bool DoesPlatformSupportNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return false;
+#endif
 	static FShaderPlatformCachedIniValue<int32> CVarPlatformNonNaniteVSMProjectEnabled(TEXT("r.Shadow.Virtual.NonNanite.ProjectEnabled"));
 	bool bIsProjectEnable = CVarPlatformNonNaniteVSMProjectEnabled.Get(ShaderPlatform) != 0;
 
 	return bIsProjectEnable && DoesPlatformSupportVirtualShadowMaps(ShaderPlatform);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_CPP */
 bool UseNonNaniteVirtualShadowMaps(EShaderPlatform ShaderPlatform, const FStaticFeatureLevel FeatureLevel)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return false;
+#endif
 	return DoesPlatformSupportNonNaniteVirtualShadowMaps(ShaderPlatform) && UseVirtualShadowMaps(ShaderPlatform, FeatureLevel);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_CPP */
 bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return false;
+#endif
 	static const auto EnableVirtualSMCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Shadow.Virtual.Enable"));
 	const bool bVirtualShadowMapsEnabled = EnableVirtualSMCVar ? (EnableVirtualSMCVar->GetInt() != 0) : false;
 	return bVirtualShadowMapsEnabled &&
 		DoesPlatformSupportVirtualShadowMaps(ShaderPlatform) &&
 		DoesRuntimeSupportNanite(ShaderPlatform, true /* check for atomics */, true /* check project setting */);
 }
+#endif
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS /* UE_OPTIN_CPP */
 bool UseVirtualShadowMaps(EShaderPlatform ShaderPlatform, const FStaticFeatureLevel FeatureLevel)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return false;
+#endif
 	return UseVirtualShadowMaps(ShaderPlatform);
 }
+#endif
 
 bool IsWaterVirtualShadowMapFilteringEnabled(const FStaticShaderPlatform Platform)
 {
@@ -1802,20 +1867,30 @@ bool IsWaterVirtualShadowMapFilteringEnabled(const FStaticShaderPlatform Platfor
 	return !IsForwardShadingEnabled(Platform) && bWaterVSMFilteringSupported && bVirtualShadowMapsSupported;
 }
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool DoesRuntimeSupportHeterogeneousVolumes(EShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	static const auto CVarHeterogeneousVolumes = IConsoleManager::Get().FindConsoleVariable(TEXT("r.HeterogeneousVolumes"));
 	bool bHeterogeneousVolumesEnabled = CVarHeterogeneousVolumes && CVarHeterogeneousVolumes->GetInt() > 0;
 	return DoesPlatformSupportHeterogeneousVolumes(Platform) && bHeterogeneousVolumesEnabled;
 }
+#endif
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool DoesPlatformSupportHeterogeneousVolumes(EShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	return IsFeatureLevelSupported(Platform, ERHIFeatureLevel::SM5)
 		// TODO:
 		// && FDataDrivenShaderPlatformInfo::GetSupportsHeterogeneousVolumes(Platform)
 		&& !IsForwardShadingEnabled(Platform);
 }
+#endif
 
 bool DoesPlatformSupportSparseVolumeTextures(EShaderPlatform Platform)
 {
@@ -2466,10 +2541,15 @@ static TAutoConsoleVariable<int32> CVarSubstrateExperimentalToonUnifiedDiffuse(
 
 namespace Substrate
 {
+#if !defined(UE_COMPILE_SUBSTRATE) || UE_COMPILE_SUBSTRATE /* UE_OPTIN_CPP */
 	bool IsSubstrateEnabled()
 	{
+#if defined(UE_COMPILE_SUBSTRATE) && !UE_COMPILE_SUBSTRATE
+	return false;
+#endif
 		return CVarSubstrate.GetValueOnAnyThread() > 0;
 	}
+#endif
 
 	bool IsSubstrateBlendableGBufferEnabled(EShaderPlatform InPlatform)
 	{

@@ -69,6 +69,13 @@ public class Renderer : ModuleRules
 			DynamicallyLoadedModuleNames.AddRange(new string[] { "EyeTracker" });
 		}
 
-		RuntimeDependencies.Add("$(EngineDir)/Content/Renderer/TessellationTable.bin");
+		PrivateDefinitions.Add(string.Format("UE_MOBILE_FORWARD_ONLY_RENDERER={0}", Target.bCompileMobileForwardOnlyRenderer ? 1 : 0));
+
+		// TessellationTable.bin (~254 KiB) is only used by Nanite rasterization (FTessellationTableResources::InitRHI
+		// checks DoesPlatformSupportNanite). Mobile forward-only builds never run Nanite.
+		if (!Target.bCompileMobileForwardOnlyRenderer && Target.bCompileNanite)
+		{
+			RuntimeDependencies.Add("$(EngineDir)/Content/Renderer/TessellationTable.bin");
+		}
 	}
 }

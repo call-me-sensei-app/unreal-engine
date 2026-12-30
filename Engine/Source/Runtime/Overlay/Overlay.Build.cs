@@ -19,7 +19,6 @@ namespace UnrealBuildTool.Rules
                 new string[] {
                     "Slate",
                     "SlateCore",
-                    "UMG",
                 }
             );
         }

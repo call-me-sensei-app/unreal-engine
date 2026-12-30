@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+
+#if defined(UE_COMPILE_SUBSTRATE) && !UE_COMPILE_SUBSTRATE
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 #include "CoreMinimal.h"
 #include "CanvasItem.h"
 #include "CanvasTypes.h"
@@ -1651,3 +1658,10 @@ void FSubstrateViewDebugData::SafeRelease()
 	}
 }
 
+
+#if defined(UE_COMPILE_SUBSTRATE) && !UE_COMPILE_SUBSTRATE
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif

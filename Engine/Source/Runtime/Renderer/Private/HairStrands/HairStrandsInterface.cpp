@@ -173,8 +173,12 @@ bool IsHairRayTracingEnabled()
 	}
 }
 
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_CPP */
 bool IsHairStrandsSupported(EHairStrandsShaderType Type, EShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+	return false;
+#endif
 	if (!IsGroomEnabled()) return false;
 
 	const bool Cards_Meshes_All = true;
@@ -189,9 +193,14 @@ bool IsHairStrandsSupported(EHairStrandsShaderType Type, EShaderPlatform Platfor
 	}
 	return false;
 }
+#endif
 
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_CPP */
 bool IsHairStrandsEnabled(EHairStrandsShaderType Type, EShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+	return false;
+#endif
 	const bool HairStrandsGlobalEnable = IsGroomEnabled();
 	if (!HairStrandsGlobalEnable) return false;
 
@@ -212,16 +221,27 @@ bool IsHairStrandsEnabled(EHairStrandsShaderType Type, EShaderPlatform Platform)
 	}
 	return false;
 }
+#endif
 
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_CPP */
 bool IsHairStrandsBindingEnable()
 {
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+	return false;
+#endif
 	return CVarHairStrandsBinding.GetValueOnAnyThread() > 0;
 }
+#endif
 
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS /* UE_OPTIN_CPP */
 bool IsHairStrandsSimulationEnable()
 {
+#if defined(UE_COMPILE_HAIR_STRANDS) && !UE_COMPILE_HAIR_STRANDS
+	return false;
+#endif
 	return CVarHairStrandsSimulation.GetValueOnAnyThread() > 0;
 }
+#endif
 
 bool IsHairStrandsLinearSweptSpheresEnabled()
 {

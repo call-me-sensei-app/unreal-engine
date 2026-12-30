@@ -912,6 +912,21 @@ public class AndroidPlatform : Platform
 		return PakParams;
 	}
 
+	// A Shipping stage gets an empty script-object table (-ScriptObjectsEmpty, IoStoreUtilities.cpp).
+	// The runtime reads the table only for script import debugging (AsyncLoading2.cpp,
+	// ALT2_ENABLE_SCRIPT_IMPORTS_DEBUGGING: !UE_BUILD_SHIPPING && !IS_PROGRAM) and checks only that
+	// the chunk exists (IoDispatcher.cpp, HasPackageData). Development and Test stages keep the table,
+	// as does a stage that mixes configurations.
+	public override string GetPlatformIoStoreCommandLine(ProjectParams Params, DeploymentContext SC)
+	{
+		bool bAllShipping = SC.StageTargets.Count > 0 && SC.StageTargets.All(x => x.Receipt != null && x.Receipt.Configuration == UnrealTargetConfiguration.Shipping);
+		if (bAllShipping)
+		{
+			Logger.LogInformation("Android: Shipping stage: the script-object table is written empty (-ScriptObjectsEmpty)");
+		}
+		return bAllShipping ? " -ScriptObjectsEmpty" : "";
+	}
+
 	private static string GetDeviceObbName(string ApkName, DeploymentContext SC)
 	{
         string ObbName = GetFinalObbName(ApkName, SC, false);

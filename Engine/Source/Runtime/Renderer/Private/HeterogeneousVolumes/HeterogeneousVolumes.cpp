@@ -1,6 +1,13 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 #include "HeterogeneousVolumes.h"
 #include "HeterogeneousVolumeInterface.h"
 
@@ -412,19 +419,28 @@ EHeterogeneousVolumesCompositionType GetHeterogeneousVolumesComposition()
 	return GetHeterogeneousVolumesCompositionType();
 }
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool ShouldRenderHeterogeneousVolumes(
 	const FScene* Scene
 )
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	return IsHeterogeneousVolumesEnabled()
 		&& Scene != nullptr
 		&& DoesPlatformSupportHeterogeneousVolumes(Scene->GetShaderPlatform());
 }
+#endif
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool ShouldRenderHeterogeneousVolumesForAnyView(
 	const TArrayView<FViewInfo>& Views
 )
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
 	{
 		if (ShouldRenderHeterogeneousVolumesForView(Views, ViewIndex))
@@ -435,17 +451,23 @@ bool ShouldRenderHeterogeneousVolumesForAnyView(
 
 	return false;
 }
+#endif
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool ShouldRenderHeterogeneousVolumesForView(
 	const FViewInfo& View
 )
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	return IsHeterogeneousVolumesEnabled()
 		&& IStereoRendering::IsAPrimaryView(View)
 		&& !View.HeterogeneousVolumesMeshBatches.IsEmpty()
 		&& View.Family
 		&& !View.bIsReflectionCapture;
 }
+#endif
 
 int32 GetPrimaryViewIndex(const TArrayView<FViewInfo>& Views)
 {
@@ -481,14 +503,19 @@ FViewInfo* GetPrimaryViewForView(
 	return IStereoRendering::IsAPrimaryView(*PrimaryView) ? PrimaryView : nullptr;
 }
 
+#if !defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) || UE_COMPILE_HETEROGENEOUS_VOLUMES /* UE_OPTIN_CPP */
 bool ShouldRenderHeterogeneousVolumesForView(
 	const TArrayView<FViewInfo>& Views,
 	int32 ViewIndex
 )
 {
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+	return false;
+#endif
 	FViewInfo* PrimaryView = GetPrimaryViewForView(Views, ViewIndex);
 	return PrimaryView ? ShouldRenderHeterogeneousVolumesForView(*PrimaryView) : false;
 }
+#endif
 
 TArray<FVolumetricMeshBatch, SceneRenderingAllocator> GetHeterogeneousVolumesMeshBatches(
 	const TArrayView<FViewInfo>& Views,
@@ -1786,3 +1813,10 @@ namespace HeterogeneousVolumes
 		}
 	}
 }
+
+#if defined(UE_COMPILE_HETEROGENEOUS_VOLUMES) && !UE_COMPILE_HETEROGENEOUS_VOLUMES
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 0
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 0
+#endif

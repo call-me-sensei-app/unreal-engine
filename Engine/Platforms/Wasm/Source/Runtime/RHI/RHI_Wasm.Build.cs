@@ -11,6 +11,10 @@ public class RHI_Wasm : RHI
 		if (Target.Type != TargetType.Server)
 		{
 			DynamicallyLoadedModuleNames.Add("WebGPURHI");
+			if (Target.WasmPlatform.bCompileWebGL2Fallback)
+			{
+				DynamicallyLoadedModuleNames.Add("WebGL2RHI");
+			}
 		}
 	}
 }

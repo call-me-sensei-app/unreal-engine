@@ -222,6 +222,25 @@ window.ueCompat = (() => {
   // Each test: id, pass, and the line a player reads when it fails
   const MIN_CHROMIUM = Number(setting('ue-min-chromium', '133')) || 133;   // oldest Chromium engine (121 with compat swizzle, 133 default)
   const noPthread = setting('ue-no-pthread', '0') === '1';
+  const webgl2FallbackEnabled = () => setting('ue-webgl2-fallback', '0') === '1';
+  let webgl2SupportCached = null;
+  function hasWebGL2() {
+    if (webgl2SupportCached !== null) return webgl2SupportCached;
+    try {
+      const c = document.createElement('canvas');
+      const gl = c.getContext('webgl2');
+      if (gl) {
+        const lose = gl.getExtension('WEBGL_lose_context');
+        if (lose) lose.loseContext();
+        webgl2SupportCached = true;
+      } else {
+        webgl2SupportCached = false;
+      }
+    } catch (e) {
+      webgl2SupportCached = false;
+    }
+    return webgl2SupportCached;
+  }
   function tests() {
     const b = browser();
     const isolated = !!window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
@@ -258,19 +277,21 @@ window.ueCompat = (() => {
     const chromium = b.os !== 'iOS' && b.name !== 'Firefox' && b.name !== 'Safari' ? Number((b.ua.match(/Chrome\/(\d+)/) || [])[1]) || 0 : 0;
     const chromiumOld = chromium > 0 && chromium < MIN_CHROMIUM;
     const updateChromium = b.name === 'Chrome' ? 'Update Chrome to the current version.' : 'Update ' + (b.name === 'Chromium' ? 'this browser' : b.name) + ', or try it in Chrome.';
+    const canFallbackWebGL2 = webgl2FallbackEnabled() && hasWebGL2();
+    const wantsWebGL2 = String(query.get('tier') || '').toLowerCase() === 'webgl2';
     return [
       { id: 'served', pass: !fromDisk(), message: fromDisk() ? diskMessage() : '' },
       { id: 'secure_context', pass: !!window.isSecureContext,
         message: 'Open the game over https or from localhost: browsers turn off WebGPU and shared memory on plain http pages.' },
       { id: 'webassembly', pass: typeof WebAssembly === 'object', message: line('This browser has no WebAssembly.') },
-      { id: 'apple_version', pass: !appleOld, message: appleUpdate(b, version) },
+      { id: 'apple_version', pass: !appleOld || (canFallbackWebGL2 && (!navigator.gpu || wantsWebGL2)), message: appleUpdate(b, version) },
       // (Safari's and iOS's hint for a build that is not lowered states the Memory64 fact itself)
       { id: 'memory64', pass: lowered || validates(memory64), message: !lowered && (b.os === 'iOS' || b.name === 'Safari') ? browserHint : line('This browser has no 64-bit WebAssembly memory (Memory64).') },
       { id: 'threads', pass: noPthread || validates(lowered ? memory32Threads : memory64Threads), message: line('This browser cannot share WebAssembly memory between threads.') },
       { id: 'simd', pass: validates(simd), message: line('This browser has no WebAssembly SIMD.') },
       { id: 'cross_origin_isolated', pass: noPthread || isolated,
         message: (noPthread || isolated) ? '' : isolationMessage() },
-      { id: 'webgpu', pass: !!navigator.gpu,
+      { id: 'webgpu', pass: !!navigator.gpu || canFallbackWebGL2,
         message: b.os === 'Android'
           ? (b.name === 'Firefox' ? 'Firefox for Android has no WebGPU, which the game draws with. Try it in Chrome.' : noAdapterAndroid(b))
           : b.os === 'iOS' && lowered && !appleOld
@@ -282,7 +303,7 @@ window.ueCompat = (() => {
             : line('This browser has no WebGPU.') },
       { id: 'mobile', pass: !(policy.mobile === 'block' && b.mobile),
         message: 'This game needs a desktop or laptop computer: phones and tablets are not supported.' },
-      { id: 'chromium_version', pass: !chromiumOld,
+      { id: 'chromium_version', pass: !chromiumOld || (canFallbackWebGL2 && (!navigator.gpu || wantsWebGL2)),
         message: 'This browser is too old for the game (its engine is Chromium ' + chromium + '; the game needs ' + MIN_CHROMIUM + ' or later). ' + updateChromium },
     ];
   }
@@ -429,16 +450,40 @@ window.ueCompat = (() => {
   function probe() {
     if (probed) return probed;
     probed = (async () => {
-      if (!navigator.gpu) { resolveSet(null); return { message: 'This browser has no WebGPU.', adapter: null }; }
+      const canWebGL2Fallback = async () => {
+        if (!hasWebGL2()) return false;
+        if (webgl2FallbackEnabled()) return true;
+        const s = await tiers().catch(() => ({}));
+        return stageHas(s).webgl2;
+      };
+      if (!navigator.gpu) {
+        resolveSet(null);
+        if (await canWebGL2Fallback()) {
+          const seen = rendering();
+          console.log('WEB_COMPAT no WebGPU API: auto-falling back to WebGL2' + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
+          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+        }
+        return { message: 'This browser has no WebGPU.', adapter: null };
+      }
       let adapter = null;
       try {
         adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       } catch (e) {
         resolveSet(null);
+        if (await canWebGL2Fallback()) {
+          const seen = rendering();
+          console.log('WEB_COMPAT WebGPU adapter error (' + e + '): auto-falling back to WebGL2');
+          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+        }
         return { message: 'The browser refused a WebGPU adapter: ' + e, adapter: null };
       }
       if (!adapter) {
         resolveSet(null);
+        if (await canWebGL2Fallback()) {
+          const seen = rendering();
+          console.log('WEB_COMPAT no WebGPU adapter: auto-falling back to WebGL2' + (seen.renderer ? ' (' + seen.renderer + ')' : ''));
+          return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+        }
         // the browser's GPU page; none for a browser that is not Chromium or Firefox (Safari, an unknown one)
         const page = browser().name === 'Firefox' ? 'about:support' : browser().name === 'Edge' ? 'edge://gpu'
           : /^(Chrome|Chromium)$/.test(browser().name) ? 'chrome://gpu' : '';
@@ -560,6 +605,11 @@ window.ueCompat = (() => {
       }
       // ?bench=: the bench page prepares its script before the game starts (wasm-bench.js)
       if (!message && window.ueBench) message = await window.ueBench.wait;
+      if (message && !forcedSet && !window.ueBench && await canWebGL2Fallback()) {
+        const seen = rendering();
+        console.log('WEB_COMPAT WebGPU unusable (' + message + '): auto-falling back to WebGL2');
+        return { message: null, adapter: null, webgl2: true, rendering: seen.rendering, renderer: seen.renderer };
+      }
       return { message, adapter: summary, ...(kind ? { kind } : {}) };
     })();
     return probed;
@@ -804,6 +854,7 @@ window.ueCompat = (() => {
     return {
       sm5: !setNoDesktop && !setMobileOnly && !noLinuxDesktop() && !!stage && (stage.sm5 === true || platforms.includes('SM5')),
       deferred: !setMobileOnly && !!stage && (stage.deferred === true || platforms.includes('ES3_1_DEFERRED')),
+      webgl2: !!stage && (stage.webgl2 === true || platforms.includes('WEBGL2')),
     };
   }
   // What the WebGPU RHI checks on the device before it runs a tier above forward (WebGPUDevice.cpp), from wasm-tiers.json
@@ -830,7 +881,7 @@ window.ueCompat = (() => {
   // read outside them (-a="x y" -WebGPUSM5, a string window.ueExtraArgs). runningTier, wasm-play.js's fallback records and the loader's
   // argument assembly (dropTierSwitches) all read the switches through it (UE-414068: the lost-device record matched only
   // '-WebGPUMobileDeferred' and '-WebGPUSM5' as written, so ?args=-webgpumobiledeferred ran deferred and recorded no fallback)
-  const tierSwitchNames = ['-webgpusm5', '-webgpunosm5', '-webgpumobiledeferred', '-webgpunomobiledeferred'];
+  const tierSwitchNames = ['-webgpusm5', '-webgpunosm5', '-webgpumobiledeferred', '-webgpunomobiledeferred', '-webgl2'];
   const tierSwitch = (arg) => { const a = String(arg).toLowerCase().replace(/^\//, '-'); return tierSwitchNames.includes(a) ? a : ''; };
   // An argument as the engine's parser cuts it: words and the spaces between them, alternately (a word first, maybe empty).
   // A space is what the parser takes for one (isspace, not any Unicode space), outside quotes
@@ -888,6 +939,7 @@ window.ueCompat = (() => {
   // a desktop tier that does not run leaves the choice to the deferred switches, a deferred tier that does not run gives forward
   function runningTier(args) {
     const given = tierSwitches(args);
+    if (given.has('-webgl2')) return 'webgl2';
     const has = stageHas(stageNow);
     const known = !!stageNow && !stageNow.unread;
     // (a Linux browser, as in the RHI: the desktop tier only for the link's -WebGPUSM5, and not once the start passes
@@ -902,8 +954,8 @@ window.ueCompat = (() => {
     if (given.has('-webgpumobiledeferred')) return runs('deferred') ? 'deferred' : 'forward';
     return has.deferred && runs('deferred') ? 'deferred' : 'forward';
   }
-  // A tier id from the link or the menu: forward, deferred, desktop, or '' (mobile is forward's old name)
-  const tierId = (t) => { const v = String(t || '').toLowerCase(); return v === 'mobile' ? 'forward' : ['forward', 'deferred', 'desktop'].includes(v) ? v : ''; };
+  // A tier id from the link or the menu: forward, deferred, desktop, webgl2, or '' (mobile is forward's old name)
+  const tierId = (t) => { const v = String(t || '').toLowerCase(); return v === 'mobile' ? 'forward' : ['forward', 'deferred', 'desktop', 'webgl2'].includes(v) ? v : ''; };
   // A phone or a tablet: the forward renderer, without the GPU check
   const handheld = () => { const b = browser(); return b.os === 'Android' || b.os === 'iOS'; };
   // Storage keys of this project's page (two projects on one host keep their own choices)
@@ -932,8 +984,12 @@ window.ueCompat = (() => {
   // keeps a desktop ask (a "@nodesktop" set's runs forward, as does one in a Linux browser without the link's -WebGPUSM5, which
   // the RHI would take for the test's ask) and a deferred ask runs forward, as before. Returns { tier, why }; label is the reason when nothing lowers it
   function resolveChoice(choice, { adapter, stage, desktopMissing, label, keepUnknown }) {
-    const { sm5, deferred } = stageHas(stage);
+    const { sm5, deferred, webgl2 } = stageHas(stage);
     const unknown = keepUnknown && !!stage && !!stage.unread;
+    if (choice === 'webgl2') {
+      if (webgl2 || unknown) return { tier: 'webgl2', why: label };
+      return { tier: 'forward', why: 'this build has no WebGL2 fallback renderer' };
+    }
     const fell = gpuFallback();
     if (choice !== 'forward' && fell) return { tier: 'forward', why: fallbackWhy(fell) };
     if (choice === 'forward') return { tier: 'forward', why: label };
@@ -964,7 +1020,7 @@ window.ueCompat = (() => {
   function pickTier(adapter, ms, stage) {
     // the desktop tier: the page's features and the RHI's requirements (tierShortfall)
     const missing = adapter ? [...new Set(desktopFeatures.filter(f => !adapter.features.includes(f)).concat(tierShortfall('desktop', adapter, stage)))] : desktopFeatures;
-    const { sm5, deferred } = stageHas(stage);
+    const { sm5, deferred, webgl2 } = stageHas(stage);
     const choice = chosenTier();
     const mobileStep = ms > 0 ? mobileTiers.find(t => ms <= t.ms) : null;
     const forward = (why) => ({ tier: 'forward', preset: mobileStep ? mobileStep.preset : null, why });
@@ -973,6 +1029,7 @@ window.ueCompat = (() => {
     const deferredTier = (why) => (deferredShort.length ? forward(why + '; the GPU lacks the deferred renderer\'s ' + deferredShort.join(', '))
       : { tier: 'deferred', preset: mobileStep ? mobileStep.preset : null, why });
     const desktop = (why) => ({ tier: 'desktop', preset: (desktopTiers.find(t => ms <= t.ms) || desktopTiers[desktopTiers.length - 1]).preset, why });
+    if (choice === 'webgl2' && webgl2) return { tier: 'webgl2', preset: null, why: query.get('tier') ? '?tier=webgl2' : 'chosen in the menu' };
     if (!sm5 && !deferred) return forward('this build has the forward renderer only');
     const fell = gpuFallback();
     if (fell) return forward(fallbackWhy(fell));
@@ -1044,6 +1101,7 @@ window.ueCompat = (() => {
     const preset = t.preset ? ['-WebQualityPreset=' + t.preset] : [];
     // -WebGPUNoMobileDeferred on every desktop start: where the RHI's limits keep it on ES3_1 it runs forward, never a deferred
     // tier the project targets but the stage may lack the shaders for
+    if (t.tier === 'webgl2') return ['-WebGL2', '-WebGPUNoSM5', '-WebGPUNoMobileDeferred'].concat(preset, workerCap('webgl2'));
     if (t.tier === 'desktop') return ['-WebGPUSM5', '-WebGPUNoMobileDeferred'].concat(preset, workerCap('desktop'));
     if (t.tier === 'deferred') return ['-WebGPUMobileDeferred', '-WebGPUNoSM5'].concat(preset, workerCap('deferred'));
     return forwardArgs().concat(preset, workerCap('forward'));
@@ -1057,9 +1115,15 @@ window.ueCompat = (() => {
     // gets their worker cap; where it is the desktop tier, or the tiers are unknown, the engine's count. A "@nodesktop"
     // texture set keeps the RHI off the desktop tier, whose loose files are the other set's
     // (the adapter, which the loader asked for already, so runningTier and the requirements below know it: tierShortfall)
-    const { adapter } = await probe().catch(() => ({ adapter: null }));
+    const gpu = await probe().catch(() => ({ adapter: null }));
+    const { adapter } = gpu;
     if (!choice) {
       const own = await tiers();
+      if (gpu.webgl2 && stageHas(own).webgl2) {
+        picked = { ...picked, tier: 'webgl2', why: 'no WebGPU adapter (auto WebGL2 fallback)' };
+        console.log('WEB_TIER ' + JSON.stringify(picked));
+        return tierArgs({ tier: 'webgl2' }, own);
+      }
       if (gpuFallback()) return forwardArgs().concat(workerCap('forward'));
       // the cap follows the tier the RHI runs on this adapter (runningTier: the desktop tier only where the adapter meets it). On a
       // desktop-tier stage whose adapter falls short of it, -WebGPUNoSM5 too, so the engine's start, which reads the switches
@@ -1103,7 +1167,8 @@ window.ueCompat = (() => {
       if (set && set.mobileOnly) setMobileOnly = true;
       if (query.get('compat') === '1') {
         // (the adapter too, for runningTier's requirements: tierShortfall)
-        await Promise.all([tiers(), probe().catch(() => null)]);
+        const [stage, gpu] = await Promise.all([tiers(), probe().catch(() => null)]);
+        if (gpu && gpu.webgl2 && stageHas(stage).webgl2) return ['-WebGL2', '-WebGPUNoSM5', '-WebGPUNoMobileDeferred'];
         return gpuFallback() || (set && set.mobileOnly) ? forwardArgs() : setNoDesktop ? ['-WebGPUNoSM5'] : [];
       }
       if (set && set.mobileOnly) {
@@ -1118,12 +1183,28 @@ window.ueCompat = (() => {
       // ?sp=NN and ?bench= set the resolution only; the tier is still picked (a desktop machine keeps the desktop
       // renderer, and the bench measures the tier a player gets). The bench runs fresh each time (no stored value)
       const stage = await tiers();
-      const { sm5, deferred } = stageHas(stage);
+      const { sm5, deferred, webgl2 } = stageHas(stage);
       const resolution = benchMode || query.get('gpucheck') === '1' || (document.querySelector('meta[name=ue-gpucheck]') || {}).content === '1';
       const spArgs = (sp) => (forced ? ['-WebScreenPercentage=' + forced] : resolution && sp ? ['-WebScreenPercentage=' + sp] : []);
+      // Auto WebGL2 fallback (or explicit ?tier=webgl2): skip WebGPU gpuBench completely and pass -WebGL2
+      const asked = chosenTier();
+      if (asked === 'webgl2' && webgl2) {
+        const tier = { tier: 'webgl2', preset: null, why: query.get('tier') ? '?tier=webgl2' : 'chosen in the menu' };
+        picked = { source: forced ? 'forced' : 'none', ...(forced ? { screen_percentage: forced } : {}), ...tier };
+        console.log('WEB_TIER ' + JSON.stringify(picked));
+        return spArgs(null).concat(tierArgs(tier, stage));
+      }
+      if (webgl2) {
+        const gpuCheck = await probe();
+        if (gpuCheck && gpuCheck.webgl2) {
+          const tier = { tier: 'webgl2', preset: null, why: 'no WebGPU adapter (auto WebGL2 fallback)' };
+          picked = { source: forced ? 'forced' : 'auto', ...(forced ? { screen_percentage: forced } : {}), ...tier };
+          console.log('WEB_TIER ' + JSON.stringify(picked));
+          return spArgs(null).concat(tierArgs(tier, stage));
+        }
+      }
       // No GPU check where nothing reads it: a forward-only stage, a tab after its GPU fallback, and a phone or tablet that asks
       // for no other tier (forward)
-      const asked = chosenTier();
       if (!resolution && (!(sm5 || deferred) || gpuFallback() || (handheld() && (!asked || asked === 'forward')))) {
         const tier = pickTier(null, 0, stage);
         picked = { source: forced ? 'forced' : 'none', ...(forced ? { screen_percentage: forced } : {}), ...tier };

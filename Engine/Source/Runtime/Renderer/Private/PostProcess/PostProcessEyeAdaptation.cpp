@@ -1192,6 +1192,18 @@ FRDGBufferRef AddHistogramEyeAdaptationPass(
 
 		OutputBuffer = GraphBuilder.RegisterExternalBuffer(View.GetEyeAdaptationBuffer(GraphBuilder), ERDGBufferFlags::MultiFrame);
 
+		if (IsWebGL2ShaderPlatform(View.GetShaderPlatform()))
+		{
+			const float FixedExp = GetEyeAdaptationFixedExposure(View);
+			const float MidGrey = GetAutoExposureCompensationFromSettings(View);
+			FVector4f CpuExposure[2] = {
+				FVector4f(FixedExp, FixedExp, 1.0f, MidGrey),
+				FVector4f(1.0f, 0.0f, 0.0f, 0.0f)
+			};
+			GraphBuilder.QueueBufferUpload(OutputBuffer, CpuExposure, sizeof(CpuExposure));
+			return OutputBuffer;
+		}
+
 		FEyeAdaptationCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FEyeAdaptationCS::FParameters>();
 		PassParameters->EyeAdaptation = EyeAdaptationParameters;
 		PassParameters->LocalExposure = LocalExposureParameters;
@@ -1337,6 +1349,18 @@ FRDGBufferRef AddBasicEyeAdaptationPass(
 		const FScreenPassTextureViewport SceneColorViewport(SceneColor);
 
 		OutputBuffer = GraphBuilder.RegisterExternalBuffer(View.GetEyeAdaptationBuffer(GraphBuilder), ERDGBufferFlags::MultiFrame);
+
+		if (IsWebGL2ShaderPlatform(View.GetShaderPlatform()))
+		{
+			const float FixedExp = GetEyeAdaptationFixedExposure(View);
+			const float MidGrey = GetAutoExposureCompensationFromSettings(View);
+			FVector4f CpuExposure[2] = {
+				FVector4f(FixedExp, FixedExp, 1.0f, MidGrey),
+				FVector4f(1.0f, 0.0f, 0.0f, 0.0f)
+			};
+			GraphBuilder.QueueBufferUpload(OutputBuffer, CpuExposure, sizeof(CpuExposure));
+			return OutputBuffer;
+		}
 
 		FBasicEyeAdaptationCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FBasicEyeAdaptationCS::FParameters>();
 		PassParameters->View = View.ViewUniformBuffer;

@@ -320,7 +320,7 @@ async function deleteDataCache() {
   // The steps on the loading screen (wasm-play.js), each with what it found
   const who = window.ueCompat && window.ueCompat.browser ? window.ueCompat.browser() : { name: 'browser', version: '' };
   const advice = window.ueCompat && window.ueCompat.advice ? window.ueCompat.advice() : null;
-  ueSteps.set('browser', advice ? 'warn' : 'done', (who.name + ' ' + who.version).trim() + ', WebGPU on');
+  ueSteps.set('browser', advice ? 'warn' : 'done', (who.name + ' ' + who.version).trim() + (navigator.gpu ? ', WebGPU on' : ', WebGL2 fallback'));
   // The advice line on the key hint's plate (index.html #notice.advice), and again on the playing page for 10 s (the toast),
   // where a player who missed the loading screen reads it
   if (advice) { notice(advice); $('notice').classList.add('advice'); if (!harness) toast(advice); }
@@ -331,7 +331,7 @@ async function deleteDataCache() {
   const opfsProbe = window.ueCompat && window.ueCompat.opfs ? window.ueCompat.opfs() : Promise.resolve({ ok: true, why: '' });
   gpuProbe.then((gpu) => {
     const a = gpu.adapter;
-    const name = a ? [a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') : '';
+    const name = a ? [a.vendor, a.architecture, a.device || a.description].filter(Boolean).join(' ') : (gpu.webgl2 ? (gpu.renderer || 'WebGL2 fallback') : '');
     // (a site stop, such as the phone build on a desktop GPU, is no fault of this GPU)
     const unusable = gpu.message && gpu.kind !== 'site';
     ueSteps.set('gpu', unusable ? 'warn' : 'done', unusable ? 'none usable' : (name || 'the browser does not name it') + (a && a.integrated ? ', integrated' : ''));
@@ -345,7 +345,7 @@ async function deleteDataCache() {
   if (window.uePrewarm) window.uePrewarm.start(startArgs);
   startArgs.then(async () => {
     const p = window.ueCompat && window.ueCompat.pick ? window.ueCompat.pick() : { source: 'none' };
-    const renderer = (p.tier === 'desktop' ? 'desktop renderer' : p.tier === 'deferred' ? 'deferred renderer' : 'forward renderer') + (p.preset ? ', ' + p.preset : '');
+    const renderer = (p.tier === 'desktop' ? 'desktop renderer' : p.tier === 'deferred' ? 'deferred renderer' : p.tier === 'webgl2' ? 'WebGL2 fallback renderer' : 'forward renderer') + (p.preset ? ', ' + p.preset : '');
     const sp = p.screen_percentage ? ', ' + p.screen_percentage + ' % resolution' : '';
     // The textures' format: the chosen texture set's features (UAT -WasmAddTextureSet; startArgs waited for the choice, so it is
     // in already, and a page that never chose one does not wait), else the stage's ue-texture-formats
@@ -848,7 +848,7 @@ async function deleteDataCache() {
   const stagedArgs = splitArgs(staged).filter((a) => engineGame || !/^-project=/i.test(a));
   const queryArgs = linkArgs(splitArgs(query.get('args') || ''));
   // (a tier switch written with '/', such as ?args=/WebGPUSM5, is a switch, not a map: the engine reads it as one)
-  const isMap = (a) => a && !a.startsWith('-') && !/^\/webgpu(no)?(sm5|mobiledeferred)$/i.test(a);
+  const isMap = (a) => a && !a.startsWith('-') && !/^\/(?:webgpu(?:no)?(?:sm5|mobiledeferred)|webgl2)$/i.test(a);
   const map = isMap(queryArgs[0]) ? queryArgs.shift() : isMap(stagedArgs[0]) ? stagedArgs.shift() : null;
   if (isMap(stagedArgs[0])) stagedArgs.shift();
   if (staged) console.log('LOADTIME staged_cmdline ' + Math.round(performance.now()) + ' ' + staged.trim());
@@ -1069,8 +1069,9 @@ async function deleteDataCache() {
     window.Module.arguments.push(...picked);
     if (window.ueBench && window.ueBench.args) window.Module.arguments.push(...outside(window.ueBench.args, 'wasm-bench.js'));   // a staged wasm-bench.js
     // The device wasm-prewarm.js made during the download, for the engine's WebGPU RHI to take (it checks the device has what
-    // it would request itself); not ready within 2 s, the RHI requests its own
-    if (window.uePrewarm) {
+    // it would request itself); not ready within 2 s, the RHI requests its own. Skip when running on WebGL2 fallback.
+    const isWebGL2 = gpu.webgl2 || window.Module.arguments.some((a) => /^[-\/]webgl2$/i.test(a));
+    if (window.uePrewarm && !isWebGL2) {
       const device = await window.uePrewarm.device(2000);
       if (device) window.Module.preinitializedWebGPUDevice = device;
     }

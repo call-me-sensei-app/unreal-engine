@@ -40,6 +40,7 @@
 #include "PipelineFileCache.h"
 #include "PipelineStateCache.h"
 #include "RHI.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RHIShaderFormatDefinitions.inl"
 #include "RenderingThread.h"
 #include "Serialization/JsonReader.h"
@@ -766,9 +767,9 @@ namespace UE::WasmPage::PipelinePrewarm
 	 *  nothing after it; then the PSO cache goes with the after-ready part) */
 	static void Replay()
 	{
-		if (GPrewarm == 0 || FParse::Param(FCommandLine::Get(), TEXT("WebGPUPipelineRecord")))
+		if (IsWebGL2ShaderPlatform(GMaxRHIShaderPlatform) || GPrewarm == 0 || FParse::Param(FCommandLine::Get(), TEXT("WebGPUPipelineRecord")))
 		{
-			return;   // a recording run starts cold, so that it records every pipeline
+			return;   // WebGL2 fallback does not use WebGPU pipeline prewarm; a recording run starts cold
 		}
 		TUniquePtr<FReplay> Replay = MakeUnique<FReplay>();
 		Replay->ShaderFormat = ShaderFormatName();
@@ -887,6 +888,10 @@ namespace UE::WasmPage::PipelinePrewarm
 	/** Game thread, each frame: the record's flush and the skipped-draw report */
 	static void OnEndFrame()
 	{
+		if (IsWebGL2ShaderPlatform(GMaxRHIShaderPlatform))
+		{
+			return;
+		}
 		static const bool bRecord = FParse::Param(FCommandLine::Get(), TEXT("WebGPUPipelineRecord"));
 		if (bRecord)
 		{

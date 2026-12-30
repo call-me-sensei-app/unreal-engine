@@ -27,6 +27,9 @@
 #include "ViewData.h"
 #include "GPUSkinCache.h"
 #include "SceneCulling/SceneCullingRenderer.h"
+#include "InstanceDataSceneProxy.h"
+#include "PrimitiveUniformShaderParametersBuilder.h"
+#include "SceneDefinitions.h"
 
 static TAutoConsoleVariable<int32> CVarCullInstances(
 	TEXT("r.CullInstances"),
@@ -277,6 +280,9 @@ void FInstanceCullingContext::ResetCommands(int32 MaxNumCommands)
 	InstanceIdOffsets.Empty(MaxNumCommands);
 	PayloadData.Empty(MaxNumCommands);
 	UniquePrimitives.Empty(bUsesUniformBufferView ? MaxNumCommands : 0);
+	const bool bWebGL2CpuUpload = bUsesUniformBufferView && IsWebGL2ShaderPlatform(ShaderPlatform);
+	CpuBatchedPrimitives.Empty(bWebGL2CpuUpload ? MaxNumCommands : 0);
+	CpuBatchedInstances.Empty(bWebGL2CpuUpload ? MaxNumCommands : 0);
 	TotalInstances = 0U;
 	TotalUniquePrimitives = 0U;
 	bHasAnyIndirectDraw = false;
@@ -883,6 +889,136 @@ void FInstanceCullingContext::BuildRenderingCommandsInternal(
 		Desc.NumElements = PrimtiveBufferNumElements + BufferSlack;
 		BatchedPrimitiveDataBuffer = GraphBuilder.CreateBuffer(Desc, TEXT("InstanceCulling.BatchedPrimitiveDataBuffer"));
 		BatchedPrimitiveDataBufferUAV = GraphBuilder.CreateUAV(BatchedPrimitiveDataBuffer, ERDGUnorderedAccessViewFlags::SkipBarrier);
+
+		if (IsWebGL2ShaderPlatform(ShaderPlatform))
+		{
+			// WebGL2 has no compute shaders; populate BatchedPrimitiveDataBuffer & BatchedInstanceDataBuffer on CPU
+			// using UE's FBatchedPrimitiveShaderData / FBatchedInstanceShaderData packers.
+			const FScene& Scene = GPUScene.GetScene();
+			const FPrimitiveUniformShaderParameters* IdentityShaderParams = (const FPrimitiveUniformShaderParameters*)GIdentityPrimitiveUniformBuffer.GetContents();
+			const int32 NumViews = FMath::Max(1, ViewIds.Num());
+
+			const int32 PrimRecordCapacity = FMath::Max<int32>(1, int32(BatchedPrimitiveDataBuffer->Desc.NumElements / BATCHED_PRIMITIVE_DATA_STRIDE_FLOAT4));
+			TArray<FBatchedPrimitiveShaderData> CpuPrimData;
+			CpuPrimData.SetNumZeroed(PrimRecordCapacity);
+			const int32 NumCpuPrims = FMath::Min(CpuBatchedPrimitives.Num(), PrimRecordCapacity);
+			for (int32 PrimIdx = 0; PrimIdx < NumCpuPrims; ++PrimIdx)
+			{
+				const FCpuBatchedPrimitiveEntry& Entry = CpuBatchedPrimitives[PrimIdx];
+				if (Entry.bIsDynamicPrimitive)
+				{
+					const FPrimitiveUniformShaderParameters* ShaderParams = CpuDynamicPrimitiveCollector ? CpuDynamicPrimitiveCollector->GetPrimitiveShaderParameters(Entry.DrawPrimitiveId) : nullptr;
+					FBatchedPrimitiveShaderData::Emplace(&CpuPrimData[PrimIdx], ShaderParams ? *ShaderParams : *IdentityShaderParams);
+				}
+				else if (Entry.ScenePrimitiveId >= 0 && Entry.ScenePrimitiveId < Scene.PrimitiveSceneProxies.Num() && Scene.PrimitiveSceneProxies[Entry.ScenePrimitiveId] != nullptr)
+				{
+					FBatchedPrimitiveShaderData::Emplace(&CpuPrimData[PrimIdx], Scene.PrimitiveSceneProxies[Entry.ScenePrimitiveId]);
+				}
+				else
+				{
+					FBatchedPrimitiveShaderData::Emplace(&CpuPrimData[PrimIdx], *IdentityShaderParams);
+				}
+			}
+			GraphBuilder.QueueBufferUpload(
+				BatchedPrimitiveDataBuffer,
+				CpuPrimData.GetData(),
+				FMath::Min<uint64>(uint64(CpuPrimData.Num()) * sizeof(FBatchedPrimitiveShaderData), BatchedPrimitiveDataBuffer->Desc.GetSize()));
+
+			const int32 InstRecordCapacity = FMath::Max<int32>(1, int32(BatchedInstanceDataBuffer->Desc.NumElements / BATCHED_INSTANCE_DATA_STRIDE_FLOAT4));
+			TArray<FBatchedInstanceShaderData> CpuInstData;
+			CpuInstData.SetNumZeroed(InstRecordCapacity);
+			const int32 NumCpuInsts = CpuBatchedInstances.Num();
+			for (int32 InstIdx = 0; InstIdx < NumCpuInsts; ++InstIdx)
+			{
+				const FCpuBatchedInstanceEntry& Entry = CpuBatchedInstances[InstIdx];
+				FBatchedInstanceShaderData Record;
+				if (Entry.bIsDynamicPrimitive)
+				{
+					const FPrimitiveUniformShaderParameters* ShaderParams = CpuDynamicPrimitiveCollector ? CpuDynamicPrimitiveCollector->GetPrimitiveShaderParameters(Entry.DrawPrimitiveId) : nullptr;
+					FBatchedInstanceShaderData::Emplace(&Record, ShaderParams ? *ShaderParams : *IdentityShaderParams, Entry.PrimitiveSlotInDraw);
+				}
+				else if (Entry.ScenePrimitiveId >= 0 && Entry.ScenePrimitiveId < Scene.PrimitiveSceneProxies.Num() && Scene.PrimitiveSceneProxies[Entry.ScenePrimitiveId] != nullptr)
+				{
+					const FPrimitiveSceneProxy* Proxy = Scene.PrimitiveSceneProxies[Entry.ScenePrimitiveId];
+					const FPrimitiveSceneInfo* PrimInfo = Scene.Primitives.IsValidIndex(Entry.ScenePrimitiveId) ? Scene.Primitives[Entry.ScenePrimitiveId] : nullptr;
+					const FInstanceSceneDataBuffers* InstBuffers = PrimInfo ? PrimInfo->GetInstanceSceneDataBuffers() : nullptr;
+					if (InstBuffers && !InstBuffers->IsInstanceDataGPUOnly() && int32(Entry.InstanceRelativeIndex) < InstBuffers->GetNumInstances())
+					{
+						FPrimitiveUniformShaderParametersBuilder Builder = FPrimitiveUniformShaderParametersBuilder{};
+						Proxy->BuildUniformShaderParameters(Builder);
+						FPrimitiveUniformShaderParameters Params = Builder.Build();
+						const FMatrix InstToWorld = InstBuffers->GetInstanceToWorld(int32(Entry.InstanceRelativeIndex));
+						const FDFVector3 AbsOrigin(InstToWorld.GetOrigin());
+						const FMatrix44f LocalToRel = FDFMatrix::MakeToRelativeWorldMatrix(AbsOrigin.High, InstToWorld).M;
+						Params.PositionHigh = AbsOrigin.High;
+						Params.LocalToRelativeWorld = LocalToRel;
+						Params.PreviousLocalToRelativeWorld = LocalToRel;
+						const float Sx = FVector3f(LocalToRel.M[0][0], LocalToRel.M[0][1], LocalToRel.M[0][2]).Size();
+						const float Sy = FVector3f(LocalToRel.M[1][0], LocalToRel.M[1][1], LocalToRel.M[1][2]).Size();
+						const float Sz = FVector3f(LocalToRel.M[2][0], LocalToRel.M[2][1], LocalToRel.M[2][2]).Size();
+						Params.InvNonUniformScale = FVector3f(
+							Sx > UE_SMALL_NUMBER ? 1.0f / Sx : 1.0f,
+							Sy > UE_SMALL_NUMBER ? 1.0f / Sy : 1.0f,
+							Sz > UE_SMALL_NUMBER ? 1.0f / Sz : 1.0f);
+						FBatchedInstanceShaderData::Emplace(&Record, Params, Entry.PrimitiveSlotInDraw);
+						uint32 InstFlags = (InstToWorld.Determinant() < 0.0) ? uint32(INSTANCE_SCENE_DATA_FLAG_DETERMINANT_SIGN) : 0u;
+						Record.Data[0].W = FMath::AsFloat(InstFlags);
+					}
+					else
+					{
+						FBatchedInstanceShaderData::Emplace(&Record, Proxy, Entry.PrimitiveSlotInDraw);
+						if (Proxy->IsLocalToWorldDeterminantNegative())
+						{
+							Record.Data[0].W = FMath::AsFloat(uint32(INSTANCE_SCENE_DATA_FLAG_DETERMINANT_SIGN));
+						}
+					}
+				}
+				else
+				{
+					FBatchedInstanceShaderData::Emplace(&Record, *IdentityShaderParams, Entry.PrimitiveSlotInDraw);
+				}
+
+				for (int32 ViewIdx = 0; ViewIdx < NumViews; ++ViewIdx)
+				{
+					const int32 DstIdx = InstIdx * NumViews + ViewIdx;
+					if (DstIdx < InstRecordCapacity)
+					{
+						CpuInstData[DstIdx] = Record;
+					}
+				}
+			}
+			GraphBuilder.QueueBufferUpload(
+				BatchedInstanceDataBuffer,
+				CpuInstData.GetData(),
+				FMath::Min<uint64>(uint64(CpuInstData.Num()) * sizeof(FBatchedInstanceShaderData), BatchedInstanceDataBuffer->Desc.GetSize()));
+
+			FRDGBufferDesc IndirectArgsDesc = FRDGBufferDesc::CreateIndirectDesc(FMath::Max<uint32>(1u, IndirectArgsNumWords * IndirectArgs.Num()));
+			IndirectArgsDesc.Usage = EBufferUsageFlags(IndirectArgsDesc.Usage | BUF_MultiGPUGraphIgnore);
+			FRDGBufferRef DrawIndirectArgsRDG = GraphBuilder.CreateBuffer(IndirectArgsDesc, TEXT("InstanceCulling.DrawIndirectArgsBuffer"));
+			if (IndirectArgs.Num() > 0)
+			{
+				GraphBuilder.QueueBufferUpload(DrawIndirectArgsRDG, IndirectArgs.GetData(), IndirectArgs.GetTypeSize() * IndirectArgs.Num());
+			}
+
+			FRDGBufferRef InstanceIdOffsetBufferRDG = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), FMath::Max<int32>(1, InstanceIdOffsets.Num())), TEXT("InstanceCulling.InstanceIdOffsetBuffer"));
+			if (InstanceIdOffsets.Num() > 0)
+			{
+				GraphBuilder.QueueBufferUpload(InstanceIdOffsetBufferRDG, InstanceIdOffsets.GetData(), InstanceIdOffsets.GetTypeSize() * InstanceIdOffsets.Num());
+			}
+
+			InstanceCullingDrawParams->DrawIndirectArgsBuffer = DrawIndirectArgsRDG;
+			InstanceCullingDrawParams->InstanceIdOffsetBuffer = InstanceIdOffsetBufferRDG;
+
+			FInstanceCullingGlobalUniforms* UniformParameters = GraphBuilder.AllocParameters<FInstanceCullingGlobalUniforms>();
+			UniformParameters->InstanceIdsBuffer = GraphBuilder.CreateSRV(InstanceIdsBuffer);
+			UniformParameters->PageInfoBuffer = GraphBuilder.CreateSRV(InstanceIdsBuffer);
+			UniformParameters->BufferCapacity = InstanceIdsBuffer->Desc.NumElements;
+			UniformParameters->BatchedInstanceData = GraphBuilder.CreateSRV(BatchedInstanceDataBuffer, PF_A32B32G32R32F);
+			UniformParameters->BatchedPrimitiveData = GraphBuilder.CreateSRV(BatchedPrimitiveDataBuffer, PF_A32B32G32R32F);
+
+			InstanceCullingDrawParams->InstanceCulling = GraphBuilder.CreateUniformBuffer(UniformParameters);
+			return;
+		}
 	}
 	else
 	{
@@ -1689,6 +1825,7 @@ void FInstanceCullingContext::SetupDrawCommands(
 	const int32 NumViews = ViewIds.Num();
 	const bool bAlwaysUseIndirectDraws = (SingleInstanceProcessingMode != EBatchProcessingMode::UnCulled);
 	const bool bOrderPreservationEnabled = IsInstanceOrderPreservationEnabled();
+	const bool bWebGL2CpuUpload = bUsesUniformBufferView && IsWebGL2ShaderPlatform(ShaderPlatform);
 	const uint32 MaxInstanceBatchSize = bUsesUniformBufferView ? (PLATFORM_MAX_UNIFORM_BUFFER_RANGE / BATCHED_INSTANCE_DATA_STRIDE) : MAX_uint32;
 	
 	// Used to detect when we change between direct and indirect draws and break auto instancing there. This is a workaround for the fact that we need an indirect draw to support GPU culling and when MDCs are identical they could batch together otherwise.
@@ -1713,19 +1850,22 @@ void FInstanceCullingContext::SetupDrawCommands(
 		const bool bMaterialAlwaysEvaluatesWorldPositionOffset = EnumHasAnyFlags(VisibleMeshDrawCommand.Flags, EFVisibleMeshDrawCommandFlags::MaterialAlwaysEvaluatesWorldPositionOffset);
 		const bool bForceInstanceCulling = EnumHasAnyFlags(VisibleMeshDrawCommand.Flags, EFVisibleMeshDrawCommandFlags::ForceInstanceCulling) || (GOcclusionForceInstanceCulling != 0);
 		const bool bPreserveInstanceOrder = bOrderPreservationEnabled && EnumHasAnyFlags(VisibleMeshDrawCommand.Flags, EFVisibleMeshDrawCommandFlags::PreserveInstanceOrder);
-		const bool bUseIndirectDraw = bFetchInstanceCountFromScene || bAlwaysUseIndirectDraws || bForceInstanceCulling || (VisibleMeshDrawCommand.NumRuns > 0 || MeshDrawCommand->NumInstances > 1);
+		const bool bWantsIndirectDraw = bFetchInstanceCountFromScene || bAlwaysUseIndirectDraws || bForceInstanceCulling || (VisibleMeshDrawCommand.NumRuns > 0 || MeshDrawCommand->NumInstances > 1);
+		// WebGL2 has no glDrawElementsIndirect; keep draws direct while preserving batching boundaries via bWantsIndirectDraw.
+		const bool bUseIndirectDraw = bWebGL2CpuUpload ? false : bWantsIndirectDraw;
 		// UniformBufferView path and instance order preservation do not support merging ISM draws atm
 		const bool bCompactIdenticalCommands = bInCompactIdenticalCommands && !(bUseIndirectDraw && bPreserveInstanceOrder) 
-			&& (bUsesUniformBufferView ? (CurrentAutoInstanceCount < MaxInstanceBatchSize && !bUseIndirectDraw) : true);
+			&& (bUsesUniformBufferView ? (CurrentAutoInstanceCount < MaxInstanceBatchSize && !bWantsIndirectDraw) : true);
 
-		const bool bChangedDrawMode = bPrevUseIndirectDraw != bUseIndirectDraw;
-		bPrevUseIndirectDraw = bUseIndirectDraw;
+		const bool bChangedDrawMode = bPrevUseIndirectDraw != bWantsIndirectDraw;
+		bPrevUseIndirectDraw = bWantsIndirectDraw;
 
 		bool bMeshDrawCommandMatch = VisibleMeshDrawCommand.StateBucketId == CurrentStateBucketId
 									&& VisibleMeshDrawCommand.CullingPayloadFlags == CurrentCullingPayloadFlags
 									&& VisibleMeshDrawCommand.CullingPayload.PackedData == CurrentCullingPayload.PackedData;
 
-		if (bCompactIdenticalCommands && CurrentStateBucketId != -1 && bMeshDrawCommandMatch && !bChangedDrawMode)
+		const bool bCompactedIntoPreviousDraw = (bCompactIdenticalCommands && CurrentStateBucketId != -1 && bMeshDrawCommandMatch && !bChangedDrawMode);
+		if (bCompactedIntoPreviousDraw)
 		{
 			// Drop since previous covers for this
 
@@ -1828,15 +1968,46 @@ void FInstanceCullingContext::SetupDrawCommands(
 				FUniquePrimitiveInfo& UniqueInfo = UniquePrimitives.AddDefaulted_GetRef();
 				UniqueInfo.InstanceDataOffset = VisibleMeshDrawCommand.PrimitiveIdInfo.InstanceSceneDataOffset;
 				UniqueInfo.MeshLODIndex_Flags = (VisibleMeshDrawCommand.CullingPayload.LodIndex & 0xF) | (VisibleMeshDrawCommand.PrimitiveIdInfo.bIsDynamicPrimitive ? FUniquePrimitiveInfo::UniquePrimDynamicBit : 0u);
+				if (bWebGL2CpuUpload)
+				{
+					FCpuBatchedPrimitiveEntry& CpuPrim = CpuBatchedPrimitives.AddDefaulted_GetRef();
+					CpuPrim.ScenePrimitiveId = VisibleMeshDrawCommand.PrimitiveIdInfo.ScenePrimitiveId;
+					CpuPrim.DrawPrimitiveId = VisibleMeshDrawCommand.PrimitiveIdInfo.DrawPrimitiveId;
+					CpuPrim.bIsDynamicPrimitive = VisibleMeshDrawCommand.PrimitiveIdInfo.bIsDynamicPrimitive;
+				}
 				++TotalUniquePrimitives;
 				++CurrentDrawRelativeSlot;
 			}
+
+			auto PushCpuInstances = [&](uint32 FirstRelativeIndex, uint32 Count)
+			{
+				if (!bWebGL2CpuUpload) return;
+				CpuBatchedInstances.Reserve(CpuBatchedInstances.Num() + int32(Count));
+				for (uint32 k = 0; k < Count; ++k)
+				{
+					FCpuBatchedInstanceEntry& CpuInst = CpuBatchedInstances.AddDefaulted_GetRef();
+					CpuInst.ScenePrimitiveId = VisibleMeshDrawCommand.PrimitiveIdInfo.ScenePrimitiveId;
+					CpuInst.DrawPrimitiveId = VisibleMeshDrawCommand.PrimitiveIdInfo.DrawPrimitiveId;
+					CpuInst.InstanceRelativeIndex = FirstRelativeIndex + k;
+					CpuInst.PrimitiveSlotInDraw = uint32(PrimitiveSlotInDraw);
+					CpuInst.bIsDynamicPrimitive = VisibleMeshDrawCommand.PrimitiveIdInfo.bIsDynamicPrimitive;
+				}
+			};
 			
 			// append 'culling command' targeting the current slot
 			// This will cause all instances belonging to the Primitive to be added to the command, if they are visible etc (GPU-Scene knows all - sees all)
 			if (VisibleMeshDrawCommand.RunArray)
 			{
 				AddInstanceRunsToDrawCommand(CurrentIndirectArgsOffset, VisibleMeshDrawCommand.PrimitiveIdInfo.InstanceSceneDataOffset, VisibleMeshDrawCommand.RunArray, VisibleMeshDrawCommand.NumRuns, InstanceFlags, MaxInstanceBatchSize, PrimitiveSlotInDraw);
+				if (bWebGL2CpuUpload)
+				{
+					for (uint32 RunIdx = 0; RunIdx < uint32(VisibleMeshDrawCommand.NumRuns); ++RunIdx)
+					{
+						const uint32 RunStart = VisibleMeshDrawCommand.RunArray[RunIdx * 2];
+						const uint32 RunEndIncl = VisibleMeshDrawCommand.RunArray[RunIdx * 2 + 1];
+						PushCpuInstances(RunStart, (RunEndIncl + 1u) - RunStart);
+					}
+				}
 			}
 			else if (bFetchInstanceCountFromScene)
 			{
@@ -1865,6 +2036,7 @@ void FInstanceCullingContext::SetupDrawCommands(
 							if (bIsVisible && CullingQuery->IsLODVisible(*PrimitiveCullingData, ItemIndex, MinMaxLODScreenSize))
 							{
 								AddInstancesToDrawCommand(CurrentIndirectArgsOffset, VisibleMeshDrawCommand.PrimitiveIdInfo.InstanceSceneDataOffset + FirstInstance, NumInstancesDrawn, Item.NumInstances, InstanceFlags, MaxInstanceBatchSize, PrimitiveSlotInDraw);
+								PushCpuInstances(uint32(FirstInstance), uint32(Item.NumInstances));
 								NumInstancesDrawn += Item.NumInstances;
 							}
 							FirstInstance += Item.NumInstances;
@@ -1873,6 +2045,7 @@ void FInstanceCullingContext::SetupDrawCommands(
 					else
 					{
 						AddInstancesToDrawCommand(CurrentIndirectArgsOffset, VisibleMeshDrawCommand.PrimitiveIdInfo.InstanceSceneDataOffset, 0, NumInstances, InstanceFlags, MaxInstanceBatchSize, PrimitiveSlotInDraw);
+						PushCpuInstances(0u, NumInstances);
 					}
 				}
 			}
@@ -1888,9 +2061,14 @@ void FInstanceCullingContext::SetupDrawCommands(
 					checkSlow(!Scene->Primitives[VisibleMeshDrawCommand.PrimitiveIdInfo.ScenePrimitiveId]->Proxy->DoesMeshBatchesUseSceneInstanceCount());
 				}
 				AddInstancesToDrawCommand(CurrentIndirectArgsOffset, VisibleMeshDrawCommand.PrimitiveIdInfo.InstanceSceneDataOffset, 0, VisibleMeshDrawCommand.MeshDrawCommand->NumInstances, InstanceFlags, MaxInstanceBatchSize, PrimitiveSlotInDraw);
+				PushCpuInstances(0u, VisibleMeshDrawCommand.MeshDrawCommand->NumInstances);
 			}
 
 			const uint32 NumInstancesAdded = TotalInstances - InstanceOffset;
+			if (bWebGL2CpuUpload && !bCompactedIntoPreviousDraw && MeshDrawCommand->NumInstances == 1 && NumInstancesAdded > 1)
+			{
+				MeshDrawCommandInfos.Last().IndirectArgsOffsetOrNumInstances = FMath::Min(NumInstancesAdded, MaxInstanceBatchSize);
+			}
 			if (bCompactDrawInstances && NumInstancesAdded > 0)
 			{
 				const uint32 CompactionDataIndex = uint32(DrawCommandCompactionData.Num());

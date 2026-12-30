@@ -1,0 +1,1407 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+// WebGL2 RHI resources: buffers (with 2D buffer-texture shadow for Buffer<T>), textures, samplers, shaders, uniform buffers, and viewport.
+
+#include "WebGL2Private.h"
+#include "Containers/ResourceArray.h"
+#include "Math/Float16.h"
+#include "Misc/ScopeExit.h"
+#include "Misc/ScopeLock.h"
+#include "RHIBufferInitializer.h"
+#include "RHICommandList.h"
+#include "RHICoreShader.h"
+#include "RHICoreStats.h"
+#include "RHITextureInitializer.h"
+#include "RHITextureUtils.h"
+#include "RHIUtilities.h"
+#include "Serialization/MemoryReader.h"
+#include "ShaderParameterStruct.h"
+
+namespace
+{
+	struct FWebGL2BufferInitializer : public FRHIBufferInitializer
+	{
+		template <typename TFinalize>
+		FWebGL2BufferInitializer(FRHICommandListBase& RHICmdList, FRHIBuffer* Buffer, void* Data, uint64 Size, TFinalize&& Finalize)
+			: FRHIBufferInitializer(RHICmdList, Buffer, Data, Size, Forward<TFinalize>(Finalize))
+		{
+		}
+	};
+
+	struct FWebGL2TextureInitializer : public FRHITextureInitializer
+	{
+		template <typename TFinalize, typename TGetSubresource>
+		FWebGL2TextureInitializer(FRHICommandListBase& RHICmdList, FRHITexture* Texture, void* Data, uint64 Size, TFinalize&& Finalize, TGetSubresource&& GetSubresource)
+			: FRHITextureInitializer(RHICmdList, Texture, Data, Size, Forward<TFinalize>(Finalize), Forward<TGetSubresource>(GetSubresource))
+		{
+		}
+	};
+
+	uint64 WebGL2TextureSize(const FRHITextureDesc& Desc)
+	{
+		const uint64 FaceCount = Desc.IsTextureCube() ? 6 : 1;
+		return UE::RHITextureUtils::CalculateTexturePlaneSize(Desc) * Desc.ArraySize * FaceCount;
+	}
+
+	GLenum WebGL2AddressMode(ESamplerAddressMode Mode)
+	{
+#if PLATFORM_WASM
+		switch (Mode)
+		{
+		case AM_Clamp: return GL_CLAMP_TO_EDGE;
+		case AM_Mirror: return GL_MIRRORED_REPEAT;
+		case AM_Border: return GL_CLAMP_TO_EDGE;
+		default: return GL_REPEAT;
+		}
+#else
+		return 0;
+#endif
+	}
+}
+
+GLenum WebGL2TextureTarget(const FRHITextureDesc& Desc)
+{
+#if PLATFORM_WASM
+	if (Desc.IsTexture3D()) return GL_TEXTURE_3D;
+	if (Desc.IsTextureCube()) return GL_TEXTURE_CUBE_MAP;
+	if (Desc.IsTextureArray()) return GL_TEXTURE_2D_ARRAY;
+	return GL_TEXTURE_2D;
+#else
+	return 0;
+#endif
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Buffers & 2D buffer-texture emulation (Buffer<T> -> 1024-wide GL_TEXTURE_2D)
+
+FWebGL2Buffer::~FWebGL2Buffer()
+{
+	if (StatsSize)
+	{
+		UE::RHICore::UpdateGlobalBufferStats(GetDesc(), StatsSize, false);
+	}
+#if PLATFORM_WASM
+	const GLuint Buf = Buffer;
+	const GLuint Tex = BufferTexture;
+	if (Buf || Tex)
+	{
+		GWebGL2Executor.Enqueue([Buf, Tex]()
+		{
+			if (Buf) { glDeleteBuffers(1, &Buf); }
+			if (Tex) { glDeleteTextures(1, &Tex); }
+		});
+	}
+#endif
+}
+
+void FWebGL2Buffer::EnsureGLBuffer()
+{
+#if PLATFORM_WASM
+	if (Buffer)
+	{
+		return;
+	}
+	const EBufferUsageFlags Usage = GetDesc().Usage;
+	if (EnumHasAnyFlags(Usage, BUF_IndexBuffer)) { Target = GL_ELEMENT_ARRAY_BUFFER; }
+	else if (EnumHasAnyFlags(Usage, BUF_UniformBuffer)) { Target = GL_UNIFORM_BUFFER; }
+	else { Target = GL_ARRAY_BUFFER; }
+
+	glGenBuffers(1, &Buffer);
+	glBindBuffer(Target, Buffer);
+	const GLenum Hint = EnumHasAnyFlags(Usage, BUF_Dynamic | BUF_Volatile) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW;
+	glBufferData(Target, GLsizeiptr(AllocatedSize), nullptr, Hint);
+	glBindBuffer(Target, 0);
+#endif
+}
+
+GLuint FWebGL2Buffer::EnsureBufferTexture(EPixelFormat ViewFormat, uint32 OffsetBytes, uint32 SizeBytes)
+{
+#if PLATFORM_WASM
+	GLenum InternalFmt = GL_RGBA32F;
+	GLenum UploadFmt = GL_RGBA;
+	GLenum UploadType = GL_FLOAT;
+	uint32 ElemBytes = 16;
+
+	switch (ViewFormat)
+	{
+	case PF_A32B32G32R32F:
+		InternalFmt = GL_RGBA32F; UploadFmt = GL_RGBA; UploadType = GL_FLOAT; ElemBytes = 16; break;
+	case PF_R32_FLOAT:
+		InternalFmt = GL_R32F; UploadFmt = GL_RED; UploadType = GL_FLOAT; ElemBytes = 4; break;
+	case PF_G32R32F:
+		InternalFmt = GL_RG32F; UploadFmt = GL_RG; UploadType = GL_FLOAT; ElemBytes = 8; break;
+	case PF_R32_UINT:
+		InternalFmt = GL_R32UI; UploadFmt = GL_RED_INTEGER; UploadType = GL_UNSIGNED_INT; ElemBytes = 4; break;
+	case PF_R32_SINT:
+		InternalFmt = GL_R32I; UploadFmt = GL_RED_INTEGER; UploadType = GL_INT; ElemBytes = 4; break;
+	case PF_R32G32_UINT:
+		InternalFmt = GL_RG32UI; UploadFmt = GL_RG_INTEGER; UploadType = GL_UNSIGNED_INT; ElemBytes = 8; break;
+	case PF_R32G32B32A32_UINT:
+		InternalFmt = GL_RGBA32UI; UploadFmt = GL_RGBA_INTEGER; UploadType = GL_UNSIGNED_INT; ElemBytes = 16; break;
+	case PF_FloatRGBA:
+		InternalFmt = GL_RGBA16F; UploadFmt = GL_RGBA; UploadType = GL_HALF_FLOAT; ElemBytes = 8; break;
+	case PF_R16_UINT:
+		InternalFmt = GL_R16UI; UploadFmt = GL_RED_INTEGER; UploadType = GL_UNSIGNED_SHORT; ElemBytes = 2; break;
+	case PF_R8G8B8A8:
+		InternalFmt = GL_RGBA8; UploadFmt = GL_RGBA; UploadType = GL_UNSIGNED_BYTE; ElemBytes = 4; break;
+	default:
+		// Default matches BoneMatrices (Buffer<float4>)
+		InternalFmt = GL_RGBA32F; UploadFmt = GL_RGBA; UploadType = GL_FLOAT; ElemBytes = 16; break;
+	}
+
+	const uint32 EffectiveSize = (SizeBytes > 0) ? SizeBytes : uint32(AllocatedSize);
+	const uint32 NumElems = FMath::Max<uint32>(1u, EffectiveSize / ElemBytes);
+	// Must match ShaderFormatWebGL2.cpp: ivec2((int(idx)) & 1023, (int(idx)) >> 10)
+	const uint32 TexW = (NumElems <= 1024u) ? NumElems : 1024u;
+	const uint32 TexH = (NumElems + 1023u) / 1024u;
+
+	if (BufferTexture && BufferTextureFormat == ViewFormat && BufferTextureOffset == OffsetBytes
+		&& BufferTextureWidth == TexW && BufferTextureHeight == TexH && BufferTextureVersion == ShadowVersion)
+	{
+		return BufferTexture;
+	}
+
+	const uint32 PaddedBytes = TexW * TexH * ElemBytes;
+	TArray<uint8> Upload;
+	Upload.SetNumZeroed(int32(PaddedBytes));
+	if (CpuShadow.Num() > int32(OffsetBytes))
+	{
+		const uint32 CopyBytes = FMath::Min<uint32>(PaddedBytes, uint32(CpuShadow.Num()) - OffsetBytes);
+		FMemory::Memcpy(Upload.GetData(), CpuShadow.GetData() + OffsetBytes, CopyBytes);
+	}
+
+	const bool bRealloc = (!BufferTexture || BufferTextureFormat != ViewFormat || BufferTextureWidth != TexW || BufferTextureHeight != TexH);
+	if (!BufferTexture)
+	{
+		glGenTextures(1, &BufferTexture);
+	}
+	glBindTexture(GL_TEXTURE_2D, BufferTexture);
+	if (bRealloc)
+	{
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		glTexImage2D(GL_TEXTURE_2D, 0, InternalFmt, GLsizei(TexW), GLsizei(TexH), 0, UploadFmt, UploadType, Upload.GetData());
+		BufferTextureFormat = ViewFormat;
+		BufferTextureWidth = TexW;
+		BufferTextureHeight = TexH;
+	}
+	else
+	{
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(TexW), GLsizei(TexH), UploadFmt, UploadType, Upload.GetData());
+	}
+	glBindTexture(GL_TEXTURE_2D, 0);
+	BufferTextureOffset = OffsetBytes;
+	BufferTextureVersion = ShadowVersion;
+	return BufferTexture;
+#else
+	return 0;
+#endif
+}
+
+FRHIBufferInitializer FWebGL2DynamicRHI::RHICreateBufferInitializer(FRHICommandListBase& RHICmdList, const FRHIBufferCreateDesc& CreateDesc)
+{
+	TRefCountPtr<FWebGL2Buffer> Buffer = new FWebGL2Buffer(CreateDesc);
+	Buffer->AllocatedSize = FMath::Max<uint64>(Align(CreateDesc.Size, 16ull), 16ull);
+	Buffer->StatsSize = Buffer->AllocatedSize;
+	Buffer->bNeedsCpuShadow = EnumHasAnyFlags(CreateDesc.Usage, EBufferUsageFlags::ShaderResource | EBufferUsageFlags::ByteAddressBuffer | EBufferUsageFlags::StructuredBuffer);
+	UE::RHICore::UpdateGlobalBufferStats(CreateDesc, Buffer->StatsSize, true);
+
+	FWebGL2Buffer* Raw = Buffer.GetReference();
+	GWebGL2Executor.Enqueue([Raw, Keep = Buffer]()
+	{
+		Raw->EnsureGLBuffer();
+		if (Raw->bNeedsCpuShadow && Raw->CpuShadow.Num() < int32(Raw->AllocatedSize))
+		{
+			Raw->CpuShadow.SetNumZeroed(int32(Raw->AllocatedSize));
+		}
+	});
+
+	auto UploadInitData = [](TRefCountPtr<FWebGL2Buffer> Target, TArray<uint8>&& Data)
+	{
+		GWebGL2Executor.Enqueue([Target, Data = MoveTemp(Data)]()
+		{
+#if PLATFORM_WASM
+			Target->EnsureGLBuffer();
+			glBindBuffer(Target->Target, Target->Buffer);
+			if (Data.Num() > 0)
+			{
+				glBufferSubData(Target->Target, 0, GLsizeiptr(FMath::Min<uint64>(Data.Num(), Target->AllocatedSize)), Data.GetData());
+			}
+			glBindBuffer(Target->Target, 0);
+			if (Target->bNeedsCpuShadow)
+			{
+				if (Target->CpuShadow.Num() < int32(Target->AllocatedSize))
+				{
+					Target->CpuShadow.SetNumZeroed(int32(Target->AllocatedSize));
+				}
+				if (Data.Num() > 0)
+				{
+					FMemory::Memcpy(Target->CpuShadow.GetData(), Data.GetData(), FMath::Min<int32>(Data.Num(), Target->CpuShadow.Num()));
+				}
+				Target->ShadowVersion++;
+			}
+#endif
+		});
+	};
+
+	if (CreateDesc.InitAction == ERHIBufferInitAction::ResourceArray && CreateDesc.InitialData)
+	{
+		TArray<uint8> Data(static_cast<const uint8*>(CreateDesc.InitialData->GetResourceData()), CreateDesc.InitialData->GetResourceDataSize());
+		CreateDesc.InitialData->Discard();
+		UploadInitData(Buffer, MoveTemp(Data));
+	}
+
+	void* WritableData = nullptr;
+	uint64 WritableSize = 0;
+	if (CreateDesc.InitAction == ERHIBufferInitAction::Initializer)
+	{
+		Buffer->LockMemory.SetNumUninitialized(int32(CreateDesc.Size));
+		WritableData = Buffer->LockMemory.GetData();
+		WritableSize = CreateDesc.Size;
+	}
+
+	return FWebGL2BufferInitializer(RHICmdList, Buffer, WritableData, WritableSize,
+		[Buffer, UploadInitData](FRHICommandListBase&) mutable
+		{
+			if (Buffer->LockMemory.Num() > 0)
+			{
+				TArray<uint8> Data = MoveTemp(Buffer->LockMemory);
+				UploadInitData(Buffer, MoveTemp(Data));
+			}
+			return TRefCountPtr<FRHIBuffer>(MoveTemp(Buffer));
+		});
+}
+
+void* FWebGL2DynamicRHI::LockBuffer_BottomOfPipe(FRHICommandListBase& RHICmdList, FRHIBuffer* BufferRHI, uint32 Offset, uint32 Size, EResourceLockMode LockMode)
+{
+	FWebGL2Buffer* Buffer = static_cast<FWebGL2Buffer*>(BufferRHI);
+	Buffer->LockOffset = Offset;
+	Buffer->LockSize = Size;
+	Buffer->LockMode = LockMode;
+	Buffer->LockMemory.SetNumZeroed(int32(Size));
+	if (LockMode == RLM_ReadOnly)
+	{
+		GWebGL2Executor.EnqueueAndWait([Buffer, Offset, Size]()
+		{
+			if (Buffer->CpuShadow.Num() >= int32(Offset + Size))
+			{
+				FMemory::Memcpy(Buffer->LockMemory.GetData(), Buffer->CpuShadow.GetData() + Offset, Size);
+			}
+		});
+	}
+	return Buffer->LockMemory.GetData();
+}
+
+void FWebGL2DynamicRHI::UnlockBuffer_BottomOfPipe(FRHICommandListBase& RHICmdList, FRHIBuffer* BufferRHI)
+{
+	TRefCountPtr<FWebGL2Buffer> Buffer = static_cast<FWebGL2Buffer*>(BufferRHI);
+	TArray<uint8> Data = MoveTemp(Buffer->LockMemory);
+	const uint32 Offset = Buffer->LockOffset;
+	const EResourceLockMode Mode = Buffer->LockMode;
+	if (Mode == RLM_ReadOnly || Data.Num() == 0)
+	{
+		return;
+	}
+	GWebGL2Executor.Enqueue([Buffer, Offset, Data = MoveTemp(Data)]()
+	{
+#if PLATFORM_WASM
+		Buffer->EnsureGLBuffer();
+		glBindBuffer(Buffer->Target, Buffer->Buffer);
+		if (Offset == 0 && uint64(Data.Num()) >= Buffer->GetDesc().Size)
+		{
+			// Orphan dynamic buffer on full overwrite to prevent GPU pipeline stalls
+			const GLenum Hint = EnumHasAnyFlags(Buffer->GetDesc().Usage, BUF_Dynamic | BUF_Volatile) ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW;
+			glBufferData(Buffer->Target, GLsizeiptr(Buffer->AllocatedSize), nullptr, Hint);
+		}
+		glBufferSubData(Buffer->Target, GLintptr(Offset), GLsizeiptr(FMath::Min<uint64>(Data.Num(), Buffer->AllocatedSize - Offset)), Data.GetData());
+		glBindBuffer(Buffer->Target, 0);
+		if (Buffer->bNeedsCpuShadow)
+		{
+			if (Buffer->CpuShadow.Num() < int32(Buffer->AllocatedSize))
+			{
+				Buffer->CpuShadow.SetNumZeroed(int32(Buffer->AllocatedSize));
+			}
+			if (Offset < uint32(Buffer->CpuShadow.Num()))
+			{
+				const uint32 CopyBytes = FMath::Min<uint32>(uint32(Data.Num()), uint32(Buffer->CpuShadow.Num()) - Offset);
+				FMemory::Memcpy(Buffer->CpuShadow.GetData() + Offset, Data.GetData(), CopyBytes);
+			}
+			Buffer->ShadowVersion++;
+		}
+#endif
+	});
+}
+
+void FWebGL2DynamicRHI::RHIReplaceResources(FRHICommandListBase& RHICmdList, TArray<FRHIResourceReplaceInfo>&& ReplaceInfos)
+{
+	RHICmdList.EnqueueLambda(TEXT("WebGL2 ReplaceResources"), [Infos = MoveTemp(ReplaceInfos)](FRHICommandListBase&) mutable
+	{
+		GWebGL2Executor.Enqueue([Infos = MoveTemp(Infos)]() mutable
+		{
+			for (FRHIResourceReplaceInfo& Info : Infos)
+			{
+				if (Info.GetType() == FRHIResourceReplaceInfo::EType::Buffer)
+				{
+					FWebGL2Buffer* Dst = static_cast<FWebGL2Buffer*>(Info.GetBuffer().Dst);
+					FWebGL2Buffer* Src = static_cast<FWebGL2Buffer*>(Info.GetBuffer().Src);
+					if (Dst && Src)
+					{
+						Src->EnsureGLBuffer();
+						Swap(Dst->Buffer, Src->Buffer);
+						Swap(Dst->Target, Src->Target);
+						Swap(Dst->AllocatedSize, Src->AllocatedSize);
+						Swap(Dst->CpuShadow, Src->CpuShadow);
+						Swap(Dst->bNeedsCpuShadow, Src->bNeedsCpuShadow);
+						Swap(Dst->BufferTexture, Src->BufferTexture);
+						Swap(Dst->BufferTextureFormat, Src->BufferTextureFormat);
+						Swap(Dst->BufferTextureWidth, Src->BufferTextureWidth);
+						Swap(Dst->BufferTextureHeight, Src->BufferTextureHeight);
+						Dst->ShadowVersion++;
+					}
+				}
+			}
+		});
+	});
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Textures
+
+FWebGL2Texture::~FWebGL2Texture()
+{
+	if (StatsSize)
+	{
+		UE::RHICore::UpdateGlobalTextureStats(GetDesc(), StatsSize, false, false);
+	}
+#if PLATFORM_WASM
+	const GLuint Handle = Texture;
+	if (Handle)
+	{
+		GWebGL2Executor.Enqueue([Handle]()
+		{
+			WebGL2ForgetTextureInFboCache(Handle);
+			glDeleteTextures(1, &Handle);
+		});
+	}
+#endif
+}
+
+GLuint FWebGL2Texture::EnsureGLTexture()
+{
+#if PLATFORM_WASM
+	if (bIsBackBuffer && Viewport)
+	{
+		Viewport->EnsureOffscreen();
+		return Texture;
+	}
+	if (Texture)
+	{
+		return Texture;
+	}
+	const FRHITextureDesc& Desc = GetDesc();
+	const FWebGL2FormatInfo& Fmt = WebGL2GetFormat(Desc.Format);
+	const bool bSRGB = EnumHasAnyFlags(Desc.Flags, TexCreate_SRGB) && Fmt.SrgbInternalFormat != 0;
+	InternalFormat = bSRGB ? Fmt.SrgbInternalFormat : Fmt.InternalFormat;
+	if (InternalFormat == 0)
+	{
+		UE_LOG(LogWebGL2, Warning, TEXT("WebGL2: unsupported pixel format %s for texture %s, falling back to RGBA8"),
+			GPixelFormats[Desc.Format].Name, *GetName().ToString());
+		InternalFormat = GL_RGBA8;
+	}
+	Target = WebGL2TextureTarget(Desc);
+
+	glGenTextures(1, &Texture);
+	glBindTexture(Target, Texture);
+
+	const GLsizei Mips = FMath::Max<GLsizei>(1, Desc.NumMips);
+	const GLsizei W = FMath::Max<GLsizei>(1, Desc.Extent.X);
+	const GLsizei H = FMath::Max<GLsizei>(1, Desc.Extent.Y);
+	if (Target == GL_TEXTURE_3D)
+	{
+		glTexStorage3D(GL_TEXTURE_3D, Mips, InternalFormat, W, H, FMath::Max<GLsizei>(1, Desc.Depth));
+	}
+	else if (Target == GL_TEXTURE_2D_ARRAY)
+	{
+		glTexStorage3D(GL_TEXTURE_2D_ARRAY, Mips, InternalFormat, W, H, FMath::Max<GLsizei>(1, Desc.ArraySize));
+	}
+	else
+	{
+		// GL_TEXTURE_2D or GL_TEXTURE_CUBE_MAP
+		glTexStorage2D(Target, Mips, InternalFormat, W, H);
+	}
+	glTexParameteri(Target, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri(Target, GL_TEXTURE_MAX_LEVEL, Mips - 1);
+	glTexParameteri(Target, GL_TEXTURE_MIN_FILTER, (Fmt.bInteger || Fmt.bDepth) ? GL_NEAREST : (Mips > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR));
+	glTexParameteri(Target, GL_TEXTURE_MAG_FILTER, (Fmt.bInteger || Fmt.bDepth) ? GL_NEAREST : GL_LINEAR);
+	glTexParameteri(Target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(Target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(Target, 0);
+	return Texture;
+#else
+	return 0;
+#endif
+}
+
+void WebGL2UploadSubresource(FWebGL2Texture* Texture, uint32 MipIndex, uint32 ArraySlice, FIntVector Origin, FIntVector Size, const uint8* Data, uint32 RowPitch, uint32 NumRows)
+{
+#if PLATFORM_WASM
+	if (!Texture || !Data || Size.X <= 0 || Size.Y <= 0 || Size.Z <= 0)
+	{
+		return;
+	}
+	Texture->EnsureGLTexture();
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const FPixelFormatInfo& PFInfo = GPixelFormats[Desc.Format];
+	const FWebGL2FormatInfo& Fmt = WebGL2GetFormat(Desc.Format);
+	if (Fmt.InternalFormat == 0 || Fmt.bDepth)
+	{
+		return;
+	}
+
+	glBindTexture(Texture->Target, Texture->Texture);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+	const uint32 BlocksX = uint32(FMath::DivideAndRoundUp<int32>(Size.X, PFInfo.BlockSizeX));
+	const uint32 BlocksY = uint32(FMath::DivideAndRoundUp<int32>(Size.Y, PFInfo.BlockSizeY));
+	const uint32 TightRowBytes = BlocksX * PFInfo.BlockBytes;
+
+	if (Fmt.bCompressed)
+	{
+		const uint32 SliceBytes = TightRowBytes * BlocksY;
+		TArray<uint8> Scratch;
+		const uint8* SrcPtr = Data;
+		if (RowPitch != TightRowBytes)
+		{
+			Scratch.SetNumUninitialized(int32(SliceBytes));
+			for (uint32 y = 0; y < BlocksY; ++y)
+			{
+				FMemory::Memcpy(Scratch.GetData() + y * TightRowBytes, Data + y * RowPitch, TightRowBytes);
+			}
+			SrcPtr = Scratch.GetData();
+		}
+		if (Texture->Target == GL_TEXTURE_CUBE_MAP)
+		{
+			glCompressedTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (ArraySlice % 6), GLint(MipIndex),
+				Origin.X, Origin.Y, Size.X, Size.Y, Texture->InternalFormat, GLsizei(SliceBytes), SrcPtr);
+		}
+		else if (Texture->Target == GL_TEXTURE_2D_ARRAY)
+		{
+			glCompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY, GLint(MipIndex),
+				Origin.X, Origin.Y, GLint(ArraySlice), Size.X, Size.Y, 1, Texture->InternalFormat, GLsizei(SliceBytes), SrcPtr);
+		}
+		else if (Texture->Target == GL_TEXTURE_3D)
+		{
+			glCompressedTexSubImage3D(GL_TEXTURE_3D, GLint(MipIndex),
+				Origin.X, Origin.Y, Origin.Z, Size.X, Size.Y, Size.Z, Texture->InternalFormat, GLsizei(SliceBytes * Size.Z), SrcPtr);
+		}
+		else
+		{
+			glCompressedTexSubImage2D(GL_TEXTURE_2D, GLint(MipIndex),
+				Origin.X, Origin.Y, Size.X, Size.Y, Texture->InternalFormat, GLsizei(SliceBytes), SrcPtr);
+		}
+		glBindTexture(Texture->Target, 0);
+		return;
+	}
+
+	// Uncompressed upload (with format conversion when needed: BGRA8->RGBA8, A8->RGBA8, unorm16/snorm16->float16)
+	TArray<uint8> Converted;
+	const uint8* UploadPtr = Data;
+	const uint32 NumSlices = uint32(Size.Z);
+	const uint32 SrcSliceBytes = RowPitch * NumRows;
+
+	if (Fmt.bBGRA8Swizzle)
+	{
+		Converted.SetNumUninitialized(Size.X * Size.Y * Size.Z * 4);
+		for (uint32 z = 0; z < NumSlices; ++z)
+		{
+			for (int32 y = 0; y < Size.Y; ++y)
+			{
+				const uint8* Src = Data + z * SrcSliceBytes + y * RowPitch;
+				uint8* Dst = Converted.GetData() + (z * Size.Y + y) * Size.X * 4;
+				for (int32 x = 0; x < Size.X; ++x)
+				{
+					Dst[x * 4 + 0] = Src[x * 4 + 2];
+					Dst[x * 4 + 1] = Src[x * 4 + 1];
+					Dst[x * 4 + 2] = Src[x * 4 + 0];
+					Dst[x * 4 + 3] = Src[x * 4 + 3];
+				}
+			}
+		}
+		UploadPtr = Converted.GetData();
+	}
+	else if (Fmt.bA8Expand)
+	{
+		Converted.SetNumUninitialized(Size.X * Size.Y * Size.Z * 4);
+		for (uint32 z = 0; z < NumSlices; ++z)
+		{
+			for (int32 y = 0; y < Size.Y; ++y)
+			{
+				const uint8* Src = Data + z * SrcSliceBytes + y * RowPitch;
+				uint8* Dst = Converted.GetData() + (z * Size.Y + y) * Size.X * 4;
+				for (int32 x = 0; x < Size.X; ++x)
+				{
+					Dst[x * 4 + 0] = 0;
+					Dst[x * 4 + 1] = 0;
+					Dst[x * 4 + 2] = 0;
+					Dst[x * 4 + 3] = Src[x];
+				}
+			}
+		}
+		UploadPtr = Converted.GetData();
+	}
+	else if (Fmt.bUnorm16ToHalf || Fmt.bSnorm16ToHalf)
+	{
+		const int32 Comps = PFInfo.BlockBytes / 2;
+		Converted.SetNumUninitialized(Size.X * Size.Y * Size.Z * PFInfo.BlockBytes);
+		for (uint32 z = 0; z < NumSlices; ++z)
+		{
+			for (int32 y = 0; y < Size.Y; ++y)
+			{
+				const uint8* SrcRow = Data + z * SrcSliceBytes + y * RowPitch;
+				FFloat16* DstRow = reinterpret_cast<FFloat16*>(Converted.GetData() + (z * Size.Y + y) * Size.X * PFInfo.BlockBytes);
+				const int32 Count = Size.X * Comps;
+				if (Fmt.bUnorm16ToHalf)
+				{
+					const uint16* S = reinterpret_cast<const uint16*>(SrcRow);
+					for (int32 i = 0; i < Count; ++i) { DstRow[i] = FFloat16(float(S[i]) * (1.0f / 65535.0f)); }
+				}
+				else
+				{
+					const int16* S = reinterpret_cast<const int16*>(SrcRow);
+					for (int32 i = 0; i < Count; ++i) { DstRow[i] = FFloat16(FMath::Clamp(float(S[i]) * (1.0f / 32767.0f), -1.0f, 1.0f)); }
+				}
+			}
+		}
+		UploadPtr = Converted.GetData();
+	}
+	else if (RowPitch != TightRowBytes)
+	{
+		Converted.SetNumUninitialized(int32(TightRowBytes * Size.Y * Size.Z));
+		for (uint32 z = 0; z < NumSlices; ++z)
+		{
+			for (int32 y = 0; y < Size.Y; ++y)
+			{
+				FMemory::Memcpy(Converted.GetData() + (z * Size.Y + y) * TightRowBytes, Data + z * SrcSliceBytes + y * RowPitch, TightRowBytes);
+			}
+		}
+		UploadPtr = Converted.GetData();
+	}
+
+	if (Texture->Target == GL_TEXTURE_CUBE_MAP)
+	{
+		glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + (ArraySlice % 6), GLint(MipIndex),
+			Origin.X, Origin.Y, Size.X, Size.Y, Fmt.UploadFormat, Fmt.UploadType, UploadPtr);
+	}
+	else if (Texture->Target == GL_TEXTURE_2D_ARRAY)
+	{
+		glTexSubImage3D(GL_TEXTURE_2D_ARRAY, GLint(MipIndex),
+			Origin.X, Origin.Y, GLint(ArraySlice), Size.X, Size.Y, 1, Fmt.UploadFormat, Fmt.UploadType, UploadPtr);
+	}
+	else if (Texture->Target == GL_TEXTURE_3D)
+	{
+		glTexSubImage3D(GL_TEXTURE_3D, GLint(MipIndex),
+			Origin.X, Origin.Y, Origin.Z, Size.X, Size.Y, Size.Z, Fmt.UploadFormat, Fmt.UploadType, UploadPtr);
+	}
+	else
+	{
+		glTexSubImage2D(GL_TEXTURE_2D, GLint(MipIndex),
+			Origin.X, Origin.Y, Size.X, Size.Y, Fmt.UploadFormat, Fmt.UploadType, UploadPtr);
+	}
+	glBindTexture(Texture->Target, 0);
+#endif
+}
+
+FRHITextureInitializer FWebGL2DynamicRHI::RHICreateTextureInitializer(FRHICommandListBase& RHICmdList, const FRHITextureCreateDesc& CreateDesc)
+{
+	TRefCountPtr<FWebGL2Texture> Texture = new FWebGL2Texture(CreateDesc);
+	FWebGL2Texture* Raw = Texture.GetReference();
+	Texture->StatsSize = WebGL2TextureSize(CreateDesc);
+	UE::RHICore::UpdateGlobalTextureStats(CreateDesc, Texture->StatsSize, false, true);
+
+	GWebGL2Executor.Enqueue([Raw, Keep = Texture]() { Raw->EnsureGLTexture(); });
+
+	auto UploadAll = [](TRefCountPtr<FWebGL2Texture> Target, TArray<uint8>&& Data)
+	{
+		GWebGL2Executor.Enqueue([Target, Data = MoveTemp(Data)]()
+		{
+			const FRHITextureDesc& Desc = Target->GetDesc();
+			const FPixelFormatInfo& Info = GPixelFormats[Desc.Format];
+			const int32 Faces = Desc.IsTextureCube() ? 6 : 1;
+			for (int32 Array = 0; Array < Desc.ArraySize; ++Array)
+			{
+				for (int32 Face = 0; Face < Faces; ++Face)
+				{
+					for (int32 Mip = 0; Mip < Desc.NumMips; ++Mip)
+					{
+						uint64 Stride = 0, Size = 0;
+						const uint64 Offset = UE::RHITextureUtils::CalculateSubresourceOffset(Desc, Face, Array, Mip, Stride, Size);
+						if (Offset + Size > uint64(Data.Num()) || Stride == 0)
+						{
+							continue;
+						}
+						const int32 W = FMath::Max(Desc.Extent.X >> Mip, 1);
+						const int32 H = FMath::Max(Desc.Extent.Y >> Mip, 1);
+						const int32 D = Desc.IsTexture3D() ? FMath::Max(Desc.Depth >> Mip, 1) : 1;
+						const uint32 Rows = uint32(FMath::DivideAndRoundUp<int32>(H, Info.BlockSizeY));
+						WebGL2UploadSubresource(Target.GetReference(), uint32(Mip), uint32(Array * Faces + Face),
+							FIntVector::ZeroValue, FIntVector(W, H, D), Data.GetData() + Offset, uint32(Stride), Rows);
+					}
+				}
+			}
+		});
+	};
+
+	if (CreateDesc.InitAction == ERHITextureInitAction::BulkData && CreateDesc.BulkData)
+	{
+		TArray<uint8> Data(static_cast<const uint8*>(CreateDesc.BulkData->GetResourceBulkData()), CreateDesc.BulkData->GetResourceBulkDataSize());
+		CreateDesc.BulkData->Discard();
+		UploadAll(Texture, MoveTemp(Data));
+	}
+
+	void* WritableData = nullptr;
+	uint64 WritableSize = 0;
+	TSharedPtr<TArray<uint8>> Staging;
+	if (CreateDesc.InitAction == ERHITextureInitAction::Initializer)
+	{
+		Staging = MakeShared<TArray<uint8>>();
+		Staging->SetNumZeroed(int32(WebGL2TextureSize(CreateDesc)));
+		WritableData = Staging->GetData();
+		WritableSize = Staging->Num();
+	}
+
+	return FWebGL2TextureInitializer(RHICmdList, Texture, WritableData, WritableSize,
+		[Texture, Staging, UploadAll](FRHICommandListBase&) mutable
+		{
+			if (Staging)
+			{
+				UploadAll(Texture, MoveTemp(*Staging));
+			}
+			return TRefCountPtr<FRHITexture>(Texture.GetReference());
+		},
+		[Raw, WritableData](FRHITextureInitializer::FSubresourceIndex SubresourceIndex)
+		{
+			const FRHITextureDesc& TextureDesc = Raw->GetDesc();
+			uint64 Stride = 0, Size = 0;
+			const uint64 Offset = UE::RHITextureUtils::CalculateSubresourceOffset(TextureDesc, SubresourceIndex.FaceIndex, SubresourceIndex.ArrayIndex, SubresourceIndex.MipIndex, Stride, Size);
+			FRHITextureSubresourceInitializer Result{};
+			Result.Data = static_cast<uint8*>(WritableData) + Offset;
+			Result.Stride = Stride;
+			Result.Size = Size;
+			return Result;
+		});
+}
+
+FTextureRHIRef FWebGL2DynamicRHI::RHIAsyncCreateTexture2D(uint32 SizeX, uint32 SizeY, uint8 Format, uint32 NumMips, ETextureCreateFlags Flags, ERHIAccess InResourceState, void** InitialMipData, uint32 NumInitialMips, const TCHAR* DebugName, FGraphEventRef& OutCompletionEvent)
+{
+	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(DebugName, SizeX, SizeY, EPixelFormat(Format))
+		.SetNumMips(uint8(NumMips))
+		.SetFlags(Flags)
+		.SetInitialState(InResourceState);
+	TRefCountPtr<FWebGL2Texture> Texture = new FWebGL2Texture(Desc);
+	Texture->StatsSize = WebGL2TextureSize(Desc);
+	UE::RHICore::UpdateGlobalTextureStats(Desc, Texture->StatsSize, false, true);
+
+	TArray<TArray<uint8>> Mips;
+	const FPixelFormatInfo& Info = GPixelFormats[Format];
+	for (uint32 Mip = 0; Mip < NumInitialMips; ++Mip)
+	{
+		const uint32 W = FMath::Max(SizeX >> Mip, 1u), H = FMath::Max(SizeY >> Mip, 1u);
+		const uint64 Bytes = uint64(FMath::DivideAndRoundUp<uint32>(W, Info.BlockSizeX)) * FMath::DivideAndRoundUp<uint32>(H, Info.BlockSizeY) * Info.BlockBytes;
+		Mips.Emplace(static_cast<const uint8*>(InitialMipData[Mip]), int32(Bytes));
+	}
+	GWebGL2Executor.Enqueue([Texture, Mips = MoveTemp(Mips), SizeX, SizeY, Format]()
+	{
+		Texture->EnsureGLTexture();
+		const FPixelFormatInfo& PF = GPixelFormats[Format];
+		for (int32 Mip = 0; Mip < Mips.Num(); ++Mip)
+		{
+			const int32 W = FMath::Max(int32(SizeX >> Mip), 1);
+			const int32 H = FMath::Max(int32(SizeY >> Mip), 1);
+			const uint32 RowPitch = uint32(FMath::DivideAndRoundUp<int32>(W, PF.BlockSizeX) * PF.BlockBytes);
+			const uint32 Rows = uint32(FMath::DivideAndRoundUp<int32>(H, PF.BlockSizeY));
+			WebGL2UploadSubresource(Texture.GetReference(), uint32(Mip), 0, FIntVector::ZeroValue, FIntVector(W, H, 1), Mips[Mip].GetData(), RowPitch, Rows);
+		}
+	});
+	return TRefCountPtr<FRHITexture>(Texture.GetReference());
+}
+
+FRHICalcTextureSizeResult FWebGL2DynamicRHI::RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex)
+{
+	FRHICalcTextureSizeResult Result;
+	Result.Size = WebGL2TextureSize(Desc);
+	Result.Align = 256;
+	return Result;
+}
+
+void FWebGL2DynamicRHI::RHIGetTextureMemoryStats(FTextureMemoryStats& OutStats)
+{
+	OutStats.DedicatedVideoMemory = 512ull * 1024 * 1024;
+	OutStats.DedicatedSystemMemory = 0;
+	OutStats.SharedSystemMemory = 512ull * 1024 * 1024;
+	OutStats.TotalGraphicsMemory = 512ull * 1024 * 1024;
+	OutStats.StreamingMemorySize = 192ull * 1024 * 1024;
+	OutStats.LargestContiguousAllocation = OutStats.StreamingMemorySize;
+	OutStats.TexturePoolSize = OutStats.StreamingMemorySize;
+}
+
+uint32 FWebGL2DynamicRHI::RHIComputeMemorySize(FRHITexture* TextureRHI)
+{
+	return TextureRHI ? uint32(WebGL2TextureSize(TextureRHI->GetDesc())) : 0;
+}
+
+FShaderResourceViewRHIRef FWebGL2DynamicRHI::RHICreateShaderResourceView(FRHICommandListBase& RHICmdList, FRHIViewableResource* Resource, FRHIViewDesc const& ViewDesc)
+{
+	return new FWebGL2ShaderResourceView(Resource, ViewDesc);
+}
+
+FUnorderedAccessViewRHIRef FWebGL2DynamicRHI::RHICreateUnorderedAccessView(FRHICommandListBase& RHICmdList, FRHIViewableResource* Resource, FRHIViewDesc const& ViewDesc)
+{
+	return new FWebGL2UnorderedAccessView(Resource, ViewDesc);
+}
+
+FRHILockTextureResult FWebGL2DynamicRHI::RHILockTexture(FRHICommandListImmediate& RHICmdList, const FRHILockTextureArgs& Arguments)
+{
+	FWebGL2Texture* Texture = static_cast<FWebGL2Texture*>(Arguments.Texture->GetTextureBaseRHI());
+	if (!Texture) return {};
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const FPixelFormatInfo& Info = GPixelFormats[Desc.Format];
+	const int32 W = FMath::Max(Desc.Extent.X >> Arguments.MipIndex, 1), H = FMath::Max(Desc.Extent.Y >> Arguments.MipIndex, 1);
+	const uint32 Stride = uint32(FMath::DivideAndRoundUp<int32>(W, Info.BlockSizeX) * Info.BlockBytes);
+	const uint32 Rows = uint32(FMath::DivideAndRoundUp<int32>(H, Info.BlockSizeY));
+	const uint32 Slice = Arguments.ArrayIndex * (Desc.IsTextureCube() ? 6 : 1) + uint32(Arguments.FaceIndex);
+	FRHILockTextureResult Result{};
+	FScopeLock Lock(&LocksSection);
+	TArray<uint8>& Memory = TextureLocks.Add(MakeTuple(Arguments.Texture, Arguments.MipIndex, Slice));
+	Memory.SetNumZeroed(int32(uint64(Stride) * Rows));
+	Result.Data = Memory.GetData();
+	Result.Stride = Stride;
+	Result.ByteCount = Memory.Num();
+	return Result;
+}
+
+void FWebGL2DynamicRHI::RHIUnlockTexture(FRHICommandListImmediate& RHICmdList, const FRHILockTextureArgs& Arguments)
+{
+	TRefCountPtr<FWebGL2Texture> Texture = static_cast<FWebGL2Texture*>(Arguments.Texture->GetTextureBaseRHI());
+	if (!Texture) return;
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const FPixelFormatInfo& Info = GPixelFormats[Desc.Format];
+	const uint32 Slice = Arguments.ArrayIndex * (Desc.IsTextureCube() ? 6 : 1) + uint32(Arguments.FaceIndex);
+	TArray<uint8> Memory;
+	{
+		FScopeLock Lock(&LocksSection);
+		TextureLocks.RemoveAndCopyValue(MakeTuple(Arguments.Texture, Arguments.MipIndex, Slice), Memory);
+	}
+	if (Arguments.LockMode == RLM_ReadOnly || Memory.Num() == 0)
+	{
+		return;
+	}
+	const int32 W = FMath::Max(Desc.Extent.X >> Arguments.MipIndex, 1), H = FMath::Max(Desc.Extent.Y >> Arguments.MipIndex, 1);
+	const uint32 Stride = uint32(FMath::DivideAndRoundUp<int32>(W, Info.BlockSizeX) * Info.BlockBytes);
+	const uint32 Rows = uint32(FMath::DivideAndRoundUp<int32>(H, Info.BlockSizeY));
+	const uint32 MipIndex = Arguments.MipIndex;
+	GWebGL2Executor.Enqueue([Texture, MipIndex, Slice, W, H, Stride, Rows, Memory = MoveTemp(Memory)]()
+	{
+		WebGL2UploadSubresource(Texture.GetReference(), MipIndex, Slice, FIntVector::ZeroValue, FIntVector(W, H, 1), Memory.GetData(), Stride, Rows);
+	});
+}
+
+void FWebGL2DynamicRHI::RHIUpdateTexture2D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion2D& UpdateRegion, uint32 SourcePitch, const uint8* SourceData)
+{
+	if (!TextureRHI || !SourceData || UpdateRegion.Width == 0 || UpdateRegion.Height == 0)
+	{
+		return;
+	}
+	TRefCountPtr<FWebGL2Texture> Texture = static_cast<FWebGL2Texture*>(TextureRHI->GetTextureBaseRHI());
+	if (!Texture) return;
+	const FPixelFormatInfo& Info = GPixelFormats[Texture->GetDesc().Format];
+	const uint32 Rows = uint32(FMath::DivideAndRoundUp<uint32>(UpdateRegion.Height, Info.BlockSizeY));
+	TArray<uint8> Data(SourceData, int32(uint64(SourcePitch) * Rows));
+	const FIntVector Origin(int32(UpdateRegion.DestX), int32(UpdateRegion.DestY), 0);
+	const FIntVector Size(int32(UpdateRegion.Width), int32(UpdateRegion.Height), 1);
+	GWebGL2Executor.Enqueue([Texture, MipIndex, Origin, Size, SourcePitch, Rows, Data = MoveTemp(Data)]()
+	{
+		WebGL2UploadSubresource(Texture.GetReference(), MipIndex, 0, Origin, Size, Data.GetData(), SourcePitch, Rows);
+	});
+}
+
+void FWebGL2DynamicRHI::RHIUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion3D& UpdateRegion, uint32 SourceRowPitch, uint32 SourceDepthPitch, const uint8* SourceData)
+{
+	if (!TextureRHI || !SourceData || UpdateRegion.Width == 0 || UpdateRegion.Height == 0 || UpdateRegion.Depth == 0)
+	{
+		return;
+	}
+	TRefCountPtr<FWebGL2Texture> Texture = static_cast<FWebGL2Texture*>(TextureRHI->GetTextureBaseRHI());
+	if (!Texture) return;
+	const FPixelFormatInfo& Info = GPixelFormats[Texture->GetDesc().Format];
+	const uint32 Rows = uint32(FMath::DivideAndRoundUp<uint32>(UpdateRegion.Height, Info.BlockSizeY));
+	TArray<uint8> Data(SourceData, int32(uint64(SourceDepthPitch) * UpdateRegion.Depth));
+	const FIntVector Origin(int32(UpdateRegion.DestX), int32(UpdateRegion.DestY), int32(UpdateRegion.DestZ));
+	const FIntVector Size(int32(UpdateRegion.Width), int32(UpdateRegion.Height), int32(UpdateRegion.Depth));
+	GWebGL2Executor.Enqueue([Texture, MipIndex, Origin, Size, SourceRowPitch, Rows, Data = MoveTemp(Data)]()
+	{
+		WebGL2UploadSubresource(Texture.GetReference(), MipIndex, 0, Origin, Size, Data.GetData(), SourceRowPitch, Rows);
+	});
+}
+
+void FWebGL2DynamicRHI::RHIReadSurfaceData(FRHITexture* TextureRHI, FIntRect Rect, TArray<FColor>& OutData, FReadSurfaceDataFlags InFlags)
+{
+	const int32 W = Rect.Width(), H = Rect.Height();
+	OutData.SetNumZeroed(FMath::Max(0, W * H));
+#if PLATFORM_WASM
+	if (!TextureRHI || W <= 0 || H <= 0) return;
+	TRefCountPtr<FWebGL2Texture> Tex = static_cast<FWebGL2Texture*>(TextureRHI);
+	TArray<uint8> Pixels;
+	Pixels.SetNumZeroed(W * H * 4);
+	GWebGL2Executor.EnqueueAndWait([Tex, Rect, W, H, &Pixels]()
+	{
+		GLuint Fbo = 0;
+		glGenFramebuffers(1, &Fbo);
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, Fbo);
+		glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, Tex->EnsureGLTexture(), 0);
+		if (glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)
+		{
+			glReadPixels(Rect.Min.X, Rect.Min.Y, W, H, GL_RGBA, GL_UNSIGNED_BYTE, Pixels.GetData());
+		}
+		glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+		glDeleteFramebuffers(1, &Fbo);
+	});
+	for (int32 i = 0; i < W * H; ++i)
+	{
+		OutData[i] = FColor(Pixels[i * 4 + 0], Pixels[i * 4 + 1], Pixels[i * 4 + 2], Pixels[i * 4 + 3]);
+	}
+#endif
+}
+
+FTextureReferenceRHIRef FWebGL2DynamicRHI::RHICreateTextureReference(FRHICommandListBase& RHICmdList, FRHITexture* InReferencedTexture)
+{
+	return new FWebGL2TextureReference(InReferencedTexture ? InReferencedTexture : FRHITextureReference::GetDefaultTexture());
+}
+
+void FWebGL2DynamicRHI::RHIUpdateTextureReference(FRHICommandListBase& RHICmdList, FRHITextureReference* TextureRef, FRHITexture* NewTexture)
+{
+	RHICmdList.EnqueueLambda(TEXT("WebGL2 UpdateTextureReference"),
+		[Ref = TRefCountPtr<FWebGL2TextureReference>(static_cast<FWebGL2TextureReference*>(TextureRef)),
+		 New = TRefCountPtr<FRHITexture>(NewTexture)](FRHICommandListBase&) mutable
+	{
+		if (!New.IsValid())
+		{
+			New = FRHITextureReference::GetDefaultTexture();
+		}
+		Ref->SetEngineTexture(New.GetReference());
+		GWebGL2Executor.Enqueue([Ref = MoveTemp(Ref), New = MoveTemp(New)]() mutable
+		{
+			Ref->ExecutorTexture = MoveTemp(New);
+		});
+	});
+	RHICmdList.RHIThreadFence(true);
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Samplers & pipeline states
+
+FWebGL2SamplerState::~FWebGL2SamplerState()
+{
+#if PLATFORM_WASM
+	const GLuint S0 = Sampler, S1 = NonFilteringSampler, S2 = ComparisonSampler;
+	if (S0 || S1 || S2)
+	{
+		GWebGL2Executor.Enqueue([S0, S1, S2]()
+		{
+			if (S0) glDeleteSamplers(1, &S0);
+			if (S1) glDeleteSamplers(1, &S1);
+			if (S2) glDeleteSamplers(1, &S2);
+		});
+	}
+#endif
+}
+
+GLuint FWebGL2SamplerState::GetSampler(bool bFiltering, bool bShadowCompare)
+{
+#if PLATFORM_WASM
+	GLuint& Slot = bShadowCompare ? ComparisonSampler : (bFiltering ? Sampler : NonFilteringSampler);
+	if (Slot)
+	{
+		return Slot;
+	}
+	glGenSamplers(1, &Slot);
+	glSamplerParameteri(Slot, GL_TEXTURE_WRAP_S, WebGL2AddressMode(Initializer.AddressU));
+	glSamplerParameteri(Slot, GL_TEXTURE_WRAP_T, WebGL2AddressMode(Initializer.AddressV));
+	glSamplerParameteri(Slot, GL_TEXTURE_WRAP_R, WebGL2AddressMode(Initializer.AddressW));
+
+	const bool bLinear = bFiltering && (Initializer.Filter != SF_Point);
+	const bool bAniso = (Initializer.Filter == SF_AnisotropicLinear || Initializer.Filter == SF_AnisotropicPoint);
+	const bool bMipLinear = bFiltering && (Initializer.Filter == SF_Trilinear || bAniso);
+
+	if (bShadowCompare)
+	{
+		glSamplerParameteri(Slot, GL_TEXTURE_MAG_FILTER, bLinear ? GL_LINEAR : GL_NEAREST);
+		glSamplerParameteri(Slot, GL_TEXTURE_MIN_FILTER, bLinear ? GL_LINEAR : GL_NEAREST);
+		glSamplerParameteri(Slot, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+		glSamplerParameteri(Slot, GL_TEXTURE_COMPARE_FUNC, Initializer.SamplerComparisonFunction == SCF_Less ? GL_LESS : GL_LEQUAL);
+	}
+	else
+	{
+		glSamplerParameteri(Slot, GL_TEXTURE_MAG_FILTER, bLinear ? GL_LINEAR : GL_NEAREST);
+		glSamplerParameteri(Slot, GL_TEXTURE_MIN_FILTER,
+			bLinear ? (bMipLinear ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
+			        : GL_NEAREST_MIPMAP_NEAREST);
+		// OpenGL ES 3.0 requires GL_TEXTURE_COMPARE_MODE == GL_NONE for non-shadow samplers.
+		glSamplerParameteri(Slot, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+		if (bLinear && bMipLinear && bAniso && GWebGL2.bAniso)
+		{
+			const float Aniso = FMath::Clamp(float(ComputeAnisotropyRT(Initializer.MaxAnisotropy)), 1.0f, GWebGL2.MaxAniso);
+			glSamplerParameterf(Slot, GL_TEXTURE_MAX_ANISOTROPY_EXT, Aniso);
+		}
+	}
+	const float MinLod = FMath::Max(Initializer.MinMipLevel, 0.0f);
+	const float MaxLod = FMath::Max(MinLod, FMath::Min(Initializer.MaxMipLevel, 32.0f));
+	glSamplerParameterf(Slot, GL_TEXTURE_MIN_LOD, MinLod);
+	glSamplerParameterf(Slot, GL_TEXTURE_MAX_LOD, MaxLod);
+	return Slot;
+#else
+	return 0;
+#endif
+}
+
+FSamplerStateRHIRef FWebGL2DynamicRHI::RHICreateSamplerState(const FSamplerStateInitializerRHI& Initializer)
+{
+	FWebGL2SamplerState* S = new FWebGL2SamplerState();
+	S->Initializer = Initializer;
+	return S;
+}
+
+FRasterizerStateRHIRef FWebGL2DynamicRHI::RHICreateRasterizerState(const FRasterizerStateInitializerRHI& Initializer)
+{
+	FWebGL2RasterizerState* S = new FWebGL2RasterizerState();
+	S->Initializer = Initializer;
+	return S;
+}
+
+FDepthStencilStateRHIRef FWebGL2DynamicRHI::RHICreateDepthStencilState(const FDepthStencilStateInitializerRHI& Initializer)
+{
+	FWebGL2DepthStencilState* S = new FWebGL2DepthStencilState();
+	S->Initializer = Initializer;
+	return S;
+}
+
+FBlendStateRHIRef FWebGL2DynamicRHI::RHICreateBlendState(const FBlendStateInitializerRHI& Initializer)
+{
+	FWebGL2BlendState* S = new FWebGL2BlendState();
+	S->Initializer = Initializer;
+	return S;
+}
+
+FVertexDeclarationRHIRef FWebGL2DynamicRHI::RHICreateVertexDeclaration(const FVertexDeclarationElementList& Elements)
+{
+	FWebGL2VertexDeclaration* D = new FWebGL2VertexDeclaration();
+	D->Elements = Elements;
+	return D;
+}
+
+FGraphicsPipelineStateRHIRef FWebGL2DynamicRHI::RHICreateGraphicsPipelineState(const FGraphicsPipelineStateInitializer& Initializer)
+{
+	FWebGL2GraphicsPipelineState* PSO = new FWebGL2GraphicsPipelineState();
+	PSO->VertexShader = static_cast<FWebGL2VertexShader*>(Initializer.BoundShaderState.VertexShaderRHI);
+	PSO->PixelShader = static_cast<FWebGL2PixelShader*>(Initializer.BoundShaderState.PixelShaderRHI);
+	PSO->VertexDeclaration = static_cast<FWebGL2VertexDeclaration*>(Initializer.BoundShaderState.VertexDeclarationRHI);
+	PSO->BlendState = static_cast<FWebGL2BlendState*>(Initializer.BlendState);
+	PSO->RasterizerState = static_cast<FWebGL2RasterizerState*>(Initializer.RasterizerState);
+	PSO->DepthStencilState = static_cast<FWebGL2DepthStencilState*>(Initializer.DepthStencilState);
+	PSO->PrimitiveType = Initializer.PrimitiveType;
+	return PSO;
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Shaders
+
+bool FWebGL2ShaderData::InitFromCode(TConstArrayView<uint8> CodeBytes, const TCHAR* StageName)
+{
+	FWebGL2ShaderCodeView View;
+	if (!View.Parse(CodeBytes))
+	{
+		UE_LOG(LogWebGL2, Error, TEXT("WebGL2: invalid %s shader container (%d bytes)"), StageName, CodeBytes.Num());
+		bCompileFailed = true;
+		return false;
+	}
+	Stage = View.Header->Stage;
+	bIsStub = View.Header->bIsStub != 0;
+	Bindings.Append(View.Bindings.GetData(), View.Bindings.Num());
+	VertexInputs.Append(View.VertexInputs.GetData(), View.VertexInputs.Num());
+	NamesBlob.Append(View.Names.GetData(), View.Names.Len());
+	SourceCode = FAnsiString::ConstructFromPtrSize(View.Code.GetData(), View.Code.Len());
+
+	FMemory::Memzero(InputComponentType, sizeof(InputComponentType));
+	for (const FWebGL2VertexInput& In : VertexInputs)
+	{
+		if (In.Location < UE_ARRAY_COUNT(InputComponentType))
+		{
+			InputComponentType[In.Location] = In.ComponentType;
+		}
+	}
+
+	if (RHIShader && View.ResourceTable.Num() > 0)
+	{
+		FMemoryReaderView Ar(View.ResourceTable);
+		RHIShader->SerializeShaderResourceTable(Ar);
+		UE::RHICore::InitStaticUniformBufferSlots(RHIShader);
+	}
+	return true;
+}
+
+GLuint FWebGL2ShaderData::EnsureCompiled()
+{
+#if PLATFORM_WASM
+	if (bCompiled)
+	{
+		return GLShader;
+	}
+	bCompiled = true;
+	const GLenum Type = (Stage == EWebGL2ShaderStage::Pixel) ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER;
+	GLShader = glCreateShader(Type);
+	// Polyfill ES 3.10 bitfieldReverse() for WebGL2 / ESSL 300 (used by UE CubeMapFilter Hammersley sequence)
+	FAnsiString PatchedSource;
+	const char* Src = *SourceCode;
+	GLint Len = GLint(SourceCode.Len());
+	if (FCStringAnsi::Strstr(Src, "bitfieldReverse(") != nullptr && FCStringAnsi::Strstr(Src, "uint bitfieldReverse(") == nullptr)
+	{
+		static const char* Polyfill =
+			"\nuint bitfieldReverse(uint x) {\n"
+			"  x = ((x & 0x55555555u) << 1u) | ((x & 0xAAAAAAAAu) >> 1u);\n"
+			"  x = ((x & 0x33333333u) << 2u) | ((x & 0xCCCCCCCCu) >> 2u);\n"
+			"  x = ((x & 0x0F0F0F0Fu) << 4u) | ((x & 0xF0F0F0F0u) >> 4u);\n"
+			"  x = ((x & 0x00FF00FFu) << 8u) | ((x & 0xFF00FF00u) >> 8u);\n"
+			"  return (x << 16u) | (x >> 16u);\n"
+			"}\n"
+			"int bitfieldReverse(int x) { return int(bitfieldReverse(uint(x))); }\n";
+		const char* Anchor = FCStringAnsi::Strstr(Src, "precision highp int;\n");
+		int32 InsertAt = Anchor ? int32((Anchor - Src) + 21) : 16;
+		if (!Anchor)
+		{
+			const char* VerEnd = FCStringAnsi::Strchr(Src, '\n');
+			InsertAt = VerEnd ? int32((VerEnd - Src) + 1) : 0;
+		}
+		PatchedSource.Reserve(SourceCode.Len() + 400);
+		PatchedSource.AppendChars(Src, InsertAt);
+		PatchedSource.Append(Polyfill);
+		PatchedSource.AppendChars(Src + InsertAt, SourceCode.Len() - InsertAt);
+		Src = *PatchedSource;
+		Len = GLint(PatchedSource.Len());
+	}
+	glShaderSource(GLShader, 1, &Src, &Len);
+	glCompileShader(GLShader);
+	GLint Ok = GL_FALSE;
+	glGetShaderiv(GLShader, GL_COMPILE_STATUS, &Ok);
+	if (!Ok)
+	{
+		GLint LogLen = 0;
+		glGetShaderiv(GLShader, GL_INFO_LOG_LENGTH, &LogLen);
+		TArray<char> Log;
+		Log.SetNumZeroed(FMath::Max(LogLen + 1, 256));
+		glGetShaderInfoLog(GLShader, Log.Num(), nullptr, Log.GetData());
+		const int32 ErrNum = GWebGL2ErrorCount.fetch_add(1) + 1;
+		if (ErrNum <= 24)
+		{
+			WebGL2PrintErrorLine(FString::Printf(TEXT("WebGL2 %s shader compile failed (#%d): %s\n--- Source head ---\n%.*hs"),
+				Stage == EWebGL2ShaderStage::Pixel ? TEXT("FS") : TEXT("VS"),
+				ErrNum, UTF8_TO_TCHAR(Log.GetData()), FMath::Min(SourceCode.Len(), 600), *SourceCode));
+		}
+		glDeleteShader(GLShader);
+		GLShader = 0;
+		bCompileFailed = true;
+	}
+	return GLShader;
+#else
+	return 0;
+#endif
+}
+
+void FWebGL2ShaderData::ReleaseGL()
+{
+#if PLATFORM_WASM
+	const GLuint Handle = GLShader;
+	FWebGL2ShaderData* Self = this;
+	GLShader = 0;
+	if (GIsRHIInitialized && Handle)
+	{
+		GWebGL2Executor.Enqueue([Self, Handle]()
+		{
+			WebGL2ForgetShaderInProgramCache(Self);
+			glDeleteShader(Handle);
+		});
+	}
+#endif
+}
+
+template <typename TShader>
+static TShader* CreateWebGL2Shader(const FRHICreateShaderDesc& Desc, const TCHAR* StageName)
+{
+	TShader* Shader = new TShader();
+	TConstArrayView<uint8> Code = Desc.Code;
+	FShaderCodeReader Reader(Code);
+	const int32 ActualSize = Reader.GetActualShaderCodeSize();
+	Shader->RHIShader = Shader;
+	Shader->InitFromCode(TConstArrayView<uint8>(Code.GetData(), ActualSize > 0 ? ActualSize : Code.Num()), StageName);
+	return Shader;
+}
+
+FVertexShaderRHIRef FWebGL2DynamicRHI::RHICreateVertexShader(const FRHICreateShaderDesc& Desc)
+{
+	return CreateWebGL2Shader<FWebGL2VertexShader>(Desc, TEXT("vertex"));
+}
+
+FPixelShaderRHIRef FWebGL2DynamicRHI::RHICreatePixelShader(const FRHICreateShaderDesc& Desc)
+{
+	return CreateWebGL2Shader<FWebGL2PixelShader>(Desc, TEXT("pixel"));
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Uniform buffers
+
+FWebGL2UniformBuffer::~FWebGL2UniformBuffer()
+{
+#if PLATFORM_WASM
+	const GLuint Handle = Ubo;
+	if (Handle && GIsRHIInitialized)
+	{
+		GWebGL2Executor.Enqueue([Handle]() { glDeleteBuffers(1, &Handle); });
+	}
+#endif
+}
+
+void FWebGL2UniformBuffer::Fill(const void* Contents)
+{
+	const FRHIUniformBufferLayout& UBLayout = GetLayout();
+	Size = Align(UBLayout.ConstantBufferSize, 16u);
+	const int32 NumResources = UBLayout.Resources.Num();
+	TArray<TRefCountPtr<FRHIResource>> Table;
+	Table.SetNum(NumResources);
+	for (int32 i = 0; i < NumResources; ++i)
+	{
+		Table[i] = Contents ? GetShaderParameterResourceRHI(Contents, UBLayout.Resources[i].MemberOffset, UBLayout.Resources[i].MemberType) : nullptr;
+	}
+	// Populate base FRHIUniformBuffer::ResourceTable immediately for RenderThread callers (e.g. GetMeshDrawCommandOverrideArgs)
+	FRHIUniformBuffer::ResourceTable = Table;
+	if (ExecutorResourceTable.Num() == 0)
+	{
+		ExecutorResourceTable = MoveTemp(Table);
+	}
+	else
+	{
+		GWebGL2Executor.Enqueue([Keep = TRefCountPtr<FWebGL2UniformBuffer>(this), Table = MoveTemp(Table)]() mutable
+		{
+			Keep->ExecutorResourceTable = MoveTemp(Table);
+		});
+	}
+	if (UBLayout.ConstantBufferSize == 0 || !Contents)
+	{
+		return;
+	}
+	TArray<uint8> Data;
+	Data.SetNumZeroed(int32(Size));
+	FMemory::Memcpy(Data.GetData(), Contents, UBLayout.ConstantBufferSize);
+	GWebGL2Executor.Enqueue([Keep = TRefCountPtr<FWebGL2UniformBuffer>(this), Data = MoveTemp(Data)]()
+	{
+#if PLATFORM_WASM
+		if (!Keep->Ubo)
+		{
+			glGenBuffers(1, &Keep->Ubo);
+		}
+		const uint32 TargetSize = FMath::Max<uint32>(uint32(Data.Num()), Keep->AllocatedSize);
+		glBindBuffer(GL_UNIFORM_BUFFER, Keep->Ubo);
+		if (Keep->AllocatedSize != TargetSize)
+		{
+			if (TargetSize > uint32(Data.Num()))
+			{
+				TArray<uint8> Padded;
+				Padded.SetNumZeroed(int32(TargetSize));
+				FMemory::Memcpy(Padded.GetData(), Data.GetData(), Data.Num());
+				glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(TargetSize), Padded.GetData(), GL_DYNAMIC_DRAW);
+			}
+			else
+			{
+				glBufferData(GL_UNIFORM_BUFFER, GLsizeiptr(TargetSize), Data.GetData(), GL_DYNAMIC_DRAW);
+			}
+			Keep->AllocatedSize = TargetSize;
+		}
+		else
+		{
+			glBufferSubData(GL_UNIFORM_BUFFER, 0, GLsizeiptr(Data.Num()), Data.GetData());
+		}
+		glBindBuffer(GL_UNIFORM_BUFFER, 0);
+#endif
+	});
+}
+
+FUniformBufferRHIRef FWebGL2DynamicRHI::RHICreateUniformBuffer(const void* Contents, const FRHIUniformBufferLayout* Layout, EUniformBufferUsage Usage, EUniformBufferValidation Validation)
+{
+	FWebGL2UniformBuffer* UB = new FWebGL2UniformBuffer(Layout);
+	UB->Fill(Contents);
+	return UB;
+}
+
+void FWebGL2DynamicRHI::RHIUpdateUniformBuffer(FRHICommandListBase& RHICmdList, FRHIUniformBuffer* UniformBufferRHI, const void* Contents)
+{
+	if (UniformBufferRHI)
+	{
+		static_cast<FWebGL2UniformBuffer*>(UniformBufferRHI)->Fill(Contents);
+	}
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// Viewport & offscreen backbuffer present (Y-flipped to HTML5 <canvas>)
+
+FWebGL2Viewport::~FWebGL2Viewport()
+{
+	if (GIsRHIInitialized)
+	{
+		GWebGL2Executor.EnqueueAndWait([]() {});
+	}
+#if PLATFORM_WASM
+	const GLuint Fbo = OffscreenFbo;
+	if (Fbo && GIsRHIInitialized)
+	{
+		GWebGL2Executor.Enqueue([Fbo]() { glDeleteFramebuffers(1, &Fbo); });
+	}
+#endif
+}
+
+void FWebGL2Viewport::EnsureOffscreen()
+{
+#if PLATFORM_WASM
+	if (!BackBuffer)
+	{
+		return;
+	}
+	if (!BackBuffer->Texture)
+	{
+		BackBuffer->Target = GL_TEXTURE_2D;
+		BackBuffer->InternalFormat = GL_RGBA8;
+		glGenTextures(1, &BackBuffer->Texture);
+		glBindTexture(GL_TEXTURE_2D, BackBuffer->Texture);
+		glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, GLsizei(SizeX), GLsizei(SizeY));
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
+	if (!OffscreenFbo)
+	{
+		glGenFramebuffers(1, &OffscreenFbo);
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, OffscreenFbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, BackBuffer->Texture, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#endif
+}
+
+void FWebGL2Viewport::PresentOffscreen()
+{
+#if PLATFORM_WASM
+	if (!BackBuffer || !BackBuffer->Texture || !OffscreenFbo)
+	{
+		return;
+	}
+	int CanvasW = 0, CanvasH = 0;
+	emscripten_get_canvas_element_size("#canvas", &CanvasW, &CanvasH);
+	if (CanvasW != int(SizeX) || CanvasH != int(SizeY))
+	{
+		emscripten_set_canvas_element_size("#canvas", int(SizeX), int(SizeY));
+	}
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, OffscreenFbo);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+	glDisable(GL_SCISSOR_TEST);
+	// Single Y-flip from UE top-down offscreen FBO (row 0 = top) to WebGL2 canvas FBO 0 (row 0 = bottom)
+	glBlitFramebuffer(0, 0, GLint(SizeX), GLint(SizeY), 0, GLint(SizeY), GLint(SizeX), 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+	glFlush();
+
+	static bool bFirstCanvasFrame = false;
+	if (!bFirstCanvasFrame)
+	{
+		bFirstCanvasFrame = true;
+		WebGL2PrintConsoleLine(FString::Printf(TEXT("FIRST_CANVAS_FRAME %ux%u (WebGL2)"), SizeX, SizeY));
+		EM_ASM({ if (typeof window !== 'undefined') window.dispatchEvent(new Event('ue-first-canvas-frame')); });
+	}
+	WebGL2CheckGLErrors(TEXT("PresentOffscreen"));
+#endif
+}
+
+FViewportRHIRef FWebGL2DynamicRHI::RHICreateViewport(void* WindowHandle, uint32 SizeX, uint32 SizeY, bool bIsFullscreen, EPixelFormat PixelFormat)
+{
+	FWebGL2Viewport* Viewport = new FWebGL2Viewport();
+	Viewport->SizeX = FMath::Max(1u, SizeX);
+	Viewport->SizeY = FMath::Max(1u, SizeY);
+	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), Viewport->SizeX, Viewport->SizeY, PF_R8G8B8A8)
+		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable | ETextureCreateFlags::ShaderResource)
+		.SetClearValue(FClearValueBinding::Black)
+		.SetInitialState(ERHIAccess::Present);
+	Viewport->BackBuffer = new FWebGL2Texture(Desc);
+	Viewport->BackBuffer->bIsBackBuffer = true;
+	Viewport->BackBuffer->Viewport = Viewport;
+	GWebGL2Executor.Enqueue([Viewport]() { Viewport->EnsureOffscreen(); });
+	return Viewport;
+}
+
+void FWebGL2DynamicRHI::RHIResizeViewport(FRHIViewport* ViewportRHI, uint32 SizeX, uint32 SizeY, bool bIsFullscreen, EPixelFormat PixelFormat)
+{
+	FWebGL2Viewport* Viewport = static_cast<FWebGL2Viewport*>(ViewportRHI);
+	const uint32 NewW = FMath::Max(1u, SizeX);
+	const uint32 NewH = FMath::Max(1u, SizeY);
+	if (Viewport->SizeX == NewW && Viewport->SizeY == NewH)
+	{
+		return;
+	}
+	GWebGL2Executor.EnqueueAndWait([Viewport, NewW, NewH]()
+	{
+		Viewport->SizeX = NewW;
+		Viewport->SizeY = NewH;
+	});
+	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), NewW, NewH, PF_R8G8B8A8)
+		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable | ETextureCreateFlags::ShaderResource)
+		.SetClearValue(FClearValueBinding::Black)
+		.SetInitialState(ERHIAccess::Present);
+	Viewport->BackBuffer = new FWebGL2Texture(Desc);
+	Viewport->BackBuffer->bIsBackBuffer = true;
+	Viewport->BackBuffer->Viewport = Viewport;
+	GWebGL2Executor.Enqueue([Viewport]() { Viewport->EnsureOffscreen(); });
+}
+
+FTextureRHIRef FWebGL2DynamicRHI::RHIGetViewportBackBuffer(FRHIViewport* ViewportRHI)
+{
+	return TRefCountPtr<FRHITexture>(static_cast<FWebGL2Viewport*>(ViewportRHI)->BackBuffer.GetReference());
+}
+
+void FWebGL2DynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdList, FRHIViewport* ViewportRHI, const FRHIPresentArgs& PresentArgs)
+{
+	FWebGL2Viewport* Viewport = static_cast<FWebGL2Viewport*>(ViewportRHI);
+	const uint64 Frame = Viewport->FramesSubmitted.fetch_add(1) + 1;
+	RHICmdList.EnqueueLambda(TEXT("WebGL2 Present"), [Keep = TRefCountPtr<FWebGL2Viewport>(Viewport), BackBuffer = Viewport->BackBuffer, Frame](FRHICommandListBase&)
+	{
+		GWebGL2Executor.Enqueue([Target = Keep.GetReference(), BackBuffer, Frame]()
+		{
+			Target->PresentOffscreen();
+			if (Frame <= 3 || Frame % 120 == 0)
+			{
+				WebGL2PrintConsoleLine(FString::Printf(TEXT("WebGL2 present frame %llu (%ux%u, gl_errors=%d)"), Frame, Target->SizeX, Target->SizeY, GWebGL2ErrorCount.load()));
+			}
+			Target->FramesPresented.store(Frame);
+			GWebGL2Executor.YieldAfterCurrent();
+		});
+	});
+	RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
+
+	// Pace at most 2 frames in flight (never wait on executor thread)
+	if (!GWebGL2Executor.IsExecutorThread())
+	{
+		while (Viewport->FramesSubmitted.load() > Viewport->FramesPresented.load() + 2)
+		{
+			FPlatformProcess::SleepNoStats(0.001f);
+		}
+	}
+}

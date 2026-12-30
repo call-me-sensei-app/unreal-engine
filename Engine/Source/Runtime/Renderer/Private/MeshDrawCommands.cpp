@@ -1527,6 +1527,7 @@ void FParallelMeshDrawCommandPass::DispatchPassSetup(
 			}
 #endif
 			InstanceCullingContext.SetDynamicPrimitiveInstanceOffsets(TaskContext.View->DynamicPrimitiveCollector.GetInstanceSceneDataOffset(), TaskContext.View->DynamicPrimitiveCollector.NumInstances());
+			InstanceCullingContext.CpuDynamicPrimitiveCollector = &TaskContext.View->DynamicPrimitiveCollector;
 		};
 		TaskContext.InstanceCullingContext.BeginAsyncSetup(FinalizeInstanceCullingSetup);
 	}

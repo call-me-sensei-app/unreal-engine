@@ -155,6 +155,7 @@
   // with more than it wants) and uses no pack
   const tierOf = (args) => {
     const all = (args || []).concat((query.get('args') || '').split(' '));
+    if (all.some((a) => /^[-\/]webgl2$/i.test(a))) return 'webgl2';
     return all.includes('-WebGPUSM5') ? 'desktop' : all.includes('-WebGPUMobileDeferred') ? 'deferred'
       : all.includes('-WebGPUNoMobileDeferred') ? 'forward' : 'both';
   };
@@ -882,6 +883,10 @@
     marks.pick = now();
     const tier = tierOf(args);
     marks.tier = tier;
+    if (tier === 'webgl2' || !navigator.gpu) {
+      say('skipped', { why: tier === 'webgl2' ? 'webgl2' : 'no_webgpu' });
+      return null;
+    }
     let pack = null;
     if (mode === 'replay' && tier !== 'both') {
       const entries = await listing;

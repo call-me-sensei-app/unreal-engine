@@ -56,6 +56,10 @@ static const FName NAME_SF_WEBGPU_SM5(TEXT("SF_WEBGPU_SM5"));
 // The mobile tier on the deferred shading path, SP_WEBGPU_ES3_1_DEFERRED. It compiles exactly as SF_WEBGPU_ES3_1 (see
 // WGSL::FFormatRow) and is keyed apart by its own version, so SF_WEBGPU_ES3_1's shaders and keys do not change
 static const FName NAME_SF_WEBGPU_ES3_1_DEFERRED(TEXT("SF_WEBGPU_ES3_1_DEFERRED"));
+// The WebGL2 (ESSL 300) mobile forward fallback tier, SP_WEBGL2. Compiled by ShaderFormatWebGL2.cpp via SPIRV-Cross Essl 300.
+static const FName NAME_SF_WEBGL2(TEXT("SF_WEBGL2"));
+static const FGuid UE_SHADER_WEBGL2_VER = FGuid("A7E4C912-3B58-4F21-9D60-1E8A4B3C0005");
+extern void CompileWebGL2Shader(const FShaderCompilerInput& Input, const FShaderPreprocessOutput& PreprocessOutput, FShaderCompilerOutput& Output);
 
 // Change to recompile every SF_WEBGPU_ES3_1 shader
 // This branch's own base value (other web ports use ...5D7F and ...5D8x), so its DDC entries never mix with theirs;
@@ -113,6 +117,7 @@ namespace WGSL
 		{ NAME_SF_WEBGPU_ES3_1, false },
 		{ NAME_SF_WEBGPU_SM5, true },
 		{ NAME_SF_WEBGPU_ES3_1_DEFERRED, false },
+		{ NAME_SF_WEBGL2, false },
 	};
 
 	const FFormatRow* FindFormatRow(FName Format)
@@ -3936,6 +3941,10 @@ void ModifyWGSLCompilerInput(FShaderCompilerInput& Input)
 	Input.Environment.SetDefine(TEXT("COMPILER_HLSLCC"), 1);
 	Input.Environment.SetDefine(TEXT("COMPILER_WGSL"), 1);
 	Input.Environment.SetDefine(TEXT("WEBGPU_PROFILE"), 1);
+	if (Input.ShaderFormat == NAME_SF_WEBGL2)
+	{
+		Input.Environment.SetDefine(TEXT("COMPILER_WEBGL2"), 1);
+	}
 	if (WGSL::IsDesktopTier(Input.ShaderFormat))
 	{
 		// The desktop renderer's profile (Platform.ush: FEATURE_LEVEL_SM5); stencil reads as WebGPU's r8uint stencil view
@@ -4905,6 +4914,11 @@ static int32 LoopThresholdBytes(FName ShaderFormat = NAME_None)
 
 void CompileWGSLShader(const FShaderCompilerInput& Input, const FShaderPreprocessOutput& PreprocessOutput, FShaderCompilerOutput& Output)
 {
+	if (Input.ShaderFormat == NAME_SF_WEBGL2)
+	{
+		CompileWebGL2Shader(Input, PreprocessOutput, Output);
+		return;
+	}
 	const FString Source(PreprocessOutput.GetSourceViewWide());
 	// The caller has already added the preprocessor's warnings: the looped variant keeps them
 	const TArray<FShaderCompilerError> PriorErrors = Output.Errors;
@@ -4967,6 +4981,10 @@ public:
 	virtual uint32 GetVersion(FName Format) const override
 	{
 		check(WGSL::FindFormatRow(Format));
+		if (Format == NAME_SF_WEBGL2)
+		{
+			return HashCombine(HashCombine(GetTypeHash(UE_SHADER_WEBGL2_VER), GetTypeHash(ShaderConductorVersionHash)), GetTypeHash(Format.ToString()));
+		}
 		// The loop threshold and Angelo SPIR-V optimizer version change the emitted WGSL, so hash both into derived-data keys
 		const uint32 AngeloVer = (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_ANGELO_SPIRV_OPT")) != TEXT("0"))
 			? CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() : 0u;
@@ -4998,6 +5016,7 @@ public:
 		OutFormats.Add(NAME_SF_WEBGPU_ES3_1);
 		OutFormats.Add(NAME_SF_WEBGPU_SM5);
 		OutFormats.Add(NAME_SF_WEBGPU_ES3_1_DEFERRED);
+		OutFormats.Add(NAME_SF_WEBGL2);
 	}
 	virtual void ModifyShaderCompilerInput(FShaderCompilerInput& Input) const override
 	{

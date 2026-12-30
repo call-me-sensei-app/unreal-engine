@@ -1705,7 +1705,7 @@ const runningTier = () => {
   const a = (window.Module && window.Module.arguments) || [];
   if (window.ueCompat && typeof window.ueCompat.runningTier === 'function') return window.ueCompat.runningTier(a);
   const has = (name) => a.some((x) => String(x).toLowerCase().replace(/^\//, '-') === name);
-  return has('-webgpusm5') ? 'desktop' : has('-webgpumobiledeferred') && !has('-webgpunomobiledeferred') ? 'deferred' : 'forward';
+  return has('-webgl2') ? 'webgl2' : has('-webgpusm5') ? 'desktop' : has('-webgpumobiledeferred') && !has('-webgpunomobiledeferred') ? 'deferred' : 'forward';
 };
 // The kernels whose loss leaves no usable frame: without instance culling the forward scene is garbled, without it or the light
 // grid the deferred or desktop frame is black. A render pipeline loses one material; three, the frame

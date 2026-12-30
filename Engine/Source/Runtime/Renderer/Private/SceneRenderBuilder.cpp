@@ -512,7 +512,7 @@ public:
 				ViewExtension->BeginRenderViewFamily(*ViewFamily);
 			}
 
-#if UE_MOBILE_FORWARD_ONLY_RENDERER
+#if defined(UE_MOBILE_FORWARD_ONLY_RENDERER) && UE_MOBILE_FORWARD_ONLY_RENDERER
 			checkf(ShadingPath == EShadingPath::Mobile, TEXT("Deferred shading renderer is compiled out (UE_MOBILE_FORWARD_ONLY_RENDERER=1)."));
 			OutRenderers.Add(new FMobileSceneRenderer(ViewFamily, HitProxyConsumer));
 #else

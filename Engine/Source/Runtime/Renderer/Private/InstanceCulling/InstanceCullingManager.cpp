@@ -3,6 +3,7 @@
 
 #include "InstanceCullingManager.h"
 #include "CoreMinimal.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RHI.h"
 #include "ShaderParameterMacros.h"
 #include "RenderGraphResources.h"
@@ -162,7 +163,7 @@ void FInstanceCullingManager::SetDummyCullingParams(FRDGBuilder& GraphBuilder, F
 
 bool FInstanceCullingManager::AllowBatchedBuildRenderingCommands(const FGPUScene& GPUScene)
 {
-	return GAllowBatchedBuildRenderingCommands != 0 && !FRDGBuilder::IsImmediateMode();
+	return GAllowBatchedBuildRenderingCommands != 0 && !FRDGBuilder::IsImmediateMode() && !IsWebGL2ShaderPlatform(GPUScene.GetShaderPlatform());
 }
 
 void FInstanceCullingManager::BeginDeferredCulling(FRDGBuilder& GraphBuilder)

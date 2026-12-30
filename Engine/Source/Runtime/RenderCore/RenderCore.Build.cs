@@ -11,7 +11,7 @@ public class RenderCore : ModuleRules
 	public RenderCore(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PublicDependencyModuleNames.Add("RHI");
-		if (Target.bCompileAgainstCoreUObject)
+		if (Target.bCompileAgainstCoreUObject || Target.bBuildWithEditorOnlyData)
 		{
 			PublicDependencyModuleNames.Add("CoreUObject");
 		}

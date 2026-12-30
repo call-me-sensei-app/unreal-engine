@@ -390,11 +390,17 @@ namespace UnrealBuildTool
 		/// </summary>
 		public const int WebGPUDeferredStaticShaderIndex = 34;
 
+		/// <summary>
+		/// The WEBGL2 static shader platform (WebGL2 / OpenGL ES 3.0 mobile forward fallback for browsers without WebGPU): slot 35.
+		/// </summary>
+		public const int WebGL2StaticShaderIndex = 35;
+
 		static readonly StaticShader[] StaticShaders = new[]
 		{
 			new StaticShader { Name = "WEBGPU_ES3_1", Index = WebGPUStaticShaderIndex },
 			new StaticShader { Name = "WEBGPU_SM5", Index = WebGPUSM5StaticShaderIndex },
 			new StaticShader { Name = "WEBGPU_ES3_1_DEFERRED", Index = WebGPUDeferredStaticShaderIndex },
+			new StaticShader { Name = "WEBGL2", Index = WebGL2StaticShaderIndex },
 		};
 
 		// UBT calls this for every registered platform, the active one included (UEBuildPlatform.PlatformModifyHostModuleRules)
@@ -500,6 +506,7 @@ namespace UnrealBuildTool
 			CompileEnvironment.Definitions.Add("UE_WASM_NO_PTHREAD=" + (Target.WasmPlatform.bNoPthread ? "1" : "0"));
 			CompileEnvironment.Definitions.Add("UE_WASM_MINIMAL_FS=" + (Target.WasmPlatform.bMinimalFileSystem ? "1" : "0"));
 			CompileEnvironment.Definitions.Add("UE_WEBGPU_COMPAT_MODE=" + (Target.WasmPlatform.bWebGPUCompatMode ? "1" : "0"));
+			CompileEnvironment.Definitions.Add("WITH_WEBGL2_RHI=" + (Target.WasmPlatform.bCompileWebGL2Fallback ? "1" : "0"));
 			// A bare token (C++ stringifies it): string defines do not survive response-file quoting reliably
 			CompileEnvironment.Definitions.Add("UE_WASM_PROJECT_NAME=" + (Target.ProjectFile?.GetFileNameWithoutExtension() ?? Target.Name));
 		}

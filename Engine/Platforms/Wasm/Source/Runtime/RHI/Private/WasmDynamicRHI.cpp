@@ -1,21 +1,46 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
-// PlatformCreateDynamicRHI for Wasm, as RHI/Private/Linux/LinuxDynamicRHI.cpp does for
-// Vulkan: one RHI (WebGPU) at one feature level (ES3_1).
+// PlatformCreateDynamicRHI for Wasm: prefers WebGPU (SM5 / Mobile Deferred / Mobile Forward),
+// and automatically falls back to WebGL2RHI (OpenGL ES 3.0 Mobile Forward) when -WebGL2 is passed
+// or when the browser exposes no usable WebGPU adapter.
 
 #include "DynamicRHI.h"
 #include "RHI.h"
 #include "Misc/App.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "Modules/ModuleManager.h"
 
 FDynamicRHI* PlatformCreateDynamicRHI()
 {
-	IDynamicRHIModule* Module = FModuleManager::LoadModulePtr<IDynamicRHIModule>(TEXT("WebGPURHI"));
-	if (!Module || !Module->IsSupported(ERHIFeatureLevel::ES3_1))
+#ifndef WITH_WEBGL2_RHI
+#define WITH_WEBGL2_RHI 0
+#endif
+
+	const bool bForceWebGL2 = FParse::Param(FCommandLine::Get(), TEXT("WebGL2"));
+
+	if (!bForceWebGL2)
 	{
-		UE_LOGF(LogRHI, Fatal, "This browser has no usable WebGPU adapter (WebGPURHI not supported)");
-		return nullptr;
+		IDynamicRHIModule* WebGPUModule = FModuleManager::LoadModulePtr<IDynamicRHIModule>(TEXT("WebGPURHI"));
+		if (WebGPUModule && WebGPUModule->IsSupported(ERHIFeatureLevel::ES3_1))
+		{
+			FApp::SetGraphicsRHI(TEXT("WebGPU"));
+			return WebGPUModule->CreateRHI(ERHIFeatureLevel::ES3_1);
+		}
+#if WITH_WEBGL2_RHI
+		UE_LOGF(LogRHI, Warning, "WebGPU unavailable in this browser; falling back automatically to WebGL2RHI");
+#endif
 	}
-	FApp::SetGraphicsRHI(TEXT("WebGPU"));
-	return Module->CreateRHI(ERHIFeatureLevel::ES3_1);
+
+#if WITH_WEBGL2_RHI
+	IDynamicRHIModule* WebGL2Module = FModuleManager::LoadModulePtr<IDynamicRHIModule>(TEXT("WebGL2RHI"));
+	if (WebGL2Module && WebGL2Module->IsSupported(ERHIFeatureLevel::ES3_1))
+	{
+		FApp::SetGraphicsRHI(TEXT("WebGL2"));
+		return WebGL2Module->CreateRHI(ERHIFeatureLevel::ES3_1);
+	}
+#endif
+
+	UE_LOGF(LogRHI, Fatal, "This browser has neither a usable WebGPU adapter nor a usable WebGL2 context");
+	return nullptr;
 }

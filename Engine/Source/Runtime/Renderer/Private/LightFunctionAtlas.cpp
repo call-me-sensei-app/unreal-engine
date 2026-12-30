@@ -1038,6 +1038,10 @@ FScreenPassTexture FLightFunctionAtlas::AddDebugVisualizationPasses(FRDGBuilder&
 
 bool MobileForwardUsesLightFunctionAtlas(EShaderPlatform Platform)
 {
+	if (IsWebGL2ShaderPlatform(Platform))
+	{
+		return false;
+	}
 	static FShaderPlatformCachedIniValue<bool> MobileLightFunctionAtlasIniValue(TEXT("r.Mobile.LightFunctionAtlas"));
 	return IsMobilePlatform(Platform) && MobileLightFunctionAtlasIniValue.Get(Platform);
 }

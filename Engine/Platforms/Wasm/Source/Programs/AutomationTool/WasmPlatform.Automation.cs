@@ -1489,7 +1489,7 @@ public class WasmPlatform : Platform
 			return null;
 		}
 		string Name = Path.GetFileName(Relative);
-		return DesktopTierFile.IsMatch(Name) ? "desktop" : DeferredTierFile.IsMatch(Name) ? "deferred" : ForwardTierFile.IsMatch(Name) ? "forward" : null;
+		return DesktopTierFile.IsMatch(Name) ? "desktop" : DeferredTierFile.IsMatch(Name) ? "deferred" : ForwardTierFile.IsMatch(Name) ? "forward" : WebGL2TierFile.IsMatch(Name) ? "webgl2" : null;
 	}
 
 	/// <summary>A file the page loads after the game is ready ("late": true): the later pak chunks' and the optional or otherwise
@@ -2096,10 +2096,12 @@ public class WasmPlatform : Platform
 		{
 			return;
 		}
-		(bool bDesktopTier, bool bDeferredTier) = TargetedTiers(Params, SC);
+		(bool bDesktopTier, bool bDeferredTier, bool bWebGL2Tier) = TargetedTiers(Params, SC);
 		Func<FileReference, bool> Untargeted = (File) =>
 		{
-			string Tier = DesktopTierFile.IsMatch(File.GetFileName()) && !bDesktopTier ? "desktop" : DeferredTierFile.IsMatch(File.GetFileName()) && !bDeferredTier ? "deferred" : null;
+			string Tier = DesktopTierFile.IsMatch(File.GetFileName()) && !bDesktopTier ? "desktop"
+				: DeferredTierFile.IsMatch(File.GetFileName()) && !bDeferredTier ? "deferred"
+				: WebGL2TierFile.IsMatch(File.GetFileName()) && !bWebGL2Tier ? "webgl2" : null;
 			if (Tier != null)
 			{
 				Logger.LogInformation("Wasm: {Name} not staged: the project does not cook the {Tier} tier", File.GetFileName(), Tier);
@@ -2136,11 +2138,15 @@ public class WasmPlatform : Platform
 	/// SF_WEBGPU_ES3_1 is a prefix of SF_WEBGPU_ES3_1_DEFERRED</summary>
 	static readonly System.Text.RegularExpressions.Regex ForwardTierFile = new System.Text.RegularExpressions.Regex(@"[-_.]S[FP]_WEBGPU_ES3_1(?:[-.]|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
-	/// <summary>The cooked files of the tiers staged loose, outside the containers: the desktop tier's, and the deferred tier's where
-	/// [WasmDeferredTierContainer] does not take them (StageTierLoose, PostStagingFileCopy)</summary>
+	/// <summary>The WebGL2 fallback tier's own files: its shader libraries (-SF_WEBGL2-) and global shader map
+	/// (GlobalShaderCache-SP_WEBGL2.bin), staged loose so WebGPU visitors download 0 bytes of WebGL2 shaders</summary>
+	static readonly System.Text.RegularExpressions.Regex WebGL2TierFile = new System.Text.RegularExpressions.Regex(@"[-_.]S[FP]_WEBGL2(?:[-_.]|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+	/// <summary>The cooked files of the tiers staged loose, outside the containers: the desktop tier's, the WebGL2 fallback tier's,
+	/// and the deferred tier's where [WasmDeferredTierContainer] does not take them (StageTierLoose, PostStagingFileCopy)</summary>
 	static bool LooseTierFile(string Name)
 	{
-		return DesktopTierFile.IsMatch(Name) || DeferredTierFile.IsMatch(Name);
+		return DesktopTierFile.IsMatch(Name) || DeferredTierFile.IsMatch(Name) || WebGL2TierFile.IsMatch(Name);
 	}
 
 	/// <summary>Per-tier delivery. The desktop tier's files leave the containers and are staged loose, and so are the deferred
@@ -2161,8 +2167,8 @@ public class WasmPlatform : Platform
 		{
 			return;
 		}
-		int DesktopCount = 0, DeferredCount = 0;
-		long DesktopBytes = 0, DeferredBytes = 0;
+		int DesktopCount = 0, DeferredCount = 0, WebGL2Count = 0;
+		long DesktopBytes = 0, DeferredBytes = 0, WebGL2Bytes = 0;
 		foreach (FileReference File in DirectoryReference.EnumerateFiles(SC.PlatformCookDir, "*", SearchOption.AllDirectories))
 		{
 			if (!LooseTierFile(File.GetFileName()) || (SC.MetadataDir != null && File.IsUnderDirectory(SC.MetadataDir)) || InCookMetadata(SC, File))
@@ -2170,9 +2176,9 @@ public class WasmPlatform : Platform
 				continue;
 			}
 			bool bDeferred = DeferredTierFile.IsMatch(File.GetFileName());
-			// (the deferred libraries' ShaderAssetInfo-*.assetinfo.json: the cooker's shader-to-asset map, which only the editor's shader
-			// library tools read, FSerializedShaderArchive::LoadAssetInfo; the game never opens it, and the deferred container leaves it out)
-			if (bDeferred && File.GetFileName().EndsWith(".assetinfo.json", StringComparison.OrdinalIgnoreCase))
+			bool bWebGL2 = WebGL2TierFile.IsMatch(File.GetFileName());
+			// (ShaderAssetInfo-*.assetinfo.json: the cooker's shader-to-asset map, which only editor tools read; the game never opens it)
+			if ((bDeferred || bWebGL2) && File.GetFileName().EndsWith(".assetinfo.json", StringComparison.OrdinalIgnoreCase))
 			{
 				continue;
 			}
@@ -2183,14 +2189,19 @@ public class WasmPlatform : Platform
 				DeferredCount++;
 				DeferredBytes += Size;
 			}
+			else if (bWebGL2)
+			{
+				WebGL2Count++;
+				WebGL2Bytes += Size;
+			}
 			else
 			{
 				DesktopCount++;
 				DesktopBytes += Size;
 			}
 		}
-		Logger.LogInformation("Wasm: per-tier delivery: {DesktopCount} desktop-tier files ({DesktopMiB:F2} MiB) and {DeferredCount} deferred-tier files ({DeferredMiB:F2} MiB) staged loose, outside the containers (the deferred tier's leave again where its container takes them)",
-			DesktopCount, DesktopBytes / 1048576.0, DeferredCount, DeferredBytes / 1048576.0);
+		Logger.LogInformation("Wasm: per-tier delivery: {DesktopCount} desktop-tier files ({DesktopMiB:F2} MiB), {DeferredCount} deferred-tier files ({DeferredMiB:F2} MiB), and {WebGL2Count} webgl2-tier files ({WebGL2MiB:F2} MiB) staged loose, outside the containers",
+			DesktopCount, DesktopBytes / 1048576.0, DeferredCount, DeferredBytes / 1048576.0, WebGL2Count, WebGL2Bytes / 1048576.0);
 	}
 
 	/// <summary>UECommandLine.txt is one of the page's own files (wasm-loader.js reads the map and the project's arguments from it),
@@ -3542,7 +3553,7 @@ public class WasmPlatform : Platform
 	/// "requirements": {("ES3_1_DEFERRED": {"limits": {...}},) ("SM5": {"limits": {...}, "features": [...]})}}</summary>
 	static void WriteTiers(ProjectParams Params, DeploymentContext SC)
 	{
-		(bool bDesktopSetting, bool bDeferredSetting) = TargetedTiers(Params, SC);
+		(bool bDesktopSetting, bool bDeferredSetting, bool bWebGL2Setting) = TargetedTiers(Params, SC);
 		// A tier's shaders in the stage: its shader libraries and global shader map (loose, StageTierLoose, or the deferred tier's
 		// container, [WasmDeferredTierContainer], in Content/TierPaks/deferred/Paks), not its pipeline list or
 		// prewarm pack, which StagePipelineLists copies from the project's Build folder whatever the cook made. Package runs with
@@ -3567,7 +3578,8 @@ public class WasmPlatform : Platform
 			&& !x.StartsWith("PipelinePrewarm-", StringComparison.OrdinalIgnoreCase) && !x.StartsWith("WebGPUPrewarm-", StringComparison.OrdinalIgnoreCase));
 		bool bDeferredTier = false;
 		bool bDesktopTier = false;
-		foreach ((string Name, string Setting, string CookSwitch, bool bOn, System.Text.RegularExpressions.Regex Pattern) in new[] { ("deferred", "bTargetMobileDeferredTier", "-WebGPUNoMobileDeferred", bDeferredSetting, DeferredTierFile), ("desktop", "bTargetDesktopTier", "-WebGPUNoSM5", bDesktopSetting, DesktopTierFile) })
+		bool bWebGL2Tier = false;
+		foreach ((string Name, string Setting, string CookSwitch, bool bOn, System.Text.RegularExpressions.Regex Pattern) in new[] { ("deferred", "bTargetMobileDeferredTier", "-WebGPUNoMobileDeferred", bDeferredSetting, DeferredTierFile), ("desktop", "bTargetDesktopTier", "-WebGPUNoSM5", bDesktopSetting, DesktopTierFile), ("webgl2", "bTargetWebGL2Fallback", "-NoWebGL2Fallback", bWebGL2Setting, WebGL2TierFile) })
 		{
 			bool bFiles = Cooked(Pattern);
 			if (bOn && !bFiles)
@@ -3582,25 +3594,65 @@ public class WasmPlatform : Platform
 			{
 				bDeferredTier = bOn && bFiles;
 			}
-			else
+			else if (Name == "desktop")
 			{
 				bDesktopTier = bOn && bFiles;
 			}
+			else
+			{
+				bWebGL2Tier = bOn && bFiles;
+			}
 		}
-		string Json = BuildTiersJson(bDeferredTier ? DeferredTierRequirements(Params, SC) : null, bDesktopTier ? DesktopTierRequirements : null);
+		string Json = BuildTiersJson(bDeferredTier ? DeferredTierRequirements(Params, SC) : null, bDesktopTier ? DesktopTierRequirements : null, bWebGL2Tier);
 		System.IO.File.WriteAllText(Path.Combine(SC.StageDirectory.FullName, "wasm-tiers.json"), Json, new UTF8Encoding(false));
-		Logger.LogInformation("Wasm: wasm-tiers.json: {Tiers}", "forward" + (bDeferredTier ? ", deferred" : "") + (bDesktopTier ? ", desktop" : "") + (bDeferredTier || bDesktopTier ? " tiers" : " tier only"));
+		// Mark index.html synchronously with <meta name="ue-webgl2-fallback" content="1"> so wasm-compat.js check() knows
+		// before fetching wasm-tiers.json whether browsers without WebGPU should fall back to WebGL2 instead of stopping.
+		FileReference StagedIndex = FileReference.Combine(SC.StageDirectory, "index.html");
+		if (FileReference.Exists(StagedIndex))
+		{
+			string Html = System.IO.File.ReadAllText(StagedIndex.FullName);
+			string Cleaned = System.Text.RegularExpressions.Regex.Replace(Html, @"<meta\s+name=""ue-webgl2-fallback""[^>]*>\r?\n?", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+			string Updated = bWebGL2Tier ? Cleaned.Replace("</head>", "<meta name=\"ue-webgl2-fallback\" content=\"1\">\n</head>") : Cleaned;
+			if (!String.Equals(Updated, Html, StringComparison.Ordinal))
+			{
+				System.IO.File.WriteAllText(StagedIndex.FullName, Updated, new UTF8Encoding(false));
+			}
+		}
+		Logger.LogInformation("Wasm: wasm-tiers.json: {Tiers}", "forward" + (bDeferredTier ? ", deferred" : "") + (bDesktopTier ? ", desktop" : "") + (bWebGL2Tier ? ", webgl2" : "") + (bDeferredTier || bDesktopTier || bWebGL2Tier ? " tiers" : " tier only"));
 	}
 
-	/// <summary>The renderer tiers the project cooks beside forward: bTargetDesktopTier and bTargetMobileDeferredTier</summary>
-	static (bool bDesktopTier, bool bDeferredTier) TargetedTiers(ProjectParams Params, DeploymentContext SC)
+	/// <summary>The renderer tiers the project cooks beside forward: bTargetDesktopTier, bTargetMobileDeferredTier, and bTargetWebGL2Fallback</summary>
+	static (bool bDesktopTier, bool bDeferredTier, bool bWebGL2Tier) TargetedTiers(ProjectParams Params, DeploymentContext SC)
 	{
 		ConfigHierarchy EngineConfig = StageEngineConfig(Params, SC);
 		bool bDesktopTier = false;
 		bool bDeferredTier = false;
+		bool bWebGL2Tier = false;
 		EngineConfig.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bTargetDesktopTier", out bDesktopTier);
 		EngineConfig.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bTargetMobileDeferredTier", out bDeferredTier);
-		return (bDesktopTier, bDeferredTier);
+		EngineConfig.GetBool("/Script/WasmTargetPlatform.WasmTargetSettings", "bTargetWebGL2Fallback", out bWebGL2Tier);
+		string CookOpts = Params.AdditionalCookerOptions ?? String.Empty;
+		if (CookOpts.IndexOf("-WebGL2Fallback", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			bWebGL2Tier = true;
+		}
+		if (CookOpts.IndexOf("-NoWebGL2Fallback", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			bWebGL2Tier = false;
+		}
+		if (CookOpts.IndexOf("-WebGPUSM5", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			bDesktopTier = true;
+		}
+		if (CookOpts.IndexOf("-WebGPUNoSM5", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			bDesktopTier = false;
+		}
+		if (CookOpts.IndexOf("-WebGPUNoMobileDeferred", StringComparison.OrdinalIgnoreCase) >= 0)
+		{
+			bDeferredTier = false;
+		}
+		return (bDesktopTier, bDeferredTier, bWebGL2Tier);
 	}
 
 	/// <summary>The engine ini the staged game reads: the project's, with the stage platform's and the custom config's layers</summary>
@@ -3776,7 +3828,7 @@ public class WasmPlatform : Platform
 	/// <param name="Deferred">The mobile deferred tier's requirements (DeferredTierRequirements) when the stage has the tier, else null</param>
 	/// <param name="Desktop">The desktop tier's requirements (DesktopTierRequirements) when the stage has the tier, else null</param>
 	/// <returns>The file's text</returns>
-	static string BuildTiersJson(TierDeviceRequirements Deferred, TierDeviceRequirements Desktop)
+	static string BuildTiersJson(TierDeviceRequirements Deferred, TierDeviceRequirements Desktop, bool bWebGL2 = false)
 	{
 		List<string> Platforms = new List<string> { "ES3_1" };
 		List<string> Needs = [];
@@ -3790,7 +3842,11 @@ public class WasmPlatform : Platform
 			Platforms.Add("SM5");
 			Needs.Add($"\"SM5\": {TierRequirementsJson(Desktop)}");
 		}
-		return "{\"version\": 1, \"sm5\": " + (Desktop != null ? "true" : "false") + ", \"deferred\": " + (Deferred != null ? "true" : "false")
+		if (bWebGL2)
+		{
+			Platforms.Add("WEBGL2");
+		}
+		return "{\"version\": 1, \"sm5\": " + (Desktop != null ? "true" : "false") + ", \"deferred\": " + (Deferred != null ? "true" : "false") + ", \"webgl2\": " + (bWebGL2 ? "true" : "false")
 			+ ", \"shaderPlatforms\": [" + String.Join(", ", Platforms.Select(x => "\"" + x + "\"")) + "]"
 			+ $", \"requirements\": {{{String.Join(", ", Needs)}}}}}\n";
 	}

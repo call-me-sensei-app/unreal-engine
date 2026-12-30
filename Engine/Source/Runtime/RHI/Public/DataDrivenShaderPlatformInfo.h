@@ -1131,12 +1131,19 @@ inline bool IsWebGPUSM5ShaderPlatform(const FStaticShaderPlatform Platform)
 		&& (FDataDrivenShaderPlatformInfo::GetName(Platform) == Name || FDataDrivenShaderPlatformInfo::GetName(Platform) == NameBare);
 }
 
+inline bool IsWebGL2ShaderPlatform(const FStaticShaderPlatform Platform)
+{
+	static const FName Name(TEXT("SP_WEBGL2")), NameBare(TEXT("WEBGL2"));
+	return FDataDrivenShaderPlatformInfo::IsValid(Platform)
+		&& (FDataDrivenShaderPlatformInfo::GetName(Platform) == Name || FDataDrivenShaderPlatformInfo::GetName(Platform) == NameBare);
+}
+
 inline bool IsWebGPUShaderPlatform(const FStaticShaderPlatform Platform)
 {
-	// The mobile forward, mobile deferred and SM5 tiers
+	// The mobile forward, mobile deferred, SM5 and WebGL2 fallback web tiers
 	static const FName Name(TEXT("SP_WEBGPU_ES3_1")), NameBare(TEXT("WEBGPU_ES3_1"));
 	static const FName NameDeferred(TEXT("SP_WEBGPU_ES3_1_DEFERRED")), NameDeferredBare(TEXT("WEBGPU_ES3_1_DEFERRED"));
-	if (IsWebGPUSM5ShaderPlatform(Platform))
+	if (IsWebGPUSM5ShaderPlatform(Platform) || IsWebGL2ShaderPlatform(Platform))
 	{
 		return true;
 	}

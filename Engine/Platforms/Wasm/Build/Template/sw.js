@@ -214,7 +214,7 @@ async function claimUnlessBypassed(source) {
 // to the network before a whole-file copy existed. When the page picks a tier it names it here ('desktop', 'deferred', or
 // 'mobile' for forward), and that tier's start files begin their whole-file loads before the engine reads them; no file of
 // another tier loads
-const TIERS = ['forward', 'deferred', 'desktop'];
+const TIERS = ['forward', 'deferred', 'desktop', 'webgl2'];
 const isTierFile = (url, entry, tier) => !!entry && entry.tier === tier && !isTierContainer(url, entry);
 // Only the loose files the engine reads during its start are prefetched: the global shader map, the global shader library and
 // the pipeline prewarm list (Lyra's desktop tier: 3 of 14 loose files, 44 of 55 MB). The project's chunk libraries and the

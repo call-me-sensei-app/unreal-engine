@@ -125,6 +125,33 @@ public:
 		return bDeferred;
 	}
 
+	/**
+	 * Whether the project targets the WebGL2 fallback tier (SP_WEBGL2 / SF_WEBGL2, mobile forward ESSL 300):
+	 * [/Script/WasmTargetPlatform.WasmTargetSettings] bTargetWebGL2Fallback in the project's Engine ini for Wasm (default False).
+	 * -WebGL2Fallback forces it on, -NoWebGL2Fallback forces it off.
+	 */
+	static bool TargetsWebGL2Fallback()
+	{
+		static const bool bWebGL2 = []()
+		{
+			if (FParse::Param(FCommandLine::Get(), TEXT("WebGL2Fallback")))
+			{
+				return true;
+			}
+			if (FParse::Param(FCommandLine::Get(), TEXT("NoWebGL2Fallback")))
+			{
+				return false;
+			}
+			bool bValue = false;
+			if (FConfigCacheIni* Config = FConfigCacheIni::ForPlatform(FName(TEXT("Wasm"))))
+			{
+				Config->GetBool(TEXT("/Script/WasmTargetPlatform.WasmTargetSettings"), TEXT("bTargetWebGL2Fallback"), bValue, GEngineIni);
+			}
+			return bValue;
+		}();
+		return bWebGL2;
+	}
+
 	virtual void GetAllPossibleShaderFormats(TArray<FName>& OutFormats) const override
 	{
 		OutFormats.AddUnique(FName(TEXT("SF_WEBGPU_ES3_1")));
@@ -138,6 +165,11 @@ public:
 		if (TargetsDesktopTier())
 		{
 			OutFormats.AddUnique(FName(TEXT("SF_WEBGPU_SM5")));
+		}
+		// The WebGL2 fallback tier (mobile forward ESSL 300) for browsers without WebGPU
+		if (TargetsWebGL2Fallback())
+		{
+			OutFormats.AddUnique(FName(TEXT("SF_WEBGL2")));
 		}
 	}
 

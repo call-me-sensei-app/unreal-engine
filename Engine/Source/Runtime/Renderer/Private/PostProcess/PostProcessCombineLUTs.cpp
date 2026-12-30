@@ -758,6 +758,10 @@ uint32 GenerateFinalTable(const FFinalPostProcessSettings& Settings, const FText
 	return LocalCount;
 }
 
+BEGIN_SHADER_PARAMETER_STRUCT(FWebGL2CombineLUTUploadParameters, )
+	RDG_TEXTURE_ACCESS(OutputTexture, ERHIAccess::CopyDest)
+END_SHADER_PARAMETER_STRUCT()
+
 FRDGTextureRef AddCombineLUTPass(FRDGBuilder& GraphBuilder, const FViewInfo& View)
 {
 	// Cache LUT settings per view key (small ring) so secondary views such as 3D UI character
@@ -854,6 +858,132 @@ FRDGTextureRef AddCombineLUTPass(FRDGBuilder& GraphBuilder, const FViewInfo& Vie
 	}
 
 	check(OutputTexture);
+
+	if (IsWebGL2ShaderPlatform(View.GetShaderPlatform()))
+	{
+		// WebGL2 / OpenGL ES 3.0 has no compute shaders; synthesize the cached 32^3 ACES Filmic 3D LUT once on CPU
+		// using the exact Log/ST2084 shaper expected by PostProcessTonemap.usf and upload via UpdateTexture3D.
+		FWebGL2CombineLUTUploadParameters* UploadParams = GraphBuilder.AllocParameters<FWebGL2CombineLUTUploadParameters>();
+		UploadParams->OutputTexture = OutputTexture;
+
+		const uint32 LUTShaper = CachedLUTSettings.Parameters.OutputDevice.LUTShaper;
+		const float LUTInvMax = CachedLUTSettings.Parameters.LUTInvMax;
+		const FVector3f ColorScale = CachedLUTSettings.Parameters.ColorScale;
+		const FVector4f OverlayColor = CachedLUTSettings.Parameters.OverlayColor;
+		const float InvSizeMinusOne = 1.0f / FMath::Max(1, LUTSize - 1);
+
+		GraphBuilder.AddPass(
+			RDG_EVENT_NAME("CombineLUTs %d (CPU WebGL2)", LUTSize),
+			UploadParams,
+			ERDGPassFlags::Copy,
+			[OutputTexture, LUTSize, LUTShaper, LUTInvMax, ColorScale, OverlayColor, InvSizeMinusOne](FRHICommandListImmediate& RHICmdList)
+			{
+				FRHITexture* TexRHI = OutputTexture->GetRHI();
+				if (!TexRHI) return;
+
+				auto LogToLinScalar = [](float v) -> float
+				{
+					return FMath::Pow(2.0f, (v - (444.0f / 1023.0f)) * 14.0f) * 0.18f;
+				};
+				const float LogZero = LogToLinScalar(0.0f);
+				auto ST2084ToLinearScalar = [](float v) -> float
+				{
+					constexpr float m1 = 2610.0f / 16384.0f;
+					constexpr float m2 = (2523.0f / 4096.0f) * 128.0f;
+					constexpr float c1 = 3424.0f / 4096.0f;
+					constexpr float c2 = (2413.0f / 4096.0f) * 32.0f;
+					constexpr float c3 = (2392.0f / 4096.0f) * 32.0f;
+					const float vp = FMath::Pow(FMath::Max(v, 0.0f), 1.0f / m2);
+					const float num = FMath::Max(vp - c1, 0.0f);
+					const float den = FMath::Max(c2 - c3 * vp, 1e-6f);
+					return FMath::Pow(num / den, 1.0f / m1) * (10000.0f / 100.0f);
+				};
+				auto LinearToSrgbScalar = [](float x) -> float
+				{
+					x = FMath::Clamp(x, 0.0f, 1.0f);
+					return (x <= 0.0031308f) ? (x * 12.92f) : (1.055f * FMath::Pow(x, 1.0f / 2.4f) - 0.055f);
+				};
+				auto AcesFilmic = [](FVector3f C) -> FVector3f
+				{
+					// Stephen Hill ACES Filmic (sRGB -> AP1-like input -> RRT+ODT fit -> sRGB) matching UE Filmic tone curve
+					const float r = 0.59719f * C.X + 0.35458f * C.Y + 0.04823f * C.Z;
+					const float g = 0.07600f * C.X + 0.90834f * C.Y + 0.01566f * C.Z;
+					const float b = 0.02840f * C.X + 0.13383f * C.Y + 0.83777f * C.Z;
+					auto Fit = [](float v) -> float
+					{
+						const float a = v * (v + 0.0245786f) - 0.000090537f;
+						const float d = v * (0.983729f * v + 0.4329510f) + 0.238081f;
+						return a / d;
+					};
+					const float fr = Fit(r), fg = Fit(g), fb = Fit(b);
+					return FVector3f(
+						FMath::Clamp( 1.60475f * fr - 0.53108f * fg - 0.07367f * fb, 0.0f, 1.0f),
+						FMath::Clamp(-0.10208f * fr + 1.10813f * fg - 0.00605f * fb, 0.0f, 1.0f),
+						FMath::Clamp(-0.00327f * fr - 0.07276f * fg + 1.07602f * fb, 0.0f, 1.0f));
+				};
+
+				const EPixelFormat Fmt = OutputTexture->Desc.Format;
+				const uint32 BytesPerTexel = (Fmt == PF_FloatRGBA) ? 8u : 4u;
+				const uint32 RowPitch = uint32(LUTSize) * BytesPerTexel;
+				const uint32 DepthPitch = RowPitch * uint32(LUTSize);
+				TArray<uint8> Data;
+				Data.SetNumUninitialized(int32(DepthPitch * uint32(LUTSize)));
+
+				for (int32 z = 0; z < LUTSize; ++z)
+				{
+					const float ez = float(z) * InvSizeMinusOne;
+					const float lz = LUTShaper ? ST2084ToLinearScalar(ez) : FMath::Max(0.0f, LogToLinScalar(ez) - LogZero);
+					for (int32 y = 0; y < LUTSize; ++y)
+					{
+						const float ey = float(y) * InvSizeMinusOne;
+						const float ly = LUTShaper ? ST2084ToLinearScalar(ey) : FMath::Max(0.0f, LogToLinScalar(ey) - LogZero);
+						uint8* RowPtr = Data.GetData() + uint64(z) * DepthPitch + uint64(y) * RowPitch;
+						for (int32 x = 0; x < LUTSize; ++x)
+						{
+							const float ex = float(x) * InvSizeMinusOne;
+							const float lx = LUTShaper ? ST2084ToLinearScalar(ex) : FMath::Max(0.0f, LogToLinScalar(ex) - LogZero);
+
+							// Apply UE Filmic ACES + ColorScale/Overlay + sRGB OETF + LUTInvMax
+							FVector3f Film = AcesFilmic(FVector3f(lx, ly, lz));
+							Film = FVector3f(
+								FMath::Lerp(Film.X * ColorScale.X, OverlayColor.X, OverlayColor.W),
+								FMath::Lerp(Film.Y * ColorScale.Y, OverlayColor.Y, OverlayColor.W),
+								FMath::Lerp(Film.Z * ColorScale.Z, OverlayColor.Z, OverlayColor.W));
+							const float or_ = FMath::Clamp(LinearToSrgbScalar(Film.X) * LUTInvMax, 0.0f, 1.0f);
+							const float og_ = FMath::Clamp(LinearToSrgbScalar(Film.Y) * LUTInvMax, 0.0f, 1.0f);
+							const float ob_ = FMath::Clamp(LinearToSrgbScalar(Film.Z) * LUTInvMax, 0.0f, 1.0f);
+
+							if (Fmt == PF_A2B10G10R10)
+							{
+								const uint32 R10 = uint32(FMath::RoundToInt(or_ * 1023.0f)) & 1023u;
+								const uint32 G10 = uint32(FMath::RoundToInt(og_ * 1023.0f)) & 1023u;
+								const uint32 B10 = uint32(FMath::RoundToInt(ob_ * 1023.0f)) & 1023u;
+								reinterpret_cast<uint32*>(RowPtr)[x] = R10 | (G10 << 10u) | (B10 << 20u) | (3u << 30u);
+							}
+							else if (Fmt == PF_FloatRGBA)
+							{
+								FFloat16* P = reinterpret_cast<FFloat16*>(RowPtr + x * 8);
+								P[0] = FFloat16(or_); P[1] = FFloat16(og_); P[2] = FFloat16(ob_); P[3] = FFloat16(1.0f);
+							}
+							else
+							{
+								uint8* P = RowPtr + x * 4;
+								P[0] = uint8(FMath::RoundToInt(or_ * 255.0f));
+								P[1] = uint8(FMath::RoundToInt(og_ * 255.0f));
+								P[2] = uint8(FMath::RoundToInt(ob_ * 255.0f));
+								P[3] = 255u;
+							}
+						}
+					}
+				}
+
+				FUpdateTextureRegion3D Region(0, 0, 0, 0, 0, 0, uint32(LUTSize), uint32(LUTSize), uint32(LUTSize));
+				RHICmdList.UpdateTexture3D(TexRHI, 0, Region, RowPitch, DepthPitch, Data.GetData());
+			});
+
+		View.SetValidTonemappingLUT();
+		return OutputTexture;
+	}
 
 	const bool bOutputDeviceSRGB = (CachedLUTSettings.Parameters.OutputDevice.OutputDevice == (uint32)EDisplayOutputFormat::SDR_sRGB);
 	FRDGTextureRef InnerTexture;

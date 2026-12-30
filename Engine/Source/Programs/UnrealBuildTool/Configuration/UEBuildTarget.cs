@@ -3192,8 +3192,8 @@ namespace UnrealBuildTool
 			// Cache module dependencies for StableTopologicalSort
 			UEBuildModule.CacheDependenciesForStableTopologicalSort(ModulesToGenerateHeadersFor);
 
-			// Prepare cached data for UHT header generation (only when CoreUObject is compiled in)
-			if (Rules.bCompileAgainstCoreUObject)
+			// Prepare cached data for UHT header generation (only when CoreUObject is compiled into this target)
+			if (Rules.bCompileAgainstCoreUObject || ModulesToGenerateHeadersFor.Any(m => m.Name.Equals("CoreUObject", StringComparison.OrdinalIgnoreCase)))
 			{
 				using (UbtTracer.StartActiveSpan("UHTExecution.SetupUObjectModules()"))
 				{

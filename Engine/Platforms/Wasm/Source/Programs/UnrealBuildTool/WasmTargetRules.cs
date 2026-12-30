@@ -238,6 +238,12 @@ namespace UnrealBuildTool
 		[CommandLine("-WasmWebGPUCompat")]
 		[RequiresUniqueBuildEnvironment]
 		public bool bWebGPUCompatMode = false;
+
+		/// <summary>Compile and link the real UE 5.9 WebGL2RHI fallback alongside WebGPURHI so browsers without WebGPU automatically run the mobile forward tier on WebGL2</summary>
+		[CommandLine("-WasmWebGL2Fallback", Value = "true")]
+		[CommandLine("-NoWasmWebGL2Fallback", Value = "false")]
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileWebGL2Fallback = true;
 	}
 
 	/// <summary>
@@ -288,6 +294,7 @@ namespace UnrealBuildTool
 		public bool bNoPthread => Inner.bNoPthread;
 		public bool bMinimalFileSystem => Inner.bMinimalFileSystem;
 		public bool bWebGPUCompatMode => Inner.bWebGPUCompatMode;
+		public bool bCompileWebGL2Fallback => Inner.bCompileWebGL2Fallback;
 #pragma warning restore CS1591
 	}
 

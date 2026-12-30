@@ -193,6 +193,7 @@ namespace CrossCompiler
 		switch (Version)
 		{
 		//ESSL
+		case 300: return "300";
 		case 310: return "310";
 		case 320: return "320";
 		//GLSL

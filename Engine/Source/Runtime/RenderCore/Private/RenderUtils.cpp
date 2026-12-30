@@ -1979,6 +1979,11 @@ RENDERCORE_API bool IsGPUSkinCacheAllowed(EShaderPlatform Platform)
 
 RENDERCORE_API bool IsGPUSkinCacheAvailable(EShaderPlatform Platform)
 {
+	// WebGL2 / OpenGL ES 3.0 has no compute shaders; always use inline vertex-shader skinning across all skeletal LODs.
+	if (IsWebGL2ShaderPlatform(Platform))
+	{
+		return false;
+	}
 	return AreSkinCacheShadersEnabled(Platform) != 0 && IsGPUSkinCacheAllowed(Platform);
 }
 

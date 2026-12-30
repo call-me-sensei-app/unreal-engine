@@ -317,6 +317,23 @@ public:
 		uint32 InstanceDataOffset;          // first instance scene data offset for this primitive
 		uint32 MeshLODIndex_Flags;          // bits 0-3: LOD, bit 31: bDynamicInstanceDataOffset
 	};
+
+	// CPU fallback records used only on compute-less UBO platforms (e.g. SP_WEBGL2)
+	struct FCpuBatchedPrimitiveEntry
+	{
+		int32 ScenePrimitiveId = INDEX_NONE;
+		int32 DrawPrimitiveId = INDEX_NONE;
+		bool bIsDynamicPrimitive = false;
+	};
+
+	struct FCpuBatchedInstanceEntry
+	{
+		int32 ScenePrimitiveId = INDEX_NONE;
+		int32 DrawPrimitiveId = INDEX_NONE;
+		uint32 InstanceRelativeIndex = 0;
+		uint32 PrimitiveSlotInDraw = 0;
+		bool bIsDynamicPrimitive = false;
+	};
 		
 	struct FCompactionData
 	{
@@ -353,6 +370,9 @@ public:
 	TArray<FPayloadData, SceneRenderingAllocator> PayloadData;
 	TArray<FUniquePrimitiveInfo, SceneRenderingAllocator> UniquePrimitives;
 	TArray<uint32, SceneRenderingAllocator> InstanceIdOffsets;
+	TArray<FCpuBatchedPrimitiveEntry, SceneRenderingAllocator> CpuBatchedPrimitives;
+	TArray<FCpuBatchedInstanceEntry, SceneRenderingAllocator> CpuBatchedInstances;
+	const FGPUScenePrimitiveCollector* CpuDynamicPrimitiveCollector = nullptr;
 
 	TArray<FCompactionData, SceneRenderingAllocator> DrawCommandCompactionData;
 	TArray<uint32, SceneRenderingAllocator> CompactionBlockDataIndices;

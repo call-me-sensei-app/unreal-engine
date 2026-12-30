@@ -11,8 +11,9 @@ public class ShaderFormatWGSL : ModuleRules
 	public ShaderFormatWGSL(ReadOnlyTargetRules Target) : base(Target)
 	{
 		PrivateIncludePathModuleNames.Add("TargetPlatform");
-		// The container header only (no dependency on webgpu.h)
+		// The container headers only (no dependency on webgpu.h or gl3.h)
 		PrivateIncludePathModuleNames.Add("WebGPURHI");
+		PrivateIncludePathModuleNames.Add("WebGL2RHI");
 
 		PrivateDependencyModuleNames.AddRange(new string[]
 		{

@@ -318,6 +318,11 @@ public:
 	UPROPERTY(EditAnywhere, config, Category = "Renderer")
 	bool bTargetDesktopTier = false;
 
+	/** Cook the WebGL2 mobile forward fallback tier (SP_WEBGL2 / SF_WEBGL2) beside the WebGPU tiers; staged loose so
+	 *  WebGPU browsers download 0 bytes of WebGL2 shaders, while browsers without WebGPU automatically fall back to WebGL2 */
+	UPROPERTY(EditAnywhere, config, Category = "Renderer")
+	bool bTargetWebGL2Fallback = false;
+
 	// ---- Input --------------------------------------------------------------------------------------------------------
 	// The on-screen keyboard's text bar (FWasmPlatformTextField): on a phone or a tablet a text box's text shows in a bar above
 	// the keyboard while the player types. Read by the game when a text box first asks for the keyboard

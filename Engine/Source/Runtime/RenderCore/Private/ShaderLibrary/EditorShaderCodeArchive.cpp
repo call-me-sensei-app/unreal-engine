@@ -1123,7 +1123,7 @@ bool FEditorShaderCodeArchive::SaveToDisk(const FString& OutputDir, const FStrin
 			// UE_UNCOMPRESS_LOOSE_WEBGPU_ARCHIVE: for loose WebGPU .ushaderbytecode archives (e.g. desktop SM5 global shaders),
 			// store raw uncompressed WGSL so HTTP Brotli-11 cross-compresses across shaders (~10-15x vs ~1.4x on Oodle)
 			// and browsers skip per-shader Oodle decompression at runtime.
-			if (FormatAndPlatformName.ToString().Contains(TEXT("WEBGPU")))
+			if (FormatAndPlatformName.ToString().Contains(TEXT("WEBGPU")) || FormatAndPlatformName.ToString().Contains(TEXT("WEBGL2")))
 			{
 				int32 DecompressedCount = 0;
 				for (int32 ShaderIdx = 0; ShaderIdx < ShaderCode.Num(); ++ShaderIdx)

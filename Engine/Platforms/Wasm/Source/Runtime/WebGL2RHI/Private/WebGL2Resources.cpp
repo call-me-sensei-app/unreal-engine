@@ -1273,6 +1273,8 @@ GLuint FWebGL2ShaderData::EnsureCompiled()
 		GLShader = 0;
 		bCompileFailed = true;
 	}
+	// Release GLSL source text immediately after compilation to save Wasm linear memory.
+	SourceCode.Empty();
 	return GLShader;
 #else
 	return 0;

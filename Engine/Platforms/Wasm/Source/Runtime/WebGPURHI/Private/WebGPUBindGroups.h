@@ -71,8 +71,10 @@ namespace UE::WebGPU
 	 *  shader's entry point, which names it in validation errors as BuildStageGroup's layouts do */
 	WGPUBindGroupLayout LayoutFromEntries(uint32 Signature, TConstArrayView<WGPUBindGroupLayoutEntry> Entries, FAnsiStringView Label = FAnsiStringView());
 
-	/** The stage's bind group: from the cache (-WebGPUSubmit bgcache) or created for this submission */
-	WGPUBindGroup MakeBindGroup(const FStageGroup& Group);
+	/** The stage's bind group: from the cache (-WebGPUSubmit bgcache) or created for this submission; bOutCached reports whether it lives in the cross-submit cache */
+	WGPUBindGroup MakeBindGroup(const FStageGroup& Group, bool* bOutCached = nullptr);
+	/** Executor: whether BindGroup currently lives in the cross-submit cache (not retired or per-submission temporary) */
+	bool IsBindGroupCached(WGPUBindGroup BindGroup);
 
 	/** The dynamic offsets of a group, in the order setBindGroup takes them */
 	inline void DynamicOffsets(const FStageGroup& Group, TArray<uint32, TInlineAllocator<8>>& Out)
@@ -84,8 +86,8 @@ namespace UE::WebGPU
 	/** Copies Data into the per-submission upload ring (256-byte aligned) */
 	void RingAllocate(const void* Data, uint32 Size, WGPUBuffer& OutBuffer, uint64& OutOffset);
 
-	/** Copies a single-frame uniform buffer's constants into the uniform ring (queue write now, 256-byte aligned) */
-	void UniformRingWrite(const void* Data, uint32 Size, WGPUBuffer& OutBuffer, uint64& OutOffset);
+	/** Copies a single-frame uniform buffer's constants into the uniform ring (queue write now, 256-byte aligned); false when full for this submission */
+	bool UniformRingWrite(const void* Data, uint32 Size, WGPUBuffer& OutBuffer, uint64& OutOffset);
 
 	/**
 	 * Stable uniform slots (r.WebGPU.StableUniformSlots), executor: places a single-frame uniform buffer's constants in the
@@ -104,17 +106,17 @@ namespace UE::WebGPU
 	 * it (kept in a CPU copy; the range written since the last submit goes up in one queue write at the submit)
 	 */
 	void VolatileArenaAllocate(uint64 Size, WGPUBuffer& OutBuffer, uint64& OutOffset);
-	void VolatileArenaWrite(uint64 Offset, const void* Data, uint64 Size);
+	void VolatileArenaWrite(WGPUBuffer Buffer, uint64 Offset, const void* Data, uint64 Size);
 	/** Executor: copies one arena range to another in the CPU copy (a rewritten buffer's new range keeps what the lock did not cover) */
-	void VolatileArenaCopy(uint64 SrcOffset, uint64 DstOffset, uint64 Size);
+	void VolatileArenaCopy(WGPUBuffer SrcBuffer, uint64 SrcOffset, WGPUBuffer DstBuffer, uint64 DstOffset, uint64 Size);
 	/**
 	 * Executor: arena ranges the GPU writes (a copy into a volatile buffer). Their bytes are not in the CPU copy, so the
 	 * submit's upload leaves them alone until the arena hands the range out again.
 	 */
-	void VolatileArenaNoteGpuWrite(uint64 Offset, uint64 Size);
-	bool VolatileArenaHasGpuWrites(uint64 Offset, uint64 Size);
-	/** Executor: copies one arena range to another on the encoder, in its order (through a temporary buffer) */
-	void VolatileArenaCopyInOrder(WGPUCommandEncoder Encoder, uint64 SrcOffset, uint64 DstOffset, uint64 Size);
+	void VolatileArenaNoteGpuWrite(WGPUBuffer Buffer, uint64 Offset, uint64 Size);
+	bool VolatileArenaHasGpuWrites(WGPUBuffer Buffer, uint64 Offset, uint64 Size);
+	/** Executor: copies one arena range to another on the encoder, in its order (through a temporary buffer when SrcBuffer == DstBuffer) */
+	void VolatileArenaCopyInOrder(WGPUCommandEncoder Encoder, WGPUBuffer SrcBuffer, uint64 SrcOffset, WGPUBuffer DstBuffer, uint64 DstOffset, uint64 Size);
 
 	/** Any thread: whether a buffer of this usage and size is a range of the volatile arena */
 	bool UsesVolatileArena(EBufferUsageFlags Usage, uint32 Size);

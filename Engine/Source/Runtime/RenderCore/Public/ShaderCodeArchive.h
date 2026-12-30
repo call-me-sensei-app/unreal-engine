@@ -640,6 +640,15 @@ protected:
 	// Library file handle for async reads
 	IFileCacheHandle* FileCacheHandle;
 
+#if PLATFORM_WASM
+	// Positional read-only file handle for direct cold-shader loads when PreloadShaderMaps=0.
+	// Avoids routing blocking shader misses through GIOThreadPool/FFileCache/TaskGraph on Wasm.
+	FString ArchiveFilePath;
+	class IFileHandle* DirectFileHandle;
+	FCriticalSection DirectReadLock;
+	IFileCacheHandle* EnsureFileCacheHandle();
+#endif
+
 	// The shader code present in the library
 	FSerializedShaderArchive SerializedShaders;
 

@@ -18,5 +18,10 @@ public class WebGPURHI : ModuleRules
 			"WebGPU",
 		});
 		PublicDependencyModuleNames.Add("RHI");
+
+		if (Target.Platform == UnrealTargetPlatform.Wasm)
+		{
+			PrivateDefinitions.Add(Target.WasmPlatform.bStripOodleData ? "UE_WASM_OODLE_STUB=1" : "UE_WASM_OODLE_STUB=0");
+		}
 	}
 }

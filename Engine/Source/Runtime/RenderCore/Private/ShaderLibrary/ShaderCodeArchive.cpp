@@ -34,6 +34,11 @@
 #include "ProfilingDebugging/IoStoreTrace.h"
 #include "IO/IoDispatcherBackend.h"
 #include "IO/IoDispatcherInternal.h"
+#if PLATFORM_WASM
+#include "HAL/PlatformFileManager.h"
+#include "GenericPlatform/GenericPlatformFile.h"
+#include <emscripten/threading.h>
+#endif
 
 #if WITH_EDITORONLY_DATA
 #include "Algo/Sort.h"
@@ -1675,7 +1680,16 @@ FShaderCodeArchive* FShaderCodeArchive::Create(EShaderPlatform InPlatform, FArch
 	Library->LibraryCodeOffset = Ar.Tell();
 
 	// Open library for async reads
+#if PLATFORM_WASM
+	Library->ArchiveFilePath = InDestFilePath;
+	Library->DirectFileHandle = FPlatformFileManager::Get().GetPlatformFile().OpenRead(*InDestFilePath);
+	if (UE::ShaderLibrary::Private::GPreloadShaderMaps != 0 || !Library->DirectFileHandle)
+	{
+		Library->FileCacheHandle = IFileCacheHandle::CreateFileCacheHandle(*InDestFilePath);
+	}
+#else
 	Library->FileCacheHandle = IFileCacheHandle::CreateFileCacheHandle(*InDestFilePath);
+#endif
 
 	Library->DebugVisualizer.Initialize(Library->SerializedShaders.GetShaderEntries().Num());
 
@@ -1691,8 +1705,22 @@ FShaderCodeArchive::FShaderCodeArchive(EShaderPlatform InPlatform, const FString
 	, LibraryDir(InLibraryDir)
 	, LibraryCodeOffset(0)
 	, FileCacheHandle(nullptr)
+#if PLATFORM_WASM
+	, DirectFileHandle(nullptr)
+#endif
 {
 }
+
+#if PLATFORM_WASM
+IFileCacheHandle* FShaderCodeArchive::EnsureFileCacheHandle()
+{
+	if (!FileCacheHandle && !ArchiveFilePath.IsEmpty())
+	{
+		FileCacheHandle = IFileCacheHandle::CreateFileCacheHandle(*ArchiveFilePath);
+	}
+	return FileCacheHandle;
+}
+#endif
 
 FShaderCodeArchive::~FShaderCodeArchive()
 {
@@ -1707,6 +1735,13 @@ void FShaderCodeArchive::Teardown()
 		delete FileCacheHandle;
 		FileCacheHandle = nullptr;
 	}
+#if PLATFORM_WASM
+	if (DirectFileHandle)
+	{
+		delete DirectFileHandle;
+		DirectFileHandle = nullptr;
+	}
+#endif
 
 	for (int32 ShaderIndex = 0; ShaderIndex < SerializedShaders.GetNumShaders(); ++ShaderIndex)
 	{
@@ -1794,7 +1829,12 @@ bool FShaderCodeArchive::PreloadShader(int32 ShaderIndex, FGraphEventArray& OutC
 		FGraphEventArray ReadCompletionEvents;
 
 		EAsyncIOPriorityAndFlags DontCache = GShaderCodeLibraryAsyncLoadingAllowDontCache ? AIOP_FLAG_DONTCACHE : AIOP_MIN;
+#if PLATFORM_WASM
+		IFileCacheHandle* CacheHandle = EnsureFileCacheHandle();
+		IMemoryReadStreamRef PreloadData = CacheHandle->ReadData(ReadCompletionEvents, LibraryCodeOffset + ShaderEntry.Offset, ShaderEntry.Size, IOPriority | DontCache);
+#else
 		IMemoryReadStreamRef PreloadData = FileCacheHandle->ReadData(ReadCompletionEvents, LibraryCodeOffset + ShaderEntry.Offset, ShaderEntry.Size, IOPriority | DontCache);
+#endif
 		TaskToLaunch = TGraphTask<FPreloadShaderTask>::CreateTask(&ReadCompletionEvents).ConstructAndHold(this, ShaderIndex, MoveTemp(PreloadData));
 		ShaderPreloadEntry.PreloadEvent = TaskToLaunch->GetCompletionEvent();
 
@@ -1860,7 +1900,12 @@ bool FShaderCodeArchive::PreloadShaderMap(int32 ShaderMapIndex, FGraphEventArray
 
 			FGraphEventArray ReadCompletionEvents;
 			EAsyncIOPriorityAndFlags DontCache = GShaderCodeLibraryAsyncLoadingAllowDontCache ? AIOP_FLAG_DONTCACHE : AIOP_MIN;
+#if PLATFORM_WASM
+			IFileCacheHandle* CacheHandle = EnsureFileCacheHandle();
+			IMemoryReadStreamRef PreloadData = CacheHandle->ReadData(ReadCompletionEvents, LibraryCodeOffset + ShaderEntry.Offset, ShaderEntry.Size, IOPriority | DontCache);
+#else
 			IMemoryReadStreamRef PreloadData = FileCacheHandle->ReadData(ReadCompletionEvents, LibraryCodeOffset + ShaderEntry.Offset, ShaderEntry.Size, IOPriority | DontCache);
+#endif
 			auto Task = TGraphTask<FPreloadShaderTask>::CreateTask(&ReadCompletionEvents).ConstructAndHold(this, ShaderIndex, MoveTemp(PreloadData));
 			ShaderPreloadEntry.PreloadEvent = Task->GetCompletionEvent();
 			TasksToLaunch.Add(Task);
@@ -1946,27 +1991,64 @@ TRefCountPtr<FRHIShader> FShaderCodeArchive::CreateShader(int32 Index, bool bReq
 	FShaderPreloadEntry& ShaderPreloadEntry = ShaderPreloads[Index];
 	checkf(!ShaderPreloadEntry.bNeverToBePreloaded, TEXT("We are creating a shader that shouldn't be preloaded in this run (e.g. raytracing shader on D3D11)."));
 
+	const uint8* ShaderCode = nullptr;
+	bool bUsedDirectRead = false;
+#if PLATFORM_WASM
+	TArray<uint8> DirectCodeBuffer;
+	if (DirectFileHandle && !emscripten_is_main_browser_thread() && ShaderEntry.Size > 0)
 	{
-		FGraphEventArray Dummy;
-		PreloadShader(Index, Dummy);
-	}
-
-	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(BlockingShaderLoad);
-		double TimeStarted = FPlatformTime::Seconds();
-		const bool bNeededToWait = WaitForPreload(ShaderPreloadEntry);
-		if (bNeededToWait)
+		bool bAlreadyPreloaded = false;
 		{
-			const double WaitDuration = FPlatformTime::Seconds() - TimeStarted;
-			// only complain if we spent more than 1ms waiting
-			if (WaitDuration > GShaderCodeLibraryMaxShaderPreloadWaitTime)
+			FReadScopeLock Lock(ShaderPreloadLock);
+			bAlreadyPreloaded = (ShaderPreloadEntry.NumRefs > 0u);
+		}
+		if (!bAlreadyPreloaded)
+		{
+			DirectCodeBuffer.SetNumUninitialized(ShaderEntry.Size);
+			bool bReadOk = false;
 			{
-				UE_LOGF(LogShaderLibrary, Warning, "Spent %.2f ms in a blocking wait for shader preload, NumRefs: %d, FramePreloadStarted: %d, CurrentFrame: %d", WaitDuration * 1000.0, ShaderPreloadEntry.NumRefs, ShaderPreloadEntry.FramePreloadStarted, GFrameNumber);
+				// Serialize direct positional reads per archive so concurrent MT workers cannot race
+				// FFileHandleRegistry descriptor reopening after fd eviction.
+				FScopeLock DirectLock(&DirectReadLock);
+				bReadOk = DirectFileHandle->ReadAt(DirectCodeBuffer.GetData(), ShaderEntry.Size, LibraryCodeOffset + ShaderEntry.Offset);
+			}
+			if (bReadOk)
+			{
+				ShaderCode = DirectCodeBuffer.GetData();
+				bUsedDirectRead = true;
+			}
+			else
+			{
+				DirectCodeBuffer.Empty();
 			}
 		}
 	}
+#endif
 
-	const uint8* ShaderCode = (uint8*)ShaderPreloadEntry.Code;
+	if (!bUsedDirectRead)
+	{
+		{
+			FGraphEventArray Dummy;
+			PreloadShader(Index, Dummy);
+		}
+
+		{
+			TRACE_CPUPROFILER_EVENT_SCOPE(BlockingShaderLoad);
+			double TimeStarted = FPlatformTime::Seconds();
+			const bool bNeededToWait = WaitForPreload(ShaderPreloadEntry);
+			if (bNeededToWait)
+			{
+				const double WaitDuration = FPlatformTime::Seconds() - TimeStarted;
+				// only complain if we spent more than 1ms waiting
+				if (WaitDuration > GShaderCodeLibraryMaxShaderPreloadWaitTime)
+				{
+					UE_LOGF(LogShaderLibrary, Warning, "Spent %.2f ms in a blocking wait for shader preload, NumRefs: %d, FramePreloadStarted: %d, CurrentFrame: %d", WaitDuration * 1000.0, ShaderPreloadEntry.NumRefs, ShaderPreloadEntry.FramePreloadStarted, GFrameNumber);
+				}
+			}
+		}
+
+		ShaderCode = (uint8*)ShaderPreloadEntry.Code;
+	}
 	if (ShaderEntry.IsCompressed())
 	{
 		uint32 UncompressedSize = ShaderEntry.GetUncompressedSize();
@@ -2004,7 +2086,10 @@ TRefCountPtr<FRHIShader> FShaderCodeArchive::CreateShader(int32 Index, bool bReq
 	DebugVisualizer.MarkCreatedForVisualization(Index);
 
 	// Release the reference we were holding
-	ReleasePreloadedShader(Index);
+	if (!bUsedDirectRead)
+	{
+		ReleasePreloadedShader(Index);
+	}
 
 	if (Shader)
 	{

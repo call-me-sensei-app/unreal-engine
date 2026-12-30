@@ -30,5 +30,9 @@ private:
 	float WindowMinMs = 999.0f;
 	float WindowMaxMs = 0.0f;
 	float TotalFrames = 0.0f;
+	double CachedUsedMB = 0.0;
+	double CachedFreeMB = 0.0;
+	double CachedTotalMB = 0.0;
+	double LastMemSampleTime = -1.0;
 	bool bShowDebugOverlay = true;
 };

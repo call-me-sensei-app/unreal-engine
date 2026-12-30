@@ -682,6 +682,7 @@ struct FWebGPUShaderData
 	FWebGPUShaderCodeView View;
 	TArray<uint8> PackedWgsl;   // empty: the text is plain in Code and View.Code (r.WebGPU.ShaderText 0 or 1, or it did not pack)
 	int32 WgslLength = 0;
+	bool bPackedZlib = false;
 	WGPUShaderModule Module = nullptr; // executor
 	TMap<uint32, WGPUShaderModule> Variants; // executor: storage-format (WebGPUBindGroups.cpp ModuleFor) and interpolation variants
 	FAnsiString EntryPoint;
@@ -1246,3 +1247,6 @@ namespace UE::WebGPU
 }
 void WebGPUDeferDestroy(WGPUTexture Texture);
 void WebGPUFlushDeferredDestroys();
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+void WebGPUXRayDumpIfRequested();
+#endif

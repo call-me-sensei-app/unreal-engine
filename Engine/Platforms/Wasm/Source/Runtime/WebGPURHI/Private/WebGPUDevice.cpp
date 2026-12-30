@@ -596,9 +596,21 @@ bool FWebGPUClosureLog::RunNext()
 		FChunk* Done = Read;
 		Read = Done->Next;
 		ReadOffset = 0;
+		bool bDeleteChunk = false;
 		while (Lock.test_and_set(std::memory_order_acquire)) {}
-		Free.Add(Done);
+		if (Free.Num() < 4)
+		{
+			Free.Add(Done);
+		}
+		else
+		{
+			bDeleteChunk = true;
+		}
 		Lock.clear(std::memory_order_release);
+		if (bDeleteChunk)
+		{
+			delete Done;
+		}
 	}
 }
 
@@ -1102,7 +1114,11 @@ namespace
 		{
 			PoolMB = FMath::Min(PoolMB, MobileCapMB);
 		}
+#if PLATFORM_WASM
+		PoolMB = FMath::Clamp<int64>(PoolMB & ~int64(15), 64, 2048);
+#else
 		PoolMB = FMath::Clamp<int64>(PoolMB & ~int64(15), 128, 2048);
+#endif
 		GTexturePoolSize = PoolMB * 1024 * 1024;
 
 		// The value goes into the cvar at device-profile priority, so a later scalability change keeps it (the streamer

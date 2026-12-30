@@ -295,23 +295,36 @@ void FWebGPUCommandContext::RHICopyTexture(FRHITexture* SourceTexture, FRHITextu
 			const bool bSameBlockSize = Block.BlockSizeX == DestBlock.BlockSizeX && Block.BlockSizeY == DestBlock.BlockSizeY;
 			if (!bSameBlockSize && Block.BlockBytes == DestBlock.BlockBytes && Block.BlockSizeX == 1 && Block.BlockSizeY == 1 && !SourceDesc.IsTexture3D())
 			{
-				// Uncompressed texels into compressed blocks of the same size (the procedural bake writes BC7/BC5 blocks as
-				// RGBA32 or RG32 texels): D3D12 copies between such formats, WebGPU only between formats of one family, so the
-				// blocks go through a buffer (rows aligned to 256 bytes). The size is the source's, one texel per block.
+				// Uncompressed texels into compressed blocks of the same size (the procedural bake and Lumen SurfaceCache
+				// Compress=2 write BC7/BC5/BC6H blocks as RGBA32/RG32 texels): WebGPU copies only between formats of one
+				// family, so the blocks go through a reusable scratch buffer (rows aligned to 256 bytes) instead of
+				// creating and destroying a WGPUBuffer per page update.
 				const uint32 BytesPerRow = uint32(Align(uint64(Extent.width) * Block.BlockBytes, uint64(256)));
-				WGPUBufferDescriptor BufferDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
-				BufferDesc.size = uint64(BytesPerRow) * Extent.height * Extent.depthOrArrayLayers;
-				BufferDesc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
-				WGPUBuffer Staging = wgpuDeviceCreateBuffer(GWebGPU.Device, &BufferDesc);
+				const uint64 NeededSize = uint64(BytesPerRow) * Extent.height * Extent.depthOrArrayLayers;
+				static WGPUBuffer GBlockCopyScratch = nullptr;
+				static uint64 GBlockCopyScratchSize = 0;
+				static WGPUDevice GBlockCopyScratchDevice = nullptr;
+				if (GBlockCopyScratchDevice != GWebGPU.Device || !GBlockCopyScratch || GBlockCopyScratchSize < NeededSize)
+				{
+					if (GBlockCopyScratch && GBlockCopyScratchDevice == GWebGPU.Device)
+					{
+						wgpuBufferRelease(GBlockCopyScratch);
+					}
+					WGPUBufferDescriptor BufferDesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+					BufferDesc.size = Align(FMath::Max<uint64>(NeededSize, 65536), uint64(4096));
+					BufferDesc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+					GBlockCopyScratch = wgpuDeviceCreateBuffer(GWebGPU.Device, &BufferDesc);
+					GBlockCopyScratchSize = BufferDesc.size;
+					GBlockCopyScratchDevice = GWebGPU.Device;
+				}
 				WGPUTexelCopyBufferInfo Through = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-				Through.buffer = Staging;
+				Through.buffer = GBlockCopyScratch;
 				Through.layout.offset = 0;
 				Through.layout.bytesPerRow = BytesPerRow;
 				Through.layout.rowsPerImage = Extent.height;
 				wgpuCommandEncoderCopyTextureToBuffer(S.Encoder, &From, &Through, &Extent);
 				const WGPUExtent3D BlockExtent = { Extent.width * DestBlock.BlockSizeX, Extent.height * DestBlock.BlockSizeY, Extent.depthOrArrayLayers };
 				wgpuCommandEncoderCopyBufferToTexture(S.Encoder, &Through, &To, &BlockExtent);
-				wgpuBufferRelease(Staging); // the encoded copies keep it alive
 				continue;
 			}
 			wgpuCommandEncoderCopyTextureToTexture(S.Encoder, &From, &To, &Extent);
@@ -335,35 +348,36 @@ namespace
 			return;
 		}
 		Size = FMath::Min(Size, To->AllocatedSize - DstOffset);
+		WGPUBuffer PreviousBuffer = To->Buffer;
 		const uint64 PreviousOffset = To->ArenaOffset;
+		WGPUBuffer SourceBuffer = From->Buffer;
 		const uint64 SourceOffset = SrcOffset + From->ArenaOffset;   // read before the move: the source can be the destination
 		const bool bPartial = DstOffset != 0 || Size < To->AllocatedSize;
-		const bool bOnCpu = From->bArena && !VolatileArenaHasGpuWrites(SourceOffset, Size)
-			&& !(bPartial && VolatileArenaHasGpuWrites(PreviousOffset, To->AllocatedSize));
-		WGPUBuffer Arena = nullptr;
-		VolatileArenaAllocate(To->AllocatedSize, Arena, To->ArenaOffset);
+		const bool bOnCpu = From->bArena && !VolatileArenaHasGpuWrites(SourceBuffer, SourceOffset, Size)
+			&& !(bPartial && VolatileArenaHasGpuWrites(PreviousBuffer, PreviousOffset, To->AllocatedSize));
+		VolatileArenaAllocate(To->AllocatedSize, To->Buffer, To->ArenaOffset);
 		if (bOnCpu)
 		{
 			if (bPartial)
 			{
-				VolatileArenaCopy(PreviousOffset, To->ArenaOffset, To->AllocatedSize);
+				VolatileArenaCopy(PreviousBuffer, PreviousOffset, To->Buffer, To->ArenaOffset, To->AllocatedSize);
 			}
-			VolatileArenaCopy(SourceOffset, To->ArenaOffset + DstOffset, Size);
+			VolatileArenaCopy(SourceBuffer, SourceOffset, To->Buffer, To->ArenaOffset + DstOffset, Size);
 			return;
 		}
 		if (bPartial)
 		{
-			VolatileArenaCopyInOrder(Encoder, PreviousOffset, To->ArenaOffset, To->AllocatedSize);
+			VolatileArenaCopyInOrder(Encoder, PreviousBuffer, PreviousOffset, To->Buffer, To->ArenaOffset, To->AllocatedSize);
 		}
 		if (From->bArena)
 		{
-			VolatileArenaCopyInOrder(Encoder, SourceOffset, To->ArenaOffset + DstOffset, Size);
+			VolatileArenaCopyInOrder(Encoder, SourceBuffer, SourceOffset, To->Buffer, To->ArenaOffset + DstOffset, Size);
 		}
 		else
 		{
-			wgpuCommandEncoderCopyBufferToBuffer(Encoder, From->Buffer, SourceOffset, Arena, To->ArenaOffset + DstOffset, Size);
+			wgpuCommandEncoderCopyBufferToBuffer(Encoder, SourceBuffer, SourceOffset, To->Buffer, To->ArenaOffset + DstOffset, Size);
 		}
-		VolatileArenaNoteGpuWrite(To->ArenaOffset, To->AllocatedSize);
+		VolatileArenaNoteGpuWrite(To->Buffer, To->ArenaOffset, To->AllocatedSize);
 	}
 }
 

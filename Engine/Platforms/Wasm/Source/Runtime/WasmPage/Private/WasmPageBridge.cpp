@@ -1086,6 +1086,8 @@ void FWasmPageBridge::MarkReady()
 	}
 	S.bReady = true;
 	S.ReadyAtSeconds = FPlatformTime::Seconds();
+	// Reclaim startup high-water MemStack and allocator cache pages once initial load settles.
+	FCoreDelegates::GetMemoryTrimDelegate().Broadcast();
 	UE::WasmPage::BootMarker("ready");
 	// The hold goes out before the ready signal: the page decides at ready whether to wait (wasm-play.js pipelineHold)
 	if (UE::WasmPage::CVarReadyHoldPipelines.GetValueOnGameThread() != 0)

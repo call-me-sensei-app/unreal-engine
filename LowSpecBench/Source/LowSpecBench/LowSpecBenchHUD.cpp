@@ -87,10 +87,18 @@ void ALowSpecBenchHUD::DrawHUD()
 		WindowFrames = 0;
 	}
 
-	const FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
-	const double UsedMB = static_cast<double>(MemStats.UsedPhysical) / (1024.0 * 1024.0);
-	const double FreeMB = static_cast<double>(MemStats.AvailablePhysical) / (1024.0 * 1024.0);
-	const double TotalMB = static_cast<double>(MemStats.TotalPhysical) / (1024.0 * 1024.0);
+	// Refresh memory stats every 0.5s rather than walking allocator free lists on every frame.
+	if (LastMemSampleTime < 0.0 || (Now - LastMemSampleTime) >= 0.5)
+	{
+		LastMemSampleTime = Now;
+		const FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
+		CachedUsedMB = static_cast<double>(MemStats.UsedPhysical) / (1024.0 * 1024.0);
+		CachedFreeMB = static_cast<double>(MemStats.AvailablePhysical) / (1024.0 * 1024.0);
+		CachedTotalMB = static_cast<double>(MemStats.TotalPhysical) / (1024.0 * 1024.0);
+	}
+	const double UsedMB = CachedUsedMB;
+	const double FreeMB = CachedFreeMB;
+	const double TotalMB = CachedTotalMB;
 	const double TexPoolMB = static_cast<double>(GTexturePoolSize) / (1024.0 * 1024.0);
 	const int32 NumUObjects = GUObjectArray.GetObjectArrayNum();
 

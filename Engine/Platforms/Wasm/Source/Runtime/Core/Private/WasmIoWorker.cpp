@@ -344,10 +344,57 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 			}
 		};
 
-		// WasmFetchBackend.cpp's files: each URL's chunks, cached here for the page's life (Build/Link/wasmfs_fetch.js, which
-		// the WasmFS fetch backend's proxy thread ran, keeps its changes 1-4 here)
+		// WasmFetchBackend.cpp's files: each URL's chunks, bounded by an 8 MiB global LRU cache so large loose files
+		// (e.g. 108 MB SM5 shader archives) do not stay pinned in the IO worker's JS heap forever.
 		var Files = {};   // URL -> {Size, Chunks, ChunkSize}, or the promise of it while its first fetch runs
 		var Sizes = {};   // URL -> the file's size in the page's file list (wasm-manifest.json "size"), sent with the memory
+		var MaxCachedChunkBytes = 8 * 1024 * 1024;
+		var TotalCachedBytes = 0;
+		var ChunkLru = new Map();    // Key ("Url#Chunk") -> {Info, Chunk, Size}
+		var ChunkPins = new Map();   // Key ("Url#Chunk") -> active ReadFile refcount
+		var TouchChunk = function(Url, Info, ChunkIdx) {
+			if (Info.KeepWhole || (Info.NoRanges && Info.Size <= NoRangesKeepAll)) return;
+			var Buf = Info.Chunks[ChunkIdx];
+			if (!Buf) return;
+			var Key = Url + "#" + ChunkIdx;
+			var Old = ChunkLru.get(Key);
+			if (Old) {
+				TotalCachedBytes -= Old.Size;
+				ChunkLru.delete(Key);
+			}
+			var Bytes = Buf.byteLength || 0;
+			TotalCachedBytes += Bytes;
+			ChunkLru.set(Key, { Info: Info, Chunk: ChunkIdx, Size: Bytes });
+		};
+		var UntrackUrlChunks = function(Url) {
+			var Prefix = Url + "#";
+			var Iter = ChunkLru.entries();
+			var Step = Iter.next();
+			while (!Step.done) {
+				var Key = Step.value[0];
+				var Entry = Step.value[1];
+				Step = Iter.next();
+				if (Key.indexOf(Prefix) === 0) {
+					TotalCachedBytes -= Entry.Size;
+					ChunkLru.delete(Key);
+				}
+			}
+		};
+		var EvictChunks = function() {
+			if (TotalCachedBytes <= MaxCachedChunkBytes) return;
+			var Iter = ChunkLru.entries();
+			var Step = Iter.next();
+			while (!Step.done && TotalCachedBytes > MaxCachedChunkBytes) {
+				var Key = Step.value[0];
+				var Entry = Step.value[1];
+				Step = Iter.next();
+				if ((ChunkPins.get(Key) || 0) > 0) continue;
+				if (Entry.Info.KeepWhole || (Entry.Info.NoRanges && Entry.Info.Size <= NoRangesKeepAll)) continue;
+				delete Entry.Info.Chunks[Entry.Chunk];
+				TotalCachedBytes -= Entry.Size;
+				ChunkLru.delete(Key);
+			}
+		};
 		var Fail = function(Status) { return { Status: Status }; };
 		// The listed size of a file, NaN when the list has none. WasmFS joins raw names to its base URL, the list holds URL.href
 		var ListedSize = function(Url) {
@@ -425,6 +472,9 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 			if (Data === undefined) {
 				Data = new Uint8Array(await First.arrayBuffer());
 				Total = First.status === 206 ? ContentRange(First, 0) : Data.byteLength;
+				if (First.status === 200 && Data.byteLength > (SizeOnly ? 1 : ChunkSize * 2)) {
+					bNoRanges = true;
+				}
 			}
 			// A 206 from another origin that does not expose Content-Range (Access-Control-Expose-Headers) has none to read: the
 			// size is the page's file list's (every file the engine mounts is listed). A file the list lacks fails the read, as
@@ -442,8 +492,19 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 				console.error("WasmFS fetch: " + Url + " asked bytes 0-" + (ChunkSize * 2 - 1) + ", got " + First.headers.get("Content-Range") + (Size > 0 ? " after a 416 giving size " + Size : ""));
 				throw Fail(0);
 			}
-			if (Total <= Data.byteLength) return { Size: Data.byteLength, Chunks: [Data], ChunkSize: Math.max(1, Data.byteLength) };
-			if (SizeOnly) return { Size: Total, Chunks: [], ChunkSize: ChunkSize };
+			if (Total <= Data.byteLength) {
+				if (Data.byteLength <= NoRangesKeepAll) {
+					return { Size: Data.byteLength, Chunks: [Data], ChunkSize: Math.max(1, Data.byteLength), NoRanges: bNoRanges, KeepWhole: true };
+				}
+				if (SizeOnly) return { Size: Data.byteLength, Chunks: [], ChunkSize: ChunkSize, NoRanges: true };
+				var HeadChunks = [Data.slice(0, ChunkSize)];
+				if (Data.byteLength > ChunkSize) HeadChunks.push(Data.slice(ChunkSize, Math.min(ChunkSize * 2, Data.byteLength)));
+				var LargeInfo = { Size: Data.byteLength, Chunks: HeadChunks, ChunkSize: ChunkSize, NoRanges: true };
+				for (var Hi = 0; Hi < HeadChunks.length; ++Hi) TouchChunk(Url, LargeInfo, Hi);
+				EvictChunks();
+				return LargeInfo;
+			}
+			if (SizeOnly) return { Size: Total, Chunks: [], ChunkSize: ChunkSize, NoRanges: bNoRanges };
 			// A short 206 keeps only the whole chunks it carries: a partial chunk marked present would read as the file's bytes
 			var Expected = Math.min(ChunkSize * 2, Total);
 			if (Data.byteLength < Expected && Data.byteLength < ChunkSize) {
@@ -452,7 +513,10 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 			}
 			var Chunks = [Data.slice(0, ChunkSize)];
 			if (Data.byteLength >= Expected) Chunks.push(Data.slice(ChunkSize, Expected));
-			return { Size: Total, Chunks: Chunks, ChunkSize: ChunkSize, NoRanges: bNoRanges };
+			var RangedInfo = { Size: Total, Chunks: Chunks, ChunkSize: ChunkSize, NoRanges: bNoRanges };
+			for (var Ri = 0; Ri < Chunks.length; ++Ri) TouchChunk(Url, RangedInfo, Ri);
+			EvictChunks();
+			return RangedInfo;
 		};
 		var FileInfo = function(Url, ChunkSize) {
 			if (!Files[Url]) {
@@ -494,7 +558,10 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 						throw Fail(0);
 					}
 					for (var Each = Math.floor(Keep[0] / ChunkSize); Each * ChunkSize < Keep[1]; ++Each) {
-						if (!Info.Chunks[Each]) Info.Chunks[Each] = Got.Span.slice(Each * ChunkSize - Keep[0], Math.min((Each + 1) * ChunkSize, Info.Size) - Keep[0]);
+						if (!Info.Chunks[Each]) {
+							Info.Chunks[Each] = Got.Span.slice(Each * ChunkSize - Keep[0], Math.min((Each + 1) * ChunkSize, Info.Size) - Keep[0]);
+							TouchChunk(Url, Info, Each);
+						}
 					}
 				})();
 				if (bKeepAll) {
@@ -516,9 +583,23 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 				console.error("WasmFS fetch: " + Url + " asked bytes " + Start + "-" + (End - 1) + ", got status " + Response.status + " " + Response.headers.get("Content-Range") + " (" + Bytes.byteLength + " bytes)");
 				throw Fail(0);
 			}
-			if (!bPartial) Bytes = Bytes.subarray(Start, End);
+			if (!bPartial) {
+				Info.NoRanges = true;
+				if (Info.Size <= NoRangesKeepAll) {
+					Info.KeepWhole = true;
+					UntrackUrlChunks(Url);
+					for (var All = 0; All * ChunkSize < Info.Size; ++All) {
+						if (!Info.Chunks[All]) {
+							Info.Chunks[All] = Bytes.slice(All * ChunkSize, Math.min((All + 1) * ChunkSize, Info.Size));
+						}
+					}
+					return;
+				}
+				Bytes = Bytes.subarray(Start, End);
+			}
 			for (Chunk = FirstChunk; Chunk <= LastChunk; ++Chunk) {
 				Info.Chunks[Chunk] = Bytes.slice(Chunk * ChunkSize - Start, (Chunk + 1) * ChunkSize - Start);
+				TouchChunk(Url, Info, Chunk);
 			}
 		};
 		// A file request's answer: Result (a double) at Reply, then the flag after it set to 1 and woken
@@ -595,16 +676,28 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 		};
 		// Bytes read, or -1 (the file is missing) or -2 (any other failure); no answer once the connection is lost (OnNetworkLost)
 		var ReadFile = async function(Request, Attempt) {
+			var PinKeys = null;
 			try {
 				var Info = await FileInfo(Request.Url, Request.ChunkSize);
-				await FetchChunks(Request.Url, Info, Request.Offset, Request.Length);
 				var Length = Math.min(Request.Length, Info.Size - Request.Offset);
-				var Heap = new Uint8Array(Memory.buffer);
-				var ChunkSize = Info.ChunkSize;
-				for (var Chunk = Math.floor(Request.Offset / ChunkSize); Length > 0 && Chunk * ChunkSize < Request.Offset + Length; ++Chunk) {
-					var ChunkStart = Chunk * ChunkSize;
-					var Start = Math.max(ChunkStart, Request.Offset), End = Math.min(ChunkStart + ChunkSize, Request.Offset + Length);
-					Heap.set(Info.Chunks[Chunk].subarray(Start - ChunkStart, End - ChunkStart), Request.Dest + (Start - Request.Offset));
+				if (Length > 0) {
+					var ChunkSize = Info.ChunkSize;
+					var FirstChunk = Math.floor(Request.Offset / ChunkSize);
+					var LastChunk = Math.floor((Request.Offset + Length - 1) / ChunkSize);
+					PinKeys = [];
+					for (var Pin = FirstChunk; Pin <= LastChunk; ++Pin) {
+						var PinKey = Request.Url + "#" + Pin;
+						PinKeys.push(PinKey);
+						ChunkPins.set(PinKey, (ChunkPins.get(PinKey) || 0) + 1);
+					}
+					await FetchChunks(Request.Url, Info, Request.Offset, Length);
+					var Heap = new Uint8Array(Memory.buffer);
+					for (var Chunk = FirstChunk; Chunk <= LastChunk; ++Chunk) {
+						var ChunkStart = Chunk * ChunkSize;
+						var Start = Math.max(ChunkStart, Request.Offset), End = Math.min(ChunkStart + ChunkSize, Request.Offset + Length);
+						Heap.set(Info.Chunks[Chunk].subarray(Start - ChunkStart, End - ChunkStart), Request.Dest + (Start - Request.Offset));
+						TouchChunk(Request.Url, Info, Chunk);
+					}
 				}
 				Answer(Request.Reply, Math.max(0, Length));
 			} catch (Failure) {
@@ -612,6 +705,15 @@ EM_JS(int, WasmIoWorker_Create, (double Ready, double Lost, double Beat), {
 				// a retry of a read the network broke that then fails otherwise (a body cut short, then a plain error): still the network's
 				if (Request.NetworkFailure) return OnNetworkLost(Request, Request.NetworkFailure, Attempt || 0, ReadFile, true);
 				Answer(Request.Reply, Failure && Failure.Status === 404 ? -1 : -2);
+			} finally {
+				if (PinKeys) {
+					for (var Idx = 0; Idx < PinKeys.length; ++Idx) {
+						var Left = (ChunkPins.get(PinKeys[Idx]) || 1) - 1;
+						if (Left <= 0) ChunkPins.delete(PinKeys[Idx]);
+						else ChunkPins.set(PinKeys[Idx], Left);
+					}
+					EvictChunks();
+				}
 			}
 		};
 		// UE-414756: a size request the host answers with a passing error (5xx, 429, 408) is tried again after the same waits as a

@@ -821,12 +821,20 @@ namespace
 			NoteGroupResources(Groups[GroupIndex]);
 			DynamicOffsets(Groups[GroupIndex], Offsets);
 			WGPUBindGroup BindGroup = Memoized[GroupIndex];
+			bool bGroupCached = false;
 			if (bBuilt[GroupIndex])
 			{
-				BindGroup = MakeBindGroup(Groups[GroupIndex]);
-				RecordStageMemo(GroupIndex == 0 ? VS : PS, GroupIndex, Groups[GroupIndex], BindGroup);
+				BindGroup = MakeBindGroup(Groups[GroupIndex], &bGroupCached);
+				if (bGroupCached)
+				{
+					RecordStageMemo(GroupIndex == 0 ? VS : PS, GroupIndex, Groups[GroupIndex], BindGroup);
+				}
 			}
-			SetRenderBindGroup(GroupIndex, BindGroup, Offsets, SubmitLevers().bBindGroupCache && !Groups[GroupIndex].bNoCache);
+			else
+			{
+				bGroupCached = IsBindGroupCached(BindGroup);
+			}
+			SetRenderBindGroup(GroupIndex, BindGroup, Offsets, bGroupCached);
 		}
 
 		int32 LastStream = -1;
@@ -1491,6 +1499,9 @@ void FWebGPUCommandContext::SubmitPending()
 	for (TRefCountPtr<FRHIResource>& Resource : S.FrameResources) { DeferRelease(Resource); }
 	S.FrameResources.Reset();
 	FlushDeferredReleases();
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	WebGPUXRayDumpIfRequested();
+#endif
 	FSubmitStats::MaybeReport();
 }
 
@@ -2413,10 +2424,20 @@ void FWebGPUCommandContext::RHIEndBreadcrumbGPU(FRHIBreadcrumbNode* Breadcrumb)
 
 namespace
 {
+	static TAutoConsoleVariable<int32> CVarWebGPUMergeComputePasses(
+		TEXT("r.WebGPU.MergeComputePasses"),
+#if PLATFORM_WASM
+		1,
+#else
+		0,
+#endif
+		TEXT("Merge consecutive WebGPU compute dispatches into a single compute pass encoder to reduce pass/barrier overhead."),
+		ECVF_RenderThreadSafe);
+
 	/** Off with -WebGPUSubmit without it, and when GPU times are logged per pass */
 	bool MergeComputePasses()
 	{
-		return SubmitLevers().bMergeComputePasses && !TimestampLogRequested();
+		return (SubmitLevers().bMergeComputePasses || CVarWebGPUMergeComputePasses.GetValueOnAnyThread() != 0) && !TimestampLogRequested();
 	}
 
 	/** the compute pass a dispatch records into: the open one, or a new one */

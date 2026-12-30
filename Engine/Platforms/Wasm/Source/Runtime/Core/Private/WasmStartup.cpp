@@ -445,11 +445,13 @@ bool FWasmStartup::MountFileSystems(const ANSICHAR* ProjectName)
 			continue;
 		}
 		int Fd = -1;
-		if (Entry.bLate)
+		const bool bShaderArchive = Entry.Path.size() > 16 && Entry.Path.compare(Entry.Path.size() - 16, 16, ".ushaderbytecode") == 0;
+		if (Entry.bLate || bShaderArchive)
 		{
 			// A file of its own backend: the backend's base URL is the file's URL (a fetch file at the backend's root reads
-			// <base>), with 256 KiB chunks
-			backend_t Late = MakeParents(Entry.Path) ? CreateFetchBackend(Entry.Url, 256 * 1024) : nullptr;
+			// <base>). Loose shader archives use 128 KiB chunks so on-demand shader misses pull minimal bytes into JS memory.
+			const uint32 ChunkBytes = bShaderArchive ? (128 * 1024) : (256 * 1024);
+			backend_t Late = MakeParents(Entry.Path) ? CreateFetchBackend(Entry.Url, ChunkBytes) : nullptr;
 			Fd = Late ? wasmfs_create_file(Entry.Path.c_str(), 0444, Late) : -1;
 		}
 		else

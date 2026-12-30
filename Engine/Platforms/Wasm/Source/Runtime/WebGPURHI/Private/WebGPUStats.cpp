@@ -231,7 +231,24 @@ namespace UE::WebGPU
 			V[Index] = Counters[Index].exchange(0);
 		}
 		const uint64 Done = DoneCount.exchange(0);
+		const uint64 DoneSum = DoneSumUs.exchange(0);
+		const uint64 DoneMax = DoneMaxUs.exchange(0);
 		auto PerFrame = [&](EStat Stat) { return double(V[uint8(Stat)]) / Frames; };
+#if PLATFORM_WASM
+		static const bool bXRay = FParse::Param(FCommandLine::Get(), TEXT("WebGPUXRay"));
+		if (bXRay)
+		{
+			printf("WEBGPU_XRAY_FRAME frame=%u draws=%.1f dispatches=%.1f passes=%.1f submits=%.1f bg_created=%.1f bg_reused=%.1f compute_passes=%.1f dispatches_merged=%.1f dispatches_indirect=%.1f gather_copies=%.1f gather_kb=%.1f draw_ms=%.2f group_ms=%.2f buffers_created=%.1f textures_created=%.1f views_created=%.1f submit_res=%.1f done_ms=%.1f slot_allocs=%.1f slot_fallbacks=%.1f slot_same=%.1f\n",
+				Frame, PerFrame(EStat::Draws), PerFrame(EStat::Dispatches), PerFrame(EStat::Passes), PerFrame(EStat::Submits),
+				PerFrame(EStat::BindGroupsCreated), PerFrame(EStat::BindGroupsReused), PerFrame(EStat::ComputePasses),
+				PerFrame(EStat::DispatchesMerged), PerFrame(EStat::DispatchesIndirect), PerFrame(EStat::GatherCopies), PerFrame(EStat::GatherBytes) / 1024.0,
+				PerFrame(EStat::DrawMicros) / 1000.0, PerFrame(EStat::GroupMicros) / 1000.0,
+				PerFrame(EStat::BuffersCreated), PerFrame(EStat::TexturesCreated), PerFrame(EStat::ViewsCreated), PerFrame(EStat::SubmitResources),
+				Done ? double(DoneSum) / 1000.0 / Done : 0.0,
+				PerFrame(EStat::SlotAllocs), PerFrame(EStat::SlotFallbacks), PerFrame(EStat::SlotWritesSkipped));
+			fflush(stdout);
+		}
+#endif
 		UE_LOGF(LogWebGPU, Display,
 			"WEBGPU_FRAME frame=%u frames=%u draws=%.1f skipped=%.1f dispatches=%.1f passes=%.1f submits=%.1f"
 			" bg_created=%.1f bg_reused=%.1f bg_sets=%.1f bg_sets_skipped=%.1f pipeline_sets=%.1f"
@@ -250,7 +267,7 @@ namespace UE::WebGPU
 			PerFrame(EStat::GatherCopies), PerFrame(EStat::GatherBytes) / 1024.0,
 			PerFrame(EStat::BuffersCreated), PerFrame(EStat::TexturesCreated), PerFrame(EStat::ViewsCreated), PerFrame(EStat::SubmitResources), (unsigned long long)V[uint8(EStat::SubmitResourcesMax)],
 			PerFrame(EStat::SubmitViewSubresources), PerFrame(EStat::SubmitTextureSubresources), PerFrame(EStat::Scopes), PerFrame(EStat::ScopeViewSubresources), PerFrame(EStat::StagingCopies), PerFrame(EStat::IndirectPasses), PerFrame(EStat::IndirectPassArgBuffers),
-			(unsigned long long)Done, Done ? double(DoneSumUs.exchange(0)) / 1000.0 / Done : 0.0, double(DoneMaxUs.exchange(0)) / 1000.0);
+			(unsigned long long)Done, Done ? double(DoneSum) / 1000.0 / Done : 0.0, double(DoneMax) / 1000.0);
 		// Render bundles (r.WebGPU.RenderBundles) and stable uniform slots (r.WebGPU.StableUniformSlots)
 		UE_LOGF(LogWebGPU, Display,
 			"WEBGPU_BUNDLE frame=%u frames=%u segments=%.1f direct_draws=%.1f bundle_draws=%.1f executes=%.1f created=%.1f dropped=%.1f"

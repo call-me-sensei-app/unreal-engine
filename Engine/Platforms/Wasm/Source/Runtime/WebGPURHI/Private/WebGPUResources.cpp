@@ -30,6 +30,7 @@
 #include "Serialization/MemoryReader.h"
 #include "ShaderParameterStruct.h"
 #include "Compression/OodleDataCompression.h"
+#include "Misc/Compression.h"
 
 using namespace UE::WebGPU;
 
@@ -263,16 +264,24 @@ namespace
 // Live buffers and textures by size, for the GPU memory target. webgpu.DumpResources [N] logs
 // the totals per kind and the N largest (default 40) with their names; rhi.DumpMemory has the totals per stat.
 
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
 namespace
 {
+	bool WebGPUXRayActive()
+	{
+#if !UE_BUILD_SHIPPING
+		return true;
+#else
+		static const bool bOn = FParse::Param(FCommandLine::Get(), TEXT("WebGPUXRay"));
+		return bOn;
+#endif
+	}
 	FCriticalSection GLiveResourcesLock;
 	TSet<FWebGPUBuffer*> GLiveBuffers;
 	TSet<FWebGPUTexture*> GLiveTextures;
 
-	void DumpResources(const TArray<FString>& Args)
+	void DumpResourcesImpl(int32 Top, bool bUsePrintf)
 	{
-		const int32 Top = Args.Num() ? FMath::Max(1, FCString::Atoi(*Args[0])) : 40;
 		struct FRow { uint64 Bytes; FString Kind; FString Name; };
 		TArray<FRow> Rows;
 		TMap<FString, TPair<uint64, int32>> Kinds;
@@ -288,10 +297,12 @@ namespace
 			}
 			for (FWebGPUTexture* Texture : GLiveTextures)
 			{
-				const ETextureCreateFlags Flags = Texture->GetDesc().Flags;
+				const FRHITextureDesc& D = Texture->GetDesc();
+				const ETextureCreateFlags Flags = D.Flags;
 				const TCHAR* Kind = EnumHasAnyFlags(Flags, TexCreate_RenderTargetable | TexCreate_DepthStencilTargetable) ? TEXT("texture:target")
 					: EnumHasAnyFlags(Flags, TexCreate_UAV) ? TEXT("texture:uav") : TEXT("texture");
-				Rows.Add({Texture->StatsSize, Kind, Texture->GetName().ToString()});
+				const FString Detail = FString::Printf(TEXT("%s [%dx%dx%d m%d fmt=%d]"), *Texture->GetName().ToString(), D.Extent.X, D.Extent.Y, D.IsTexture3D() ? D.Depth : D.ArraySize, D.NumMips, int32(D.Format));
+				Rows.Add({Texture->StatsSize, Kind, Detail});
 			}
 		}
 		uint64 Total = 0;
@@ -303,6 +314,49 @@ namespace
 			Total += Row.Bytes;
 		}
 		Rows.Sort([](const FRow& A, const FRow& B) { return A.Bytes > B.Bytes; });
+		if (bUsePrintf)
+		{
+			printf("WEBGPU_XRAY_RESOURCES total=%.2f MB in %d resources\n", double(Total) / (1024.0 * 1024.0), Rows.Num());
+			for (const TPair<FString, TPair<uint64, int32>>& K : Kinds)
+			{
+				printf("WEBGPU_XRAY_KIND %s %.2f MB (%d)\n", TCHAR_TO_UTF8(*K.Key), double(K.Value.Key) / (1024.0 * 1024.0), K.Value.Value);
+			}
+			for (int32 Index = 0; Index < FMath::Min(Top, Rows.Num()); ++Index)
+			{
+				printf("WEBGPU_XRAY_TOP %2d: %7.2f MB %-18s %s\n", Index + 1, double(Rows[Index].Bytes) / (1024.0 * 1024.0), TCHAR_TO_UTF8(*Rows[Index].Kind), TCHAR_TO_UTF8(*Rows[Index].Name));
+			}
+			static const TCHAR* CVarNames[] = {
+				TEXT("r.Lumen.FinalGatherMethod"),
+				TEXT("r.LumenScene.GlobalSDF.Resolution"),
+				TEXT("r.AOGlobalDistanceFieldCacheMostlyStaticSeparately"),
+				TEXT("r.LumenScene.SurfaceCache.Compress"),
+				TEXT("r.LumenScene.SurfaceCache.AtlasSize"),
+				TEXT("r.LumenScene.SurfaceCache.InitialAtlasSize"),
+				TEXT("r.DistanceFields.BrickAtlasSizeXYInBricks"),
+				TEXT("r.Lumen.TranslucencyVolume.Enable"),
+				TEXT("r.Lumen.ScreenProbeGather.RadianceCache.ProbeResolution"),
+				TEXT("r.Lumen.ScreenProbeGather.RadianceCache.ProbeAtlasResolutionInProbes"),
+				TEXT("r.Lumen.IrradianceFieldGather.ProbeAtlasResolutionInProbes"),
+				TEXT("r.Lumen.IrradianceFieldGather.NumClipmaps"),
+				TEXT("r.LumenScene.Lighting.UpdateInterval"),
+				TEXT("r.Lumen.RadianceCache.TraceInterval"),
+				TEXT("r.LumenScene.Radiosity.ProbeSpacing"),
+				TEXT("r.RenderTargetPoolMin"),
+				TEXT("r.RenderTargetPool.MaxUnusedFrames"),
+				TEXT("r.Shadow.MaxCSMResolution"),
+				TEXT("r.WebGPU.StableUniformSlots"),
+				TEXT("r.WebGPU.MergeComputePasses"),
+			};
+			for (const TCHAR* Name : CVarNames)
+			{
+				if (IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name))
+				{
+					printf("WEBGPU_XRAY_CVAR %s=%s\n", TCHAR_TO_UTF8(Name), TCHAR_TO_UTF8(*Var->GetString()));
+				}
+			}
+			fflush(stdout);
+			return;
+		}
 		UE_LOGF(LogWebGPU, Display, "WEBGPU_RESOURCES %.1f MB in %d resources", double(Total) / (1024.0 * 1024.0), Rows.Num());
 		for (const TPair<FString, TPair<uint64, int32>>& K : Kinds)
 		{
@@ -314,9 +368,26 @@ namespace
 		}
 	}
 
+	void DumpResources(const TArray<FString>& Args)
+	{
+		const int32 Top = Args.Num() ? FMath::Max(1, FCString::Atoi(*Args[0])) : 40;
+		DumpResourcesImpl(Top, false);
+	}
+
 	FAutoConsoleCommand GDumpResourcesCommand(TEXT("webgpu.DumpResources"),
 		TEXT("log the WebGPU RHI's live buffers and textures by kind and the N largest (default 40)"),
 		FConsoleCommandWithArgsDelegate::CreateStatic(&DumpResources));
+}
+
+void WebGPUXRayDumpIfRequested()
+{
+	if (!WebGPUXRayActive()) { return; }
+	static bool bDumped = false;
+	if (!bDumped && GFrameNumberRenderThread >= 60)
+	{
+		bDumped = true;
+		DumpResourcesImpl(30, true);
+	}
 }
 #endif
 
@@ -367,7 +438,8 @@ FWebGPUBuffer::~FWebGPUBuffer()
 	{
 		UE::RHICore::UpdateGlobalBufferStats(GetDesc(), StatsSize, false);
 	}
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	if (WebGPUXRayActive())
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
 		GLiveBuffers.Remove(this);
@@ -399,7 +471,8 @@ FRHIBufferInitializer FWebGPUDynamicRHI::RHICreateBufferInitializer(FRHICommandL
 	// The RHI memory stats, so rhi.DumpMemory and stat RHI show what the GPU memory holds
 	Buffer->StatsSize = Buffer->AllocatedSize;
 	UE::RHICore::UpdateGlobalBufferStats(CreateDesc, Buffer->StatsSize, true);
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	if (WebGPUXRayActive())
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
 		GLiveBuffers.Add(Buffer.GetReference());
@@ -436,7 +509,7 @@ FRHIBufferInitializer FWebGPUDynamicRHI::RHICreateBufferInitializer(FRHICommandL
 			ON_SCOPE_EXIT { DeferRelease(Buffer); };   // released once the GPU work that uses it is done
 			if (Buffer->bArena)
 			{
-				VolatileArenaWrite(Buffer->ArenaOffset, Data.GetData(), Data.Num());
+				VolatileArenaWrite(Buffer->Buffer, Buffer->ArenaOffset, Data.GetData(), Data.Num());
 				WebGPUNoteBufferWrite(Buffer.GetReference());
 				return;
 			}
@@ -468,7 +541,7 @@ FRHIBufferInitializer FWebGPUDynamicRHI::RHICreateBufferInitializer(FRHICommandL
 					WebGPUNoteBufferWrite(Raw);   // an expanded twin refills
 					if (Raw->bArena)
 					{
-						VolatileArenaWrite(Raw->ArenaOffset, Data.GetData(), Data.Num());
+						VolatileArenaWrite(Raw->Buffer, Raw->ArenaOffset, Data.GetData(), Data.Num());
 						return;
 					}
 					FSubmitStats::NoteUpload([&]() { return TEXT("init:") + Raw->GetName().ToString(); }, Data.Num());
@@ -626,26 +699,26 @@ void FWebGPUDynamicRHI::UnlockBuffer_BottomOfPipe(FRHICommandListBase& RHICmdLis
 				// The arena uploads once per submit, before it, so draws already encoded this submission would read this write
 				// too. A rewrite gets a fresh range instead (Volatile contents only last until the next lock), and a range
 				// held by a pooled buffer is no longer aliased by newer buffers once the arena wraps.
+				WGPUBuffer PreviousBuffer = Keep->Buffer;
 				const uint64 PreviousOffset = Keep->ArenaOffset;
 				const bool bPartial = Offset != 0 || uint64(Data.Num()) < Keep->AllocatedSize;
-				WGPUBuffer Arena = nullptr;
-				VolatileArenaAllocate(Keep->AllocatedSize, Arena, Keep->ArenaOffset);
-				if (bPartial && VolatileArenaHasGpuWrites(PreviousOffset, Keep->AllocatedSize))
+				VolatileArenaAllocate(Keep->AllocatedSize, Keep->Buffer, Keep->ArenaOffset);
+				if (bPartial && VolatileArenaHasGpuWrites(PreviousBuffer, PreviousOffset, Keep->AllocatedSize))
 				{
 					// The kept contents came from a GPU copy, which the CPU copy does not hold: both the kept contents and this
 					// write go on the encoder, in its order, and the new range stays out of the batched upload
 					EndPassIfOpen();
 					EnsureEncoder();
-					VolatileArenaCopyInOrder(Exec().Encoder, PreviousOffset, Keep->ArenaOffset, Keep->AllocatedSize);
+					VolatileArenaCopyInOrder(Exec().Encoder, PreviousBuffer, PreviousOffset, Keep->Buffer, Keep->ArenaOffset, Keep->AllocatedSize);
 					WebGPUWriteBufferInOrder(Keep.GetReference(), Exec().Encoder, Keep->ArenaOffset + Offset, Data.GetData(), Data.Num(), BufferSize);
-					VolatileArenaNoteGpuWrite(Keep->ArenaOffset, Keep->AllocatedSize);
+					VolatileArenaNoteGpuWrite(Keep->Buffer, Keep->ArenaOffset, Keep->AllocatedSize);
 					return;
 				}
 				if (bPartial)
 				{
-					VolatileArenaCopy(PreviousOffset, Keep->ArenaOffset, Keep->AllocatedSize);
+					VolatileArenaCopy(PreviousBuffer, PreviousOffset, Keep->Buffer, Keep->ArenaOffset, Keep->AllocatedSize);
 				}
-				VolatileArenaWrite(Keep->ArenaOffset + Offset, Data.GetData(), Data.Num());
+				VolatileArenaWrite(Keep->Buffer, Keep->ArenaOffset + Offset, Data.GetData(), Data.Num());
 				return;
 			}
 			FSubmitStats::NoteUpload([&]() { return TEXT("lock:") + Keep->GetName().ToString(); }, Data.Num());
@@ -757,7 +830,8 @@ FWebGPUTexture::~FWebGPUTexture()
 	{
 		UE::RHICore::UpdateGlobalTextureStats(GetDesc(), StatsSize, false, false);
 	}
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	if (WebGPUXRayActive())
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
 		GLiveTextures.Remove(this);
@@ -896,7 +970,8 @@ FRHITextureInitializer FWebGPUDynamicRHI::RHICreateTextureInitializer(FRHIComman
 	// The RHI memory stats, by the size the RHI reports for the description (RHICalcTexturePlatformSize)
 	Texture->StatsSize = WebGPUTextureSize(CreateDesc);
 	UE::RHICore::UpdateGlobalTextureStats(CreateDesc, Texture->StatsSize, false, true);
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	if (WebGPUXRayActive())
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
 		GLiveTextures.Add(Raw);
@@ -1085,7 +1160,8 @@ FTextureRHIRef FWebGPUDynamicRHI::RHIAsyncCreateTexture2D(uint32 SizeX, uint32 S
 	FWebGPUTexture* Raw = Texture.GetReference();
 	Texture->StatsSize = WebGPUTextureSize(Desc);
 	UE::RHICore::UpdateGlobalTextureStats(Desc, Texture->StatsSize, false, true);
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING || PLATFORM_WASM
+	if (WebGPUXRayActive())
 	{
 		FScopeLock Lock(&GLiveResourcesLock);
 		GLiveTextures.Add(Raw);
@@ -1416,6 +1492,21 @@ bool FWebGPUShaderData::Init(TConstArrayView<uint8> InCode, const TCHAR* StageNa
 	const double PackStartS = FPlatformTime::Seconds();
 	if (!bKeepText && !bPlainText && Text.Len() > 0)
 	{
+#if defined(UE_WASM_OODLE_STUB) && UE_WASM_OODLE_STUB
+		// When Oodle is stripped on Wasm, pack retained WGSL with Zlib instead of hitting the Oodle stub error path.
+		int32 CompressedSize = FCompression::CompressMemoryBound(NAME_Zlib, Text.Len(), COMPRESS_BiasSpeed);
+		if (CompressedSize > 0)
+		{
+			TArray<uint8> Scratch;
+			Scratch.SetNumUninitialized(CompressedSize);
+			if (FCompression::CompressMemory(NAME_Zlib, Scratch.GetData(), CompressedSize, Text.GetData(), Text.Len(), COMPRESS_BiasSpeed)
+				&& CompressedSize > 0 && CompressedSize < Text.Len())
+			{
+				PackedWgsl = TArray<uint8>(Scratch.GetData(), CompressedSize);
+				bPackedZlib = true;
+			}
+		}
+#else
 		const int64 Bound = FOodleDataCompression::CompressedBufferSizeNeeded(Text.Len());
 		TArray<uint8> Scratch;
 		Scratch.SetNumUninitialized(int32(Bound));
@@ -1425,6 +1516,7 @@ bool FWebGPUShaderData::Init(TConstArrayView<uint8> InCode, const TCHAR* StageNa
 		{
 			PackedWgsl = TArray<uint8>(Scratch.GetData(), int32(Size));
 		}
+#endif
 	}
 	const int64 PackMicros = int64((FPlatformTime::Seconds() - PackStartS) * 1e6);
 	if (PackedWgsl.Num() > 0)
@@ -1506,7 +1598,10 @@ FAnsiStringView FWebGPUShaderData::Wgsl(TArray<ANSICHAR>& Scratch, const TCHAR* 
 	// Unpacked per call into the caller's temporary: nothing shared between threads, nothing kept
 	const double StartS = FPlatformTime::Seconds();
 	Scratch.SetNumUninitialized(WgslLength);
-	if (!FOodleDataCompression::Decompress(Scratch.GetData(), WgslLength, PackedWgsl.GetData(), PackedWgsl.Num()))
+	const bool bUnpackedOk = bPackedZlib
+		? FCompression::UncompressMemory(NAME_Zlib, Scratch.GetData(), WgslLength, PackedWgsl.GetData(), PackedWgsl.Num())
+		: FOodleDataCompression::Decompress(Scratch.GetData(), WgslLength, PackedWgsl.GetData(), PackedWgsl.Num());
+	if (!bUnpackedOk)
 	{
 		// Bytes this process packed and still owns: only memory corruption makes them fail, and every reader relies on HasCode()
 		UE_LOGF(LogWebGPU, Fatal, "%hs: its packed WGSL (%d bytes, %d unpacked) does not unpack", *EntryPoint, PackedWgsl.Num(), WgslLength);
@@ -1787,14 +1882,15 @@ void FWebGPUUniformBuffer::Fill(const void* Contents)
 			{
 				FSubmitStats::NoteUpload([&]() { return TEXT("ubring:") + Keep->GetLayout().GetDebugName(); }, Data.Num());
 			}
-			// a stable slot when on (r.WebGPU.StableUniformSlots): the same offset every frame, for render bundles
-			if (!StableUniformSlotWrite(Keep.GetReference(), Data.GetData(), uint32(Data.Num())))
+			// a stable slot when on (r.WebGPU.StableUniformSlots): the same offset every frame, for render bundles;
+			// if both the stable slots and uniform ring are full for this submission, fall through to a standalone owned buffer.
+			if (StableUniformSlotWrite(Keep.GetReference(), Data.GetData(), uint32(Data.Num()))
+				|| UniformRingWrite(Data.GetData(), Data.Num(), Keep->Buffer, Keep->Offset))
 			{
-				UniformRingWrite(Data.GetData(), Data.Num(), Keep->Buffer, Keep->Offset);
+				Keep->bRingBacked = true;
+				Keep->Shadow = Data;
+				return;
 			}
-			Keep->bRingBacked = true;
-			Keep->Shadow = Data;
-			return;
 		}
 		FSubmitStats::Add(EStat::UniformBuffersCreated);
 		WGPUBufferDescriptor Desc = WGPU_BUFFER_DESCRIPTOR_INIT;

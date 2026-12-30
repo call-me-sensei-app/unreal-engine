@@ -286,6 +286,7 @@ namespace
 
 		void FlushAndReset()
 		{
+			int32 UsedChunks = 0;
 			for (FChunk& Chunk : Chunks)
 			{
 				if (Chunk.Used)
@@ -294,31 +295,62 @@ namespace
 					FSubmitStats::NoteUpload([]() { return FString(TEXT("ring:batched")); }, Chunk.Used);
 					FSubmitStats::Add(EStat::RingWrites);
 					Chunk.Used = 0;
+					++UsedChunks;
 				}
+			}
+			// Reclaim excess spike chunks after sustained low usage to avoid pinning transient upload peaks.
+			if (Chunks.Num() > 1 && UsedChunks <= 1)
+			{
+				if (++IdleExcessFlushes >= 120)
+				{
+					for (int32 Index = 1; Index < Chunks.Num(); ++Index)
+					{
+						if (Chunks[Index].Buffer)
+						{
+							UE::WebGPU::ForgetBindGroupsUsing(Chunks[Index].Buffer);
+							WebGPUDeferDestroy(Chunks[Index].Buffer);
+						}
+					}
+					Chunks.SetNum(1, EAllowShrinking::Yes);
+					IdleExcessFlushes = 0;
+				}
+			}
+			else
+			{
+				IdleExcessFlushes = 0;
 			}
 			ChunkIndex = 0;
 			Offset = 0;
 		}
 
 	private:
+#if PLATFORM_WASM
+		static constexpr uint64 ChunkSize = 512 * 1024;
+#else
 		static constexpr uint64 ChunkSize = 4 * 1024 * 1024;
+#endif
 		struct FChunk { WGPUBuffer Buffer = nullptr; TArray<uint8> Shadow; uint64 Used = 0; };
 		TArray<FChunk> Chunks;
 		int32 ChunkIndex = 0;
 		uint64 Offset = 0;
+		int32 IdleExcessFlushes = 0;
 	};
 	FBatchedRing GBatchedRing;
 
 	/**
-	 * Single-frame and single-draw uniform buffers in one 16 MB ring instead of a buffer each. A
+	 * Single-frame and single-draw uniform buffers in one ring instead of a buffer each. A
 	 * queue write is ordered after every submit before it, so a slot can be reused once the ring wraps: about 100 KB a frame
-	 * at the site leaves well over a hundred frames between a slot's write and its reuse, against at most a few frames
+	 * at the site leaves dozens to over a hundred frames between a slot's write and its reuse, against at most a few frames
 	 * between a write and the submit that reads it.
 	 */
+#if PLATFORM_WASM
+	constexpr uint64 UniformRingSize = 4 * 1024 * 1024;
+#else
 	constexpr uint64 UniformRingSize = 16 * 1024 * 1024;
+#endif
 	WGPUBuffer GUniformRing = nullptr;
 	uint64 GUniformRingOffset = 0;
-	uint64 GUniformRingSinceSubmit = 0;
+	uint64 GUniformRingSinceFrame = 0;
 	// Slots written since the last flush, one contiguous run of the ring from GUniformPendingBase
 	TArray<uint8> GUniformPending;
 	uint64 GUniformPendingBase = 0;
@@ -352,7 +384,11 @@ namespace
 		TEXT(" 0: off. -1 (default): on for the mobile feature level (forward and deferred), off on the desktop tier, where it")
 		TEXT(" measured no gain yet"),
 		ECVF_Default);
+#if PLATFORM_WASM
+	constexpr uint64 SlotBufferSize = 2 * 1024 * 1024;
+#else
 	constexpr uint64 SlotBufferSize = 8 * 1024 * 1024;
+#endif
 	WGPUBuffer GSlotBuffer = nullptr;
 	TArray<uint8> GSlotShadow;
 	uint64 GSlotTop = 0;
@@ -416,7 +452,9 @@ namespace
 			Desc.size = SlotBufferSize;
 			Desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst | (BufferDumpsEnabled() ? WGPUBufferUsage_CopySrc : WGPUBufferUsage_None);   // Trace dumps copy from it
 			GSlotBuffer = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
+#if !PLATFORM_WASM
 			GSlotShadow.SetNumZeroed(int32(SlotBufferSize));
+#endif
 		}
 		const uint64 Aligned = Align(uint64(FMath::Max<uint32>(Size, 16)), uint64(256));
 		FSlotList& List = GSlots.FindOrAdd(TPair<uint64, uint64>(Key, Aligned));
@@ -430,6 +468,13 @@ namespace
 			}
 			List.Offsets.Add(GSlotTop);
 			GSlotTop += Aligned;
+#if PLATFORM_WASM
+			if (uint64(GSlotShadow.Num()) < GSlotTop)
+			{
+				const uint64 NewShadowSize = FMath::Min<uint64>(SlotBufferSize, Align(GSlotTop, uint64(128 * 1024)));
+				GSlotShadow.SetNumZeroed(int32(NewShadowSize));
+			}
+#endif
 		}
 		const uint64 Offset = List.Offsets[List.Next++];
 		FSubmitStats::Add(EStat::SlotAllocs);
@@ -490,7 +535,15 @@ namespace
 	FString GTracePass;
 
 	/** Groups unused for this many render frames are released */
+#if PLATFORM_WASM
+	constexpr uint32 GroupMaxAgeFrames = 30;
+	constexpr uint32 GroupEvictInterval = 15;
+	constexpr int32 GroupCacheHardCap = 4096;
+#else
 	constexpr uint32 GroupMaxAgeFrames = 300;
+	constexpr uint32 GroupEvictInterval = 120;
+	constexpr int32 GroupCacheHardCap = 65536;
+#endif
 
 	template <typename TFunc>
 	void ForEachGroupHandle(const TArray<uint64, TInlineAllocator<128>>& Words, TFunc&& Func)
@@ -532,7 +585,7 @@ namespace
 	void EvictOldGroups()
 	{
 		const uint32 Frame = GFrameNumberRenderThread;
-		if (Frame - GLastEviction < 120)
+		if (Frame - GLastEviction < GroupEvictInterval)
 		{
 			return;
 		}
@@ -1935,6 +1988,13 @@ namespace UE::WebGPU
 			Out.Dynamic[Index].Value = Offsets[Index];
 		}
 		OutBindGroup = Memo.BindGroup;
+		if (const uint64* CachedKey = GGroupKeys.Find(Memo.BindGroup))
+		{
+			if (FCachedGroup* Cached = GGroupCache.Find(*CachedKey))
+			{
+				Cached->LastUsedFrame = GFrameNumberRenderThread;
+			}
+		}
 		FSubmitStats::Add(EStat::StageSkipped);
 		return true;
 	}
@@ -1955,8 +2015,12 @@ namespace UE::WebGPU
 		Memo.Record = Record;
 	}
 
-	WGPUBindGroup MakeBindGroup(const FStageGroup& Group)
+	WGPUBindGroup MakeBindGroup(const FStageGroup& Group, bool* bOutCached)
 	{
+		if (bOutCached)
+		{
+			*bOutCached = false;
+		}
 		WGPUBindGroupDescriptor Desc = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
 		Desc.layout = Group.Layout ? Group.Layout : EmptyLayout();
 		Desc.entryCount = Group.Entries.Num();
@@ -1986,6 +2050,10 @@ namespace UE::WebGPU
 		{
 			Found->LastUsedFrame = GFrameNumberRenderThread;
 			FSubmitStats::Add(EStat::BindGroupsReused);
+			if (bOutCached)
+			{
+				*bOutCached = true;
+			}
 			return Found->BindGroup;
 		}
 		WGPUBindGroup BindGroup = wgpuDeviceCreateBindGroup(GWebGPU.Device, &Desc);
@@ -1994,13 +2062,52 @@ namespace UE::WebGPU
 		{
 			RemoveGroup(Key);   // a hash collision: the new group takes the slot
 		}
+		if (GGroupCache.Num() >= GroupCacheHardCap)
+		{
+			// Trim prior-frame entries first to make room without stalling at the cap.
+			const uint32 Frame = GFrameNumberRenderThread;
+			const int32 TargetEvictions = FMath::Max(1, GroupCacheHardCap / 4);
+			TArray<uint64> Stale;
+			Stale.Reserve(TargetEvictions);
+			for (const TPair<uint64, FCachedGroup>& Pair : GGroupCache)
+			{
+				if (Pair.Value.LastUsedFrame != Frame)
+				{
+					Stale.Add(Pair.Key);
+					if (Stale.Num() >= TargetEvictions)
+					{
+						break;
+					}
+				}
+			}
+			for (uint64 StaleKey : Stale)
+			{
+				RemoveGroup(StaleKey);
+			}
+		}
+		if (GGroupCache.Num() >= GroupCacheHardCap)
+		{
+			// All cached entries were used in the current frame: keep this one per-submission only
+			// (bOutCached remains false so callers do not memoize or bundle a temporary handle).
+			Exec().FrameBindGroups.Add(BindGroup);
+			return BindGroup;
+		}
 		FCachedGroup& Cached = GGroupCache.Add(Key);
 		Cached.BindGroup = BindGroup;
 		GGroupKeys.Add(BindGroup, Key);
 		Cached.Words = MoveTemp(Words);
 		Cached.LastUsedFrame = GFrameNumberRenderThread;
 		ForEachGroupHandle(Cached.Words, [Key](const void* Handle) { GGroupUsers.FindOrAdd(Handle).Add(Key); });
+		if (bOutCached)
+		{
+			*bOutCached = true;
+		}
 		return BindGroup;
+	}
+
+	bool IsBindGroupCached(WGPUBindGroup BindGroup)
+	{
+		return BindGroup != nullptr && GGroupKeys.Contains(BindGroup);
 	}
 
 	bool DescribeGroupChange(WGPUBindGroup Now, WGPUBindGroup Last, uint32& OutBinding, uint32& OutField, FString& OutBufferName)
@@ -2148,8 +2255,18 @@ namespace UE::WebGPU
 		}
 	}
 
-	void UniformRingWrite(const void* Data, uint32 Size, WGPUBuffer& OutBuffer, uint64& OutOffset)
+	bool UniformRingWrite(const void* Data, uint32 Size, WGPUBuffer& OutBuffer, uint64& OutOffset)
 	{
+		// Each slot keeps room for a whole 64 KB block past it, so a shader's binding of this buffer stays inside the ring
+		const uint64 Aligned = Align(uint64(FMath::Max<uint32>(Size, 16)), uint64(256));
+		const bool bNeedsWrap = (GUniformRingOffset + Aligned + 65536 > UniformRingSize);
+		const uint64 TailGap = bNeedsWrap ? (UniformRingSize - GUniformRingOffset) : 0;
+		if (GUniformRingSinceFrame + TailGap + Aligned > UniformRingSize - 65536)
+		{
+			// Never wrap over single-frame uniform bytes allocated earlier in this frame (even across mid-frame submits);
+			// caller spills to a standalone owned buffer.
+			return false;
+		}
 		if (!GUniformRing)
 		{
 			WGPUBufferDescriptor Desc = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -2157,26 +2274,16 @@ namespace UE::WebGPU
 			Desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst | (BufferDumpsEnabled() ? WGPUBufferUsage_CopySrc : WGPUBufferUsage_None);   // Trace dumps copy from it
 			GUniformRing = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
 		}
-		// Each slot keeps room for a whole 64 KB block past it, so a shader's binding of this buffer stays inside the ring
-		const uint64 Aligned = Align(uint64(FMath::Max<uint32>(Size, 16)), uint64(256));
-		if (GUniformRingOffset + Aligned + 65536 > UniformRingSize)
+		if (bNeedsWrap)
 		{
 			FlushUniformPending();
+			GUniformRingSinceFrame += TailGap;
 			GUniformRingOffset = 0;
 		}
 		OutBuffer = GUniformRing;
 		OutOffset = GUniformRingOffset;
 		GUniformRingOffset += Aligned;
-		GUniformRingSinceSubmit += Aligned;
-		if (GUniformRingSinceSubmit > UniformRingSize - 65536)
-		{
-			static bool bWarned = false;
-			if (!bWarned)
-			{
-				bWarned = true;
-				UE_LOGF(LogWebGPU, Error, "The uniform ring wrapped within one submission (%llu KB since the last submit): single-frame uniform data was overwritten before use", (unsigned long long)(GUniformRingSinceSubmit / 1024));
-			}
-		}
+		GUniformRingSinceFrame += Aligned;
 		if (SubmitLevers().bBatchUniformRing)
 		{
 			// The slot joins the run written at the submit (slots are allocated in order, so runs are contiguous
@@ -2192,7 +2299,7 @@ namespace UE::WebGPU
 			const int32 At = GUniformPending.Num();
 			GUniformPending.AddZeroed(int32(Aligned));
 			FMemory::Memcpy(GUniformPending.GetData() + At, Data, Size);
-			return;
+			return true;
 		}
 		const uint32 WriteSize = Align(Size, 4u);
 		if (WriteSize == Size)
@@ -2206,6 +2313,7 @@ namespace UE::WebGPU
 			wgpuQueueWriteBuffer(GWebGPU.Queue, OutBuffer, OutOffset, Padded.GetData(), WriteSize);
 		}
 		FSubmitStats::Add(EStat::BufferWrites);
+		return true;
 	}
 
 	bool StableBindingsEnabled()
@@ -2237,56 +2345,127 @@ namespace UE::WebGPU
 			return;
 		}
 		UniformBuffer->bSlotBacked = false;
-		UniformRingWrite(UniformBuffer->Shadow.GetData(), uint32(UniformBuffer->Shadow.Num()), UniformBuffer->Buffer, UniformBuffer->Offset);
+		if (UniformRingWrite(UniformBuffer->Shadow.GetData(), uint32(UniformBuffer->Shadow.Num()), UniformBuffer->Buffer, UniformBuffer->Offset))
+		{
+			return;
+		}
+		// Uniform ring full for this submission: spill to a standalone owned uniform buffer.
+		UniformBuffer->bRingBacked = false;
+		UniformBuffer->Offset = 0;
+		const uint32 DataSize = uint32(UniformBuffer->Shadow.Num());
+		WGPUBufferDescriptor Desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+		Desc.size = Align(uint64(FMath::Max<uint32>(DataSize, 16u)), uint64(16));
+		Desc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst | (BufferDumpsEnabled() ? WGPUBufferUsage_CopySrc : WGPUBufferUsage_None);
+		UniformBuffer->Buffer = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
+		FSubmitStats::Add(EStat::UniformBuffersCreated);
+		if (DataSize > 0)
+		{
+			const uint32 WriteSize = Align(DataSize, 4u);
+			if (WriteSize == DataSize)
+			{
+				wgpuQueueWriteBuffer(GWebGPU.Queue, UniformBuffer->Buffer, 0, UniformBuffer->Shadow.GetData(), size_t(WriteSize));
+			}
+			else
+			{
+				TArray<uint8> Padded; Padded.SetNumZeroed(WriteSize);
+				FMemory::Memcpy(Padded.GetData(), UniformBuffer->Shadow.GetData(), DataSize);
+				wgpuQueueWriteBuffer(GWebGPU.Queue, UniformBuffer->Buffer, 0, Padded.GetData(), size_t(WriteSize));
+			}
+			FSubmitStats::Add(EStat::BufferWrites);
+		}
 	}
+
+	// volatile arena: chunked so normal frames pin only 2 MiB on Wasm while heavy single-frame spikes
+	// spill into additional chunks instead of wrapping over live single-frame buffers (even across mid-frame submits).
+#if PLATFORM_WASM
+	constexpr uint64 VolatileArenaSize = 2 * 1024 * 1024;
+#else
+	constexpr uint64 VolatileArenaSize = 8 * 1024 * 1024;
+#endif
+	struct FVolatileChunk
+	{
+		WGPUBuffer Buffer = nullptr;
+		TArray<uint8> Shadow;
+		uint64 Offset = 0;
+		uint64 SinceFrame = 0;
+		uint64 DirtyLo = ~uint64(0);
+		uint64 DirtyHi = 0;
+		/** Arena ranges [Key, Value) the GPU wrote (copies into volatile buffers): the CPU copy does not hold their bytes */
+		TArray<TPair<uint64, uint64>> GpuRanges;
+	};
+	TArray<FVolatileChunk> GVolatileChunks;
+	int32 GVolatileChunkIndex = 0;
 
 	void UniformSlotsFrameEnd()
 	{
 		GSlotRestartPending = true;
+		// Single-frame uniform ring and volatile arena allocations may remain live across mid-frame submits;
+		// only reset per-frame overwrite protection at frame end.
+		GUniformRingSinceFrame = 0;
+		for (FVolatileChunk& Chunk : GVolatileChunks)
+		{
+			Chunk.SinceFrame = 0;
+		}
+		GVolatileChunkIndex = 0;
 	}
 
-	// volatile arena
-	constexpr uint64 VolatileArenaSize = 8 * 1024 * 1024;
-	WGPUBuffer GVolatileArena = nullptr;
-	TArray<uint8> GVolatileShadow;
-	uint64 GVolatileOffset = 0, GVolatileSinceSubmit = 0;
-	uint64 GVolatileDirtyLo = ~uint64(0), GVolatileDirtyHi = 0;
-	/** Arena ranges [Key, Value) the GPU wrote (copies into volatile buffers): the CPU copy does not hold their bytes */
-	TArray<TPair<uint64, uint64>> GVolatileGpuRanges;
-
-	void FlushVolatileArena()
+	FVolatileChunk* FindVolatileChunk(WGPUBuffer Buffer)
 	{
-		if (GVolatileDirtyHi > GVolatileDirtyLo)
+		if (!Buffer)
 		{
-			auto Upload = [](uint64 Lo, uint64 Hi)
+			return nullptr;
+		}
+		for (FVolatileChunk& Chunk : GVolatileChunks)
+		{
+			if (Chunk.Buffer == Buffer)
+			{
+				return &Chunk;
+			}
+		}
+		return nullptr;
+	}
+
+	void FlushVolatileChunk(FVolatileChunk& Chunk)
+	{
+		if (Chunk.DirtyHi > Chunk.DirtyLo)
+		{
+			auto Upload = [&Chunk](uint64 Lo, uint64 Hi)
 			{
 				if (Hi > Lo)
 				{
-					wgpuQueueWriteBuffer(GWebGPU.Queue, GVolatileArena, Lo, GVolatileShadow.GetData() + Lo, size_t(Hi - Lo));
+					wgpuQueueWriteBuffer(GWebGPU.Queue, Chunk.Buffer, Lo, Chunk.Shadow.GetData() + Lo, size_t(Hi - Lo));
 					FSubmitStats::Add(EStat::BufferWrites);
 				}
 			};
 			// The upload goes around ranges the GPU wrote: the CPU copy's bytes there are older than the GPU's
 			TArray<TPair<uint64, uint64>, TInlineAllocator<8>> Skip;
-			for (const TPair<uint64, uint64>& Range : GVolatileGpuRanges)
+			for (const TPair<uint64, uint64>& Range : Chunk.GpuRanges)
 			{
-				if (Range.Key < GVolatileDirtyHi && Range.Value > GVolatileDirtyLo)
+				if (Range.Key < Chunk.DirtyHi && Range.Value > Chunk.DirtyLo)
 				{
 					Skip.Add(Range);
 				}
 			}
 			Skip.Sort([](const TPair<uint64, uint64>& A, const TPair<uint64, uint64>& B) { return A.Key < B.Key; });
-			uint64 At = GVolatileDirtyLo;
+			uint64 At = Chunk.DirtyLo;
 			for (const TPair<uint64, uint64>& Range : Skip)
 			{
-				Upload(At, FMath::Min(Range.Key, GVolatileDirtyHi));
+				Upload(At, FMath::Min(Range.Key, Chunk.DirtyHi));
 				At = FMath::Max(At, Range.Value);
 			}
-			Upload(At, GVolatileDirtyHi);
-			FSubmitStats::NoteUpload([]() { return FString(TEXT("vbarena:batched")); }, GVolatileDirtyHi - GVolatileDirtyLo);
+			Upload(At, Chunk.DirtyHi);
+			FSubmitStats::NoteUpload([]() { return FString(TEXT("vbarena:batched")); }, Chunk.DirtyHi - Chunk.DirtyLo);
 		}
-		GVolatileDirtyLo = ~uint64(0);
-		GVolatileDirtyHi = 0;
+		Chunk.DirtyLo = ~uint64(0);
+		Chunk.DirtyHi = 0;
+	}
+
+	void FlushVolatileArena()
+	{
+		for (FVolatileChunk& Chunk : GVolatileChunks)
+		{
+			FlushVolatileChunk(Chunk);
+		}
 	}
 
 	bool UsesVolatileArena(EBufferUsageFlags Usage, uint32 Size)
@@ -2299,74 +2478,96 @@ namespace UE::WebGPU
 
 	void VolatileArenaAllocate(uint64 Size, WGPUBuffer& OutBuffer, uint64& OutOffset)
 	{
-		if (!GVolatileArena)
-		{
-			WGPUBufferDescriptor Desc = WGPU_BUFFER_DESCRIPTOR_INIT;
-			Desc.size = VolatileArenaSize;
-			Desc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
-			GVolatileArena = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
-			GVolatileShadow.SetNumZeroed(int32(VolatileArenaSize));
-		}
 		const uint64 Aligned = Align(FMath::Max<uint64>(Size, 4), uint64(256));
-		if (GVolatileOffset + Aligned > VolatileArenaSize)
+		auto EnsureChunk = [](int32 Index) -> FVolatileChunk&
 		{
-			FlushVolatileArena();   // the dirty range must not span the wrap
-			GVolatileOffset = 0;
+			while (GVolatileChunks.Num() <= Index)
+			{
+				FVolatileChunk& Created = GVolatileChunks.AddDefaulted_GetRef();
+				WGPUBufferDescriptor Desc = WGPU_BUFFER_DESCRIPTOR_INIT;
+				Desc.size = VolatileArenaSize;
+				Desc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc;
+				Created.Buffer = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
+				Created.Shadow.SetNumZeroed(int32(VolatileArenaSize));
+			}
+			return GVolatileChunks[Index];
+		};
+
+		FVolatileChunk* Chunk = &EnsureChunk(GVolatileChunkIndex);
+		for (;;)
+		{
+			const bool bNeedsWrap = (Chunk->Offset + Aligned > VolatileArenaSize);
+			const uint64 TailGap = bNeedsWrap ? (VolatileArenaSize - Chunk->Offset) : 0;
+			if (Chunk->SinceFrame + TailGap + Aligned > VolatileArenaSize)
+			{
+				// Never overwrite live single-frame bytes allocated earlier this frame (even across mid-frame submits):
+				// spill to the next chunk.
+				++GVolatileChunkIndex;
+				Chunk = &EnsureChunk(GVolatileChunkIndex);
+				continue;
+			}
+			if (bNeedsWrap)
+			{
+				FlushVolatileChunk(*Chunk);   // the dirty range must not span the wrap
+				Chunk->SinceFrame += TailGap;
+				Chunk->Offset = 0;
+			}
+			break;
 		}
-		OutBuffer = GVolatileArena;
-		OutOffset = GVolatileOffset;
-		if (GVolatileGpuRanges.Num() > 0)
+		OutBuffer = Chunk->Buffer;
+		OutOffset = Chunk->Offset;
+		if (Chunk->GpuRanges.Num() > 0)
 		{
 			// the range is handed out again: what the GPU wrote there before is no longer anyone's
-			const uint64 Start = GVolatileOffset, End = GVolatileOffset + Aligned;
-			GVolatileGpuRanges.RemoveAllSwap([Start, End](const TPair<uint64, uint64>& Range) { return Range.Key < End && Range.Value > Start; });
+			const uint64 Start = Chunk->Offset, End = Chunk->Offset + Aligned;
+			Chunk->GpuRanges.RemoveAllSwap([Start, End](const TPair<uint64, uint64>& Range) { return Range.Key < End && Range.Value > Start; });
 		}
-		GVolatileOffset += Aligned;
-		GVolatileSinceSubmit += Aligned;
-		if (GVolatileSinceSubmit > VolatileArenaSize)
-		{
-			static bool bWarned = false;
-			if (!bWarned)
-			{
-				bWarned = true;
-				UE_LOGF(LogWebGPU, Error, "The volatile arena wrapped within one submission (%llu KB since the last submit): volatile vertex data was overwritten before use", (unsigned long long)(GVolatileSinceSubmit / 1024));
-			}
-		}
+		Chunk->Offset += Aligned;
+		Chunk->SinceFrame += Aligned;
 	}
 
-	void VolatileArenaWrite(uint64 Offset, const void* Data, uint64 Size)
+	void VolatileArenaWrite(WGPUBuffer Buffer, uint64 Offset, const void* Data, uint64 Size)
 	{
-		if (!GVolatileArena || Size == 0 || Offset + Size > VolatileArenaSize)
+		FVolatileChunk* Chunk = FindVolatileChunk(Buffer);
+		if (!Chunk || Size == 0 || Offset + Size > VolatileArenaSize)
 		{
 			return;
 		}
-		FMemory::Memcpy(GVolatileShadow.GetData() + Offset, Data, Size);
-		GVolatileDirtyLo = FMath::Min(GVolatileDirtyLo, Offset & ~uint64(3));
-		GVolatileDirtyHi = FMath::Max(GVolatileDirtyHi, Align(Offset + Size, uint64(4)));
+		FMemory::Memcpy(Chunk->Shadow.GetData() + Offset, Data, Size);
+		Chunk->DirtyLo = FMath::Min(Chunk->DirtyLo, Offset & ~uint64(3));
+		Chunk->DirtyHi = FMath::Max(Chunk->DirtyHi, Align(Offset + Size, uint64(4)));
 	}
 
-	void VolatileArenaCopy(uint64 SrcOffset, uint64 DstOffset, uint64 Size)
+	void VolatileArenaCopy(WGPUBuffer SrcBuffer, uint64 SrcOffset, WGPUBuffer DstBuffer, uint64 DstOffset, uint64 Size)
 	{
-		if (!GVolatileArena || Size == 0 || SrcOffset + Size > VolatileArenaSize || DstOffset + Size > VolatileArenaSize)
+		FVolatileChunk* SrcChunk = FindVolatileChunk(SrcBuffer);
+		FVolatileChunk* DstChunk = FindVolatileChunk(DstBuffer);
+		if (!SrcChunk || !DstChunk || Size == 0 || SrcOffset + Size > VolatileArenaSize || DstOffset + Size > VolatileArenaSize)
 		{
 			return;
 		}
-		FMemory::Memmove(GVolatileShadow.GetData() + DstOffset, GVolatileShadow.GetData() + SrcOffset, Size);
-		GVolatileDirtyLo = FMath::Min(GVolatileDirtyLo, DstOffset & ~uint64(3));
-		GVolatileDirtyHi = FMath::Max(GVolatileDirtyHi, Align(DstOffset + Size, uint64(4)));
+		FMemory::Memmove(DstChunk->Shadow.GetData() + DstOffset, SrcChunk->Shadow.GetData() + SrcOffset, Size);
+		DstChunk->DirtyLo = FMath::Min(DstChunk->DirtyLo, DstOffset & ~uint64(3));
+		DstChunk->DirtyHi = FMath::Max(DstChunk->DirtyHi, Align(DstOffset + Size, uint64(4)));
 	}
 
-	void VolatileArenaNoteGpuWrite(uint64 Offset, uint64 Size)
+	void VolatileArenaNoteGpuWrite(WGPUBuffer Buffer, uint64 Offset, uint64 Size)
 	{
-		if (Size > 0)
+		FVolatileChunk* Chunk = FindVolatileChunk(Buffer);
+		if (Chunk && Size > 0)
 		{
-			GVolatileGpuRanges.Add(MakeTuple(Offset, Offset + Size));
+			Chunk->GpuRanges.Add(MakeTuple(Offset, Offset + Size));
 		}
 	}
 
-	bool VolatileArenaHasGpuWrites(uint64 Offset, uint64 Size)
+	bool VolatileArenaHasGpuWrites(WGPUBuffer Buffer, uint64 Offset, uint64 Size)
 	{
-		for (const TPair<uint64, uint64>& Range : GVolatileGpuRanges)
+		FVolatileChunk* Chunk = FindVolatileChunk(Buffer);
+		if (!Chunk)
+		{
+			return false;
+		}
+		for (const TPair<uint64, uint64>& Range : Chunk->GpuRanges)
 		{
 			if (Range.Key < Offset + Size && Range.Value > Offset)
 			{
@@ -2376,11 +2577,16 @@ namespace UE::WebGPU
 		return false;
 	}
 
-	void VolatileArenaCopyInOrder(WGPUCommandEncoder Encoder, uint64 SrcOffset, uint64 DstOffset, uint64 Size)
+	void VolatileArenaCopyInOrder(WGPUCommandEncoder Encoder, WGPUBuffer SrcBuffer, uint64 SrcOffset, WGPUBuffer DstBuffer, uint64 DstOffset, uint64 Size)
 	{
 		Size = Align(Size, uint64(4));
-		if (!GVolatileArena || !Encoder || Size == 0 || SrcOffset + Size > VolatileArenaSize || DstOffset + Size > VolatileArenaSize)
+		if (!SrcBuffer || !DstBuffer || !Encoder || Size == 0 || SrcOffset + Size > VolatileArenaSize || DstOffset + Size > VolatileArenaSize)
 		{
+			return;
+		}
+		if (SrcBuffer != DstBuffer)
+		{
+			wgpuCommandEncoderCopyBufferToBuffer(Encoder, SrcBuffer, SrcOffset, DstBuffer, DstOffset, Size);
 			return;
 		}
 		// a copy never has one buffer as both its source and its destination
@@ -2388,15 +2594,13 @@ namespace UE::WebGPU
 		Desc.size = Size;
 		Desc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
 		WGPUBuffer Through = wgpuDeviceCreateBuffer(GWebGPU.Device, &Desc);
-		wgpuCommandEncoderCopyBufferToBuffer(Encoder, GVolatileArena, SrcOffset, Through, 0, Size);
-		wgpuCommandEncoderCopyBufferToBuffer(Encoder, Through, 0, GVolatileArena, DstOffset, Size);
+		wgpuCommandEncoderCopyBufferToBuffer(Encoder, SrcBuffer, SrcOffset, Through, 0, Size);
+		wgpuCommandEncoderCopyBufferToBuffer(Encoder, Through, 0, DstBuffer, DstOffset, Size);
 		wgpuBufferRelease(Through);   // the encoder keeps it until the copies ran
 	}
 
 	void RingFlushAndReset()
 	{
-		GUniformRingSinceSubmit = 0;
-		GVolatileSinceSubmit = 0;
 		FlushVolatileArena();
 		FlushUniformPending();
 		FlushUniformSlots();

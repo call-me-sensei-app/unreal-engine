@@ -200,6 +200,49 @@ def read_text_safe(path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+_ORIG_READ_TEXT_SAFE = read_text_safe
+
+
+def _read_ubt_ini_text(path: Path) -> str:
+    """Matches C# StreamReader(path) BOM decoding: UTF-32LE/BE, UTF-16LE/BE, UTF-8 BOM, or UTF-8 (never BOM-less UTF-16)."""
+    if read_text_safe is not _ORIG_READ_TEXT_SAFE:
+        return read_text_safe(path)
+    try:
+        raw = path.read_bytes()
+    except OSError as ex:
+        raise SystemExit(f"[UE59 AutoTrim Error] Unreadable input file {path}: {ex}")
+    if raw.startswith(b"\xff\xfe\x00\x00"):
+        return raw[4:].decode("utf-32-le", errors="replace")
+    if raw.startswith(b"\x00\x00\xfe\xff"):
+        return raw[4:].decode("utf-32-be", errors="replace")
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _read_ue_ini_text(path: Path) -> str:
+    """Matches C++ FFileHelper::LoadFileToString BOM-only decoding (never guesses BOM-less UTF-16) and stops at NUL."""
+    if read_text_safe is not _ORIG_READ_TEXT_SAFE:
+        return read_text_safe(path).split("\x00", 1)[0]
+    try:
+        raw = path.read_bytes()
+    except OSError as ex:
+        raise SystemExit(f"[UE59 AutoTrim Error] Unreadable input file {path}: {ex}")
+    if raw.startswith(b"\xff\xfe"):
+        txt = raw[2:].decode("utf-16-le", errors="replace")
+    elif raw.startswith(b"\xfe\xff"):
+        txt = raw[2:].decode("utf-16-be", errors="replace")
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        txt = raw[3:].decode("utf-8", errors="replace")
+    else:
+        txt = raw.decode("utf-8", errors="replace")
+    return txt.split("\x00", 1)[0]
+
+
 # ---- Real UE 5.9 Binary .uasset / .umap Runtime Class & FName Extractor ----
 
 # Strictly editor-only packages (ControlRig & RigVM are RUNTIME modules — NEVER exclude them!)
@@ -7012,6 +7055,21 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
                 not requires_desktop_deferred
                 and (is_forward_base or (is_mobile_es31_ini and base_name != "MobileHighEnd"))
             )
+        # Always keep FMobileSceneRenderer compiled on Wasm (dual WebGL2/ES31 tiers) and whenever a mobile ES3.1/GLES
+        # path or bCompileMobileForwardOnlyRenderer=true is active so inherited desktop base profiles cannot fail UBT
+        # validation or crash on mobile RHI fallback.
+        if profile.get("bCompileMobileForwardOnlyRenderer", False) or plat == "Wasm":
+            profile["bCompileMobileRenderer"] = True
+        elif plat == "Android" and not bool(hints.get("supportsVulkanSM5")):
+            profile["bCompileMobileRenderer"] = True
+        elif plat == "IOS" and not (bool(hints.get("supportsMetalMobileSM5")) or bool(hints.get("supportsMetalMobileSM6"))):
+            profile["bCompileMobileRenderer"] = True
+    elif plat in ("Mac", "Linux", "Win64"):
+        # Desktop SM5/SM6 selects Deferred shading (SceneUtils.h); never inherit bCompileMobileForwardOnlyRenderer=True.
+        profile["bCompileMobileForwardOnlyRenderer"] = False
+        # Preserve explicit desktop bCompileMobileRenderer=False from base platform override before nested stripping.
+        if isinstance(plat_block, dict) and "bCompileMobileRenderer" in plat_block:
+            profile["bCompileMobileRenderer"] = bool(plat_block["bCompileMobileRenderer"])
 
     # Opt-in desktop & post-process renderer subsystem dead-stripping across ALL 6 platforms (Wasm, Android, IOS, Mac, Win64, Linux)
     is_mobile_es31_only = bool(profile.get("bCompileMobileForwardOnlyRenderer", False))
@@ -7071,7 +7129,7 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         "bCompileLandscape", "bCompileTypedElements", "bCompileVR", "bCompileMedia",
         "bCompileRecast", "bCompileUMG", "bCompileFreeType", "bCompileHarfBuzz",
         "bCompileICU", "bCompilePNG", "bCompilePhysicsSimulation",
-        "bCompileMobileForwardOnlyRenderer", "bCompileNanite", "bCompileVirtualShadowMaps",
+        "bCompileMobileForwardOnlyRenderer", "bCompileMobileRenderer", "bCompileNanite", "bCompileVirtualShadowMaps",
         "bCompileVirtualTexturing", "bCompileHairStrands", "bCompileMegaLights",
         "bCompileSubstrate", "bCompileHeterogeneousVolumes", "bCompileLensFlare",
         "bCompileMotionBlur", "bCompileDepthOfField", "bCompileVolumetricClouds",
@@ -7143,6 +7201,7 @@ _COMPILE_FLAG_TO_MODULES = {
     "AutoTrim.bCompileCinematicCamera": ("CINEMATIC_CAMERA", {"CinematicCamera"}),
     "AutoTrim.bCompileAnimGraphRuntime": ("ANIM_GRAPH_RUNTIME", {"AnimGraphRuntime"}),
     "AutoTrim.bCompileLandscape": ("LANDSCAPE", {"Landscape"}),
+    "AutoTrim.bCompileTypedElements": ("TYPED_ELEMENTS", {"TypedElementFramework", "TypedElementRuntime"}),
     "AutoTrim.bCompileVR": ("VR_XR", {"HeadMountedDisplay", "XRBase", "OpenXR", "OpenXRHMD"}),
     "AutoTrim.bCompileMedia": ("MEDIA", {"MediaAssets", "Media", "MoviePlayer"}),
     "AutoTrim.bCompileRecast": ("NAVMESH", {"NavigationSystem", "AIModule"}),
@@ -7182,6 +7241,1009 @@ def _scan_source_dynamic_loads_fast(proj_dir: Path, platform: str) -> List[dict]
     return warns
 
 
+_RESTRICTED_SUBDIRS = ("NotForLicensees", "NoRedist", "LimitedAccess")
+_UE_ASCII_WS = " \t\r\n\v\f"
+_UBT_WS = " \t"
+
+
+def _strip_ini_quotes(val: str) -> str:
+    v = val.strip(_UE_ASCII_WS)
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        return v[1:-1].strip(_UE_ASCII_WS)
+    return v
+
+
+def _iter_ue_ini_lines(text: str) -> List[str]:
+    """
+    Exact mirror of Unreal FParse::LineExtended (Parse.cpp:1200-1335) with FillFileFromBuffer flags:
+    SwallowDoubleSlashComments | AllowBracketedMultiline | AllowEscapedEOLMultiline | SwallowExtraEOLs.
+    """
+    lines: List[str] = []
+    n = len(text)
+    i = 0
+
+    def _consume_linebreak(pos: int) -> int:
+        if pos >= n:
+            return 0
+        c = text[pos]
+        if c == "\n" or c == "\r":
+            if pos + 1 < n and text[pos + 1] in ("\n", "\r") and text[pos + 1] != c:
+                return 2
+            return 1
+        return 0
+
+    while i < n:
+        while i < n and text[i] in ("\r", "\n"):
+            i += 1
+        if i >= n:
+            break
+        out: List[str] = []
+        in_quote = False
+        ignore = False
+        bracket_depth = 0
+        while i < n:
+            c = text[i]
+            if (c == "\n" or c == "\r") and bracket_depth == 0:
+                break
+            if not in_quote and c == "/" and i + 1 < n and text[i + 1] == "/":
+                ignore = True
+            if bracket_depth > 0 and c in ("\n", "\r"):
+                lb = _consume_linebreak(i)
+                out.append(" ")
+                i += lb
+                continue
+            if c == "\\" and i + 1 < n and text[i + 1] in ("\n", "\r"):
+                lb = _consume_linebreak(i + 1)
+                out.append(" ")
+                i += 1 + lb
+                continue
+            if not in_quote and c == "{":
+                bracket_depth += 1
+                i += 1
+                continue
+            if not in_quote and c == "}" and bracket_depth > 0:
+                bracket_depth -= 1
+                i += 1
+                continue
+            if in_quote and not ignore and c == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
+                out.append(c)
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_quote = not in_quote
+            if not ignore:
+                out.append(c)
+            i += 1
+        while i < n and text[i] in ("\r", "\n"):
+            i += 1
+        lines.append("".join(out))
+    return lines
+
+
+def _parse_ue_quoted_value(raw_val: str) -> str:
+    """
+    Exact mirror of Unreal FillFileFromBuffer + ParseQuotedString (Parse.cpp:415-515):
+      - Strips ASCII whitespace only (FChar::IsWhitespace) before/after outer value.
+      - Preserves inner whitespace inside quotes ("True " stays "True ").
+      - Keeps accumulated ProcessedValue even if closing quote is missing (FillFileFromBuffer ignores bool return).
+      - Wraps octal/hex/UTF-16 escapes to 16-bit UTF16CHAR (& 0xFFFF) matching TCHAR cast in Parse.cpp.
+    """
+    v = raw_val.strip(_UE_ASCII_WS)
+    if not v.startswith('"'):
+        return v
+    out: List[str] = []
+    i = 1
+    n = len(v)
+    while i < n:
+        ch = v[i]
+        if ch == '"':
+            break
+        if ch == "\\" and i + 1 < n:
+            i += 1
+            esc = v[i]
+            if esc == "\\":
+                out.append("\\")
+                i += 1
+            elif esc == '"':
+                out.append('"')
+                i += 1
+            elif esc == "'":
+                out.append("'")
+                i += 1
+            elif esc == "n":
+                out.append("\n")
+                i += 1
+            elif esc == "r":
+                out.append("\r")
+                i += 1
+            elif esc == "t":
+                out.append("\t")
+                i += 1
+            elif esc in "01234567":
+                oct_digits = []
+                while i < n and v[i] in "01234567" and len(oct_digits) < 3:
+                    oct_digits.append(v[i])
+                    i += 1
+                cp = int("".join(oct_digits), 8) & 0xFFFF
+                if cp != 0:
+                    out.append(chr(cp))
+            elif esc == "x" and i + 1 < n and v[i + 1] in "0123456789abcdefABCDEF":
+                i += 1
+                hex_digits = []
+                while i < n and v[i] in "0123456789abcdefABCDEF":
+                    hex_digits.append(v[i])
+                    i += 1
+                # Mirror glibc wcstol(str, nullptr, 16) clamped to signed int64 (0x7FFFFFFFFFFFFFFF) then (UTF16CHAR)(& 0xFFFF).
+                hx_str = "".join(hex_digits).lstrip("0") or "0"
+                if len(hx_str) > 16:
+                    hx = 0x7FFFFFFFFFFFFFFF
+                else:
+                    hx = min(int(hx_str, 16), 0x7FFFFFFFFFFFFFFF)
+                cp = hx & 0xFFFF
+                if cp != 0:
+                    out.append(chr(cp))
+            elif esc == "u" and i + 1 < n and v[i + 1] in "0123456789abcdefABCDEF":
+                i += 1
+                hex_digits = []
+                while i < n and v[i] in "0123456789abcdefABCDEF" and len(hex_digits) < 4:
+                    hex_digits.append(v[i])
+                    i += 1
+                cp = int("".join(hex_digits), 16) & 0xFFFF
+                if cp != 0:
+                    out.append(chr(cp))
+            elif esc == "U" and i + 1 < n and v[i + 1] in "0123456789abcdefABCDEF":
+                i += 1
+                hex_digits = []
+                while i < n and v[i] in "0123456789abcdefABCDEF" and len(hex_digits) < 8:
+                    hex_digits.append(v[i])
+                    i += 1
+                cp = int("".join(hex_digits), 16)
+                if cp != 0:
+                    if 0 < cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                        out.append(chr(cp))
+                    else:
+                        out.append("?")
+            else:
+                out.append("\\")
+                out.append(esc)
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _ue_atoi32(val: str) -> int:
+    """Exact mirror of FCString::Atoi (C-string NUL stop, ASCII digits only, 64-bit strtol clamp then signed int32 truncation)."""
+    cstr = val.split("\x00", 1)[0]
+    m = re.match(r"^[ \t\r\n\v\f]*([+-]?)([0-9]+)", cstr)
+    if not m:
+        return 0
+    sign, raw_digits = m.group(1), m.group(2)
+    digits = raw_digits.lstrip("0") or "0"
+    if len(digits) > 20:
+        num = -0x8000000000000000 if sign == "-" else 0x7FFFFFFFFFFFFFFF
+    else:
+        num = int(digits, 10)
+        if sign == "-":
+            num = -num
+        if num > 0x7FFFFFFFFFFFFFFF:
+            num = 0x7FFFFFFFFFFFFFFF
+        elif num < -0x8000000000000000:
+            num = -0x8000000000000000
+    num32 = num & 0xFFFFFFFF
+    return num32 - 0x100000000 if num32 >= 0x80000000 else num32
+
+
+def _ue_to_bool(val: str) -> bool:
+    """Exact mirror of Unreal FToBoolHelper::FromCStringWide / FCString::ToBool (NUL-terminated C-string, no inner-quote trimming)."""
+    cstr = val.split("\x00", 1)[0]
+    vl = cstr.lower()
+    if vl in ("true", "yes", "on"):
+        return True
+    if vl in ("false", "no", "off"):
+        return False
+    return _ue_atoi32(cstr) != 0
+
+
+def _ubt_try_parse_bool(val: str) -> Optional[bool]:
+    """Exact mirror of UnrealBuildTool ConfigHierarchy.TryParse(string, out bool) (ConfigHierarchy.cs:517-535)."""
+    if val == "1" or val.lower() == "true":
+        return True
+    if val == "0" or val.lower() == "false":
+        return False
+    return None
+
+
+def _host_ue_user_config_dirs(host_plat: Optional[str] = None, for_ubt: bool = False) -> Tuple[Path, Path, Path]:
+    """Returns (AppSettingsDir, UserSettingsDir, UserDir) matching FPlatformProcess (C++) or .NET Unreal.cs (UBT)."""
+    hp = host_plat or {"linux": "Linux", "darwin": "Mac", "win32": "Windows"}.get(sys.platform, "Linux")
+    home = Path.home()
+    if hp == "Mac":
+        app_settings = home / "Library" / "Application Support" / "Epic"
+        user_settings = app_settings
+        user_dir = home / "Documents"
+    elif hp == "Windows":
+        app_settings = Path(os.environ.get("PROGRAMDATA", "C:/ProgramData")) / "Epic"
+        user_settings = Path(os.environ.get("LOCALAPPDATA", str(home)))
+        user_dir = home / "Documents"
+    else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        if for_ubt and xdg_cfg and os.path.isabs(xdg_cfg):
+            app_settings = Path(xdg_cfg) / "Epic"
+        else:
+            app_settings = home / ".config" / "Epic"
+        user_settings = app_settings
+        user_dir = home / "Documents"
+    return app_settings, user_settings, user_dir
+
+
+def _ue_fboolproperty_import(val: str) -> bool:
+    """Exact mirror of UObject FBoolProperty::ImportText_Internal (first token: true/1/yes -> True, false/0/no -> False; rejects On/2)."""
+    cstr = val.split("\x00", 1)[0].lstrip(_UE_ASCII_WS)
+    tok = re.split(r"[ \t\r\n\v\f,;]+", cstr, maxsplit=1)[0].lower() if cstr else ""
+    return tok in ("true", "1", "yes")
+
+
+def _ubt_norm_key(key: str) -> str:
+    """Mirrors .NET StringComparer.InvariantCultureIgnoreCase (ignores Unicode format/zero-width chars like U+200B)."""
+    import unicodedata
+    cleaned = "".join(ch for ch in key if unicodedata.category(ch) != "Cf")
+    return cleaned.lower()
+
+
+def _restricted_project_dirs(proj_dir: Path, for_ubt: bool = False) -> List[Tuple[str, Path, str]]:
+    """
+    Returns (restricted_name, restricted_project_root, opt_subdir) in exact ConfigHierarchy order:
+    NotForLicensees -> NoRedist -> LimitedAccess.
+      - Handles projects already under Engine/Restricted/<group>/<Rel> (ConfigContext.cpp:767-788, ConfigHierarchy.cs:1112-1123).
+    """
+    eng_dir = (ENGINE_ROOT / "Engine").resolve()
+    p_res = proj_dir.resolve()
+    under_engine = False
+    rel_path: Optional[Path] = None
+    rel_opt = ""
+
+    # Check if proj_dir is already inside Engine/Restricted/<group>/<SubPath>
+    in_restricted_group = False
+    for grp in _RESTRICTED_SUBDIRS:
+        grp_dir = (eng_dir / "Restricted" / grp).resolve()
+        try:
+            sub = p_res.relative_to(grp_dir)
+            in_restricted_group = True
+            rel_path = sub
+            rel_opt = sub.as_posix() + "/"
+            break
+        except ValueError:
+            pass
+
+    if not in_restricted_group:
+        try:
+            rel_path = p_res.relative_to(eng_dir)
+            under_engine = True
+            rel_opt = rel_path.as_posix() + "/"
+        except ValueError:
+            under_engine = False
+
+    result: List[Tuple[str, Path, str]] = []
+    for rname in _RESTRICTED_SUBDIRS:
+        if in_restricted_group or under_engine:
+            assert rel_path is not None
+            rroot = (ENGINE_ROOT / "Engine" / "Restricted" / rname) if for_ubt else (ENGINE_ROOT / "Engine" / "Restricted" / rname / rel_path)
+            opt_subdir = rel_opt
+        else:
+            rroot = proj_dir / "Restricted" / rname
+            opt_subdir = ""
+        result.append((rname, rroot, opt_subdir))
+    return result
+
+
+def _resolve_ini_platform_chain(plat: str, proj_dir: Optional[Path] = None) -> List[str]:
+    """
+    Resolves DataDrivenPlatformInfo.ini IniParent chains (oldest ancestor first), matching
+    DataDrivenPlatformInfoRegistry.cpp:43-76:
+      - Engine/Config/<cur>/DataDrivenPlatformInfo.ini
+      - Engine/Platforms/<cur>/Config/DataDrivenPlatformInfo.ini
+      - Project/Platforms/<cur>/Config/DataDrivenPlatformInfo.ini ONLY when Project/Config/<cur>/ directory exists
+        (matching FindFiles(ProjectPlatformDirs, ProjectConfigDir/*, dirs=true) at lines 64-68).
+    """
+    ini_plat = "Windows" if plat == "Win64" else plat
+    chain: List[str] = []
+    seen: Set[str] = set()
+    cur: Optional[str] = ini_plat
+    while cur and cur.lower() not in seen:
+        seen.add(cur.lower())
+        chain.append(cur)
+        parent: Optional[str] = None
+        ddpi_candidates: List[Path] = [
+            ENGINE_ROOT / "Engine" / "Config" / cur / "DataDrivenPlatformInfo.ini",
+            ENGINE_ROOT / "Engine" / "Platforms" / cur / "Config" / "DataDrivenPlatformInfo.ini",
+        ]
+        if proj_dir is not None and (proj_dir / "Config" / cur).is_dir():
+            ddpi_candidates.append(proj_dir / "Platforms" / cur / "Config" / "DataDrivenPlatformInfo.ini")
+        for ddpi in ddpi_candidates:
+            if not ddpi.is_file():
+                continue
+            ddpi_sec = _load_ue_ini_sections([(ddpi, "raw")], {"datadrivenplatforminfo"}).get("datadrivenplatforminfo", {})
+            if "iniparent" in ddpi_sec and ddpi_sec["iniparent"]:
+                parent = ddpi_sec["iniparent"][-1] or None
+        cur = parent
+    chain.reverse()
+    return chain
+
+
+def _build_ubt_ini_layer_chain(
+    proj_dir: Path,
+    plat: str,
+    ini_type: str,
+    custom_config: Optional[str] = None,
+    host_plat: Optional[str] = None,
+) -> List[Path]:
+    """
+    Exact mirror of C# UnrealBuildTool ConfigHierarchy.EnumerateConfigFileLocations (ConfigHierarchy.cs:991-1282):
+      - Expands Base.ini and Project/Config/User<Type>.ini across Restricted (NFL->NR->LA)
+      - Includes both 'Unreal Engine' and 'UnrealEngine' AppSettings/UserSettings/UserDir paths
+      - Excludes PluginOverride<Type>.ini
+      - Includes Saved/Config/<Plat>/<Type>.ini (EnumerateGeneratedConfigFileLocations).
+    """
+    # UBT DataDrivenPlatformInfo.cs:91 reads Engine DDPI only (never Project DDPI)
+    plat_chain = _resolve_ini_platform_chain(plat, proj_dir=None)
+    ini_plat = plat_chain[-1]
+    eng_restricted = [ENGINE_ROOT / "Engine" / "Restricted" / r for r in _RESTRICTED_SUBDIRS]
+    proj_restricted = _restricted_project_dirs(proj_dir, for_ubt=True)
+
+    layers: List[Path] = []
+
+    def _expand_engine_plat(filename_fn):
+        for p in plat_chain:
+            layers.append(ENGINE_ROOT / "Engine" / "Config" / p / filename_fn(p))
+        for rd in eng_restricted:
+            for p in plat_chain:
+                layers.append(rd / "Config" / p / filename_fn(p))
+        for p in plat_chain:
+            layers.append(ENGINE_ROOT / "Engine" / "Platforms" / p / "Config" / filename_fn(p))
+        for rd in eng_restricted:
+            for p in plat_chain:
+                layers.append(rd / "Platforms" / p / "Config" / filename_fn(p))
+
+    def _expand_project_plat(rel_fn):
+        for p in plat_chain:
+            layers.append(proj_dir / "Config" / p / rel_fn(p))
+        for _rname, rroot, _opt in proj_restricted:
+            for p in plat_chain:
+                layers.append(rroot / "Config" / p / rel_fn(p))
+        for p in plat_chain:
+            layers.append(proj_dir / "Platforms" / p / "Config" / rel_fn(p))
+        for _rname, rroot, opt_subdir in proj_restricted:
+            for p in plat_chain:
+                if opt_subdir:
+                    layers.append(rroot / "Platforms" / p / opt_subdir.rstrip("/") / "Config" / rel_fn(p))
+                else:
+                    layers.append(rroot / "Platforms" / p / "Config" / rel_fn(p))
+
+    # 1. Base.ini (UBT expands {ENGINE} across Restricted too per ConfigHierarchy.cs:1200)
+    layers.append(ENGINE_ROOT / "Engine" / "Config" / "Base.ini")
+    for rd in eng_restricted:
+        layers.append(rd / "Config" / "Base.ini")
+
+    # 2. Base<Type>.ini
+    layers.append(ENGINE_ROOT / "Engine" / "Config" / f"Base{ini_type}.ini")
+    for rd in eng_restricted:
+        layers.append(rd / "Config" / f"Base{ini_type}.ini")
+
+    # 3. BasePlatform
+    _expand_engine_plat(lambda p: f"Base{p}{ini_type}.ini")
+
+    # 4. ProjectDefault
+    layers.append(proj_dir / "Config" / f"Default{ini_type}.ini")
+    for _rname, rroot, _opt in proj_restricted:
+        layers.append(rroot / "Config" / f"Default{ini_type}.ini")
+
+    # 5. ProjectGenerated
+    layers.append(proj_dir / "Config" / f"Generated{ini_type}.ini")
+    for _rname, rroot, _opt in proj_restricted:
+        layers.append(rroot / "Config" / f"Generated{ini_type}.ini")
+
+    # 6. CustomConfig
+    if custom_config:
+        layers.append(proj_dir / "Config" / "Custom" / custom_config / f"Default{ini_type}.ini")
+        for _rname, rroot, _opt in proj_restricted:
+            layers.append(rroot / "Config" / "Custom" / custom_config / f"Default{ini_type}.ini")
+
+    # 7-10. Platform layers
+    _expand_engine_plat(lambda p: f"{p}{ini_type}.ini")
+    _expand_project_plat(lambda p: f"{p}{ini_type}.ini")
+    _expand_project_plat(lambda p: f"Generated{p}{ini_type}.ini")
+    if custom_config:
+        _expand_project_plat(lambda p: Path("Custom") / custom_config / f"{p}{ini_type}.ini")
+
+    # 11-13. AppSettings, UserSettings, UserDir (both 'Unreal Engine' and 'UnrealEngine' per ConfigHierarchy.cs:1014-1021)
+    app_settings, user_settings, user_dir = _host_ue_user_config_dirs(host_plat, for_ubt=True)
+    layers.append(app_settings / "Unreal Engine" / "Engine" / "Config" / f"System{ini_type}.ini")
+    layers.append(app_settings / "UnrealEngine" / "Engine" / "Config" / f"System{ini_type}.ini")
+    layers.append(user_settings / "Unreal Engine" / "Engine" / "Config" / f"User{ini_type}.ini")
+    layers.append(user_settings / "UnrealEngine" / "Engine" / "Config" / f"User{ini_type}.ini")
+    layers.append(user_dir / "Unreal Engine" / "Engine" / "Config" / f"User{ini_type}.ini")
+    layers.append(user_dir / "UnrealEngine" / "Engine" / "Config" / f"User{ini_type}.ini")
+
+    # 14. Project/Config/User<Type>.ini (UBT expands {PROJECT} across Restricted per ConfigHierarchy.cs:1200)
+    layers.append(proj_dir / "Config" / f"User{ini_type}.ini")
+    for _rname, rroot, _opt in proj_restricted:
+        layers.append(rroot / "Config" / f"User{ini_type}.ini")
+
+    # 15. Generated / Saved config file (ConfigHierarchy.cs:1255-1281)
+    layers.append(proj_dir / "Saved" / "Config" / ini_plat / f"{ini_type}.ini")
+    return layers
+
+
+def _build_ini_layer_chain(
+    proj_dir: Path,
+    plat: str,
+    ini_type: str,
+    save_plat: Optional[str] = None,
+    include_saved: bool = True,
+    custom_config: Optional[str] = None,
+    host_plat: Optional[str] = None,
+    include_plugin_overrides: bool = True,
+) -> List[Tuple[Path, str]]:
+    """
+    Exact Unreal Engine C++ ConfigHierarchy.h (GConfigLayers x GConfigExpansions) + ConfigContext.cpp precedence:
+      - Layer 0 AbsoluteBase (Engine/Config/Base.ini): mode='raw' (bHandleSymbolCommands=False, ConfigContext.cpp:1137)
+      - Restricted order: NotForLicensees -> NoRedist -> LimitedAccess
+      - Expansions (Standard -> Restricted -> PlatformExtension -> RestrictedPlatformExtension)
+        loop OUTSIDE the IniParentChain platform loop (ConfigContext.cpp:946-991)
+      - Includes CustomConfig (when active via --custom-config / UE_CUSTOM_CONFIG), AppSettingsDir,
+        UserSettingsDir, UserDir, GameDirUser, dynamic ProjectPluginOverrides (mode='dynamic')
+      - Saved layer tagged mode='saved' (bHandleSymbolCommands=False, bIsSavedConfigFile=True,
+        honoring [CurrentIniVersion] Version/Preserve per ConfigContext.cpp:1303-1365).
+    """
+    plat_chain = _resolve_ini_platform_chain(plat, proj_dir)
+    eff_save_plat = save_plat or plat_chain[-1]
+    eng_restricted = [ENGINE_ROOT / "Engine" / "Restricted" / r for r in _RESTRICTED_SUBDIRS]
+    proj_restricted = _restricted_project_dirs(proj_dir)
+
+    layers: List[Tuple[Path, str]] = []
+
+    def _add(p: Path, mode: str = "static"):
+        layers.append((p, mode))
+
+    def _expand_engine_plat(filename_fn):
+        for p in plat_chain:
+            _add(ENGINE_ROOT / "Engine" / "Config" / p / filename_fn(p))
+        for rd in eng_restricted:
+            for p in plat_chain:
+                _add(rd / "Config" / p / filename_fn(p))
+        for p in plat_chain:
+            _add(ENGINE_ROOT / "Engine" / "Platforms" / p / "Config" / filename_fn(p))
+        for rd in eng_restricted:
+            for p in plat_chain:
+                _add(rd / "Platforms" / p / "Config" / filename_fn(p))
+
+    def _expand_project_plat(rel_fn):
+        for p in plat_chain:
+            _add(proj_dir / "Config" / p / rel_fn(p))
+        for _rname, rroot, _opt in proj_restricted:
+            for p in plat_chain:
+                _add(rroot / "Config" / p / rel_fn(p))
+        for p in plat_chain:
+            _add(proj_dir / "Platforms" / p / "Config" / rel_fn(p))
+        for rname, rroot, opt_subdir in proj_restricted:
+            for p in plat_chain:
+                if opt_subdir and rname in ("NoRedist", "LimitedAccess"):
+                    _add(rroot / "Platforms" / p / opt_subdir.rstrip("/") / "Config" / rel_fn(p))
+                else:
+                    _add(rroot / "Platforms" / p / "Config" / rel_fn(p))
+
+    # 1. AbsoluteBase (NoExpand, bHandleSymbolCommands=False per ConfigContext.cpp:1137)
+    _add(ENGINE_ROOT / "Engine" / "Config" / "Base.ini", mode="raw")
+
+    # 2. Base (Standard -> Restricted)
+    _add(ENGINE_ROOT / "Engine" / "Config" / f"Base{ini_type}.ini")
+    for rd in eng_restricted:
+        _add(rd / "Config" / f"Base{ini_type}.ini")
+
+    # 3. BasePlatform
+    _expand_engine_plat(lambda p: f"Base{p}{ini_type}.ini")
+
+    # 4. ProjectDefault (Standard -> Restricted)
+    _add(proj_dir / "Config" / f"Default{ini_type}.ini")
+    for _rname, rroot, _opt in proj_restricted:
+        _add(rroot / "Config" / f"Default{ini_type}.ini")
+
+    # 5. ProjectGenerated (Standard -> Restricted)
+    _add(proj_dir / "Config" / f"Generated{ini_type}.ini")
+    for _rname, rroot, _opt in proj_restricted:
+        _add(rroot / "Config" / f"Generated{ini_type}.ini")
+
+    # 6. CustomConfig (Standard -> Restricted; only when active)
+    if custom_config:
+        _add(proj_dir / "Config" / "Custom" / custom_config / f"Default{ini_type}.ini")
+        for _rname, rroot, _opt in proj_restricted:
+            _add(rroot / "Config" / "Custom" / custom_config / f"Default{ini_type}.ini")
+
+    # 7. EnginePlatform
+    _expand_engine_plat(lambda p: f"{p}{ini_type}.ini")
+
+    # 8. ProjectPlatform
+    _expand_project_plat(lambda p: f"{p}{ini_type}.ini")
+
+    # 9. ProjectPlatformGenerated
+    _expand_project_plat(lambda p: f"Generated{p}{ini_type}.ini")
+
+    # 10. CustomConfigPlatform (only when active)
+    if custom_config:
+        _expand_project_plat(lambda p: Path("Custom") / custom_config / f"{p}{ini_type}.ini")
+
+    # 11-13. AppSettingsDir, UserSettingsDir, UserDir (NoExpand, ConfigHierarchy.h:41-46)
+    app_settings, user_settings, user_dir = _host_ue_user_config_dirs(host_plat)
+    _add(app_settings / "Unreal Engine" / "Engine" / "Config" / f"System{ini_type}.ini")
+    _add(user_settings / "Unreal Engine" / "Engine" / "Config" / f"User{ini_type}.ini")
+    _add(user_dir / "Unreal Engine" / "Engine" / "Config" / f"User{ini_type}.ini")
+
+    # 14. GameDirUser (NoExpand)
+    _add(proj_dir / "Config" / f"User{ini_type}.ini")
+
+    # 15. ProjectPluginOverrides dynamic layer (ConfigContext.cpp:1229-1231 — only when ExistingFile == nullptr)
+    if include_plugin_overrides:
+        _add(proj_dir / "Config" / f"PluginOverride{ini_type}.ini", mode="dynamic")
+
+    # 16. Saved config file (bHandleSymbolCommands=False, bIsSavedConfigFile=True)
+    if include_saved:
+        _add(proj_dir / "Saved" / "Config" / eff_save_plat / f"{ini_type}.ini", mode="saved")
+    return layers
+
+
+def _load_ubt_ini_sections(
+    layers: List[Path],
+    target_sections: Set[str],
+) -> Dict[str, Dict[str, List[str]]]:
+    """
+    Exact mirror of C# UnrealBuildTool ConfigFile.cs:250-470 + ConfigHierarchySection (ConfigHierarchy.cs:60-172):
+      - Line splitting matches C# StreamReader.ReadLine() ONLY ('\\r\\n', '\\n', '\\r' — never '\\v', '\\f', '\\u2028').
+      - Whitespace is ONLY space/tab (' ', '\\t').
+      - Comments are full-line ';' or '//' only (NO inline '//' comment stripping).
+      - Trailing '\\' concatenates the next line directly.
+      - Commands: '+' (Add), '-' (RemoveKeyValue case-insensitive RemoveAll), '!' (RemoveKey), default Set (clears list).
+      - Strips a single matching outer '"' pair only (no escape decoding).
+      - TryGetValue returns vals[0] (first entry).
+    """
+    sections: Dict[str, Dict[str, List[str]]] = {}
+    for ini_path in layers:
+        if not ini_path.is_file():
+            continue
+        raw_lines = re.split(r"\r\n|\n|\r", _read_ubt_ini_text(ini_path))
+        cur_sec = ""
+        idx = 0
+        total = len(raw_lines)
+        while idx < total:
+            line = raw_lines[idx]
+            idx += 1
+            start_idx = 0
+            while start_idx < len(line) and line[start_idx] in _UBT_WS:
+                start_idx += 1
+            if start_idx >= len(line):
+                continue
+            end_idx = len(line)
+            while end_idx > start_idx:
+                if line[end_idx - 1] == "\\":
+                    if idx >= total:
+                        break
+                    line = line + raw_lines[idx]
+                    idx += 1
+                    end_idx = len(line)
+                    continue
+                if line[end_idx - 1] not in _UBT_WS:
+                    break
+                end_idx -= 1
+            if line[start_idx] == ";" or (line[start_idx] == "/" and start_idx + 1 < len(line) and line[start_idx + 1] == "/"):
+                continue
+            if line[start_idx] == "[":
+                if line[end_idx - 1] == "]":
+                    cur_sec = line[start_idx + 1 : end_idx - 1].lower()
+                else:
+                    cur_sec = ""
+                continue
+            if cur_sec not in target_sections:
+                continue
+            eq_idx = line.find("=", start_idx, end_idx)
+            if eq_idx == -1 and line[start_idx] != "!":
+                continue
+            key_start = start_idx
+            action = "set"
+            ch0 = line[key_start]
+            if ch0 in ("+", "-", "!"):
+                action = "add" if ch0 == "+" else ("remove_key" if ch0 == "!" else "remove_val")
+                key_start += 1
+                while key_start < end_idx and line[key_start] in _UBT_WS:
+                    key_start += 1
+            sec_dict = sections.setdefault(cur_sec, {})
+            if action == "remove_key" and eq_idx == -1:
+                # ConfigFile.cs:413 uses C# string.Trim() + InvariantCultureIgnoreCase (ignores U+200B format chars)
+                key = _ubt_norm_key(line[key_start:end_idx].strip())
+                if key:
+                    sec_dict.pop(key, None)
+                continue
+            key_end = eq_idx
+            while key_end > key_start and line[key_end - 1] in _UBT_WS:
+                key_end -= 1
+            if key_start == eq_idx:
+                continue
+            val_start = eq_idx + 1
+            while val_start < end_idx and line[val_start] in _UBT_WS:
+                val_start += 1
+            val_end = end_idx
+            if val_end >= val_start + 2 and line[val_start] == '"' and line[val_end - 1] == '"':
+                val_start += 1
+                val_end -= 1
+            key = _ubt_norm_key(line[key_start:key_end])
+            val = line[val_start:val_end]
+            if action == "remove_key":
+                sec_dict.pop(key, None)
+            elif action == "set":
+                sec_dict[key] = [val]
+            elif action == "add":
+                sec_dict.setdefault(key, []).append(val)
+            elif action == "remove_val":
+                vals = sec_dict.get(key)
+                if vals:
+                    vl = val.lower()
+                    vals[:] = [x for x in vals if x.lower() != vl]
+                    if not vals:
+                        sec_dict.pop(key, None)
+    return sections
+
+
+def _load_ue_ini_sections(
+    layers: List[Tuple[Path, str]],
+    target_sections: Set[str],
+) -> Dict[str, Dict[str, List[str]]]:
+    """
+    Exact Unreal Engine C++ FConfigFile + FConfigSection (TMultiMap) evaluator matching ConfigCacheIni.cpp & Parse.cpp:
+      - mode=='raw': bHandleSymbolCommands=False, is_saved=False (Layer 0 Base.ini, ConsoleVariables.ini, DDPI)
+      - mode=='static': bHandleSymbolCommands=True, is_saved=False (static layers; contribute to CombinedStaticLayers)
+      - mode=='dynamic': bHandleSymbolCommands=True, is_saved=False (PluginOverride<Type>.ini; excluded from CombinedStaticLayers
+        Version check per ConfigContext.cpp:1319, INCLUDED in InMemoryFile Preserve check per ConfigContext.cpp:1350)
+      - mode=='saved': bHandleSymbolCommands=False, is_saved=True (Saved/Config/<Plat>/*.ini):
+        checks [CurrentIniVersion] Version against CombinedStaticLayers (absent Saved Version defaults to -1;
+        present blank Saved Version='' parses via FromString to 0 per ConfigContext.cpp:1303-1315).
+    """
+    watch_sections = set(target_sections) | {"currentiniversion"}
+    sections: Dict[str, Dict[str, List[str]]] = {}
+    static_version_vals: Optional[List[str]] = None
+
+    def _parse_single_file(ini_path: Path, handle_commands: bool) -> List[Tuple[str, str, str, str]]:
+        """Returns ordered (sec, cmd, key, val) records for watched sections in one INI file."""
+        records: List[Tuple[str, str, str, str]] = []
+        cur_sec = ""
+        for raw_ln in _iter_ue_ini_lines(_read_ue_ini_text(ini_path)):
+            ln = raw_ln.rstrip(_UE_ASCII_WS)
+            if not ln:
+                continue
+            if ln.startswith("[") and ln.endswith("]"):
+                cur_sec = ln[1:-1].lower()
+                continue
+            if cur_sec not in watch_sections:
+                continue
+            if ln.startswith(";") or "=" not in ln:
+                continue
+            raw_key, raw_val = ln.split("=", 1)
+            raw_key = raw_key.lstrip(_UE_ASCII_WS)
+            if raw_key.startswith("~"):
+                raw_key = raw_key[1:]
+            if handle_commands:
+                if raw_key and raw_key[0] in ("+", "-", ".", "!", "@", "*", "^"):
+                    cmd = raw_key[0]
+                    raw_key = raw_key[1:]
+                else:
+                    cmd = ""
+            else:
+                cmd = "."
+            key = raw_key.rstrip(_UE_ASCII_WS).lower()
+            val = _parse_ue_quoted_value(raw_val)
+            records.append((cur_sec, cmd, key, val))
+        return records
+
+    for ini_path, mode in layers:
+        if not ini_path.is_file():
+            continue
+        is_saved = (mode == "saved")
+        handle_commands = mode in ("static", "dynamic")
+        records = _parse_single_file(ini_path, handle_commands)
+
+        allowed_saved_sections: Optional[Set[str]] = None
+        if is_saved and static_version_vals:
+            # Mirror ConfigContext.cpp:1303-1365:
+            #   - SourceConfigVersionNum read from CombinedStaticLayers (excludes dynamic PluginOverride)
+            #   - CurrentIniVersion defaults to -1 when Version key is absent; if Version key exists (even blank ''),
+            #     TTypeFromString<int32>::FromString overwrites it with _ue_atoi32(r_val) (0 for blank)
+            #   - PreservedSections read from InMemoryFile (INCLUDES dynamic PluginOverride per line 1350)
+            src_ver = _ue_atoi32(static_version_vals[-1])
+            saved_ver = -1
+            for r_sec, _r_cmd, r_key, r_val in records:
+                if r_sec == "currentiniversion" and r_key == "version":
+                    saved_ver = _ue_atoi32(r_val)
+            if src_ver > saved_ver:
+                in_memory_preserve = sections.get("currentiniversion", {}).get("preserve", [])
+                allowed_saved_sections = {p.lower() for p in in_memory_preserve}
+
+        removed_in_saved: Dict[str, Set[str]] = {}
+        for cur_sec, cmd, key, val in records:
+            if is_saved and allowed_saved_sections is not None and cur_sec not in allowed_saved_sections:
+                continue
+            sec_dict = sections.setdefault(cur_sec, {})
+            if is_saved:
+                sec_removed = removed_in_saved.setdefault(cur_sec, set())
+                if key not in sec_removed:
+                    sec_dict.pop(key, None)
+                    sec_removed.add(key)
+
+            if cmd == "":
+                vals = sec_dict.get(key)
+                if vals:
+                    vals[-1] = val
+                else:
+                    sec_dict[key] = [val]
+            elif cmd == "+":
+                vals = sec_dict.setdefault(key, [])
+                if val not in vals:
+                    vals.append(val)
+            elif cmd == ".":
+                sec_dict.setdefault(key, []).append(val)
+            elif cmd == "-":
+                vals = sec_dict.get(key)
+                if vals:
+                    for idx in range(len(vals) - 1, -1, -1):
+                        if vals[idx] == val:
+                            del vals[idx]
+                            break
+                    if not vals:
+                        sec_dict.pop(key, None)
+            elif cmd in ("!", "^"):
+                sec_dict.pop(key, None)
+            # '@' (ArrayOfStructKey) and '*' (POCArrayOfStructKey) are metadata-only
+
+        # Update CombinedStaticLayers Version snapshot only for non-dynamic, non-saved layers
+        if mode in ("raw", "static"):
+            civ = sections.get("currentiniversion", {})
+            static_version_vals = list(civ["version"]) if civ.get("version") else None
+
+    return {k: v for k, v in sections.items() if k in target_sections}
+
+
+def _check_oodle_strip_contract(
+    proj_dir: Path,
+    plat: str,
+    compile_flags: Dict[str, bool],
+    container_dirs: List[Path],
+    require_existing_container_dirs: bool = False,
+    custom_config: Optional[str] = None,
+    skip_iostore: bool = False,
+) -> List[str]:
+    """
+    Validates the end-to-end Oodle-stripped packaging & runtime contract matching each real UE reader:
+      1. UAT/UBT packaging settings (PackageCompressionFormat, bCompressed, bUseIoStore, bShareMaterialShaderCode,
+         Wasm bCompressContainers) via exact C# UnrealBuildTool ConfigHierarchy (_build_ubt_ini_layer_chain +
+         _load_ubt_ini_sections, including Saved/Config/<Plat>/*.ini and restricted User*.ini, excluding PluginOverride).
+      2. IoStore shader group filtering (bFilterShaderGroupCompression, FilteredShaderGroupCompressionContainers)
+         via exact C++ FConfigCacheIni::LoadExternalIniFile (static C++ hierarchy without Saved).
+      3. Cook-host Recast CVar (ai.nav.NavmeshUseOodleCompression) via exact C++ LoadConsoleVariablesFromINI():
+         host Engine INI -> host Editor INI (with PluginOverride + [CurrentIniVersion] Saved regeneration) ->
+         higher-priority Engine/Config/ConsoleVariables.ini ([Startup], [Startup_<Host>]).
+      4. Fail-closed os.walk container discovery with case-insensitive .utoc/.pak matching,
+         case-insensitive Oodle marker detection, and non-empty container coverage check when staging.
+    """
+    oodle_issues: List[str] = []
+    host_plat = {"linux": "Linux", "darwin": "Mac", "win32": "Windows"}.get(sys.platform, "Linux")
+    host_editor_save_plat = f"{host_plat}Editor"
+    eff_custom_config = (custom_config or os.environ.get("UE_CUSTOM_CONFIG") or "").strip() or None
+
+    # 1. UAT/UBT Packaging settings (CopyBuildToStagingDirectory.Automation.cs + WasmPlatform.Automation.cs)
+    pkg_sec_name = "/script/unrealed.projectpackagingsettings"
+    wasm_sec_name = "/script/wasmtargetplatform.wasmtargetsettings"
+    ubt_game_sec = _load_ubt_ini_sections(
+        _build_ubt_ini_layer_chain(proj_dir, plat, "Game", custom_config=eff_custom_config, host_plat=host_plat),
+        {pkg_sec_name},
+    ).get(pkg_sec_name, {})
+    ubt_wasm_sec = _load_ubt_ini_sections(
+        _build_ubt_ini_layer_chain(proj_dir, plat, "Engine", custom_config=eff_custom_config, host_plat=host_plat),
+        {wasm_sec_name},
+    ).get(wasm_sec_name, {})
+
+    bcomp_parsed = _ubt_try_parse_bool(ubt_game_sec["bcompressed"][0]) if ubt_game_sec.get("bcompressed") else None
+    pkg_compressed = False if bcomp_parsed is None else bcomp_parsed
+    biostore_parsed = _ubt_try_parse_bool(ubt_game_sec["buseiostore"][0]) if ubt_game_sec.get("buseiostore") else None
+    pkg_use_iostore = False if biostore_parsed is None else biostore_parsed
+    pkg_format = ubt_game_sec["packagecompressionformat"][0] if ubt_game_sec.get("packagecompressionformat") else "Oodle"
+
+    bwasm_parsed = _ubt_try_parse_bool(ubt_wasm_sec["bcompresscontainers"][0]) if ubt_wasm_sec.get("bcompresscontainers") else None
+    wasm_compress = True if bwasm_parsed is None else bwasm_parsed
+
+    # bShareMaterialShaderCode is evaluated on the cook-host Editor (ShaderLibraryCooking.cpp:77 -> UProjectPackagingSettings,
+    # C++ FBoolProperty default is false unless set in BaseGame.ini / Game INI hierarchy).
+    host_game_sec = _load_ue_ini_sections(
+        _build_ini_layer_chain(proj_dir, host_plat, "Game", save_plat=host_editor_save_plat, include_saved=True, custom_config=eff_custom_config, host_plat=host_plat),
+        {pkg_sec_name},
+    ).get(pkg_sec_name, {})
+    share_material_shader_code = _ue_fboolproperty_import(host_game_sec["bsharematerialshadercode"][-1]) if host_game_sec.get("bsharematerialshadercode") else False
+
+    format_tokens = [_strip_ini_quotes(tok).lower() for tok in pkg_format.split(",") if _strip_ini_quotes(tok)]
+    uses_oodle_format = (not format_tokens) or ("oodle" in format_tokens)
+    if plat == "Wasm":
+        if wasm_compress and pkg_compressed and uses_oodle_format:
+            oodle_issues.append("Wasm bCompressContainers=True with Oodle format (UBT Engine/Game INI)")
+    else:
+        if pkg_compressed and uses_oodle_format:
+            oodle_issues.append(
+                f"[/Script/UnrealEd.ProjectPackagingSettings] enables bCompressed=True with Oodle in PackageCompressionFormat='{pkg_format}' "
+                "(set PackageCompressionFormat=Zlib or bCompressed=False)"
+            )
+    if skip_iostore or not pkg_use_iostore:
+        oodle_issues.append("IoStore is disabled (-skipiostore or bUseIoStore=False), which is incompatible with bStripOodleData=true")
+    if not share_material_shader_code:
+        oodle_issues.append("bShareMaterialShaderCode=False is incompatible with bStripOodleData=true")
+
+    # 2. IoStore Shader Group Compression (IoStoreShaderLibraryProcessor.cpp::LoadExternalIniFile — static C++ Game INI, no Saved, no PluginOverride)
+    static_ue_game_sec = _load_ue_ini_sections(
+        _build_ini_layer_chain(proj_dir, plat, "Game", include_saved=False, custom_config=eff_custom_config, host_plat=host_plat, include_plugin_overrides=False),
+        {pkg_sec_name},
+    ).get(pkg_sec_name, {})
+    filter_sg_comp = _ue_to_bool(static_ue_game_sec["bfiltershadergroupcompression"][-1]) if static_ue_game_sec.get("bfiltershadergroupcompression") else False
+    filtered_sg_containers = list(static_ue_game_sec.get("filteredshadergroupcompressioncontainers", []))
+    if not filter_sg_comp or any(x for x in filtered_sg_containers):
+        oodle_issues.append(
+            "IoStore shader group compression still uses Oodle (static Game INI; set bFilterShaderGroupCompression=True with empty "
+            "FilteredShaderGroupCompressionContainers in [/Script/UnrealEd.ProjectPackagingSettings])"
+        )
+
+    # 3. Cook-host Recast CVar evaluation matching FConfigCacheIni::LoadConsoleVariablesFromINI():
+    #   1. Engine INI [ConsoleVariables] (ECVF_SetBySystemSettingsIni)
+    #   2. Editor INI [ConsoleVariables] (ECVF_SetBySystemSettingsIni — overrides Engine if present)
+    #   3. Engine/Config/ConsoleVariables.ini [Startup] then [Startup_<Host>] (ECVF_SetByConsoleVariablesIni — highest priority)
+    cvars_ini = ENGINE_ROOT / "Engine" / "Config" / "ConsoleVariables.ini"
+    startup_plat_sec = f"startup_{host_plat.lower()}"
+    cvars_startup_secs = _load_ue_ini_sections([(cvars_ini, "raw")], {"startup", startup_plat_sec})
+    cvar_key = "ai.nav.navmeshuseoodlecompression"
+
+    host_engine_cvars = _load_ue_ini_sections(
+        _build_ini_layer_chain(proj_dir, host_plat, "Engine", save_plat=host_editor_save_plat, include_saved=True, custom_config=eff_custom_config, host_plat=host_plat),
+        {"consolevariables"},
+    ).get("consolevariables", {})
+    host_editor_cvars = _load_ue_ini_sections(
+        _build_ini_layer_chain(proj_dir, host_plat, "Editor", save_plat=host_editor_save_plat, include_saved=True, custom_config=eff_custom_config, host_plat=host_plat),
+        {"consolevariables"},
+    ).get("consolevariables", {})
+    host_navmesh_use_oodle = True
+    if host_engine_cvars.get(cvar_key):
+        host_navmesh_use_oodle = _ue_to_bool(host_engine_cvars[cvar_key][-1])
+    if host_editor_cvars.get(cvar_key):
+        host_navmesh_use_oodle = _ue_to_bool(host_editor_cvars[cvar_key][-1])
+    if cvars_startup_secs.get("startup", {}).get(cvar_key):
+        host_navmesh_use_oodle = _ue_to_bool(cvars_startup_secs["startup"][cvar_key][-1])
+    if cvars_startup_secs.get(startup_plat_sec, {}).get(cvar_key):
+        host_navmesh_use_oodle = _ue_to_bool(cvars_startup_secs[startup_plat_sec][cvar_key][-1])
+    if compile_flags.get("AutoTrim.bCompileRecast", True) and host_navmesh_use_oodle:
+        oodle_issues.append(
+            "Recast navmesh tile-cache compression defaults to Oodle in the host Editor cook while runtime forces Zlib under bStripOodleData=true "
+            "(set ai.nav.NavmeshUseOodleCompression=0 under [ConsoleVariables] in DefaultEngine.ini / DefaultEditor.ini and rebuild any cached navmesh tiles, or disable bCompileRecast)"
+        )
+    if plat == "Win64":
+        oodle_issues.append("Win64 DXIL shader materialization tables use Oodle; set bStripOodleData=false on Win64")
+
+    seen_containers: Set[Path] = set()
+    seen_utoc_containers = 0
+    for cdir in container_dirs:
+        if not cdir.exists() or not cdir.is_dir():
+            if require_existing_container_dirs:
+                oodle_issues.append(f"Container directory does not exist or is not a directory: {cdir}")
+            continue
+        try:
+            # Verify top-level directory itself is readable (os.walk may skip unreadable root via onerror)
+            os.listdir(cdir)
+        except OSError as exc:
+            oodle_issues.append(f"Failed to access container directory {cdir}: {exc}")
+            continue
+
+        def _on_walk_err(exc: OSError):
+            oodle_issues.append(f"Failed to traverse container directory {exc.filename or cdir}: {exc}")
+
+        for dirpath, _dirnames, filenames in os.walk(cdir, onerror=_on_walk_err):
+            for fname in sorted(filenames):
+                fl = fname.lower()
+                if not (fl.endswith(".utoc") or fl.endswith(".pak")):
+                    continue
+                cfile = Path(dirpath) / fname
+                resolved_cf = cfile.resolve()
+                if resolved_cf in seen_containers:
+                    continue
+                seen_containers.add(resolved_cf)
+                if fl.endswith(".utoc"):
+                    seen_utoc_containers += 1
+                try:
+                    if fl.endswith(".utoc"):
+                        raw_hdr = cfile.read_bytes()
+                    else:
+                        # Pak compression method names live in the footer (last 1 KiB)
+                        with cfile.open("rb") as pf:
+                            pf.seek(max(0, cfile.stat().st_size - 1024))
+                            raw_hdr = pf.read(1024)
+                    if b"oodle" in raw_hdr.lower():
+                        oodle_issues.append(f"Container {cfile.name} references Oodle compression")
+                except OSError as exc:
+                    oodle_issues.append(f"Failed to inspect container {cfile} for Oodle compatibility: {exc}")
+
+    if require_existing_container_dirs and not seen_containers and not oodle_issues:
+        oodle_issues.append(
+            f"No staged .utoc or .pak containers found under {', '.join(str(d) for d in container_dirs)} "
+            "(fail-closed — pass the staged platform directory containing Paks)"
+        )
+    elif require_existing_container_dirs and seen_utoc_containers == 0 and not oodle_issues:
+        oodle_issues.append(
+            f"No IoStore .utoc containers found under {', '.join(str(d) for d in container_dirs)} "
+            "(pak-only staging / -skipiostore is incompatible with bStripOodleData=true)"
+        )
+
+    return oodle_issues
+
+
+def verify_staged_containers(
+    uproject_path: Path,
+    staged_dir: Path,
+    receipt_path: Path,
+    platform: Optional[str] = None,
+    json_output: bool = False,
+    custom_config: Optional[str] = None,
+    skip_iostore: bool = False,
+) -> int:
+    """Post-stage soundness gate validating newly staged .utoc/.pak containers when AutoTrim.bStripOodleData=true."""
+    uproject_path = uproject_path.resolve()
+    proj_dir = uproject_path.parent
+    receipt = parse_jsonc(read_text_safe(receipt_path), str(receipt_path))
+    receipt_plat = platform or receipt.get("Platform") or "Wasm"
+    try:
+        plat = normalize_ubt_platform(str(receipt_plat))
+    except SystemExit:
+        plat = "Wasm"
+
+    compile_flags: Dict[str, bool] = {}
+    receipt_strip_oodle = False
+    for prop in receipt.get("AdditionalProperties", []) or []:
+        if not isinstance(prop, dict):
+            continue
+        pname = prop.get("Name")
+        pval = prop.get("Value")
+        if pname == "AutoTrim.bStripOodleData" and isinstance(pval, str):
+            receipt_strip_oodle = pval.strip().lower() in ("true", "1")
+        elif isinstance(pname, str) and pname.startswith("AutoTrim.bCompile") and isinstance(pval, str):
+            compile_flags[pname] = pval.strip().lower() in ("true", "1")
+
+    if not receipt_strip_oodle:
+        if json_output:
+            print(json.dumps({"status": "PASS", "platform": plat, "stripOodleData": False, "stagedDir": str(staged_dir), "issues": []}, indent=2))
+        return EXIT_OK
+
+    issues = _check_oodle_strip_contract(
+        proj_dir=proj_dir,
+        plat=plat,
+        compile_flags=compile_flags,
+        container_dirs=[staged_dir],
+        require_existing_container_dirs=True,
+        custom_config=custom_config,
+        skip_iostore=skip_iostore,
+    )
+    passed = len(issues) == 0
+    if json_output:
+        print(json.dumps({"status": "PASS" if passed else "FAIL", "platform": plat, "stripOodleData": True, "stagedDir": str(staged_dir), "issues": issues}, indent=2))
+        return EXIT_OK if passed else EXIT_SOUNDNESS_ERR
+    if not passed:
+        print(f"FAIL: Post-stage Oodle-strip verification failed for {staged_dir}:", file=sys.stderr)
+        for iss in issues:
+            print(f"  - {iss}", file=sys.stderr)
+        return EXIT_SOUNDNESS_ERR
+    print(f"PASS: Staged containers under {staged_dir} satisfy bStripOodleData=true contract.")
+    return EXIT_OK
+
+
 def verify_cooked_dependencies(
     uproject_path: Path,
     cooked_dir: Path,
@@ -7189,6 +8251,8 @@ def verify_cooked_dependencies(
     platform: Optional[str] = None,
     json_output: bool = False,
     cli_build_as_library: bool = False,
+    custom_config: Optional[str] = None,
+    skip_iostore: bool = False,
 ) -> int:
     """
     Post-cook soundness gate:
@@ -7252,8 +8316,9 @@ def verify_cooked_dependencies(
                         enabled_plugins.add(ups[0].stem)
                         break
 
-    # Parse UEBuildTarget.cs AdditionalProperties (AutoTrim.LinkedModules + AutoTrim.bCompile* + AutoTrim.bBuildAsLibrary)
+    # Parse UEBuildTarget.cs AdditionalProperties (AutoTrim.LinkedModules + AutoTrim.bCompile* + AutoTrim.bBuildAsLibrary + AutoTrim.bStripOodleData)
     receipt_build_as_library = bool(cli_build_as_library)
+    receipt_strip_oodle = False
     for prop in receipt.get("AdditionalProperties", []) or []:
         if not isinstance(prop, dict):
             continue
@@ -7266,6 +8331,8 @@ def verify_cooked_dependencies(
                     linked_modules.add(ms)
         elif pname == "AutoTrim.bBuildAsLibrary" and isinstance(pval, str):
             receipt_build_as_library = pval.strip().lower() in ("true", "1")
+        elif pname == "AutoTrim.bStripOodleData" and isinstance(pval, str):
+            receipt_strip_oodle = pval.strip().lower() in ("true", "1")
         elif isinstance(pname, str) and pname.startswith("AutoTrim.bCompile") and isinstance(pval, str):
             compile_flags[pname] = pval.strip().lower() in ("true", "1")
 
@@ -7461,6 +8528,28 @@ def verify_cooked_dependencies(
         coverage_summary = f"{asset_count} project/plugin packages verified (Zen IoStore; ReferencedSet.txt not found)"
     else:
         coverage_summary = f"{asset_count} loose cooked .uasset/.umap files verified"
+
+    # When bStripOodleData=true in the Shipping receipt, verify effective section-scoped packaging settings
+    # (Game INI hierarchy separate from Engine INI hierarchy), shader storage modes, Recast tile-cache parity,
+    # and any cooked/staged containers.
+    if receipt_strip_oodle:
+        oodle_issues = _check_oodle_strip_contract(
+            proj_dir=proj_dir,
+            plat=plat,
+            compile_flags=compile_flags,
+            container_dirs=[cooked_dir],
+            custom_config=custom_config,
+            skip_iostore=skip_iostore,
+        )
+        for oissue in oodle_issues:
+            missing.append({
+                "module": "OodleDataCompression",
+                "owner": "Engine",
+                "reason": oissue,
+                "sampleAsset": str(proj_dir / "Config" / "DefaultGame.ini"),
+                "fixCap": None,
+                "fixPlugin": None,
+            })
 
     dyn = _scan_source_dynamic_loads_fast(proj_dir, plat)
     active_cfg = resolve_active_config_path(proj_dir)
@@ -9239,7 +10328,10 @@ def main():
     ap.add_argument("--write-ubt-profile", action="store_true", help="Also overwrite <Project>/Config/TrimProfiles/Auto<Platform>Minimal.json during Tier 1 --out builds")
     ap.add_argument("--no-write-ubt-profile", action="store_true", help="Backwards-compatible no-op (Tier 1 builds do not overwrite project UBT profiles unless --write-ubt-profile is passed)")
     ap.add_argument("--verify-cooked", help="Post-cook soundness gate: verify cooked /Script/<Module> imports under this directory against --receipt (exits 4 on failure)")
-    ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked")
+    ap.add_argument("--verify-staged", help="Post-stage container soundness gate: verify staged .utoc/.pak containers under this directory against --receipt (exits 4 on failure)")
+    ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked / --verify-staged")
+    ap.add_argument("--custom-config", default=None, help="Optional Unreal -CustomConfig=<Name> overlay for INI verification (defaults to UE_CUSTOM_CONFIG env var if set)")
+    ap.add_argument("--skip-iostore", action="store_true", help="Indicates UAT -skipiostore was passed (causes Oodle-stripped verification to fail closed)")
     ap.add_argument("--verify-matrix", action="store_true", help="CI check: compile all-off, all-on, 7x 1-off, and 7x 1-on core #ifdef combinations (16 builds) for --target")
     ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default=None, help="Tier 1 core runtime: pbr | scene (or 'all' with --verify-matrix; defaults to Config Tier1Runtime or 'pbr')")
     ap.add_argument("--web-backend", choices=(*VALID_WEB_BACKENDS, "all"), default=None, help="Tier 1 scene Web graphics backend: auto (WebGPU default + WebGL2 fallback) | webgpu | webgl2 (or 'all' with --verify-matrix; default: auto)")
@@ -9267,6 +10359,20 @@ def main():
     if args.explain and not args.uproject:
         sys.exit(cmd_explain_capability(args.explain, None, json_output=args.json_output))
 
+    if args.verify_staged:
+        if not args.uproject or not args.receipt:
+            ap.error("--verify-staged requires both <Game.uproject> and --receipt <TargetOrJsonExport>")
+        rc = verify_staged_containers(
+            Path(args.uproject),
+            Path(args.verify_staged),
+            Path(args.receipt),
+            platform=args.platform,
+            json_output=args.json_output,
+            custom_config=args.custom_config,
+            skip_iostore=bool(args.skip_iostore),
+        )
+        sys.exit(rc)
+
     if args.verify_cooked:
         if not args.uproject or not args.receipt:
             ap.error("--verify-cooked requires both <Game.uproject> and --receipt <TargetOrJsonExport>")
@@ -9277,6 +10383,8 @@ def main():
             platform=args.platform,
             json_output=args.json_output,
             cli_build_as_library=bool(args.build_as_library),
+            custom_config=args.custom_config,
+            skip_iostore=bool(args.skip_iostore),
         )
         sys.exit(rc)
 

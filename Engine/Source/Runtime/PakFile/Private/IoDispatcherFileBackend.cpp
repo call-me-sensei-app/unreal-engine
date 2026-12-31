@@ -1783,13 +1783,16 @@ void FFileIoStore::ScatterBlock(FFileIoStoreCompressedBlock* CompressedBlock, bo
 			}
 		}
 
-		for (FFileIoStoreBlockScatter& Scatter : CompressedBlock->ScatterList)
+		if (!CompressedBlock->bFailed)
 		{
-			if (Scatter.Size)
+			for (FFileIoStoreBlockScatter& Scatter : CompressedBlock->ScatterList)
 			{
-				check(Scatter.DstOffset + Scatter.Size <= Scatter.Request->GetBuffer().DataSize());
-				check(Scatter.SrcOffset + Scatter.Size <= CompressedBlock->UncompressedSize);
-				FMemory::Memcpy(Scatter.Request->GetBuffer().Data() + Scatter.DstOffset, UncompressedBuffer + Scatter.SrcOffset, Scatter.Size);
+				if (Scatter.Size)
+				{
+					check(Scatter.DstOffset + Scatter.Size <= Scatter.Request->GetBuffer().DataSize());
+					check(Scatter.SrcOffset + Scatter.Size <= CompressedBlock->UncompressedSize);
+					FMemory::Memcpy(Scatter.Request->GetBuffer().Data() + Scatter.DstOffset, UncompressedBuffer + Scatter.SrcOffset, Scatter.Size);
+				}
 			}
 		}
 	}

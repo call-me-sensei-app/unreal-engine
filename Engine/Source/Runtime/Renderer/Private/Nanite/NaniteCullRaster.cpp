@@ -4228,6 +4228,9 @@ TUniquePtr< IRenderer > IRenderer::Create(
 	const FRDGTextureRef	PrevHZB,
 	FVirtualShadowMapArray*	VirtualShadowMapArray )
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return nullptr;
+#else
 	return MakeUnique< FRenderer >(
 		GraphBuilder,
 		Scene,
@@ -4239,6 +4242,7 @@ TUniquePtr< IRenderer > IRenderer::Create(
 		ViewRect,
 		PrevHZB,
 		VirtualShadowMapArray );
+#endif
 }
 
 FRenderer::FRenderer(

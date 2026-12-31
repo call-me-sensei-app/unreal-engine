@@ -4185,7 +4185,12 @@ public:
 			// Decrypt and Uncompress from memory to memory.
 			int64 EncryptionSize = EncryptionPolicy::AlignReadRequest(CompressedSize);
 			EncryptionPolicy::DecryptBlock(CompressedBuffer, EncryptionSize, EncryptionKeyGuid);
-			FCompression::UncompressMemory(CompressionFormat, UncompressedBuffer, UncompressedSize, CompressedBuffer, CompressedSize);
+			const bool bUncompressed = FCompression::UncompressMemory(CompressionFormat, UncompressedBuffer, UncompressedSize, CompressedBuffer, CompressedSize);
+			if (UNLIKELY(!bUncompressed))
+			{
+				LowLevelFatalError(TEXT("FPakUncompressTask: Failed to decompress pak block (Format=%s, CompressedSize=%d, UncompressedSize=%d). Ensure content compression format is supported by this target."),
+					*CompressionFormat.ToString(), CompressedSize, UncompressedSize);
+			}
 			if (CopyOut)
 			{
 				FMemory::Memcpy(CopyOut, UncompressedBuffer + CopyOffset, CopyLength);

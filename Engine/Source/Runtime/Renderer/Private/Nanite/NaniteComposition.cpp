@@ -296,6 +296,9 @@ void EmitDepthTargets(
 	FRDGTextureRef FirstStageDepthBuffer
 )
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	LLM_SCOPE_BYTAG(Nanite);
 	RDG_EVENT_SCOPE(GraphBuilder, "Nanite::EmitDepthTargets");
 
@@ -575,6 +578,7 @@ void EmitDepthTargets(
 			AddResummarizeHTilePass(GraphBuilder, FirstStageDepthBuffer);
 		}
 	}
+#endif
 }
 
 FCustomDepthContext InitCustomDepthStencilContext(

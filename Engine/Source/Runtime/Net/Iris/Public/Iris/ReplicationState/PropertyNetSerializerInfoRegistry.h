@@ -266,6 +266,10 @@ UE::Net::FPropertyNetSerializerInfoRegistry::Unregister(&GetPropertyNetSerialize
 #endif
 
 // Implement minimal required delegates for a NetSerializer
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+#define UE_NET_IMPLEMENT_NETSERIALIZER_REGISTRY_DELEGATES(Name) \
+struct F##Name##NetSerializerRegistryDelegates {};
+#else
 #define UE_NET_IMPLEMENT_NETSERIALIZER_REGISTRY_DELEGATES(Name) \
 struct F##Name##NetSerializerRegistryDelegates : protected UE::Net::FNetSerializerRegistryDelegates \
 { \
@@ -273,12 +277,18 @@ struct F##Name##NetSerializerRegistryDelegates : protected UE::Net::FNetSerializ
 	virtual void OnPreFreezeNetSerializerRegistry() override { UE_NET_REGISTER_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_NAME_##Name); } \
 }; \
 static F##Name##NetSerializerRegistryDelegates Name##NetSerializerRegistryDelegates;
+#endif
 
 // Utility that can be used to forward serialization of a Struct to a specific NetSerializer
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+#define UE_NET_IMPLEMENT_FORWARDING_NETSERIALIZER_AND_REGISTRY_DELEGATES(Name, SerializerName) \
+	struct F##Name##NetSerializerRegistryDelegates {};
+#else
 #define UE_NET_IMPLEMENT_FORWARDING_NETSERIALIZER_AND_REGISTRY_DELEGATES(Name, SerializerName) \
 	static const FName PropertyNetSerializerRegistry_NAME_##Name( UE_STRINGIZE(Name) ); \
 	UE_NET_IMPLEMENT_NAMED_STRUCT_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_NAME_##Name, SerializerName); \
 	UE_NET_IMPLEMENT_NETSERIALIZER_REGISTRY_DELEGATES(Name)
+#endif
 
 // Implement FPropertyNetSerializerInfo for cases where LastResortPropertyNetSerializer is needed for struct with custom serialization. You need to pass an FName as StructName. Optionally pass FLastResortPropertyNetSerializerUserOptions.
 #define UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_INFO(StructName, ... /* FLastResortPropertyNetSerializerUserOptions instance */) \
@@ -296,15 +306,25 @@ const UE::Net::FPropertyNetSerializerInfo& GetPropertyNetSerializerInfo_##Struct
  * Utility that can be used to forward serialization of a Struct to a last resort net serializer. Optionally pass FLastResortPropertyNetSerializerUserOptions.
  * Example: UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES(MyStruct, {.MaxQuantizedSizeBits = 32767, .CreateAndRegisterReplicationFragmentFunction = CreateAndRegisterMyStructReplicationFragment})
  */
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+#define UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES(Name, ... /* FLastResortPropertyNetSerializerUserOptions instance */) \
+	struct F##Name##NetSerializerRegistryDelegates {};
+#else
 #define UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES(Name, ... /* FLastResortPropertyNetSerializerUserOptions instance */) \
 	UE_NET_IS_DECLARED_TYPE(Name); \
 	static const FName PropertyNetSerializerRegistry_NAME_##Name( UE_STRINGIZE(Name) ); \
 	UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_NAME_##Name __VA_OPT__(,) __VA_ARGS__) \
 	UE_NET_IMPLEMENT_NETSERIALIZER_REGISTRY_DELEGATES(Name)
+#endif
 
 // Utility that can be used to forward serialization of a Struct to a last resort net serializer with a maximum quantized size
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+#define UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES_WITH_SIZE_OVERRIDE(Name, MaxBits) \
+	struct F##Name##NetSerializerRegistryDelegates {};
+#else
 #define UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_AND_REGISTRY_DELEGATES_WITH_SIZE_OVERRIDE(Name, MaxBits) \
 	UE_NET_IS_DECLARED_TYPE(Name); \
 	static const FName PropertyNetSerializerRegistry_NAME_##Name( UE_STRINGIZE(Name) ); \
 	UE_NET_IMPLEMENT_NAMED_STRUCT_LASTRESORT_NETSERIALIZER_INFO_WITH_SIZE_OVERRIDE(PropertyNetSerializerRegistry_NAME_##Name, MaxBits); \
 	UE_NET_IMPLEMENT_NETSERIALIZER_REGISTRY_DELEGATES(Name)
+#endif

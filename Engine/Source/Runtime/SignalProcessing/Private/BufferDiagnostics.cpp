@@ -207,11 +207,13 @@ namespace BufferDiagnosticsPrivate
 {
 	static void HandleDiagnosticsCmd(const TArray<FString>& InArgs, FOutputDevice& InDevice);
 
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
 	// Handle the enabling diagnostics.
 	FAutoConsoleCommandWithArgsAndOutputDevice CmdBufferDiagnostics(
 		TEXT("au.debug.bufferdiagnostics"),
 		TEXT("Enables per buffer sample diagnostics (Nans/denorms/Infs)"),
 		FConsoleCommandWithArgsAndOutputDeviceDelegate::CreateStatic(HandleDiagnosticsCmd));
+#endif
 	
 	using namespace Audio;
 	

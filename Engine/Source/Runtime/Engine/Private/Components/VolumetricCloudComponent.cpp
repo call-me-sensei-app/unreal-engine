@@ -92,6 +92,7 @@ void UVolumetricCloudComponent::CreateRenderState_Concurrent(FRegisterComponentC
 		bHidden = true;
 	}
 
+#if !defined(UE_COMPILE_VOLUMETRIC_CLOUDS) || UE_COMPILE_VOLUMETRIC_CLOUDS
 	if (GetVisibleFlag() && !bHidden &&
 		ShouldComponentAddToScene() && ShouldRender() && IsRegistered() && (GetOuter() == NULL || !GetOuter()->HasAnyFlags(RF_ClassDefaultObject)))
 	{
@@ -99,6 +100,7 @@ void UVolumetricCloudComponent::CreateRenderState_Concurrent(FRegisterComponentC
 		VolumetricCloudSceneProxy = new FVolumetricCloudSceneProxy(this);
 		GetWorld()->Scene->AddVolumetricCloud(VolumetricCloudSceneProxy);
 	}
+#endif
 
 }
 

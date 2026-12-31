@@ -79,7 +79,11 @@ static FAutoConsoleVariableRef NavmeshVarGenerateDebugTileOnly(TEXT("ai.nav.GNav
 #endif //RECAST_INTERNAL_DEBUG_DATA
 
 // Hotfixing this flag without rebuilding the data will cause decompression errors, equivalent to not having prebuilt navmesh data at all.
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+static bool GNavmeshUseOodleCompression = false;
+#else
 static bool GNavmeshUseOodleCompression = true;
+#endif
 static FAutoConsoleVariableRef NavmeshVarOodleCompression(TEXT("ai.nav.NavmeshUseOodleCompression"), GNavmeshUseOodleCompression, TEXT("Use Oodle for run-time tile cache compression/decompression. Optimized for size in editor, optimized for speed in standalone."), ECVF_Default);
 
 namespace UE::NavMesh::Private
@@ -1614,6 +1618,7 @@ struct FTileCacheCompressor : public dtTileCacheCompressor
 		uint8* DataPtr = compressed + HeaderSize;		
 		int32 DataSize = maxCompressedSize - HeaderSize;
 
+#if !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 		if (GNavmeshUseOodleCompression)
 		{
 			const int64 CompressedSize = FOodleDataCompression::CompressParallel((void*)DataPtr, DataSize, (const void*)buffer, bufferSize, GNavmeshTileCacheCompressor, GNavmeshTileCacheCompressionLevel);
@@ -1628,6 +1633,7 @@ struct FTileCacheCompressor : public dtTileCacheCompressor
 			}
 		}
 		else
+#endif
 		{
 			if (FCompression::CompressMemory(NAME_Zlib, (void*)DataPtr, DataSize, (const void*)buffer, bufferSize, COMPRESS_BiasMemory))
 			{
@@ -1653,6 +1659,7 @@ struct FTileCacheCompressor : public dtTileCacheCompressor
 		const uint8* DataPtr = compressed + HeaderSize;		
 		const int32 DataSize = compressedSize - HeaderSize;
 
+#if !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 		if (GNavmeshUseOodleCompression)
 		{
 			if (FOodleDataCompression::Decompress((void*)buffer, DataHeader.UncompressedSize, (const void*)DataPtr, DataSize))
@@ -1666,6 +1673,7 @@ struct FTileCacheCompressor : public dtTileCacheCompressor
 			}
 		}
 		else
+#endif
 		{
 			if (FCompression::UncompressMemory(NAME_Zlib, (void*)buffer, DataHeader.UncompressedSize, (const void*)DataPtr, DataSize))
 			{

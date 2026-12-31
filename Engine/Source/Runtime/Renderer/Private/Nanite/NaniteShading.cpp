@@ -1890,6 +1890,9 @@ void DispatchBasePass(
 	const FRasterResults& RasterResults
 )
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	checkSlow(DoesPlatformSupportNanite(GMaxRHIShaderPlatform));
 
 	LLM_SCOPE_BYTAG(Nanite);
@@ -2160,6 +2163,7 @@ void DispatchBasePass(
 	}
 
 	ExtractShadingDebug(GraphBuilder, View, Binning, ShadingCommands.MaxShadingBin + 1, ShadingCommands.MaxShadingGroup + 1);
+#endif
 }
 
 FShadeBinning ShadeBinning(

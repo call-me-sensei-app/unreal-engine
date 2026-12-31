@@ -86,6 +86,7 @@ FAutoConsoleVariableRef CVarForceAudioLinkOnAllSources(
 	ECVF_Default);
 
 static uint32 AudioMixerSourceFadeMinCVar = 512;
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 static FAutoConsoleCommand GSetAudioMixerSourceFadeMin(
 	TEXT("au.SourceFadeMin"),
 	TEXT("Sets the length (in samples) of minimum fade when a sound source is stopped. Must be divisible by 4 (vectorization requirement). Ignored for some procedural source types. (Default: 512, Min: 4). \n"),
@@ -100,6 +101,7 @@ static FAutoConsoleCommand GSetAudioMixerSourceFadeMin(
 		}
 	)
 );
+#endif
 
 #if ENABLE_AUDIO_DEBUG
 static float RelativeRenderCostLogThresholdCVar = -1.f;

@@ -31,6 +31,12 @@ using UnrealBuildTool;
 
 			PublicSystemIncludePaths.Add(IncludeDirectory);
 
+			// Cross-platform opt-in: skip linking liboo2core* (or Wasm OodleStub) when the target uses Zlib or uncompressed containers.
+			if (Target.bStripOodleData || (Target.Platform == UnrealTargetPlatform.Wasm && Target.WasmPlatform.bStripOodleData))
+			{
+				return;
+			}
+
 			string ReleaseLib = null;
 			string DebugLib = null;
 			string PlatformDir = Target.Platform.ToString();

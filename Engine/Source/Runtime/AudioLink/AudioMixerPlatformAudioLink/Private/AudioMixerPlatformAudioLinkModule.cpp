@@ -15,17 +15,27 @@ public:
 	{
 		IAudioDeviceModule::StartupModule();
 
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		FModuleManager::Get().LoadModuleChecked(TEXT("AudioMixerCore"));
+#endif
 	}
 
 	virtual FAudioDevice* CreateAudioDevice() override
 	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		return new Audio::FMixerDevice(CreateAudioMixerPlatformInterface());
+#else
+		return nullptr;
+#endif
 	}
 
 	virtual Audio::IAudioMixerPlatformInterface* CreateAudioMixerPlatformInterface() override
 	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		return new Audio::FAudioMixerPlatformAudioLink();
+#else
+		return nullptr;
+#endif
 	}
 };
 

@@ -24,7 +24,9 @@
 #include "ProfilingDebugging/ScopedTimers.h"
 #include "UObject/UE5MainStreamObjectVersion.h"
 #include "UObject/FortniteMainBranchObjectVersion.h"
+#if WITH_EDITOR && (!defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE)
 #include "LandscapeProxy.h"
+#endif
 #include "Engine/LevelStreaming.h"
 
 #include "WorldPartition/WorldPartitionRuntimeCell.h"
@@ -1999,7 +2001,11 @@ void UWorldPartition::Tick(float DeltaSeconds)
 			FBox AllActorsBounds(ForceInit);
 			for (FActorDescContainerInstanceCollection::TConstIterator<> Iterator(this); Iterator; ++Iterator)
 			{
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 				if (Iterator->GetActorDesc()->GetIsSpatiallyLoadedRaw() || Iterator->GetActorNativeClass()->IsChildOf<ALandscapeProxy>())
+#else
+				if (Iterator->GetActorDesc()->GetIsSpatiallyLoadedRaw())
+#endif
 				{
 					const FBox EditorBounds = Iterator->GetEditorBounds();
 					if (EditorBounds.IsValid)

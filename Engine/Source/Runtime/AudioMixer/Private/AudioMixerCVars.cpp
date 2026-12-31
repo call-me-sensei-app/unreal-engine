@@ -18,7 +18,7 @@ namespace AudioMixerCVars
 		TEXT("0: Disabled, 1: Enabled"),
 		ECVF_SaveForNextBoot);
 
-#if ENABLE_AUDIO_DEBUG
+#if ENABLE_AUDIO_DEBUG && (!defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER)
 	FAutoConsoleCommand AudioRenderSchedulerDumpCmd(
 		TEXT("au.RenderScheduler.dump"),
 		TEXT("Dump the internal state of audio render scheduler to the log."),

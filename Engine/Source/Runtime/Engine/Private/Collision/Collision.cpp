@@ -18,8 +18,10 @@
 #include "PhysicsEngine/BodySetup.h"
 #include "PhysicsEngine/PhysicsSettings.h"
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 // TEMP until crash is fixed in IsCollisionEnabled().
 #include "LandscapeHeightfieldCollisionComponent.h"
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 // FCollisionQueryFlag
@@ -944,15 +946,17 @@ namespace CollisionResponseConsoleCommands
 		FCollisionResponseTemplate Template;
 		if (UCollisionProfile::Get()->GetProfileTemplate(ProfileToCheck, Template))
 		{
-			for (TObjectIterator<UPrimitiveComponent> Iter(RF_NoFlags, /*ExclusionFlags*/ EInternalObjectFlags::None); Iter; ++Iter)
+			for (TObjectIterator<UPrimitiveComponent> Iter(RF_ClassDefaultObject, /*ExclusionFlags*/ EInternalObjectFlags::None); Iter; ++Iter)
 			{
 				UPrimitiveComponent* Comp = *Iter;
 				
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 				// TEMP CRASH WORKAROUND: IsCollisionEnabled() fails on ULandscapeComponent CDO.
 				if (Cast<ULandscapeHeightfieldCollisionComponent>(Comp))
 				{
 					continue;
 				}
+#endif
 
 				if (IsQueryCollisionEnabled(Comp))
 				{

@@ -689,11 +689,27 @@ public:
 	virtual void StartupModule() override
 	{
 		IAudioDeviceModule::StartupModule();
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		FModuleManager::Get().LoadModuleChecked(TEXT("AudioMixerCore"));
+#endif
 	}
 
-	virtual FAudioDevice* CreateAudioDevice() override { return new Audio::FMixerDevice(new Audio::FMixerPlatformWebAudio()); }
-	virtual Audio::IAudioMixerPlatformInterface* CreateAudioMixerPlatformInterface() override { return new Audio::FMixerPlatformWebAudio(); }
+	virtual FAudioDevice* CreateAudioDevice() override
+	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
+		return new Audio::FMixerDevice(new Audio::FMixerPlatformWebAudio());
+#else
+		return nullptr;
+#endif
+	}
+	virtual Audio::IAudioMixerPlatformInterface* CreateAudioMixerPlatformInterface() override
+	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
+		return new Audio::FMixerPlatformWebAudio();
+#else
+		return nullptr;
+#endif
+	}
 };
 
 IMPLEMENT_MODULE(FAudioMixerModuleWebAudio, AudioMixerWebAudio);

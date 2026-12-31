@@ -10,29 +10,33 @@ public class UEJpegComp : ModuleRules
 		Type = ModuleType.External;
 
 		bool bWithLib = false;
-		if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.Architecture != UnrealArch.Arm64)
+		bool bStripOodle = Target.bStripOodleData || (Target.Platform == UnrealTargetPlatform.Wasm && Target.WasmPlatform.bStripOodleData);
+		if (!bStripOodle)
 		{
-			string LibPath = Path.Combine(ModuleDirectory, "Lib");
-			PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_w64.lib"));
-			bWithLib = true;
-		}
-		if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.Architecture == UnrealArch.Arm64)
-		{
-			string LibPath = Path.Combine(ModuleDirectory, "Lib");
-			PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_warm64.lib"));
-			bWithLib = true;
-		}
-		else if (Target.Platform == UnrealTargetPlatform.Mac)
-		{
-			string LibPath = Path.Combine(ModuleDirectory, "Lib");
-			PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_mac.a"));
-			bWithLib = true;
-		}
-		else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Unix))
-		{
-			string LibPath = Path.Combine(ModuleDirectory, "Lib/Unix", Target.Architecture.LinuxName);
-			PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_linux.a"));
-			bWithLib = true;
+			if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.Architecture != UnrealArch.Arm64)
+			{
+				string LibPath = Path.Combine(ModuleDirectory, "Lib");
+				PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_w64.lib"));
+				bWithLib = true;
+			}
+			else if (Target.Platform == UnrealTargetPlatform.Win64 && Target.WindowsPlatform.Architecture == UnrealArch.Arm64)
+			{
+				string LibPath = Path.Combine(ModuleDirectory, "Lib");
+				PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_warm64.lib"));
+				bWithLib = true;
+			}
+			else if (Target.Platform == UnrealTargetPlatform.Mac)
+			{
+				string LibPath = Path.Combine(ModuleDirectory, "Lib");
+				PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_mac.a"));
+				bWithLib = true;
+			}
+			else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Unix))
+			{
+				string LibPath = Path.Combine(ModuleDirectory, "Lib/Unix", Target.Architecture.LinuxName);
+				PublicAdditionalLibraries.Add(Path.Combine(LibPath, "uejpeg_linux.a"));
+				bWithLib = true;
+			}
 		}
 
 		if (bWithLib)

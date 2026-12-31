@@ -858,7 +858,11 @@ FRHIShader* FShaderMapResource_InlineCode::CreateRHIShaderOrCrash(int32 ShaderIn
 	{
 		void* UncompressedCode = MemStack.Alloc(UncompressedSize, 16);
 		bool bSucceed = FCompression::UncompressMemory(GetShaderCompressionFormat(), UncompressedCode, UncompressedSize, ShaderCode.GetData(), ShaderCode.GetSize());
-		check(bSucceed);
+		if (UNLIKELY(!bSucceed))
+		{
+			UE_LOGF(LogShaders, Fatal, "FShaderMapResourceCode: Failed to decompress inline shader (%d -> %d bytes, Format=%ls). Ensure cooked shaders do not rely on stripped compression formats.",
+				(int32)ShaderCode.GetSize(), UncompressedSize, *GetShaderCompressionFormat().ToString());
+		}
 		ShaderCodeView = MakeArrayView(reinterpret_cast<const uint8*>(UncompressedCode), UncompressedSize);
 	}
 

@@ -86,10 +86,12 @@ bool GLandscapeCollisionSkipDDC = true;
 // Callback to flag scene proxy as dirty when cvars changes
 static void OnCVarLandscapeShowCollisionMeshChanged(IConsoleVariable*)
 {
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	for (ULandscapeHeightfieldCollisionComponent* LandscapeHeightfieldCollisionComponent : TObjectRange<ULandscapeHeightfieldCollisionComponent>(RF_ClassDefaultObject | RF_ArchetypeObject, EInternalObjectFlags::Garbage))
 	{
 		LandscapeHeightfieldCollisionComponent->MarkRenderStateDirty();
 	}
+#endif
 }
 
 static TAutoConsoleVariable<int32> CVarLandscapeCollisionMeshShow(

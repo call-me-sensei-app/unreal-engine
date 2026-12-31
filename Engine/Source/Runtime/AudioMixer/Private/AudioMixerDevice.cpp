@@ -302,6 +302,7 @@ namespace Audio
 		return AudioDeviceManager ? static_cast<FMixerDevice*>(AudioDeviceManager->GetAudioDeviceRaw(InDeviceID)) : nullptr;
 	}
 
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 	static FAutoConsoleCommand DumpSubmixCmd(
 		TEXT("au.submix.drawgraph"),
 		TEXT("Draws the submix hierarchy for this world to the debug output"),
@@ -316,6 +317,7 @@ namespace Audio
 			}
 		})
 	);
+#endif
 	
 	static void DrawSubmixHierarchy(USoundSubmixBase* InSubmix, const TSharedPtr<Audio::FMixerSubmix, ESPMode::ThreadSafe> InInstance, const FMixerDevice* InDevice, int32 InIdent, FOutputDevice& Ar, const TCHAR* GroupingText)
 	{
@@ -466,6 +468,7 @@ namespace Audio
 		}
 	}
 
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 	static FAutoConsoleCommand SubmixSoloCmd(
 		TEXT("au.submix.solo"),
 		TEXT("Toggle solo on a submix by name. Soloed submix is audible, all others are silenced. Usage: au.submix.solo <SubmixName>"),
@@ -509,6 +512,7 @@ namespace Audio
 
 			Debugger.ToggleMuteSubmix(FName(InArgs[0]));
 		}));
+#endif
         
 #endif // ENABLE_AUDIO_DEBUG
 

@@ -38,7 +38,9 @@
 #include "PhysicalMaterials/PhysicalMaterial.h"
 #include "Components/DecalComponent.h"
 #include "Components/ForceFeedbackComponent.h"
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 #include "LandscapeProxy.h"
+#endif
 #include "Logging/MessageLog.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
 #include "PhysicsEngine/PhysicsSettings.h"

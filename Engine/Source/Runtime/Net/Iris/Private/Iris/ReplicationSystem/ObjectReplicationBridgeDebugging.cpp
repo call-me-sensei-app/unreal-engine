@@ -477,6 +477,7 @@ void FilterRootObjectArray(TArray<FRootObjectData>& RootObjects, TConstArrayView
 // --------------------------------------------------------------------------------------------------------------------------------------------
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintDynamicFilterConfig(
 	TEXT("Net.Iris.PrintDynamicFilterClassConfig"), 
 	TEXT("Prints the dynamic filter config of each class to LogIrisFilterConfig. Classes with their own filter config come first, then classes that took their filter from a super class or the default spatial filter.")
@@ -527,6 +528,7 @@ FAutoConsoleCommand ObjectBridgePrintDynamicFilterConfigIssues(
 	const EDynamicFilterPrintTraits PrintTraits = EDynamicFilterPrintTraits::IssueDetection | FindDynamicFilterPrintTraitsFromArgs(Args);
 	ObjectBridge->PrintDynamicFilterClassConfig(static_cast<uint32>(PrintTraits));
 }));
+#endif
 
 void UObjectReplicationBridge::PrintDynamicFilterClassConfig(uint32 ArgTraits)
 {
@@ -778,6 +780,7 @@ void UObjectReplicationBridge::PrintDynamicFilterClassConfig(uint32 ArgTraits)
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintReplicatedObjects(
 	TEXT("Net.Iris.PrintReplicatedObjects"), 
 	TEXT("Prints all objects registered for replication, regardless of filtering or relevancy.")
@@ -801,6 +804,7 @@ FAutoConsoleCommand ObjectBridgePrintReplicatedObjects(
 		}
 	}
 }));
+#endif
 
 void UObjectReplicationBridge::PrintReplicatedObjects(uint32 ArgTraits, TConstArrayView<FNetRefHandle> ObjectsToPrint) const
 {
@@ -843,6 +847,7 @@ void UObjectReplicationBridge::PrintReplicatedObjects(uint32 ArgTraits, TConstAr
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintRelevantObjects(
 	TEXT("Net.Iris.PrintRelevantObjects"), 
 	TEXT("Prints the objects relevant to at least one connection.")
@@ -865,6 +870,7 @@ FAutoConsoleCommand ObjectBridgePrintRelevantObjects(
 		}
 	}
 }));
+#endif
 
 void UObjectReplicationBridge::PrintRelevantObjects(uint32 ArgTraits, TConstArrayView<FNetRefHandle> ObjectsToPrint) const
 {
@@ -896,6 +902,7 @@ void UObjectReplicationBridge::PrintRelevantObjects(uint32 ArgTraits, TConstArra
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintAlwaysRelevantObjects(
 	TEXT("Net.Iris.PrintAlwaysRelevantObjects"),
 	TEXT("Prints the objects that bypass filtering: those with no owner filter, dynamic filter or filter group, plus those assigned an AlwaysRelevantNetObjectFilter.")
@@ -918,6 +925,7 @@ FAutoConsoleCommand ObjectBridgePrintAlwaysRelevantObjects(
 		}
 	}
 }));
+#endif
 
 void UObjectReplicationBridge::PrintAlwaysRelevantObjects(uint32 ArgTraits, TConstArrayView<FNetRefHandle> ObjectsToPrint) const
 {
@@ -971,6 +979,7 @@ void UObjectReplicationBridge::PrintAlwaysRelevantObjects(uint32 ArgTraits, TCon
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintRelevantObjectsToConnection(
 TEXT("Net.Iris.PrintRelevantObjectsToConnection"),
 TEXT("Prints the objects relevant to each connection, and the connection's view positions.")
@@ -993,6 +1002,7 @@ FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray< FString >& Args)
 		}
 	}
 }));
+#endif
 
 void UObjectReplicationBridge::PrintRelevantObjectsForConnections(const TArray<FString>& Args) const
 {
@@ -1085,6 +1095,7 @@ void UObjectReplicationBridge::PrintRelevantObjectsForConnections(const TArray<F
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintNetCullDistances(
 TEXT("Net.Iris.PrintNetCullDistances"),
 TEXT("Prints net cull distances per class, largest first. Only objects in the Spatial dynamic filter use net culling.")
@@ -1104,6 +1115,7 @@ FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray< FString >& Args)
 		}
 	}
 }));
+#endif
 
 void UObjectReplicationBridge::PrintNetCullDistances(const TArray<FString>& Args) const
 {
@@ -1239,6 +1251,7 @@ void UObjectReplicationBridge::PrintNetCullDistances(const TArray<FString>& Args
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintPushBasedStatuses(
 	TEXT("Net.Iris.PrintPushBasedStatuses"), 
 	TEXT("Prints the push-based statuses of all classes."), 
@@ -1263,6 +1276,7 @@ FAutoConsoleCommand ObjectBridgePrintPushBasedStatuses(
 
 	ObjectBridge->PrintPushBasedStatuses();
 }));
+#endif
 
 void UObjectReplicationBridge::PrintPushBasedStatuses() const
 {
@@ -1348,6 +1362,7 @@ void UObjectReplicationBridge::PrintPushBasedStatuses() const
 }
 
 //-----------------------------------------------
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 FAutoConsoleCommand ObjectBridgePrintNetInfoOfObject(
 	TEXT("Net.Iris.PrintNetInfoOfObject"),
 	TEXT("Prints replication state, filter status and per-connection relevancy for objects matching a search param; prints nothing without one.")
@@ -1383,6 +1398,7 @@ FConsoleCommandWithArgsDelegate::CreateLambda([](const TArray< FString >& Args)
 	ObjectBridge->PrintDebugInfoForNetRefHandlesAndConnections(NetHandles, Args, PrintTraits);
 	
 }));
+#endif
 
 void UObjectReplicationBridge::PrintDebugInfoForNetRefHandlesAndConnections(const TArray<FNetRefHandle>& NetHandles, const TArray<FString>& Args, EPrintDebugInfoTraits PrintTraits)
 {

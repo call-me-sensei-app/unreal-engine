@@ -102,6 +102,7 @@ typedef OO_SINTa (OOLINK t_fp_OodleSetAllocators)(
 };
 
 
+#if !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 struct FOodleDataCompressionFormat : ICompressionFormat
 {
 	OodleLZ_Compressor Compressor;
@@ -334,11 +335,15 @@ struct FOodleDataCompressionFormat : ICompressionFormat
 		return true;
 	}
 };
+#endif // !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 
 extern ICompressionFormat * CreateOodleDataCompressionFormat();
 
 ICompressionFormat * CreateOodleDataCompressionFormat()
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	return nullptr;
+#else
 	// set up Oodle for packaging by parsing the command line options
 	// this is now done on first use of a pluggable ICompressionFormat
 
@@ -519,5 +524,6 @@ ICompressionFormat * CreateOodleDataCompressionFormat()
 	// NOTE: currently never shutdown and unregistered
 
 	return CompressionFormat;
+#endif // defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
 }
 

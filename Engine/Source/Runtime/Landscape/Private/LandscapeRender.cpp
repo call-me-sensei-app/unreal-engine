@@ -73,18 +73,22 @@ IMPLEMENT_TYPE_LAYOUT(FLandscapeVertexFactoryPixelShaderParameters);
 
 static void OnCVarNeedingRenderStateInvalidationChanged(IConsoleVariable* CVar)
 {
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	for (ULandscapeComponent* LandscapeComponent : TObjectRange<ULandscapeComponent>(RF_ClassDefaultObject | RF_ArchetypeObject, EInternalObjectFlags::Garbage))
 	{
 		LandscapeComponent->MarkRenderStateDirty();
 	}
+#endif
 }
 
 static void InvalidateRenderStateForLandscapeNaniteComponents(IConsoleVariable* CVar)
 {
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	for (ULandscapeNaniteComponent* LandscapeComponent : TObjectRange<ULandscapeNaniteComponent>(RF_ClassDefaultObject | RF_ArchetypeObject, EInternalObjectFlags::Garbage))
 	{
 		LandscapeComponent->MarkRenderStateDirty();
 	}
+#endif
 }
 
 #if !UE_BUILD_SHIPPING
@@ -288,11 +292,13 @@ static void OnDumpLandscapeLODs(const TArray< FString >& Args)
 	}
 }
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 static FAutoConsoleCommand CVarDumpLandscapeLODs(
 	TEXT("landscape.DumpLODs"),
 	TEXT("Will dump the current status of LOD value and current texture streaming status. Use the -detailed option to include all LOD-related infos"),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&OnDumpLandscapeLODs)
 );
+#endif
 #endif
 
 #if WITH_EDITOR

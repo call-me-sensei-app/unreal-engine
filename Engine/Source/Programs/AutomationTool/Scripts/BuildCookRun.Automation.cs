@@ -273,6 +273,7 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 		Project.Cook(Params);
 		RunAutoTrimPostCookVerify(Params);
 		Project.CopyBuildToStagingDirectory(Params);
+		RunAutoTrimPostStageVerify(Params);
 		Project.Package(Params, WorkingCL);
 		Project.Archive(Params);
 		Project.Deploy(Params);
@@ -626,6 +627,16 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 						"--platform",
 						PlatName,
 					};
+					string CustomConfigVal = ParseParamValue("CustomConfig", "");
+					if (!string.IsNullOrWhiteSpace(CustomConfigVal))
+					{
+						Args.Add("--custom-config");
+						Args.Add(CustomConfigVal.Trim());
+					}
+					if (Params.SkipIoStore)
+					{
+						Args.Add("--skip-iostore");
+					}
 					Logger.LogInformation("[UE59 AutoTrim] Post-cook dependency soundness gate for {Target} [{Platform} {Config}]...", TargetName, PlatName, Config);
 					int ExitCode = RunAutoTrimPython(PyExe, bUsePy3, Args, out string StdOut, out string StdErr);
 					if (!string.IsNullOrWhiteSpace(StdOut))
@@ -645,6 +656,121 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 							"[UE59 AutoTrim] Post-cook dependency soundness gate FAILED for {0} [{1} {2}] (exit {3}: {4}). " +
 							"See the diagnostic & HOW TO FIX instructions above (or pass -NoVerifyAutoTrim / -NoAutoTrim).",
 							TargetName, PlatName, Config, ExitCode, Reason);
+					}
+				}
+			}
+		}
+	}
+
+	private void RunAutoTrimPostStageVerify(ProjectParams Params)
+	{
+		if (Params == null || !Params.Stage || Params.RawProjectPath == null)
+		{
+			return;
+		}
+		if (ParseParam("NoVerifyAutoTrim") || ParseParam("NoAutoTrim"))
+		{
+			return;
+		}
+		if (!ProjectUsesAutoTrim(Params, out FileReference ScriptFile, out _, out bool bDevModeEnabled))
+		{
+			return;
+		}
+		bool bForce = IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
+			|| IsTruthyAutoTrimEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
+		List<UnrealTargetConfiguration> ConfigsToVerify = (Params.ClientConfigsToBuild ?? new List<UnrealTargetConfiguration>())
+			.Where(c => c == UnrealTargetConfiguration.Shipping || bForce || bDevModeEnabled)
+			.Distinct()
+			.ToList();
+		if (ConfigsToVerify.Count == 0 || Params.ClientTargetPlatformInstances == null || Params.ClientTargetPlatformInstances.Count == 0)
+		{
+			return;
+		}
+
+		List<string> Targets = (Params.ClientCookedTargets != null && Params.ClientCookedTargets.Count > 0)
+			? Params.ClientCookedTargets.ToList()
+			: new List<string> { Params.ShortProjectName };
+
+		string PyExe = ResolveAutoTrimPythonExe(out bool bUsePy3);
+		DirectoryReference ProjDir = Params.RawProjectPath.Directory;
+		DirectoryReference BaseStageDir = !string.IsNullOrWhiteSpace(Params.BaseStageDirectory)
+			? new DirectoryReference(Params.BaseStageDirectory)
+			: DirectoryReference.Combine(ProjDir, "Saved", "StagedBuilds");
+
+		foreach (Platform Plat in Params.ClientTargetPlatformInstances)
+		{
+			string PlatName = Plat.PlatformType.ToString();
+			string CookPlat = Plat.GetCookPlatform(false, Params.Client);
+			DirectoryReference StagePlatDir = DirectoryReference.Combine(BaseStageDir, CookPlat);
+			if (!DirectoryReference.Exists(StagePlatDir))
+			{
+				StagePlatDir = DirectoryReference.Combine(BaseStageDir, PlatName);
+			}
+			if (!DirectoryReference.Exists(StagePlatDir))
+			{
+				StagePlatDir = BaseStageDir;
+			}
+
+			foreach (string TargetName in Targets)
+			{
+				foreach (UnrealTargetConfiguration Config in ConfigsToVerify)
+				{
+					FileReference ReceiptFile = TargetReceipt.GetDefaultPath(ProjDir, TargetName, Plat.PlatformType, Config, null);
+					if (!FileReference.Exists(ReceiptFile))
+					{
+						DirectoryReference BinPlatDir = DirectoryReference.Combine(ProjDir, "Binaries", PlatName);
+						string Pattern = Config == UnrealTargetConfiguration.Development
+							? $"{TargetName}.target"
+							: $"{TargetName}-{PlatName}-{Config}*.target";
+						FileReference ArchReceipt = DirectoryReference.Exists(BinPlatDir)
+							? DirectoryReference.EnumerateFiles(BinPlatDir, Pattern, SearchOption.TopDirectoryOnly).FirstOrDefault()
+							: null;
+						if (ArchReceipt != null)
+						{
+							ReceiptFile = ArchReceipt;
+						}
+					}
+					if (!FileReference.Exists(ReceiptFile))
+					{
+						continue;
+					}
+
+					List<string> Args = new()
+					{
+						ScriptFile.FullName,
+						Params.RawProjectPath.FullName,
+						"--verify-staged",
+						StagePlatDir.FullName,
+						"--receipt",
+						ReceiptFile.FullName,
+						"--platform",
+						PlatName,
+					};
+					string CustomConfigVal = ParseParamValue("CustomConfig", "");
+					if (!string.IsNullOrWhiteSpace(CustomConfigVal))
+					{
+						Args.Add("--custom-config");
+						Args.Add(CustomConfigVal.Trim());
+					}
+					if (Params.SkipIoStore)
+					{
+						Args.Add("--skip-iostore");
+					}
+					Logger.LogInformation("[UE59 AutoTrim] Post-stage container verification for {Target} [{Platform} {Config}] in {StageDir}...", TargetName, PlatName, Config, StagePlatDir.FullName);
+					int ExitCode = RunAutoTrimPython(PyExe, bUsePy3, Args, out string StdOut, out string StdErr);
+					if (!string.IsNullOrWhiteSpace(StdOut))
+					{
+						Logger.LogInformation("{Output}", StdOut.TrimEnd());
+					}
+					if (ExitCode != 0)
+					{
+						if (!string.IsNullOrWhiteSpace(StdErr))
+						{
+							Logger.LogError("{Error}", StdErr.TrimEnd());
+						}
+						throw new AutomationException(
+							"[UE59 AutoTrim] Post-stage container verification FAILED for {0} [{1} {2}] in '{3}' (exit {4}).",
+							TargetName, PlatName, Config, StagePlatDir.FullName, ExitCode);
 					}
 				}
 			}

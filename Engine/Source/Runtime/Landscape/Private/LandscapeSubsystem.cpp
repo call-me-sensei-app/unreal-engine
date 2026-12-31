@@ -189,12 +189,14 @@ namespace UE::Landscape
 		}
 	}
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	static FAutoConsoleCommand CmdDumpLandscapeWeightmapAllocations(
 		TEXT("landscape.DumpTargetLayerAllocations"),
 		TEXT("[optional: -details] - Dumps a report of target layers allocated for every landscape. \n"
 			"-details shows a detailed report of allocated target layers for each individual landscape component. \n"),
 		FConsoleCommandWithArgsDelegate::CreateStatic(&DumpLandscapeWeightmapAllocations)
 		);
+#endif
 
 #if WITH_EDITOR
 	bool HasModifiedLandscapes()

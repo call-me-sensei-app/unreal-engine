@@ -7397,7 +7397,11 @@ bool FScene::AddCustomRenderPass(const FSceneViewFamily* ViewFamily, const FCust
 
 FVirtualShadowMapArrayCacheManager* FScene::GetVirtualShadowMapCache()
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return nullptr;
+#else
 	return GetExtensionPtr<FVirtualShadowMapArrayCacheManager>();
+#endif
 }
 
 void FScene::SwapMobileReflectionCaptureCachedShadowState()

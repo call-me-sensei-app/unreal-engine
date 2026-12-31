@@ -38,7 +38,9 @@ private:
 	TCompactMap<FName, FString> ConfigNameToFilePath;
 };
 
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 static FIrisDynamicConfigImpl IrisDynamicConfig;
+#endif
 
 }
 
@@ -47,37 +49,54 @@ namespace UE::Net
 
 void FIrisDynamicConfig::RegisterDynamicConfig(FName UniqueConfigName, const FString& FilePath)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.RegisterDynamicConfig(UniqueConfigName, FilePath);
+#endif
 }
 
 void FIrisDynamicConfig::RegisterDynamicConfigBuffer(FName UniqueConfigName, const FString& VirtualFilePath, const FString& ConfigContents)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.RegisterDynamicConfigBuffer(UniqueConfigName, VirtualFilePath, ConfigContents);
+#endif
 }
 
 void FIrisDynamicConfig::RegisterDynamicConfigBuffer(FName UniqueConfigName, const FString& VirtualFilePath, FUtf8StringView ConfigContents)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.RegisterDynamicConfigBuffer(UniqueConfigName, VirtualFilePath, ConfigContents);
+#endif
 }
 
 void FIrisDynamicConfig::UnregisterDynamicConfig(FName UniqueConfigName)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.UnregisterDynamicConfig(UniqueConfigName);
+#endif
 }
 
 FIrisDynamicConfig::FOnIrisDynamicConfigChange::RegistrationType& FIrisDynamicConfig::OnIrisDynamicConfigChange()
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	return Private::IrisDynamicConfig.OnIrisDynamicConfigChange;
+#else
+	static FIrisDynamicConfig::FOnIrisDynamicConfigChange EmptyDelegate;
+	return EmptyDelegate;
+#endif
 }
 
 void FIrisDynamicConfig::GetSection(const TCHAR* SectionName, TArray<FString>& OutKeyValuePairs)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.GetSection(SectionName, OutKeyValuePairs);
+#endif
 }
 
 void FIrisDynamicConfig::GetArray(const TCHAR* SectionName, const TCHAR* ArrayName, TArray<FString>& OutValues)
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	Private::IrisDynamicConfig.GetArray(SectionName, ArrayName, OutValues);
+#endif
 }
 
 }

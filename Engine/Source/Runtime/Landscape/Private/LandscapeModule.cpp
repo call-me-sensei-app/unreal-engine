@@ -229,6 +229,9 @@ void WorldDuplicateEventFunction(UWorld* World, bool bDuplicateForPIE, TMap<UObj
 
 void FLandscapeModule::StartupModule()
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return;
+#else
 	FWorldDelegates::OnPostWorldCreation.AddStatic(
 		&WorldCreationEventFunction
 	);
@@ -283,22 +286,34 @@ void FLandscapeModule::StartupModule()
 		}
 	});
 #endif // WITH_EDITOR
+#endif // defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
 }
 
 void FLandscapeModule::OnPostEngineInit()
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return;
+#else
 	check(!SceneViewExtension.IsValid());
 	SceneViewExtension = FSceneViewExtensions::NewExtension<FLandscapeSceneViewExtension>();
+#endif
 }
 
 void FLandscapeModule::OnEnginePreExit()
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return;
+#else
 	check(SceneViewExtension.IsValid());
 	SceneViewExtension.Reset();
+#endif
 }
 
 void FLandscapeModule::ShutdownModule()
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return;
+#else
 	// Unbind material events
 #if ALLOW_LANDSCAPE_COLLISION_COMPONENT_DEBUG_DISPLAY
 	{
@@ -309,6 +324,7 @@ void FLandscapeModule::ShutdownModule()
 
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
+#endif // defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
 }
 
 #if ALLOW_LANDSCAPE_COLLISION_COMPONENT_DEBUG_DISPLAY

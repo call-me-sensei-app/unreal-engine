@@ -100,7 +100,40 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			PackageInfos = new PackageInfo[Factory.Session.PackageTypeCount];
 			ModuleInfos = new ModuleInfo[Factory.Session.Manifest!.Modules.Count];
 			FunctionKeepList = ReadNameList(Factory, Factory.Session.TargetSettings?.FunctionKeepListFile);
-			TypeDenyList = ResolveTypeDenyList(ReadNameList(Factory, Factory.Session.TargetSettings?.TypeDenyListFile));
+			TypeDenyList = ResolveTypeDenyList(BuildCombinedTypeDenyList(Factory));
+		}
+
+		private HashSet<string>? BuildCombinedTypeDenyList(IUhtExportFactory factory)
+		{
+			HashSet<string>? denyList = ReadNameList(factory, factory.Session.TargetSettings?.TypeDenyListFile);
+			string? deniedModulesRaw = factory.Session.TargetSettings?.DeniedModules;
+			if (!String.IsNullOrEmpty(deniedModulesRaw))
+			{
+				HashSet<string> deniedModules = new(deniedModulesRaw.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase);
+				if (deniedModules.Count > 0)
+				{
+					denyList ??= new HashSet<string>(StringComparer.Ordinal);
+					foreach (UhtHeaderFile headerFile in factory.Session.HeaderFiles)
+					{
+						if (deniedModules.Contains(headerFile.Module.Module.Name))
+						{
+							foreach (UhtField field in headerFile.References.ExportTypes.Concat(headerFile.References.Singletons))
+							{
+								if (UhtTypeDenyListResolver.IsDeniableType(field))
+								{
+									denyList.Add(field.SourceName);
+								}
+							}
+						}
+					}
+				}
+			}
+			HashSet<string>? preserveList = ReadNameList(factory, factory.Session.TargetSettings?.TypePreserveListFile);
+			if (denyList != null && preserveList != null && preserveList.Count > 0)
+			{
+				denyList.ExceptWith(preserveList);
+			}
+			return denyList;
 		}
 
 		/// <summary>

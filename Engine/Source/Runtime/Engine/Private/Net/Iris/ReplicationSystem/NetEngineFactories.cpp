@@ -19,6 +19,7 @@ namespace Private
 
 void InitEngineNetObjectFactories()
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	using namespace UE::Net::Private;
 
 	if (ensure(bAreFactoriesRegistered == false))
@@ -28,10 +29,12 @@ void InitEngineNetObjectFactories()
 		FNetObjectFactoryRegistry::RegisterFactory(UNetRootObjectFactory::StaticClass(), UNetRootObjectFactory::GetFactoryName());
 		bAreFactoriesRegistered = true;
 	}
+#endif
 }
 
 void ShutdownEngineNetObjectFactories()
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	using namespace UE::Net::Private;
 
 	if (bAreFactoriesRegistered)
@@ -41,6 +44,7 @@ void ShutdownEngineNetObjectFactories()
 		FNetObjectFactoryRegistry::UnregisterFactory(UNetRootObjectFactory::GetFactoryName());
 		bAreFactoriesRegistered = false;
 	}
+#endif
 }
 
 } // end namespace UE::Net

@@ -153,6 +153,8 @@ namespace EpicGames.Core
 			TypeDenyListFile = reader.ReadString();
 			FunctionKeepListFile = reader.ReadString();
 			TypeDenyListModules = reader.ReadString();
+			DeniedModules = reader.ReadString();
+			TypePreserveListFile = reader.ReadString();
 		}
 
 		public readonly void Write(BinaryArchiveWriter writer)
@@ -163,6 +165,8 @@ namespace EpicGames.Core
 			writer.WriteString(TypeDenyListFile);
 			writer.WriteString(FunctionKeepListFile);
 			writer.WriteString(TypeDenyListModules);
+			writer.WriteString(DeniedModules);
+			writer.WriteString(TypePreserveListFile);
 		}
 
 		public readonly void Write(IMemoryWriter writer)
@@ -209,6 +213,20 @@ namespace EpicGames.Core
 		/// every parsed module, so a configuration with another module set must run UHT again; null without a type deny list
 		/// </summary>
 		public string? TypeDenyListModules { get; set; } = null;
+
+		/// <summary>
+		/// Optional semicolon-separated UObject module names whose deniable UCLASS/USTRUCT/UENUM types are automatically
+		/// added to UHT's type deny list (subject to UhtTypeDenyListResolver reachability checks) when disabled via
+		/// TargetRules switches such as bCompileLandscape=false, bCompileIris=false, bCompileAudioMixer=false, bCompileTypedElements=false.
+		/// Null when all modules are enabled (zero impact on stock/Editor builds).
+		/// </summary>
+		public string? DeniedModules { get; set; } = null;
+
+		/// <summary>
+		/// Full path of an optional file of UCLASS, USTRUCT and UENUM source names (one per line, '#' starts a comment)
+		/// to preserve from TypeDenyListFile and DeniedModules. From the target's UHTTypePreserveListFile.
+		/// </summary>
+		public string? TypePreserveListFile { get; set; } = null;
 
 		/// <summary>
 		/// If true, enable the input cache read

@@ -227,9 +227,14 @@ void CORE_API GetCompressorAndLevelForCommonUsage(ECompressionCommonUsage Usage,
 
 int64 CORE_API CompressedBufferSizeNeeded(int64 InUncompressedSize)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	const int64 NumBlocks = (InUncompressedSize + OODLELZ_BLOCK_LEN - 1) / OODLELZ_BLOCK_LEN;
+	return InUncompressedSize + NumBlocks * 274 + 64;
+#else
 	// size needed is the same for all newlz's
 	//	so don't bother with a compressor arg here
 	return OodleLZ_GetCompressedBufferSizeNeeded(OodleLZ_Compressor_Kraken, IntCastChecked<OO_SINTa>(InUncompressedSize));
+#endif
 }
 
 int64 CORE_API GetMaximumCompressedSize(int64 InUncompressedSize)
@@ -239,6 +244,7 @@ int64 CORE_API GetMaximumCompressedSize(int64 InUncompressedSize)
 	return MaxCompressedSize;
 }
 
+#if !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 struct OodleScratchBuffers
 {
 	OO_SINTa OodleScratchMemorySize = 0;
@@ -517,18 +523,23 @@ static OodleScratchBuffers * GetGlobalOodleScratchBuffers()
 	// init on first use, never freed
 	return &GlobalOodleScratchBuffers;
 }
+#endif // !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 
 
 static ICompressionFormat * GlobalOodleDataCompressionFormat = nullptr;
 
 void CORE_API CompressionFormatInitOnFirstUseFromLock()
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	return;
+#else
 	// called from inside a critical section lock 
 	//	from Compression.cpp / GetCompressionFormat
 	if ( GlobalOodleDataCompressionFormat != nullptr )
 		return;
 
 	GlobalOodleDataCompressionFormat = CreateOodleDataCompressionFormat();
+#endif
 }
 
 
@@ -540,6 +551,10 @@ int64 CORE_API Compress(
 							bool CompressIndependentChunks,
 							int64 DictionaryBackup)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	UE_LOGF(OodleDataCompression, Error, "OodleDataCompression::Compress called while bStripOodleData=true; repackage using Zlib or uncompressed containers.");
+	return OODLELZ_FAILED;
+#else
 	OodleScratchBuffers * Scratches = GetGlobalOodleScratchBuffers();
 
 	int64 EncodedSize = Scratches->OodleEncode(OutCompressedData,InCompressedBufferSize,
@@ -547,12 +562,17 @@ int64 CORE_API Compress(
 							Compressor,Level,CompressIndependentChunks,DictionaryBackup);
 						
 	return EncodedSize;
+#endif
 }
 
 bool CORE_API Decompress(
 						void * OutUncompressedData, int64 InUncompressedSize,
 						const void * InCompressedData, int64 InCompressedSize)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	UE_LOGF(OodleDataCompression, Error, "OodleDataCompression::Decompress called while bStripOodleData=true; repackage using Zlib or uncompressed containers.");
+	return false;
+#else
 	OodleScratchBuffers * Scratches = GetGlobalOodleScratchBuffers();
 
 	int64 DecodeSize = Scratches->OodleDecode(InCompressedData,InCompressedSize,OutUncompressedData,InUncompressedSize);
@@ -564,8 +584,10 @@ bool CORE_API Decompress(
 
 	check( DecodeSize == InUncompressedSize );
 	return true;
+#endif
 }
 					
+#if !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 static void* OODLE_CALLBACK OodleAlloc(OO_SINTa Size, OO_S32 Alignment)
 {
 	LLM_SCOPE_BYTAG(OodleData);
@@ -588,9 +610,13 @@ static void OODLE_CALLBACK OodlePrintf(int verboseLevel, const char* file, int l
 	
 	UE_LOGF(OodleDataCompression, Display, "Oodle: %s", *OodleOutput);
 }
+#endif // !(defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA)
 
 void CORE_API StartupPreInit(void)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	return;
+#else
 	// called from LaunchEngineLoop at "PreInit" time
 	// not all Engine services may be set up yet, be careful what you use
 	
@@ -606,6 +632,7 @@ void CORE_API StartupPreInit(void)
 	// install FMemory for Oodle allocators :
 	OodleCore_Plugins_SetAllocators(OodleAlloc, OodleFree);
 	OodleCore_Plugins_SetPrintf(OodlePrintf);
+#endif
 }
 
 
@@ -617,6 +644,10 @@ int64 CompressParallelSub(
 							bool CompressIndependentChunks,
 							int64 MinChunkSize)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	UE_LOGF(OodleDataCompression, Error, "OodleDataCompression::CompressParallelSub called while bStripOodleData=true.");
+	return OODLELZ_FAILED;
+#else
 	// beware: doing the split based on NumWorkers means that compressed output depends on the machine (if ! CompressIndependentChunks)
 	//int32 NumWorkers = FTaskGraphInterface::Get().GetNumWorkerThreads();
 	int32 NumWorkers = 128; // hard coded so that output is the same on all machines
@@ -676,6 +707,7 @@ int64 CompressParallelSub(
 	}
 
 	return Total;
+#endif // defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
 }
 
 int64 CompressParallel(
@@ -785,6 +817,10 @@ bool DecompressParallel(
 						const void * InCompressedData, int64 CompressedSize
 						)
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	UE_LOGF(OodleDataCompression, Error, "OodleDataCompression::DecompressParallel called while bStripOodleData=true.");
+	return false;
+#else
 	if ( UncompressedSize <= 2*OODLELZ_BLOCK_LEN )
 	{
 		// small buffer, just early out to a synchronous decode
@@ -851,6 +887,7 @@ bool DecompressParallel(
 	FMemory::Free(SeekTableMem);
 
 	return !AnyFailed;
+#endif // defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
 }
 
 }; // FOodleDataCompression

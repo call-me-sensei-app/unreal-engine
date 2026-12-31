@@ -442,7 +442,11 @@ static bool VerifyLinkedProgram(GLuint Program)
 
 class FOpenGLCompiledShaderValue
 {
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	const FName CompressionMethod = NAME_Zlib;
+#else
 	const FName CompressionMethod = NAME_Oodle;
+#endif
 
 public:
 	FOpenGLCompiledShaderValue()
@@ -474,7 +478,11 @@ public:
 				(void*)GlslCode.GetData(),
 				GlslCode.Num());
 
-			check(bResult);
+			if (UNLIKELY(!bResult))
+			{
+				LowLevelFatalError(TEXT("FOpenGLCompiledShaderValue: Failed to decompress GLSL shader (%d -> %d bytes, Format=%s)."),
+					GlslCode.Num(), UncompressedSize, *CompressionMethod.ToString());
+			}
 		}
 		else
 		{

@@ -116,7 +116,7 @@ public class Launch : ModuleRules
 			bool bUseLeanMobileRuntime = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
 				|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
 				|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-			if (!bUseLeanMobileRuntime && Target.bCompileAudio)
+			if (!bUseLeanMobileRuntime && Target.bCompileAudio && Target.bCompileAudioMixer)
 			{
 				DynamicallyLoadedModuleNames.AddRange(new string[] {
 					"AudioMixerPlatformAudioLink",
@@ -126,7 +126,7 @@ public class Launch : ModuleRules
 			if (Target.Platform.IsInGroup(UnrealPlatformGroup.Windows))
 			{
 				PrivateDependencyModuleNames.Add("AgilitySDK");
-				if (Target.bCompileAudio)
+				if (Target.bCompileAudio && Target.bCompileAudioMixer)
 				{
 					DynamicallyLoadedModuleNames.AddRange(new string[] {
 						"AudioMixerXAudio2",
@@ -136,7 +136,7 @@ public class Launch : ModuleRules
 			}
 			else if (Target.Platform == UnrealTargetPlatform.Mac)
 			{
-				if (Target.bCompileAudio)
+				if (Target.bCompileAudio && Target.bCompileAudioMixer)
 				{
 					DynamicallyLoadedModuleNames.AddRange(new string[] {
 						"AudioMixerCoreAudio",
@@ -145,7 +145,7 @@ public class Launch : ModuleRules
 			}
 			else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Unix))
 			{
-				if (Target.bCompileAudio)
+				if (Target.bCompileAudio && Target.bCompileAudioMixer)
 				{
 					DynamicallyLoadedModuleNames.Add("AudioMixerSDL");
 				}
@@ -295,7 +295,7 @@ public class Launch : ModuleRules
 			{
 				PrivateDependencyModuleNames.Add("OpenGLDrv");
 			}
-			if (Target.bCompileAudio)
+			if (Target.bCompileAudio && Target.bCompileAudioMixer)
 			{
 				PrivateDependencyModuleNames.Add("AudioMixerAndroid");
 			}

@@ -690,19 +690,21 @@ namespace MegaLights
 	bool ShouldCompileShadersForReferenceMode(EShaderPlatform InPlatform, bool bHasEditorOnlyData)
 	{
 #if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
-	return false;
-#endif
+		return false;
+#else
 		// Only compile reference mode on PC platform
 		return IsPCPlatform(InPlatform) && bHasEditorOnlyData;
+#endif
 	}
 
 	bool ShouldCompileShadersForDebugMode(EShaderPlatform InPlatform, bool bHasEditorOnlyData)
 	{
 #if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
-	return false;
-#endif
+		return false;
+#else
 		// Keep ShaderPrint debug permutations on PC/Editor, strip them from cooked mobile shader libraries
 		return IsPCPlatform(InPlatform) || bHasEditorOnlyData;
+#endif
 	}
 
 	uint32 GetReferenceShadingPassCount(EShaderPlatform InPlatform, int32 ReferenceShadingPassCountOverride)
@@ -2467,6 +2469,9 @@ void FDeferredShadingSceneRenderer::RenderMegaLights(
 	const FSceneTextures& SceneTextures,
 	FRDGTextureRef LightingChannelsTexture)
 {
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return;
+#else
 	if (!MegaLightsFrameTemporaries.IsValid())
 	{
 		return;
@@ -2516,6 +2521,7 @@ void FDeferredShadingSceneRenderer::RenderMegaLights(
 				ERDGPassFlags::Compute);
 		}
 	}
+#endif
 }
 
 void FDeferredShadingSceneRenderer::RenderMegaLightsFrontLayerTranslucency(
@@ -2525,6 +2531,9 @@ void FDeferredShadingSceneRenderer::RenderMegaLightsFrontLayerTranslucency(
 	const FFrontLayerTranslucencyData& FrontLayerTranslucencyData,
 	ERDGPassFlags ComputePassFlags)
 {
+#if defined(UE_COMPILE_MEGALIGHTS) && !UE_COMPILE_MEGALIGHTS
+	return;
+#else
 	if (!MegaLightsFrameTemporaries.IsValid() || !FrontLayerTranslucencyData.IsValid())
 	{
 		return;
@@ -2580,6 +2589,7 @@ void FDeferredShadingSceneRenderer::RenderMegaLightsFrontLayerTranslucency(
 			View.FrontLayerTranslucency.DirectLighting,
 			ComputePassFlags);
 	}
+#endif
 }
 
 namespace MegaLights

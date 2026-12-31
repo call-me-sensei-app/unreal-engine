@@ -2418,14 +2418,32 @@ private:
 	EMeshPass::Type PassType;
 };
 
+#if defined(UE_MOBILE_FORWARD_ONLY_RENDERER) && UE_MOBILE_FORWARD_ONLY_RENDERER
+#define UE_MESHPASS_SHADINGPATH_ENABLED(ShadingPath) ((ShadingPath) == EShadingPath::Mobile)
+#elif defined(UE_COMPILE_MOBILE_RENDERER) && !UE_COMPILE_MOBILE_RENDERER
+#define UE_MESHPASS_SHADINGPATH_ENABLED(ShadingPath) ((ShadingPath) == EShadingPath::Deferred)
+#else
+#define UE_MESHPASS_SHADINGPATH_ENABLED(ShadingPath) true
+#endif
+
 // Helper marco to register the mesh pass processor to both the FPassProcessorManager & the FPSOCollectorCreateManager
 #define REGISTER_MESHPASSPROCESSOR_AND_PSOCOLLECTOR(Name, MeshPassProcessorCreateFunction, ShadingPath, MeshPass, MeshPassFlags) \
-	IPSOCollector* CreatePSOCollector##Name(ERHIFeatureLevel::Type FeatureLevel) \
+	template<bool bUEEnableMeshPass> \
+	struct TRegisterMeshPassAndPSOCollector_##Name \
 	{ \
-		return MeshPassProcessorCreateFunction(FeatureLevel, nullptr, nullptr, nullptr); \
-	} \
-	FRegisterPSOCollectorCreateFunction RegisterPSOCollector##Name(&CreatePSOCollector##Name, ShadingPath, GetMeshPassName(MeshPass)); \
-	FRegisterPassProcessorCreateFunction RegisterMeshPassProcesser##Name(&MeshPassProcessorCreateFunction, ShadingPath, MeshPass, MeshPassFlags, RegisterPSOCollector##Name.GetIndex());
+		static IPSOCollector* CreatePSOCollector(ERHIFeatureLevel::Type FeatureLevel) \
+		{ \
+			return MeshPassProcessorCreateFunction(FeatureLevel, nullptr, nullptr, nullptr); \
+		} \
+		FRegisterPSOCollectorCreateFunction PSOCollector; \
+		FRegisterPassProcessorCreateFunction PassProcessor; \
+		TRegisterMeshPassAndPSOCollector_##Name() \
+			: PSOCollector(&CreatePSOCollector, ShadingPath, GetMeshPassName(MeshPass)) \
+			, PassProcessor(&MeshPassProcessorCreateFunction, ShadingPath, MeshPass, MeshPassFlags, PSOCollector.GetIndex()) \
+		{} \
+	}; \
+	template<> struct TRegisterMeshPassAndPSOCollector_##Name<false> {}; \
+	static TRegisterMeshPassAndPSOCollector_##Name<UE_MESHPASS_SHADINGPATH_ENABLED(ShadingPath)> RegisterMeshPassAndPSOCollectorInstance_##Name;
 
 
 RENDERER_API extern void SubmitMeshDrawCommands(

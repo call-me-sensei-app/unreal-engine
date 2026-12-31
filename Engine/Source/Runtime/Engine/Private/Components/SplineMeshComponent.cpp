@@ -641,6 +641,7 @@ bool USplineMeshComponent::IsEditorOnly() const
 		return true;
 	}
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	// If landscape uses generated LandscapeSplineMeshesActors, SplineMeshComponents is removed from cooked build  
 	const ALandscapeSplineActor* SplineActor = Cast<ALandscapeSplineActor>(GetOwner());
 	if (SplineActor && SplineActor->HasGeneratedLandscapeSplineMeshesActors())
@@ -648,6 +649,7 @@ bool USplineMeshComponent::IsEditorOnly() const
 		// Treat as editor only if the component was included in the spline partitioning
 		return IsRelevantForSplinePartitioning();
 	}
+#endif
 
 	return false;
 }

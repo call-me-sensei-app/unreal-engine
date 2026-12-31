@@ -1795,6 +1795,9 @@ void CleanUpCloudDataFunction(TArray<FViewInfo>& Views)
 
 void FSceneRenderer::InitVolumetricCloudsForViews(FRDGBuilder& GraphBuilder, bool bShouldRenderVolumetricCloud, FInstanceCullingManager& InstanceCullingManager)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return;
+#else
 	SCOPED_NAMED_EVENT(InitVolumetricCloudsForViews, FColor::Emerald);
 
 	auto CleanUpCloudDataPass = [&Views = Views](FRDGBuilder& GraphBuilder)
@@ -2439,6 +2442,7 @@ void FSceneRenderer::InitVolumetricCloudsForViews(FRDGBuilder& GraphBuilder, boo
 	{
 		CleanUpCloudDataPass(GraphBuilder);
 	}
+#endif // defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
 }
 
 FCloudRenderContext::FCloudRenderContext()
@@ -2664,6 +2668,9 @@ static void GetOutputTexturesWithFallback(
 
 void FSceneRenderer::RenderVolumetricCloudsInternal(FRDGBuilder& GraphBuilder, FCloudRenderContext& CloudRC, FInstanceCullingManager& InstanceCullingManager, const FIntRect& CloudViewportRect)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return;
+#else
 	const FIntPoint CloudViewportSize = CloudViewportRect.Size();
 
 	check(CloudRC.MainView);
@@ -2901,6 +2908,7 @@ void FSceneRenderer::RenderVolumetricCloudsInternal(FRDGBuilder& GraphBuilder, F
 					});
 			});
 	}
+#endif // defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
 }
 
 bool FSceneRenderer::RenderVolumetricCloud(
@@ -2913,6 +2921,9 @@ bool FSceneRenderer::RenderVolumetricCloud(
 	bool bAsyncCompute,
 	FInstanceCullingManager& InstanceCullingManager)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return false;
+#else
 	check(ShouldRenderVolumetricCloud(Scene, ViewFamily.EngineShowFlags)); // This should not be called if we should not render SkyAtmosphere
 
 	FVolumetricCloudRenderSceneInfo& CloudInfo = *Scene->GetVolumetricCloudSceneInfo();
@@ -3383,6 +3394,7 @@ bool FSceneRenderer::RenderVolumetricCloud(
 	}
 
 	return bAsyncComputeUsed;
+#endif // defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
 }
 
 bool SetupLightCloudTransmittanceParameters(FRDGBuilder& GraphBuilder, const FScene* Scene, const FViewInfo& View, const FLightSceneInfo* LightSceneInfo, FLightCloudTransmittanceParameters& OutParameters)

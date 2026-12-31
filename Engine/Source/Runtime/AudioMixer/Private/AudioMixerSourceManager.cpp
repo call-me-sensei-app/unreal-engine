@@ -176,6 +176,7 @@ FAutoConsoleVariableRef CVarDumpCallstackOnStallDiagnostics(
 // +/- 4 Octaves (default)
 static float MaxModulationPitchRangeFreqCVar = 16.0f;
 static float MinModulationPitchRangeFreqCVar = 0.0625f;
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 static FAutoConsoleCommand GModulationSetMaxPitchRange(
 	TEXT("au.Modulation.SetPitchRange"),
 	TEXT("Sets max final modulation range of pitch (in semitones). Default: 96 semitones (+/- 4 octaves)"),
@@ -194,6 +195,7 @@ static FAutoConsoleCommand GModulationSetMaxPitchRange(
 		}
 	)
 );
+#endif
 
 
 #define ENVELOPE_TAIL_THRESHOLD (1.58489e-5f) // -96 dB

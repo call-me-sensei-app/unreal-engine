@@ -483,6 +483,9 @@ static FRDGBufferRef PerformPicking(
 
 void DisplayPicking(const FScene* Scene, const FNanitePickingFeedback& PickingFeedback, uint32 RenderFlags, FScreenMessageWriter& Writer)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	const FNaniteVisualizationData& VisualizationData = GetNaniteVisualizationData();
 	if (VisualizationData.GetActiveModeID() != NANITE_VISUALIZE_PICKING)
 	{
@@ -659,6 +662,7 @@ void DisplayPicking(const FScene* Scene, const FNanitePickingFeedback& PickingFe
 
 		Writer.DrawLine(FText::FromString(FString::Printf(TEXT("UV Densities: %s"), *PickedMaterialSection.LocalUVDensities.ToString())), 10, FColor::Yellow);
 	}
+#endif
 }
 
 void AddVisualizationPasses(
@@ -672,6 +676,9 @@ void AddVisualizationPasses(
 	FVirtualShadowMapArray&	VirtualShadowMapArray
 )
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	checkSlow(DoesPlatformSupportNanite(GMaxRHIShaderPlatform));
 
 	const FNaniteVisualizationData& VisualizationData = GetNaniteVisualizationData();
@@ -960,6 +967,7 @@ void AddVisualizationPasses(
 			}
 		}
 	}
+#endif
 }
 
 #if WITH_DEBUG_VIEW_MODES

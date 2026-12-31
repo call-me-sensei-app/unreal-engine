@@ -159,6 +159,15 @@ namespace UnrealBuildTool
 		public string? UHTFunctionKeepListFile { get; set; }
 
 		/// <summary>
+		/// Optional file of UCLASS, USTRUCT and UENUM source names (one per line, '#' starts a comment) that UHT must keep
+		/// registered even if their owning module is automatically denied via disabled bCompile* switches or listed in
+		/// <see cref="UHTTypeDenyListFile"/>. Use this to preserve classes referenced only from native C++ StaticClass() calls.
+		/// Not supported with <see cref="bEnableConstInitUObject"/>. Null by default.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public string? UHTTypePreserveListFile { get; set; }
+
+		/// <summary>
 		/// Modular runtime component switch: include MovieScene / MovieSceneTracks / LevelSequence runtime modules. Default true.
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
@@ -212,6 +221,21 @@ namespace UnrealBuildTool
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileMobileForwardOnlyRenderer { get; set; } = false;
+
+		/// <summary>
+		/// Cross-platform opt-in switch: include mobile FMobileSceneRenderer and mobile mesh pass processors.
+		/// Set to false on desktop/SM5/SM6-only targets (e.g. Desktop-Lumen native builds) to dead-strip mobile renderer code.
+		/// Mutually exclusive with <see cref="bCompileMobileForwardOnlyRenderer"/>. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileMobileRenderer { get; set; } = true;
+
+		/// <summary>
+		/// Cross-platform opt-in switch: skip linking the Oodle Data static library (liboo2core*) and compile out Oodle
+		/// runtime encode/decode calls for targets using Zlib or uncompressed pak/IoStore containers. Default false.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bStripOodleData { get; set; } = false;
 
 		/// <summary>
 		/// Modular renderer subsystem switch: include Nanite virtualized geometry passes and TessellationTable.bin. Default true.
@@ -1333,6 +1357,7 @@ namespace UnrealBuildTool
 		public IReadOnlyList<string> AppliedTrimProfiles => Inner.AppliedTrimProfiles;
 		public string? UHTTypeDenyListFile => Inner.UHTTypeDenyListFile;
 		public string? UHTFunctionKeepListFile => Inner.UHTFunctionKeepListFile;
+		public string? UHTTypePreserveListFile => Inner.UHTTypePreserveListFile;
 		public bool bCompileSequencer => Inner.bCompileSequencer;
 		public bool bCompileVR => Inner.bCompileVR;
 		public bool bCompileMedia => Inner.bCompileMedia;
@@ -1342,6 +1367,8 @@ namespace UnrealBuildTool
 		public bool bCompileUMG => Inner.bCompileUMG;
 		public bool bCompileCinematicCamera => Inner.bCompileCinematicCamera;
 		public bool bCompileMobileForwardOnlyRenderer => Inner.bCompileMobileForwardOnlyRenderer;
+		public bool bCompileMobileRenderer => Inner.bCompileMobileRenderer;
+		public bool bStripOodleData => Inner.bStripOodleData;
 		public bool bCompileNanite => Inner.bCompileNanite;
 		public bool bCompileVirtualShadowMaps => Inner.bCompileVirtualShadowMaps;
 		public bool bCompileVirtualTexturing => Inner.bCompileVirtualTexturing;

@@ -496,6 +496,7 @@ void UMapBuildDataRegistry::HandleAssetPostCompileEvent(const TArray<FAssetCompi
 				}
 			});
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 		for (TObjectIterator<ULandscapeComponent> It; It; ++It)
 		{
 			if (It->IsRenderStateCreated() && It->SceneProxy != nullptr)
@@ -509,6 +510,7 @@ void UMapBuildDataRegistry::HandleAssetPostCompileEvent(const TArray<FAssetCompi
 				}
 			}
 		}
+#endif
 
 		for (TObjectIterator<UStaticMeshComponent> It; It; ++It)
 		{

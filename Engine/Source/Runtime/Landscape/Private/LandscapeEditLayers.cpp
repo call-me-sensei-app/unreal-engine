@@ -5,6 +5,11 @@
 LandscapeEditLayers.cpp: Landscape editing layers mode
 =============================================================================*/
 
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 #include "LandscapeEdit.h"
 #include "Landscape.h"
 #include "LandscapeEditLayer.h"
@@ -331,6 +336,7 @@ FAutoConsoleVariableDeprecated CVarLandscapeEditLayersClearBeforeEachWriteToScra
 	/*LookupFailureBehavior = */EShadowCVarBehavior::Warn,
 	TEXT("The CVar has been renamed landscape.BatchedMerge.ClearBeforeEachWriteToScratch."));
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 static void LandscapeDumpSelectiveLayerRender(const TArray<FString>& Args);
 FAutoConsoleCommand CmdLandscapeDumpSelectiveLayerRender(
 	TEXT("landscape.DumpSelectiveLayerRender"),
@@ -342,6 +348,7 @@ FAutoConsoleCommand CmdLandscapeForceLayersFullUpdate(
 	TEXT("landscape.ForceLayersFullUpdate"),
 	TEXT("Trigger an edit layers update for all (no argument) or a specific set of landscapes (partial name match based on the strings passed in argument).\n"),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&LandscapeForceLayersFullUpdate));
+#endif
 
 
 ENUM_CLASS_FLAGS(ALandscape::EPrepareTextureResourcesLimitedMode);
@@ -383,7 +390,9 @@ private:
 	}
 };
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 FLandscapeDirty GLandscapeDebugDirty;
+#endif
 
 /**
  * Mapping between heightmaps/weightmaps and components.
@@ -9800,3 +9809,6 @@ void LandscapeForceLayersFullUpdate(const TArray<FString>& Args)
 
 
 #undef LOCTEXT_NAMESPACE
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif

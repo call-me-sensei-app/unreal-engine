@@ -316,7 +316,11 @@ public:
 	// Returns true if virtual shadow maps are enabled
 	bool IsEnabled() const
 	{
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+		return false;
+#else
 		return bEnabled;
+#endif
 	}
 
 	// NOTE: All directional lights must be allocated before all local lights
@@ -394,7 +398,11 @@ public:
 
 	bool IsAllocated() const
 	{
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+		return false;
+#else
 		return PhysicalPagePoolRDG != nullptr && PageTableRDG != nullptr;
+#endif
 	}
 
 	bool HasSeparateDynamicHZB() const

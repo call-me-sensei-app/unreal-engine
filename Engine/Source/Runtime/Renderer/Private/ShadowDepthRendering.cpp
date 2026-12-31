@@ -3927,4 +3927,6 @@ FMeshPassProcessor* CreateVSMShadowDepthPassProcessor(ERHIFeatureLevel::Type Fea
 	return nullptr;
 }
 
+#if !defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) || UE_COMPILE_VIRTUAL_SHADOW_MAPS
 REGISTER_MESHPASSPROCESSOR_AND_PSOCOLLECTOR(VSMShadowDepthPass, CreateVSMShadowDepthPassProcessor, EShadingPath::Deferred, EMeshPass::VSMShadowDepth, EMeshPassFlags::CachedMeshCommands);
+#endif

@@ -1035,6 +1035,9 @@ void UReplicationSystem::ReleaseStatsForSerializationContext(UE::Net::Private::F
 
 void UReplicationSystem::NetUpdate(float DeltaSeconds)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net;
 	using namespace UE::Net::Private;
 
@@ -1140,10 +1143,14 @@ void UReplicationSystem::NetUpdate(float DeltaSeconds)
 		Impl->UpdateUnresolvableReferenceTracking();
 		InternalSys.GetNetRefHandleManager().DestroyObjectsPendingDestroy();
 	}
+#endif
 }
 
 void UReplicationSystem::TickPostReceive()
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net;
 	using namespace UE::Net::Private;
 
@@ -1154,10 +1161,14 @@ void UReplicationSystem::TickPostReceive()
 
 	// Forward attachments scheduled to use the OOBChannel and mark connections needing immediate send
 	Impl->ProcessOOBNetObjectAttachmentSendQueue();
+#endif
 }
 
 IRISCORE_API void UReplicationSystem::SendUpdate(TFunctionRef<void(TArrayView<uint32>)> SendFunction)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net;
 	using namespace UE::Net::Private;
 
@@ -1190,10 +1201,14 @@ IRISCORE_API void UReplicationSystem::SendUpdate(TFunctionRef<void(TArrayView<ui
 	}
 
 	SendFunction(MakeArrayView(ConnectionToUpdate));
+#endif
 }
 
 void UReplicationSystem::PostSendUpdate()
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net;
 	using namespace UE::Net::Private;
 
@@ -1249,6 +1264,7 @@ void UReplicationSystem::PostSendUpdate()
 	}
 
 	Impl->CurrentSendPass = EReplicationSystemSendPass::Invalid;
+#endif
 }
 
 void UReplicationSystem::PreReceiveUpdate()
@@ -2426,6 +2442,9 @@ TSharedPtr<UE::Net::Private::FObjectReferenceCache> FReplicationSystemFactory::G
 
 UReplicationSystem* FReplicationSystemFactory::CreateReplicationSystem(const UReplicationSystem::FReplicationSystemParams& Params)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return nullptr;
+#else
 	LLM_SCOPE_BYTAG(IrisInitialization);
 
 	if (!Params.ReplicationBridge)
@@ -2462,10 +2481,14 @@ UReplicationSystem* FReplicationSystemFactory::CreateReplicationSystem(const URe
 
 	LowLevelFatalError(TEXT("Too many ReplicationSystems have already been created (%llu)"), FNetRefHandle::MaxReplicationSystemCount);
 	return nullptr;
+#endif
 }
 
 void FReplicationSystemFactory::DestroyReplicationSystem(UReplicationSystem* System)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	if (System == nullptr)
 	{
 		return;
@@ -2508,6 +2531,7 @@ void FReplicationSystemFactory::DestroyReplicationSystem(UReplicationSystem* Sys
 	{
 		SharedObjectReferenceCache.Reset();
 	}
+#endif
 }
 
 TArrayView<UReplicationSystem*> FReplicationSystemFactory::GetAllReplicationSystems()

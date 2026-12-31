@@ -35,22 +35,30 @@ FAudioDeviceHandle UAudioEngineSubsystem::GetAudioDeviceHandle() const
 
 Audio::FMixerSourceManager* UAudioEngineSubsystem::GetMutableSourceManager()
 {
+#if defined(UE_COMPILE_AUDIO_MIXER) && !UE_COMPILE_AUDIO_MIXER
+	return nullptr;
+#else
 	Audio::FMixerDevice* MixerDevice = GetMutableMixerDevice();
 	if (MixerDevice)
 	{
 		return MixerDevice->GetSourceManager();
 	}
 	return nullptr;
+#endif
 }
 
 const Audio::FMixerSourceManager* UAudioEngineSubsystem::GetSourceManager() const
 {
+#if defined(UE_COMPILE_AUDIO_MIXER) && !UE_COMPILE_AUDIO_MIXER
+	return nullptr;
+#else
 	const Audio::FMixerDevice* MixerDevice = GetMixerDevice();
 	if (MixerDevice)
 	{
 		return MixerDevice->GetSourceManager();
 	}
 	return nullptr;
+#endif
 }
 
 Audio::FMixerDevice* UAudioEngineSubsystem::GetMutableMixerDevice()

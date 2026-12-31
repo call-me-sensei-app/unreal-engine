@@ -2892,6 +2892,9 @@ namespace UnrealBuildTool
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileUMG", Rules.bCompileUMG ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileCinematicCamera", Rules.bCompileCinematicCamera ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMobileForwardOnlyRenderer", Rules.bCompileMobileForwardOnlyRenderer ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMobileRenderer", Rules.bCompileMobileRenderer ? "true" : "false"));
+				bool bEffectiveStripOodleReceipt = Rules.bStripOodleData || (Platform == UnrealTargetPlatform.Wasm && Rules.WasmPlatform.bStripOodleData);
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bStripOodleData", bEffectiveStripOodleReceipt ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileNanite", Rules.bCompileNanite ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVirtualShadowMaps", Rules.bCompileVirtualShadowMaps ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVirtualTexturing", Rules.bCompileVirtualTexturing ? "true" : "false"));
@@ -3253,13 +3256,35 @@ namespace UnrealBuildTool
 			}
 			Makefile.UHTTargetSettings.TypeDenyListFile = GetUHTListFile(Rules.UHTTypeDenyListFile, nameof(Rules.UHTTypeDenyListFile));
 			Makefile.UHTTargetSettings.FunctionKeepListFile = GetUHTListFile(Rules.UHTFunctionKeepListFile, nameof(Rules.UHTFunctionKeepListFile));
+			Makefile.UHTTargetSettings.TypePreserveListFile = GetUHTListFile(Rules.UHTTypePreserveListFile, nameof(Rules.UHTTypePreserveListFile));
+			// Automatically add disabled opt-in UObject modules to UHT's type deny list in Shipping builds (subject to
+			// UhtTypeDenyListResolver reachability checks and UHTTypePreserveListFile overrides) so bCompileLandscape /
+			// bCompileIris / bCompileAudioMixer / bCompileTypedElements=false strip their unregistered reflection tables
+			// and dead-code without breaking UHT header references or Development debugging workflows.
+			if (Configuration == UnrealTargetConfiguration.Shipping && !Rules.bEnableConstInitUObject && !Rules.bBuildEditor)
+			{
+				List<string> AutoDeniedModules = new();
+				if (!Rules.bCompileLandscape) { AutoDeniedModules.Add("Landscape"); }
+				if (!Rules.bCompileIris) { AutoDeniedModules.Add("IrisCore"); }
+				if (!Rules.bCompileAudioMixer) { AutoDeniedModules.Add("AudioMixer"); }
+				if (!Rules.bCompileTypedElements)
+				{
+					AutoDeniedModules.Add("TypedElementFramework");
+					AutoDeniedModules.Add("TypedElementRuntime");
+				}
+				if (AutoDeniedModules.Count > 0)
+				{
+					AutoDeniedModules.Sort(StringComparer.Ordinal);
+					Makefile.UHTTargetSettings.DeniedModules = String.Join(';', AutoDeniedModules);
+				}
+			}
 			// UHT resolves the type deny list against every parsed module, and the configurations of a target share one
 			// generated-code folder: the module set is part of the settings, so another set runs UHT again
-			Makefile.UHTTargetSettings.TypeDenyListModules = Makefile.UHTTargetSettings.TypeDenyListFile == null ? null
+			Makefile.UHTTargetSettings.TypeDenyListModules = (Makefile.UHTTargetSettings.TypeDenyListFile == null && Makefile.UHTTargetSettings.DeniedModules == null) ? null
 				: String.Join(';', Makefile.UObjectModules.Select(x => x.ModuleName).Order(StringComparer.Ordinal));
-			if (Rules.bEnableConstInitUObject && (Makefile.UHTTargetSettings.TypeDenyListFile != null || Makefile.UHTTargetSettings.FunctionKeepListFile != null))
+			if (Rules.bEnableConstInitUObject && (Makefile.UHTTargetSettings.TypeDenyListFile != null || Makefile.UHTTargetSettings.FunctionKeepListFile != null || Makefile.UHTTargetSettings.TypePreserveListFile != null))
 			{
-				throw new BuildException("UHTTypeDenyListFile and UHTFunctionKeepListFile are not supported with bEnableConstInitUObject");
+				throw new BuildException("UHTTypeDenyListFile, UHTFunctionKeepListFile, and UHTTypePreserveListFile are not supported with bEnableConstInitUObject");
 			}
 
 			if (Rules.bEnableConstInitUObject)
@@ -7274,6 +7299,17 @@ namespace UnrealBuildTool
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_WITH_CINEMATIC_CAMERA={0}", Rules.bCompileCinematicCamera ? 1 : 0));
 
 			// Opt-in desktop renderer subsystem pruning (only emit =0 when disabled to avoid invalidating stock/Editor caches)
+			if (Rules.bCompileMobileForwardOnlyRenderer && !Rules.bCompileMobileRenderer)
+			{
+				throw new BuildException("Target '{0}' cannot set both bCompileMobileForwardOnlyRenderer=true and bCompileMobileRenderer=false (at least one renderer must be compiled).", TargetName);
+			}
+			bool bEffectiveStripOodle = Rules.bStripOodleData || (Platform == UnrealTargetPlatform.Wasm && Rules.WasmPlatform.bStripOodleData);
+			if (bEffectiveStripOodle && (Rules.bBuildEditor || (Rules.Type == TargetType.Program && (Rules.bBuildDeveloperTools || Rules.bBuildWithEditorOnlyData))))
+			{
+				throw new BuildException("Target '{0}' cannot set bStripOodleData=true on Editor or developer/cooker Program targets (cookers, shader tools, and editor plugins require Oodle).", TargetName);
+			}
+			if (!Rules.bCompileMobileRenderer) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MOBILE_RENDERER=0"); }
+			if (bEffectiveStripOodle) { GlobalCompileEnvironment.Definitions.Add("UE_STRIP_OODLE_DATA=1"); }
 			if (!Rules.bCompileNanite) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_NANITE=0"); }
 			if (!Rules.bCompileVirtualShadowMaps) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VIRTUAL_SHADOW_MAPS=0"); }
 			if (!Rules.bCompileVirtualTexturing) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VIRTUAL_TEXTURING=0"); }
@@ -7286,7 +7322,7 @@ namespace UnrealBuildTool
 			if (!Rules.bCompileIris) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_IRIS=0"); }
 			if (!Rules.bCompileAudioMixer) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_AUDIO_MIXER=0"); }
 			if (!Rules.bCompileLandscape) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LANDSCAPE=0"); }
-			if (!Rules.bCompileTypedElements) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_TYPED_ELEMENTS=0"); }
+			if (!Rules.bCompileTypedElements && !Rules.bBuildEditor) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_TYPED_ELEMENTS=0"); }
 			if (!Rules.bCompilePhysicsSimulation) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_PHYSICS_SIMULATION=0"); }
 			if (!Rules.bCompileLensFlare) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LENS_FLARE=0"); }
 			if (!Rules.bCompileMotionBlur) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MOTION_BLUR=0"); }

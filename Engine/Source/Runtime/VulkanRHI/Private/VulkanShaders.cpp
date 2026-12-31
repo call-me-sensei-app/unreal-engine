@@ -443,7 +443,12 @@ FArchive& operator<<(FArchive& Ar, FVulkanShader::FSpirvContainer& SpirvContaine
 	}
 	else
 	{
-		const int32 CompressedUpperBound = FCompression::CompressMemoryBound(NAME_Oodle, SpirvCodeSizeInBytes);
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+		const FName SpirvCompressionMethod = NAME_Zlib;
+#else
+		const FName SpirvCompressionMethod = NAME_Oodle;
+#endif
+		const int32 CompressedUpperBound = FCompression::CompressMemoryBound(SpirvCompressionMethod, SpirvCodeSizeInBytes);
 		TArray<uint8> TempCompressed;
 		TempCompressed.SetNumUninitialized(CompressedUpperBound);
 
@@ -452,7 +457,7 @@ FArchive& operator<<(FArchive& Ar, FVulkanShader::FSpirvContainer& SpirvContaine
 		Ar.Serialize(UncompressedSpirv.GetData(), SpirvCodeSizeInBytes);
 
 		int32 CompressedSizeBytes = CompressedUpperBound;
-		if (FCompression::CompressMemory(NAME_Oodle, TempCompressed.GetData(), CompressedSizeBytes, UncompressedSpirv.GetData(), UncompressedSpirv.GetTypeSize() * UncompressedSpirv.Num(), ECompressionFlags::COMPRESS_BiasSpeed))
+		if (FCompression::CompressMemory(SpirvCompressionMethod, TempCompressed.GetData(), CompressedSizeBytes, UncompressedSpirv.GetData(), UncompressedSpirv.GetTypeSize() * UncompressedSpirv.Num(), ECompressionFlags::COMPRESS_BiasSpeed))
 		{
 			SpirvContainer.UncompressedSizeBytes = SpirvCodeSizeInBytes;
 			SpirvCode.Empty(CompressedSizeBytes);
@@ -479,11 +484,21 @@ FVulkanShader::FSpirvCode FVulkanShader::GetSpirvCode(const FSpirvContainer& Con
 {
 	if (Container.IsCompressed())
 	{
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+		const FName SpirvCompressionMethod = NAME_Zlib;
+#else
+		const FName SpirvCompressionMethod = NAME_Oodle;
+#endif
 		TArray<uint32> UncompressedSpirv;
 		const size_t ElementSize = UncompressedSpirv.GetTypeSize();
 		UncompressedSpirv.Reserve(Container.GetSizeBytes() / ElementSize);
 		UncompressedSpirv.SetNumUninitialized(Container.GetSizeBytes() / ElementSize);
-		FCompression::UncompressMemory(NAME_Oodle, UncompressedSpirv.GetData(), Container.GetSizeBytes(), Container.SpirvCode.GetData(), Container.SpirvCode.Num());
+		const bool bUncompressed = FCompression::UncompressMemory(SpirvCompressionMethod, UncompressedSpirv.GetData(), Container.GetSizeBytes(), Container.SpirvCode.GetData(), Container.SpirvCode.Num());
+		if (UNLIKELY(!bUncompressed))
+		{
+			LowLevelFatalError(TEXT("FVulkanShader::GetSpirvCode: Failed to decompress SPIR-V (%d -> %u bytes, Format=%s)."),
+				Container.SpirvCode.Num(), Container.GetSizeBytes(), *SpirvCompressionMethod.ToString());
+		}
 
 		return FSpirvCode(MoveTemp(UncompressedSpirv));
 	}

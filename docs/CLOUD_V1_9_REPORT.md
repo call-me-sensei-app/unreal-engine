@@ -69,4 +69,91 @@
 
 ## 3. Milestone 2 (Tier A1) — Module Unlinking, Native Oodle Strip & Deep `Renderer` Cleanup
 
-*(In progress — to be populated with `[M]` cross-platform Wasm, Android arm64 Lumen & Forward, Linux x86_64, Editor parity, and live 5-tier NVIDIA L4 results upon completion.)*
+### Architectural Summary (`feat/v1.9-tier-c-a1`)
+- **UBT / UHT / UAT Foundations (`TargetRules.Trim.cs`, `UEBuildTarget.cs`, `TargetMakefile.cs`, `UHTTypes.cs`, `UhtCodeGenerator.cs`, `BuildCookRun.Automation.cs`):**
+  - Added opt-in `bCompileMobileRenderer` (default `true`, `[RequiresUniqueBuildEnvironment]`), `bStripOodleData` (default `false`, `[RequiresUniqueBuildEnvironment]`), and `UHTTypePreserveListFile` (default `null`).
+  - Shipping-only automatic UHT `DeniedModules` pruning (`Landscape`, `IrisCore`, `AudioMixer`, `TypedElementFramework`, `TypedElementRuntime` when their respective `bCompile*` flags are `false` and `!bEnableConstInitUObject && !bBuildEditor`), honoring `UHTTypePreserveListFile` overrides; bumped `TargetMakefile.CurrentVersion` (`43 → 44`).
+  - Emits `AutoTrim.bCompileMobileRenderer` and `AutoTrim.bStripOodleData` build receipt properties; rejects `bCompileMobileForwardOnlyRenderer && !bCompileMobileRenderer`, rejects `bStripOodleData=true` on Editor or developer/cooker Programs (preserving standalone non-developer Programs), and suppresses `UE_COMPILE_TYPED_ELEMENTS=0` in Editor builds.
+  - Added `RunAutoTrimPostStageVerify` in `BuildCookRun.Automation.cs` calling `ue59_auto_trim.py --verify-staged` after `CopyBuildToStagingDirectory`, with `-CustomConfig` and `-skipiostore` passthrough.
+- **Cross-Platform Oodle Strip (`bStripOodleData=true`, default `false`):**
+  - Unified `bStripOodle` gating across `OodleDataCompression.Build.cs`, `OodleDataCompression_Wasm.Build.cs`, `WebGPURHI.Build.cs`, and `UEJpegComp.Build.cs` (`WITH_UEJPEG=0` when Oodle stripped on Win64/Mac/Linux).
+  - Fail-closed runtime error paths (`OodleDataCompression.cpp`, `OodleDataCompressionFormat.cpp`, `Compression.cpp`, `IPlatformFilePak.cpp`, `IoDispatcherFileBackend.cpp`, `RenderCore/ShaderResource.cpp`, `ShaderRuntimeMaterializerDXIL.cpp`) refusing `FailOnUncompressErrors=False` bypasses on stripped `NAME_Oodle` and skipping scatter `memcpy` on failed IoStore blocks.
+  - Zlib fallback under `UE_STRIP_OODLE_DATA=1` in `OpenGLShaders.cpp`, `VulkanShaders.cpp`, and `RecastNavMeshGenerator.cpp`.
+  - Updated `LowSpecBench/Config/DefaultGame.ini` (`PackageCompressionFormat=Zlib`, `bFilterShaderGroupCompression=True`) and `TrimProfiles/{NativeBareMinLumenOptIn,NativeBareMinOptIn,WebLumenOptInUltimate}.json` (`bStripOodleData: true`, explicitly overridden to `false` on `Win64` for DXIL canonical tables; `bCompileMobileRenderer: false` on desktop `Mac/Linux/Win64` in `NativeBareMinLumenOptIn.json`, keeping `true` on `Android/IOS` for GLES/Metal ES3.1 safety).
+- **Deep `Renderer` Pruning & `bCompileMobileRenderer`:**
+  - Template-gated `REGISTER_MESHPASSPROCESSOR_AND_PSOCOLLECTOR` (`MeshPassProcessor.h`) and fail-closed shading-path mismatch handling (`SceneRenderBuilder.cpp`).
+  - Inline `IsEnabled()`/`IsAllocated()` `false` fast-paths (`VirtualShadowMapArray.h`) and clean `#else ... #endif` non-unity guards across `VirtualShadowMapArray.cpp`, `ShadowSceneRenderer.cpp`, `ShadowDepthRendering.cpp`, `RendererScene.cpp`, `MegaLights.cpp`, `Nanite{CullRaster,Shading,Composition,Visualize}.cpp`, `RuntimeVirtualTextureRender.cpp`, `MaterialCacheRenderer.cpp`, `VolumetricCloudRendering.cpp`, and `VolumetricCloudComponent.cpp`.
+- **Static-Root Pruning (`IrisCore`, `Landscape`, `AudioMixer` + all 7 platform adapters, `SignalProcessing`, `TypedElementFramework`):**
+  - Guarded static factory registrations, CVar sinks, and console commands under `UE_COMPILE_IRIS`, `UE_COMPILE_LANDSCAPE`, `UE_WITH_AUDIO` / `UE_COMPILE_AUDIO_MIXER`, and `UE_COMPILE_TYPED_ELEMENTS` (Editor-safe), plus `Launch.Build.cs`, `Launch_Wasm.Build.cs`, and `UEBuildIOS.cs` mixer module gating.
+
+### `[M]` Cross-Platform Binary Size Comparison (`LowSpecBench` Shipping — v1.8.0 Baseline vs Milestone 2)
+
+| Target & Profile | Metric | v1.8.0 Baseline `[M]` | Milestone 2 (Tier A1) `[M]` | Delta | Symbol Proof `[M]` |
+|---|---|---:|---:|---:|---|
+| **Wasm** (`WebLumenOptInUltimate`, Dual WebGPU+WebGL2 + Lumen, EMSDK 6.0.10 ThinLTO) | Raw `.wasm` | `27,045,740 B` (`25.793 MiB`) | **`25,502,610 B`** (`24.321 MiB`) | **`-1.472 MiB` (`-5.71%`)** | `verify_staged_containers`: PASS |
+| **Wasm** (`WebLumenOptInUltimate`) | Br-11 `.wasm.br` | `6,569,354 B` (`6.265 MiB`) | **`6,188,520 B`** (`5.902 MiB`) | **`-371.9 KiB` (`-5.80%`)** | Full 29-file 3-tier site: `47.58 MiB` raw / **`8.32 MiB` Br-11** |
+| **Android arm64 Lumen** (`NativeBareMinLumenOptIn`, safe dual GLES+Vulkan `bCompileMobileRenderer=true`, Angelo Clang 24 NDK `27.2.12479018`) | Stripped `.so` | `28,370,704 B` (`27.056 MiB`) | **`24,951,216 B`** (`23.795 MiB`) | **`-3.261 MiB` (`-12.05%`)** | `OodleLZ_=0`, `FMobileSceneRenderer=157`, `FDeferredShadingSceneRenderer=417` |
+| **Android arm64 Lumen** (safe dual GLES+Vulkan) | Br-11 / ZIP-9 `.so` | `9,289,546 B` (`8.859 MiB`) Br-11 | **`8,089,498 B`** (`7.715 MiB`) Br-11 / **`10,468,514 B`** (`9.984 MiB`) ZIP-9 | **`-12.92%`** Br-11 | — |
+| **Android arm64 Lumen** (opt-in Vulkan-SM5-only `bCompileMobileRenderer=false`) | Stripped / Br-11 / ZIP-9 `.so` | `28,370,704 B` / `9,289,546 B` | **`24,800,848 B`** (`23.652 MiB`) / **`8,024,017 B`** (`7.652 MiB`) Br-11 / **`10,380,718 B`** (`9.900 MiB`) ZIP-9 | **`-12.58%`** raw / **`-13.62%`** Br-11 | `OodleLZ_=0`, `FMobileSceneRenderer=0`, `FDeferredShadingSceneRenderer=417` |
+| **Android arm64 Forward** (`NativeBareMinOptIn`, Angelo Clang 24 NDK `27.2.12479018`) | Stripped / Br-11 / ZIP-9 `.so` | `26,813,104 B` (`25.571 MiB`) / `8,649,045 B` (`8.248 MiB`) Br-11 | **`23,926,744 B`** (`22.818 MiB`) / **`7,657,540 B`** (`7.303 MiB`) Br-11 / **`9,910,233 B`** (`9.451 MiB`) ZIP-9 | **`-10.76%`** raw / **`-11.46%`** Br-11 | `OodleLZ_=0`, `FMobileSceneRenderer=157`, `FDeferredShadingSceneRenderer=0` |
+| **Linux x86_64 Lumen** (`NativeBareMinLumenOptIn`, `bCompileMobileRenderer=false`, Angelo Clang 24 + LLD 24) | Stripped ELF / Br-11 | `55,752,168 B` (`53.169 MiB`) / `14,993,520 B` (`14.299 MiB`) Br-11 | **`52,931,904 B`** (`50.480 MiB`) / **`14,063,878 B`** (`13.412 MiB`) Br-11 | **`-2.689 MiB` (`-5.06%`)** raw / **`-6.20%`** Br-11 | `.debug`: `OodleLZ_=0`, `FMobileSceneRenderer=0`, `FDeferredShadingSceneRenderer=545` |
+
+### `[M]` Live 5-Tier NVIDIA L4 Chrome 159 Verification (`cms-ue-gpu1`, `verify_v5_opt.py` — Milestone 2 Wasm)
+
+**Result: 5/5 PASS — `0` errors, `0` GL errors, `0` rejected draws, `0` Oodle stubs, `frames_differ=true` on all 5 tiers.**
+
+| Mode | Ready / First Frame | FPS `[M]` | emmalloc `used_mb` `[M]` | VRAM `[M]` | Renderer / GPU PSS | Live `UObjects` | Errors / Stubs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v5_auto_webgpu` (Lumen ST) | `6.56 s` / — | **`18.0`** | **`56.45 MiB`** | **`580 MiB`** | `466.7` / `362.6 MiB` | `5,734` | `0` / `0` |
+| `v5_auto_webgpu_mt` (Lumen MT) | `6.92 s` / — | **`18.1`** | **`88.35 MiB`** | **`575 MiB`** | `751.3` / `352.3 MiB` | `5,740` | `0` / `0` |
+| `v5_forward` (WebGPU ES31) | `4.94 s` / — | **`60.0`** | **`47.56 MiB`** | **`167 MiB`** | `368.8` / `232.4 MiB` | `5,732` | `0` / `0` |
+| `v5_auto_webgl2` | `4.96 s` / `4.56 s` | **`60.1`** | **`44.45 MiB`** | **`128 MiB`** | `384.4` / `212.6 MiB` | `5,732` | `0` / `0` (`gl=0, rej=0`) |
+| `v5_forced_webgl2` | `4.92 s` / `4.52 s` | **`60.0`** | **`44.45 MiB`** | **`132 MiB`** | `382.6` / `215.3 MiB` | `5,732` | `0` / `0` (`gl=0, rej=0`) |
+
+### Milestone 2 Compilation, Non-Unity & Audit Summary
+- **Stock / Editor Parity:** `LowSpecBenchEditor` (Linux Development, Angelo Clang 24 + LLD 24, stock defaults) compiled with **0 errors**; `BuildUBT.sh` compiled with 0 warnings / 0 errors; `RunUAT.sh -help -compile` exited `0`.
+- **Non-Unity No-PCH Clang 24 `-Wunreachable-code-aggressive -Werror` Probes:** **23/23 PASS** across Shipping and Editor configurations (including `UE_COMPILE_LANDSCAPE=0` Editor `WorldPartition.cpp` & `MaterialCachedData.cpp`, `SceneRenderBuilder.cpp` both modes, `OpenGLShaders.cpp`, `VulkanShaders.cpp`, `Compression.cpp`, `IoDispatcherFileBackend.cpp`, `RecastNavMeshGenerator.cpp`, `TypedElementFrameworkModule.cpp`).
+- **Astra 6.3 XHigh Audit Rounds (v1–v13) & Final Verification:**
+  - All **85 C++/C#/UBT/UHT/Build.cs/TrimProfile/INI** engine & project files cleared Astra with **0 P0 / 0 P1 findings from v3 through v13**.
+  - Across v4–v13, hardened the Python post-cook/post-stage Oodle-strip verifier in `Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py` and `BuildCookRun.Automation.cs` against both `libUnrealPak-Core.so` (250/250 randomized differential fuzz cases + exotic parser/escape/NUL/overflow/BOM cases) and `UnrealBuildTool.dll` (`ConfigHierarchy.cs` exact layer/command/line-splitting/XDG/`!` trimming), plus all 6 v13 fixes (`-skipiostore` + `.utoc`-required stage gate, BOM-only C++ / UTF-32 BOM UBT decoding, U+200B `.NET` key normalization, `Engine/Restricted/<group>` project paths, and `FBoolProperty` `bShareMaterialShaderCode` default/token parsing), all verified locally alongside real `Wasm_M2/Wasm` staged container verification (exit `0`).
+
+---
+
+## 4. Milestone 3 (Stretch) — Opt-In Chaos/Physics Pruning & Automated UHT Type Pruning
+
+*(Pending — starting after Milestone 2 commit & push.)*
+
+---
+
+## 5. Mac / iOS Local Verification Commands Before Tagging `5.9.0-opt-v1.9.0`
+
+Run these on your Mac (with Angelo LLVM/Clang 24 installed at `~/.compiler-toolchain/llvm`) after fetching `origin/feat/v1.9-tier-c-a1`:
+
+```bash
+# 1. Verify AutoTrim health & UBT/UAT compilation on macOS
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py LowSpecBench/LowSpecBench.uproject --doctor
+Engine/Build/BatchFiles/Mac/Build.sh UnrealBuildTool Mac Development
+Engine/Build/BatchFiles/RunUAT.sh -help -compile
+
+# 2. Build Mac Shipping (Desktop Lumen with bStripOodleData=true, bCompileMobileRenderer=false)
+UE_REQUIRE_COMPILER_TOOLCHAIN=1 UE_TRIM_PROFILE=NativeBareMinLumenOptIn \
+  Engine/Build/BatchFiles/Mac/Build.sh LowSpecBench Mac Shipping \
+  -Project="$PWD/LowSpecBench/LowSpecBench.uproject"
+
+# 3. Build iOS Shipping (Mobile Forward / Lumen with bStripOodleData=true, bCompileMobileRenderer=true)
+UE_REQUIRE_COMPILER_TOOLCHAIN=1 UE_TRIM_PROFILE=NativeBareMinOptIn \
+  Engine/Build/BatchFiles/Mac/Build.sh LowSpecBench IOS Shipping \
+  -Project="$PWD/LowSpecBench/LowSpecBench.uproject"
+
+# 4. Stock Mac Editor parity check (all switches default true, bStripOodleData=false)
+UE_REQUIRE_COMPILER_TOOLCHAIN=1 \
+  Engine/Build/BatchFiles/Mac/Build.sh LowSpecBenchEditor Mac Development \
+  -Project="$PWD/LowSpecBench/LowSpecBench.uproject"
+
+# 5. Verify zero OodleLZ symbols in stripped Mac / iOS Shipping binaries
+nm -gU LowSpecBench/Binaries/Mac/LowSpecBench-Mac-Shipping 2>/dev/null | grep -c OodleLZ_ || true
+
+# 6. Only after local Mac/iOS review passes, fast-forward main & tag v1.9.0:
+# git fetch origin && git checkout main && git merge --ff-only origin/feat/v1.9-tier-c-a1 && git push origin main
+# git tag -a 5.9.0-opt-v1.9.0 -m "UE 5.9 Opt v1.9.0 (Tier C + Tier A1)" && git push origin 5.9.0-opt-v1.9.0
+```

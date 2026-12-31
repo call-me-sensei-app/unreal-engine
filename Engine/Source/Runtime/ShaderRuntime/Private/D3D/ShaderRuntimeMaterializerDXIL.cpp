@@ -1377,12 +1377,17 @@ void FShaderRuntimeMaterializerDXIL::Serialize(FShaderRuntimeCanonicalTable* Opa
 		TArray<uint8> Data;
 		Data.SetNum(DecompressedSize);
 	
-		FOodleDataCompression::Decompress(
+		const bool bDecompressed = FOodleDataCompression::Decompress(
 			Data.GetData(),
 			DecompressedSize,
 			Compressed.GetData(), 
 			Compressed.Num()
 		);
+		if (UNLIKELY(!bDecompressed))
+		{
+			LowLevelFatalError(TEXT("ShaderRuntimeMaterializerDXIL: Failed to decompress DXIL canonical table with Oodle (%d -> %llu bytes). Disable bStripOodleData when using Oodle-compressed DXIL tables."),
+				Compressed.Num(), DecompressedSize);
+		}
 	
 		// Serialize the compressed table
 		FMemoryReader Ar(Data);

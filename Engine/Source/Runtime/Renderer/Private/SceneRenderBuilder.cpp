@@ -513,8 +513,17 @@ public:
 			}
 
 #if defined(UE_MOBILE_FORWARD_ONLY_RENDERER) && UE_MOBILE_FORWARD_ONLY_RENDERER
-			checkf(ShadingPath == EShadingPath::Mobile, TEXT("Deferred shading renderer is compiled out (UE_MOBILE_FORWARD_ONLY_RENDERER=1)."));
+			if (UNLIKELY(ShadingPath != EShadingPath::Mobile))
+			{
+				LowLevelFatalError(TEXT("Deferred shading path requested at runtime, but target was compiled with bCompileMobileForwardOnlyRenderer=true (UE_MOBILE_FORWARD_ONLY_RENDERER=1)."));
+			}
 			OutRenderers.Add(new FMobileSceneRenderer(ViewFamily, HitProxyConsumer));
+#elif defined(UE_COMPILE_MOBILE_RENDERER) && !UE_COMPILE_MOBILE_RENDERER
+			if (UNLIKELY(ShadingPath != EShadingPath::Deferred))
+			{
+				LowLevelFatalError(TEXT("Mobile shading path requested at runtime, but target was compiled with bCompileMobileRenderer=false (UE_COMPILE_MOBILE_RENDERER=0). Enable Vulkan SM5 / Deferred shading or set bCompileMobileRenderer=true."));
+			}
+			OutRenderers.Add(new FDeferredShadingSceneRenderer(ViewFamily, HitProxyConsumer));
 #else
 			if (ShadingPath == EShadingPath::Deferred)
 			{

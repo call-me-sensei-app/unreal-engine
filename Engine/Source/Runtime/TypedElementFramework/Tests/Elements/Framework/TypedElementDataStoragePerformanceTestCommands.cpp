@@ -17,6 +17,7 @@ namespace UE::Editor::DataStorage
 		TableHandle PerformanceTestCommandTable = InvalidTableHandle;
 	} // namespace Private
 
+#if !defined(UE_COMPILE_TYPED_ELEMENTS) || UE_COMPILE_TYPED_ELEMENTS
 	FAutoConsoleCommand CVarAddDebugRows = FAutoConsoleCommand(
 		TEXT("Teds.Debug.PerformanceTest.AddRows"),
 		TEXT("Teds.Debug.PerformanceTest.AddRows <NumRows>;  NumRows = number of rows to add"),
@@ -65,6 +66,7 @@ namespace UE::Editor::DataStorage
 			DataStorageInterface->UnregisterQuery(Query);
 		}
 	));
+#endif
 } // namespace UE::Editor::DataStorage
 
 void UTest_PingPongBetweenPhaseFactory::RegisterTables(UE::Editor::DataStorage::ICoreProvider& DataStorage)

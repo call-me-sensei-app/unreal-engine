@@ -13,7 +13,11 @@ public:
 
 	virtual FAudioDevice* CreateAudioDevice() override
 	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		return new Audio::FMixerDevice(new Audio::FMixerPlatformNonRealtime());
+#else
+		return nullptr;
+#endif
 	}
 };
 

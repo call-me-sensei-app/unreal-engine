@@ -14,28 +14,34 @@ namespace Audio
 {
 	class FSignalProcessingModule : public IModuleInterface
 	{
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
 		FVectorFFTFactory VectorFFTAlgorithmFactory;
 
 		FUniformPartitionConvolutionFactory UniformPartitionConvolutionFactory;
+#endif
 
 	public:
 
 		virtual void StartupModule() override
 		{
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
 			// FFT factories to register
 			IModularFeatures::Get().RegisterModularFeature(IFFTAlgorithmFactory::GetModularFeatureName(), &VectorFFTAlgorithmFactory);
 
 			// Convolution factories to register
 			IModularFeatures::Get().RegisterModularFeature(IConvolutionAlgorithmFactory::GetModularFeatureName(), &UniformPartitionConvolutionFactory);
+#endif
 		}
 
 		virtual void ShutdownModule() override
 		{
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
 			// FFT Factories to unregister
 			IModularFeatures::Get().UnregisterModularFeature(IFFTAlgorithmFactory::GetModularFeatureName(), &VectorFFTAlgorithmFactory);
 
 			// Convolution factories to unregister
 			IModularFeatures::Get().UnregisterModularFeature(IConvolutionAlgorithmFactory::GetModularFeatureName(), &UniformPartitionConvolutionFactory);
+#endif
 		}
 	};
 }

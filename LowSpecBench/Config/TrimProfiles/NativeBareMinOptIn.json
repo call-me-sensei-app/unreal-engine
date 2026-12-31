@@ -29,6 +29,7 @@
   "bCompileUMG": false,
   "bCompileCinematicCamera": false,
   "bCompileMobileForwardOnlyRenderer": true,
+  "bStripOodleData": true,
   "bUseLoggingInShipping": false,
   "bNoStaticDestructors": true,
   "bEnableConstInitUObject": false,
@@ -72,6 +73,7 @@
       }
     },
     "Mac": {
+      "bCompileMobileForwardOnlyRenderer": false,
       "GlobalDefinitions": [
         "AGGRESSIVE_MEMORY_SAVING=1",
         "UE_PACK_FUOBJECT_ITEM=1",
@@ -85,6 +87,7 @@
       }
     },
     "Linux": {
+      "bCompileMobileForwardOnlyRenderer": false,
       "ISPCTargetsX64": [
         "avx2",
         "sse4"
@@ -102,6 +105,8 @@
       }
     },
     "Win64": {
+      "bCompileMobileForwardOnlyRenderer": false,
+      "bStripOodleData": false,
       "bNoStaticDestructors": false,
       "ISPCTargetsX64": [
         "avx2",

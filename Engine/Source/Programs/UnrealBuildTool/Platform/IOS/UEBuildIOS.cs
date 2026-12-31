@@ -1159,10 +1159,11 @@ namespace UnrealBuildTool
 			{
 				if (Target.bCompileAudio)
 				{
-					Rules.PrivateDependencyModuleNames.AddRange(new string[] {
-						"AudioMixerAudioUnit",
-						"IOSAudio",
-					});
+					if (Target.bCompileAudioMixer)
+					{
+						Rules.PrivateDependencyModuleNames.Add("AudioMixerAudioUnit");
+					}
+					Rules.PrivateDependencyModuleNames.Add("IOSAudio");
 				}
 				Rules.PrivateDependencyModuleNames.Add("LaunchDaemonMessages");
 

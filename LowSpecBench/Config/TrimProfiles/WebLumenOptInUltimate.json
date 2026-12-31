@@ -29,6 +29,7 @@
   "bCompileUMG": false,
   "bCompileCinematicCamera": false,
   "bCompileMobileForwardOnlyRenderer": false,
+  "bStripOodleData": true,
   "bUseLoggingInShipping": false,
   "bEnableConstInitUObject": false,
   "Platforms": {

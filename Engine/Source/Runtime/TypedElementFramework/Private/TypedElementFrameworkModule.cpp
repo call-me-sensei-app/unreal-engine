@@ -9,12 +9,16 @@ class FTypedElementFrameworkModule : public FDefaultModuleImpl
 public:
 	virtual void StartupModule() override
 	{
+#if WITH_EDITOR || !defined(UE_COMPILE_TYPED_ELEMENTS) || UE_COMPILE_TYPED_ELEMENTS
 		UTypedElementRegistry::Private_InitializeInstance();
+#endif
 	}
 
 	virtual void ShutdownModule() override
 	{
+#if WITH_EDITOR || !defined(UE_COMPILE_TYPED_ELEMENTS) || UE_COMPILE_TYPED_ELEMENTS
 		UTypedElementRegistry::Private_ShutdownInstance();
+#endif
 	}
 };
 

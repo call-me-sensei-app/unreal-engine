@@ -211,6 +211,7 @@ static FAutoConsoleVariableRef CVarGGrassDensityQualityLevelCVar(
 	TEXT("The quality level for grass (low, medium, high, epic). \n"),
 	ECVF_Scalability);
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 static FAutoConsoleCommand ConsoleCommandDumpLandscapeGrassData(
 	TEXT("grass.DumpGrassData"),
 	TEXT("[optional: -csv -detailed -byproxy -bycomponent -bygrasstype -full] - Dumps a report of all grass data being currently used on landscape components. \n"
@@ -961,6 +962,7 @@ static FAutoConsoleCommand ConsoleCommandDumpLandscapeGrassData(
 			FinalizeSubReport();
 		}
 	}));
+#endif
 
 #if !UE_BUILD_SHIPPING
 static bool bGGrassDrawExclusionVolumes = false;
@@ -1027,7 +1029,9 @@ static void GrassCVarSinkFunction()
 	}
 }
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 static FAutoConsoleVariableSink CVarGrassSink(FConsoleCommandDelegate::CreateStatic(&GrassCVarSinkFunction));
+#endif
 
 //
 // Grass weightmap rendering
@@ -3502,6 +3506,7 @@ static void DumpExclusionBoxes(const TArray<FString>& Args)
 	}
 }
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 static FAutoConsoleCommand FlushGrassCmd(
 	TEXT("grass.FlushCache"),
 	TEXT("Flush the grass cache, debugging."),
@@ -3519,6 +3524,7 @@ static FAutoConsoleCommand DumpExclusionBoxesCmd(
 	TEXT("Print the exclusion boxes, debugging."),
 	FConsoleCommandWithArgsDelegate::CreateStatic(&DumpExclusionBoxes)
 );
+#endif
 
 
 #undef LOCTEXT_NAMESPACE

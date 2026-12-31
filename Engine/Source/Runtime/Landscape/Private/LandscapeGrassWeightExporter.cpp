@@ -1,6 +1,11 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 #include "LandscapeGrassWeightExporter.h"
 #include "SceneRendererInterface.h"
 #include "DataDrivenShaderPlatformInfo.h"
@@ -1310,3 +1315,6 @@ FLandscapeGrassWeightExporter_RenderThread::FComponentInfo::FComponentInfo(ULand
 }
 
 #undef GRASS_ENABLE_EXTRAVALIDATION
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif

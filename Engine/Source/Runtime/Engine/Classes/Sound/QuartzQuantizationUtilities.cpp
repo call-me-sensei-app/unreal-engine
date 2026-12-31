@@ -491,10 +491,12 @@ namespace Audio
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(QuartzQuantizedCommand::OnQueued);
 
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		if (Audio::FMixerDevice* MixerDevice = InCommandInitInfo.OwningClockPointer->GetMixerDevice())
 		{
 			MixerDevice->QuantizedEventClockManager.PushLatencyTrackerResult(FQuartzCrossThreadMessage::RequestReceived());
 		}
+#endif
 
 		GameThreadSubscribers.Append(InCommandInitInfo.GameThreadSubscribers);
 		GameThreadDelegateID = InCommandInitInfo.GameThreadDelegateID;

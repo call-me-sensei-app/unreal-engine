@@ -10,8 +10,10 @@ public:
 
 	virtual void StartupModule() override
 	{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 		FModuleManager::Get().LoadModuleChecked(TEXT("AudioMixerCore"));
 		FModuleManager::Get().LoadModuleChecked(TEXT("SignalProcessing"));
+#endif
 	}
 };
 

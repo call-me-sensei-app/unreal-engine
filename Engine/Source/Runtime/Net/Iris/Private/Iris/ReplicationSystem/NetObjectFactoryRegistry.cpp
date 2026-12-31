@@ -23,6 +23,9 @@ void FNetObjectFactoryRegistry::SetFactoryRegistrationAllowed(bool bAllowed)
 
 void FNetObjectFactoryRegistry::RegisterFactory(UClass* FactoryClass, FName FactoryName)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net::Private;
 
 	// Factories cannot be modified while Iris NetDrivers exist
@@ -92,10 +95,14 @@ void FNetObjectFactoryRegistry::RegisterFactory(UClass* FactoryClass, FName Fact
 	}
 
 	UE_LOGF(LogIris, Verbose, "FNetObjectFactoryRegistry::RegisterFactory has registered factory: %ls name: %ls id: %u", *GetNameSafe(NetFactories[Index].NetFactoryClass.Get()), *NetFactories[Index].Name.ToString(), NetFactories[Index].Id);
+#endif
 }
 
 void FNetObjectFactoryRegistry::UnregisterFactory(FName FactoryName)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	using namespace UE::Net::Private;
 
 	// Factories cannot be modified while Iris NetDrivers exist
@@ -121,6 +128,7 @@ void FNetObjectFactoryRegistry::UnregisterFactory(FName FactoryName)
 
 	UE_LOGF(LogIris, Error, "FNetObjectFactoryRegistry::UnregisterFactory could not find any factories using name: %ls", *FactoryName.ToString());
 	ensure(false);
+#endif
 }
 	  
 FNetObjectFactoryId FNetObjectFactoryRegistry::GetFactoryIdFromName(FName FactoryName)

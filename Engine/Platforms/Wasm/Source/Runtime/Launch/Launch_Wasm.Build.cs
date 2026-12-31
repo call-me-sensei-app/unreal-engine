@@ -11,7 +11,7 @@ public class Launch_Wasm : Launch
 		// The browser's audio device (BaseWasmEngine.ini [Audio] AudioMixerModuleName)
 		if (Target.Type != TargetType.Server)
 		{
-			if (Target.bCompileAudio)
+			if (Target.bCompileAudio && Target.bCompileAudioMixer)
 			{
 				DynamicallyLoadedModuleNames.Add("AudioMixerWebAudio");
 			}

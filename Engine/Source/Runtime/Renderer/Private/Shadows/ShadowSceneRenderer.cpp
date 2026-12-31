@@ -1027,6 +1027,11 @@ void FShadowSceneRenderer::RenderVirtualShadowMapProjection(
 	FTiledVSMProjection* TiledVSMProjection,
 	FRDGTextureRef OutputShadowMaskTexture)
 {
+	if (!VirtualShadowMapArray.IsEnabled())
+	{
+		return;
+	}
+
 	FShadowSceneRenderer::FDirectionalLightShadowFrameSetup* DirSetup = FindDirectional(LightId, ViewIndex);
 	if (DirSetup != nullptr)
 	{

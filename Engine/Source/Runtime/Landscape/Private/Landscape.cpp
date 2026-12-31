@@ -5,6 +5,11 @@
 Landscape.cpp: Terrain rendering
 =============================================================================*/
 
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 #include "Landscape.h"
 
 #include "Algo/Count.h"
@@ -173,11 +178,13 @@ static void PrintNumLandscapeShadows()
 	UE_LOGF(LogLandscape, Log, "%d/%d landscape components cast shadows", NumShadowCasters, NumComponents);
 }
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 FAutoConsoleCommand CmdPrintNumLandscapeShadows(
 	TEXT("landscape.PrintNumLandscapeShadows"),
 	TEXT("Prints the number of landscape components that cast shadows."),
 	FConsoleCommandDelegate::CreateStatic(PrintNumLandscapeShadows)
 	);
+#endif
 
 namespace UE::Landscape
 {
@@ -2332,7 +2339,9 @@ static void OnStaticMeshLODDistanceScaleChanged()
 	}
 }
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 FAutoConsoleVariableSink OnStaticMeshLODDistanceScaleChangedSink(FConsoleCommandDelegate::CreateStatic(&OnStaticMeshLODDistanceScaleChanged));
+#endif
 
 ULandscapeHeightmapTextureEdgeFixup* ULandscapeComponent::InstallOrUpdateTextureUserDatas(bool bUseEdgeFixup, bool bUseCompression, bool bUpdateSnapshotNow, int32 HeightmapCompressionMipThreshold)
 {
@@ -8425,3 +8434,6 @@ void FAsyncWorkMonitor::Tick(float Detaltime)
 #endif // WITH_EDITOR
 
 #undef LOCTEXT_NAMESPACE
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif

@@ -2151,6 +2151,9 @@ IMPLEMENT_GLOBAL_SHADER(FUpdateAndClearDirtyFlagsCS, "/Engine/Private/VirtualSha
 
 void FVirtualShadowMapArray::PostRender(FRDGBuilder& GraphBuilder)
 {
+#if defined(UE_COMPILE_VIRTUAL_SHADOW_MAPS) && !UE_COMPILE_VIRTUAL_SHADOW_MAPS
+	return;
+#else
 	check(IsEnabled());		
 	if (GetNumShadowMaps() == 0)
 	{
@@ -2379,6 +2382,7 @@ void FVirtualShadowMapArray::PostRender(FRDGBuilder& GraphBuilder)
 			AddPassBorderCopy(PrefilteredDistantPhysicalPagePoolMergedRDG);
 		}
 	}
+#endif
 }
 
 

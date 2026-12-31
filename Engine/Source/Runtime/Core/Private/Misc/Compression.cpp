@@ -580,6 +580,10 @@ bool FCompression::GetMaximumCompressedSize(FName FormatName, int64& OutMaxCompr
 	}
 	else if (FormatName == NAME_Oodle)
 	{
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+		OutMaxCompressedSize = -1;
+		return false;
+#else
 		//	avoid calling CompressMemoryBound in the Decoder because it creates an ICompressionFormat for Oodle
 		//	and initializes encoders (and also is a different value!)
 		// This should be codec independent because it's referring to how much it gets compressed, not the buffer space needed
@@ -587,6 +591,7 @@ bool FCompression::GetMaximumCompressedSize(FName FormatName, int64& OutMaxCompr
 		// anything will get stomped.
 		OutMaxCompressedSize = FOodleDataCompression::GetMaximumCompressedSize(UncompressedSize);
 		return true;
+#endif
 	}
 
 	// If we don't have anything better to use then we just use the compressed buffer size, which is almost certainly
@@ -978,7 +983,14 @@ bool FCompression::UncompressMemory(FName FormatName, void* UncompressedBuffer, 
 				}
 			}
 		} FailOnUncompressErrors;
-		if (!FailOnUncompressErrors.Value)
+		bool bAllowIgnoreError = true;
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+		if (FormatName == NAME_Oodle)
+		{
+			bAllowIgnoreError = false;
+		}
+#endif
+		if (bAllowIgnoreError && !FailOnUncompressErrors.Value)
 		{
 			bUncompressSucceeded = true;
 		}
@@ -1213,7 +1225,11 @@ bool FCompression::IsFormatValid(FName FormatName)
 	// FormatName == NAME_None || 
 
 	// build in formats are always valid
+#if defined(UE_STRIP_OODLE_DATA) && UE_STRIP_OODLE_DATA
+	if ( FormatName == NAME_Zlib || FormatName == NAME_Gzip || FormatName == NAME_LZ4 )
+#else
 	if ( FormatName == NAME_Zlib || FormatName == NAME_Gzip || FormatName == NAME_LZ4 || FormatName == NAME_Oodle)
+#endif
 	{
 		return true;
 	}

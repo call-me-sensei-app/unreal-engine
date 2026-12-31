@@ -1954,6 +1954,13 @@ FAudioDeviceManager::FAudioDeviceContainer::FAudioDeviceContainer(const FAudioDe
 		}
 	}
 
+#if defined(UE_COMPILE_AUDIO_MIXER) && !UE_COMPILE_AUDIO_MIXER
+	if (!Device)
+	{
+		UE_LOGF(LogAudio, Warning, "FAudioDevice creation skipped because UE_COMPILE_AUDIO_MIXER=0.");
+		return;
+	}
+#endif
 	check(Device);
 
 	// Set to highest max channels initially provided by any quality setting, so that

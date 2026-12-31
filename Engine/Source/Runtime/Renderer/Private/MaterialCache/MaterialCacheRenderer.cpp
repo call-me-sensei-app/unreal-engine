@@ -1937,6 +1937,9 @@ void MaterialCacheEnqueuePages(
 
 void MaterialCacheRenderPages(FRDGBuilder& GraphBuilder)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return;
+#else
 	FSceneRendererBase* Renderer = FSceneRendererBase::GetActiveInstance(GraphBuilder);
 	if (!Renderer)
 	{
@@ -1983,4 +1986,5 @@ void MaterialCacheRenderPages(FRDGBuilder& GraphBuilder)
 	}
 
 	SceneExtension.TagBuckets.Empty();
+#endif // defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
 }

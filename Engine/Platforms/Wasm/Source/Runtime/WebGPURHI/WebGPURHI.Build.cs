@@ -21,7 +21,8 @@ public class WebGPURHI : ModuleRules
 
 		if (Target.Platform == UnrealTargetPlatform.Wasm)
 		{
-			PrivateDefinitions.Add(Target.WasmPlatform.bStripOodleData ? "UE_WASM_OODLE_STUB=1" : "UE_WASM_OODLE_STUB=0");
+			bool bStripOodle = Target.bStripOodleData || Target.WasmPlatform.bStripOodleData;
+			PrivateDefinitions.Add(bStripOodle ? "UE_WASM_OODLE_STUB=1" : "UE_WASM_OODLE_STUB=0");
 		}
 	}
 }

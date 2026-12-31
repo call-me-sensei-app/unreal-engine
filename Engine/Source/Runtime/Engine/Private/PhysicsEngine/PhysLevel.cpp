@@ -26,6 +26,7 @@ FPhysicsDelegates::FOnPhysSceneInit FPhysicsDelegates::OnPhysSceneInit;
 FPhysicsDelegates::FOnPhysSceneTerm FPhysicsDelegates::OnPhysSceneTerm;
 FPhysicsDelegates::FOnPhysDispatchNotifications FPhysicsDelegates::OnPhysDispatchNotifications;
 
+#if !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 /**
  *  Chaos is external to engine but utilizes IChaosSettingsProvider to take settings
  *  From external callers, this implementation allows Chaos to request settings from
@@ -131,6 +132,7 @@ private:
 };
 
 static FEngineChaosSettingsProvider GEngineChaosSettingsProvider;
+#endif // !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 
 //////////////////////////////////////////////////////////////////////////
 // UWORLD
@@ -138,6 +140,9 @@ static FEngineChaosSettingsProvider GEngineChaosSettingsProvider;
 
 void UWorld::SetupPhysicsTickFunctions(float DeltaSeconds)
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 	StartPhysicsTickFunction.bCanEverTick = true;
 	StartPhysicsTickFunction.Target = this;
 	
@@ -212,10 +217,14 @@ void UWorld::SetupPhysicsTickFunctions(float DeltaSeconds)
 	}
 
 	PhysScene->SetUpForFrame(&DefaultGravity, DeltaSeconds, MinPhysicsDeltaTime, MaxPhysicsDeltaTime, MaxSubstepDeltaTime, Settings->MaxSubsteps, Settings->bSubstepping);
+#endif
 }
 
 void UWorld::StartPhysicsSim()
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 	FPhysScene* PhysScene = GetPhysicsScene();
 	if (PhysScene == NULL)
 	{
@@ -223,10 +232,14 @@ void UWorld::StartPhysicsSim()
 	}
 
 	PhysScene->StartFrame();
+#endif
 }
 
 void UWorld::FinishPhysicsSim()
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 	FPhysScene* PhysScene = GetPhysicsScene();
 	if (PhysScene == NULL)
 	{
@@ -235,6 +248,7 @@ void UWorld::FinishPhysicsSim()
 
 	PHYS_SYNC_BOOKMARK(TEXT("PhysSync GT WaitEnd F:%" UINT64_FMT), GFrameCounter);
 	PhysScene->EndFrame();
+#endif
 }
 
 // the physics tick functions
@@ -261,6 +275,9 @@ FName FStartPhysicsTickFunction::DiagnosticContext(bool bDetailed)
 
 void FEndPhysicsTickFunction::ExecuteTick(float DeltaTime, enum ELevelTick TickType, ENamedThreads::Type CurrentThread, const FGraphEventRef& MyCompletionGraphEvent)
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 	QUICK_SCOPE_CYCLE_COUNTER(FEndPhysicsTickFunction_ExecuteTick);
 	PHYS_SYNC_BOOKMARK(TEXT("PhysSync GT WaitBegin F:%" UINT64_FMT), GFrameCounter);
 	CSV_SCOPED_TIMING_STAT_EXCLUSIVE(Physics);
@@ -292,6 +309,7 @@ void FEndPhysicsTickFunction::ExecuteTick(float DeltaTime, enum ELevelTick TickT
 		// it was already done, so let just do it.
 		Target->FinishPhysicsSim();
 	}
+#endif
 }
 
 FString FEndPhysicsTickFunction::DiagnosticMessage()
@@ -305,6 +323,7 @@ FName FEndPhysicsTickFunction::DiagnosticContext(bool bDetailed)
 }
 
 //////// GAME-LEVEL RIGID BODY PHYSICS STUFF ///////
+#if !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 void PostEngineInitialize()
 {
 	FChaosSolversModule* ChaosModule = FChaosSolversModule::GetModule();
@@ -316,6 +335,7 @@ void PostEngineInitialize()
 		ChaosModule->SetSettingsProvider(&GEngineChaosSettingsProvider);
 	}
 }
+#endif // !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 
 FDelegateHandle GPostInitHandle;
 
@@ -326,12 +346,14 @@ bool InitGamePhys()
 		return false;
 	}
 
+#if !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 	// We need to defer initializing the module as it will attempt to read from the settings provider. If the settings
 	// provider is backed by a UObject in any way access to it will fail because we're too early in the init process.
 	GPostInitHandle = FCoreDelegates::GetOnPostEngineInit().AddLambda([]()
 	{
 		PostEngineInitialize();
 	});
+#endif
 
 	
 	GPhysCommandHandler = new FPhysCommandHandler();

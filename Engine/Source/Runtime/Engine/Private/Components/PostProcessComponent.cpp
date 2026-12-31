@@ -92,6 +92,7 @@ void UPostProcessComponent::PostInitProperties()
 #endif
 }
 
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 // Distance queries require manifold geometry to get meaningful results.
 // If a piece of geometry is not 'watertight', you cannot tell what's inside vs outside.
 // This function filters out triangle mesh geometry representations, which may be non-manifold.
@@ -171,6 +172,7 @@ static FClosestPhysicsObjectResult FindApproximateDistanceTo(TArray<Chaos::FPhys
 	});
 	return AggregateResult;
 }
+#endif // !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 
 bool UPostProcessComponent::IsRelevantForView(const FSceneView* View) const
 {
@@ -241,6 +243,7 @@ bool UPostProcessComponent::EncompassesPoint(FVector Point, float SphereRadius/*
 		return false;
 	}
 
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 	TArray<Chaos::FPhysicsObjectHandle> ActiveVolumeBoundsPhysicsObjects;
 	if (VolumeBoundsMesh && VolumeBoundsMesh->PhysicsObjectsAccessor)
 	{
@@ -270,7 +273,9 @@ bool UPostProcessComponent::EncompassesPoint(FVector Point, float SphereRadius/*
 		}
 		return Distance <= SphereRadius;
 	}
-	else if (UShapeComponent* ParentShape = Cast<UShapeComponent>(GetAttachParent()))
+	else
+#endif // !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
+	if (UShapeComponent* ParentShape = Cast<UShapeComponent>(GetAttachParent()))
 	{
 		float Distance = -1.f;
 

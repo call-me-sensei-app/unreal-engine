@@ -2909,6 +2909,7 @@ namespace UnrealBuildTool
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileLandscape", Rules.bCompileLandscape ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileTypedElements", Rules.bCompileTypedElements ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompilePhysicsSimulation", Rules.bCompilePhysicsSimulation ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileChaosCollision", Rules.bCompileChaosCollision ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileLensFlare", Rules.bCompileLensFlare ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMotionBlur", Rules.bCompileMotionBlur ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileDepthOfField", Rules.bCompileDepthOfField ? "true" : "false"));
@@ -3257,11 +3258,11 @@ namespace UnrealBuildTool
 			Makefile.UHTTargetSettings.TypeDenyListFile = GetUHTListFile(Rules.UHTTypeDenyListFile, nameof(Rules.UHTTypeDenyListFile));
 			Makefile.UHTTargetSettings.FunctionKeepListFile = GetUHTListFile(Rules.UHTFunctionKeepListFile, nameof(Rules.UHTFunctionKeepListFile));
 			Makefile.UHTTargetSettings.TypePreserveListFile = GetUHTListFile(Rules.UHTTypePreserveListFile, nameof(Rules.UHTTypePreserveListFile));
-			// Automatically add disabled opt-in UObject modules to UHT's type deny list in Shipping builds (subject to
-			// UhtTypeDenyListResolver reachability checks and UHTTypePreserveListFile overrides) so bCompileLandscape /
-			// bCompileIris / bCompileAudioMixer / bCompileTypedElements=false strip their unregistered reflection tables
-			// and dead-code without breaking UHT header references or Development debugging workflows.
-			if (Configuration == UnrealTargetConfiguration.Shipping && !Rules.bEnableConstInitUObject && !Rules.bBuildEditor)
+			// Automatically add disabled opt-in UObject modules to UHT's type deny list in unique-environment Shipping builds
+			// (subject to UhtTypeDenyListResolver reachability checks and UHTTypePreserveListFile overrides) so bCompileLandscape /
+			// bCompileIris / bCompileAudioMixer / bCompileTypedElements / bCompileChaosVisualDebuggerSupport=false strip their
+			// unregistered reflection tables and dead-code without mutating shared-environment UHT headers or Development workflows.
+			if (Configuration == UnrealTargetConfiguration.Shipping && !Rules.bEnableConstInitUObject && !Rules.bBuildEditor && Rules.BuildEnvironment == TargetBuildEnvironment.Unique)
 			{
 				List<string> AutoDeniedModules = new();
 				if (!Rules.bCompileLandscape) { AutoDeniedModules.Add("Landscape"); }
@@ -3271,6 +3272,10 @@ namespace UnrealBuildTool
 				{
 					AutoDeniedModules.Add("TypedElementFramework");
 					AutoDeniedModules.Add("TypedElementRuntime");
+				}
+				if (Rules.IsChaosVisualDebuggerExplicitlyDisabled)
+				{
+					AutoDeniedModules.Add("ChaosVDRuntime");
 				}
 				if (AutoDeniedModules.Count > 0)
 				{
@@ -7324,6 +7329,14 @@ namespace UnrealBuildTool
 			if (!Rules.bCompileLandscape) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LANDSCAPE=0"); }
 			if (!Rules.bCompileTypedElements && !Rules.bBuildEditor) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_TYPED_ELEMENTS=0"); }
 			if (!Rules.bCompilePhysicsSimulation) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_PHYSICS_SIMULATION=0"); }
+			if (!Rules.bCompileChaosCollision)
+			{
+				if (Rules.bBuildEditor)
+				{
+					throw new BuildException("Target '{0}' cannot set bCompileChaosCollision=false on Editor targets.", TargetName);
+				}
+				GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_CHAOS_COLLISION=0");
+			}
 			if (!Rules.bCompileLensFlare) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LENS_FLARE=0"); }
 			if (!Rules.bCompileMotionBlur) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MOTION_BLUR=0"); }
 			if (!Rules.bCompileDepthOfField) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_DEPTH_OF_FIELD=0"); }

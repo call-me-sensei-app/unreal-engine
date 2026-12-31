@@ -93,6 +93,7 @@ namespace
 template <typename TAccelContainer, typename THitRaycast>
 void LowLevelRaycastImpl(const TAccelContainer& Container, const FVector& Start, const FVector& Dir, float DeltaMag, FPhysicsHitCallback<THitRaycast>& HitBuffer, EHitFlags OutputFlags, const ChaosInterface::FSceneQueryCommonParams& CommonParams)
 {
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 	constexpr bool bGTData = std::is_same_v<THitRaycast, FHitRaycast>;
 	using TTraits = FAccelerationContainerTraits<TAccelContainer, bGTData>;
 	if (const typename TTraits::TAccelStructure* SolverAccelerationStructure = TTraits::GetSpatialAccelerationFromContainer(Container))
@@ -104,11 +105,13 @@ void LowLevelRaycastImpl(const TAccelContainer& Container, const FVector& Start,
 			SQAccelerator.Raycast(Start, Dir, DeltaMag, HitBuffer, OutputFlags, CommonParams);
 		}
 	}
+#endif
 }
 
 template <typename TAccelContainer, typename THitSweep>
 void LowLevelSweepImpl(const TAccelContainer& Container, const FPhysicsGeometry& QueryGeom, const FTransform& StartTM, const FVector& Dir, float DeltaMag, FPhysicsHitCallback<THitSweep>& HitBuffer, EHitFlags OutputFlags, const ChaosInterface::FSceneQueryCommonParams& CommonParams)
 {
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 	constexpr bool bGTData = std::is_same<THitSweep, FHitSweep>::value;
 	using TTraits = FAccelerationContainerTraits<TAccelContainer, bGTData>;
 	if (const typename TTraits::TAccelStructure* SolverAccelerationStructure = TTraits::GetSpatialAccelerationFromContainer(Container))
@@ -122,11 +125,13 @@ void LowLevelSweepImpl(const TAccelContainer& Container, const FPhysicsGeometry&
 			}
 		}
 	}
+#endif
 }
 
 template <typename TAccelContainer, typename THitOverlap>
 void LowLevelOverlapImpl(const TAccelContainer& Container, const FPhysicsGeometry& QueryGeom, const FTransform& GeomPose, FPhysicsHitCallback<THitOverlap>& HitBuffer, const ChaosInterface::FSceneQueryCommonParams& CommonParams)
 {
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 	constexpr bool bGTData = std::is_same<THitOverlap, FHitOverlap>::value;
 	using TTraits = FAccelerationContainerTraits<TAccelContainer, bGTData>;
 	if (const typename TTraits::TAccelStructure* SolverAccelerationStructure = TTraits::GetSpatialAccelerationFromContainer(Container))
@@ -138,6 +143,7 @@ void LowLevelOverlapImpl(const TAccelContainer& Container, const FPhysicsGeometr
 			SQAccelerator.Overlap(QueryGeom, GeomPose, HitBuffer, CommonParams);
 		}
 	}
+#endif
 }
 
 #define DEFINE_LOW_LEVEL_RAYCAST_ACCEL_HIT(TACCEL, THIT) template<> void Chaos::Private::LowLevelRaycast(const TACCEL& Container, const FVector& Start, const FVector& Dir, float DeltaMag, FPhysicsHitCallback<THIT>& HitBuffer, EHitFlags OutputFlags, const ChaosInterface::FSceneQueryCommonParams& CommonParams) \

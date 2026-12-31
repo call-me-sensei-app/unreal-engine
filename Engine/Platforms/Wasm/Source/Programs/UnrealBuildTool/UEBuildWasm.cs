@@ -68,7 +68,7 @@ namespace UnrealBuildTool
 			Target.bEnableTrace = Target.Configuration != UnrealTargetConfiguration.Shipping;
 			Target.bCompileRewindDebuggerSupport = false;       // the rewind debugger's recorder is not ported to the web
 			Target.bEnableTraceSecureConnection = false;        // TLS trace needs OpenSSL sockets; the relay can serve wss:// instead
-			Target.bCompileChaosVisualDebuggerSupport = false;  // WITH_CHAOS_VISUAL_DEBUGGER=0 below; this keeps UBT's view the same
+			Target.SetPlatformDefaultChaosVisualDebuggerSupport(false);  // WITH_CHAOS_VISUAL_DEBUGGER=0 below; this keeps UBT's view the same without treating it as an explicit opt-out
 			Target.bCompileAsioSSLSupport = false;              // no raw sockets for Asio in the browser
 
 			// Not a default a target turns back on: ValidateTarget decides bCompileICU from WasmPlatform.bICU after the constructor. It

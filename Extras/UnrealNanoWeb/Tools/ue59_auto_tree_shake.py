@@ -10198,6 +10198,516 @@ def cmd_doctor(uproject_path: Optional[Path] = None, json_output: bool = False) 
     return EXIT_OK if ok_all else EXIT_CONFIG_ERR
 
 
+def _scan_engine_uclass_hierarchy() -> Dict[str, Tuple[str, str]]:
+    """
+    Scans Engine/Source/Runtime/Engine (and Landscape) public headers in O(n) time to map every UCLASS
+    name -> (base_class_name, relative_header_path).
+    """
+    class_decl_re = re.compile(
+        r"class\s+(?:(?:[A-Z0-9_]+_API|alignas\s*\([^)]+\))\s+)*([AU][A-Za-z0-9_]+)\s*(?:final\s*)?:\s*public\s+([A-Za-z0-9_:]+)"
+    )
+    classes: Dict[str, Tuple[str, str]] = {}
+    scan_roots = [
+        ENGINE_ROOT / "Engine" / "Source" / "Runtime" / "Engine",
+        ENGINE_ROOT / "Engine" / "Source" / "Runtime" / "Landscape",
+    ]
+    for root in scan_roots:
+        if not root.is_dir():
+            continue
+        for h in sorted(root.rglob("*.h")):
+            rel = h.relative_to(root).as_posix()
+            if rel.startswith("Private/"):
+                continue
+            txt = read_text_safe(h)
+            for m in class_decl_re.finditer(txt):
+                cls = m.group(1)
+                base = m.group(2).split("::")[-1]
+                classes[cls] = (base, f"{root.name}/{rel}")
+    return classes
+
+
+def _ue_cityhash64(data: bytes) -> int:
+    """Exact pure-Python port of UE Core's CityHash64 (Engine/Source/Runtime/Core/Private/Hash/CityHash.cpp)."""
+    m64 = 0xFFFFFFFFFFFFFFFF
+    k0 = 0xC3A5C85C97CB3127
+    k1 = 0xB492B66FBE98F273
+    k2 = 0x9AE16A3B2F90404F
+
+    def rot64(v: int, s: int) -> int:
+        return v if s == 0 else (((v >> s) | (v << (64 - s))) & m64)
+
+    def shift_mix(v: int) -> int:
+        return (v ^ (v >> 47)) & m64
+
+    def bswap64(v: int) -> int:
+        return struct.unpack(">Q", struct.pack("<Q", v & m64))[0]
+
+    def fetch64(off: int) -> int:
+        return struct.unpack_from("<Q", data, off)[0]
+
+    def fetch32(off: int) -> int:
+        return struct.unpack_from("<I", data, off)[0]
+
+    def hash_len16_mul(u: int, v: int, mul: int) -> int:
+        a = ((u ^ v) * mul) & m64
+        a ^= (a >> 47)
+        b = ((v ^ a) * mul) & m64
+        b ^= (b >> 47)
+        return (b * mul) & m64
+
+    def hash_len16(u: int, v: int) -> int:
+        return hash_len16_mul(u, v, 0x9DDFEA08EB382D69)
+
+    def weak_hash32(off: int, a: int, bv: int) -> Tuple[int, int]:
+        w = fetch64(off)
+        x = fetch64(off + 8)
+        y = fetch64(off + 16)
+        z = fetch64(off + 24)
+        a = (a + w) & m64
+        bv = rot64((bv + a + z) & m64, 21)
+        c = a
+        a = (a + x + y) & m64
+        bv = (bv + rot64(a, 44)) & m64
+        return (a + z) & m64, (bv + c) & m64
+
+    n = len(data)
+    if n <= 16:
+        if n >= 8:
+            mul = (k2 + n * 2) & m64
+            a = (fetch64(0) + k2) & m64
+            bv = fetch64(n - 8)
+            c = (rot64(bv, 37) * mul + a) & m64
+            d = ((rot64(a, 25) + bv) * mul) & m64
+            return hash_len16_mul(c, d, mul)
+        if n >= 4:
+            mul = (k2 + n * 2) & m64
+            a = fetch32(0)
+            return hash_len16_mul((n + (a << 3)) & m64, fetch32(n - 4), mul)
+        if n > 0:
+            y = data[0] + (data[n >> 1] << 8)
+            z = n + (data[n - 1] << 2)
+            return (shift_mix(((y * k2) ^ (z * k0)) & m64) * k2) & m64
+        return k2
+    if n <= 32:
+        mul = (k2 + n * 2) & m64
+        a = (fetch64(0) * k1) & m64
+        bv = fetch64(8)
+        c = (fetch64(n - 8) * mul) & m64
+        d = (fetch64(n - 16) * k2) & m64
+        return hash_len16_mul(
+            (rot64((a + bv) & m64, 43) + rot64(c, 30) + d) & m64,
+            (a + rot64((bv + k2) & m64, 18) + c) & m64,
+            mul,
+        )
+    if n <= 64:
+        mul = (k2 + n * 2) & m64
+        a = (fetch64(0) * k2) & m64
+        bv = fetch64(8)
+        c = fetch64(n - 24)
+        d = fetch64(n - 32)
+        e = (fetch64(16) * k2) & m64
+        f = (fetch64(24) * 9) & m64
+        g = fetch64(n - 8)
+        h = (fetch64(n - 16) * mul) & m64
+        u = (rot64((a + g) & m64, 43) + ((rot64(bv, 30) + c) & m64) * 9) & m64
+        v = ((((a + g) & m64) ^ d) + f + 1) & m64
+        w = (bswap64(((u + v) * mul) & m64) + h) & m64
+        x = (rot64((e + f) & m64, 42) + c) & m64
+        y = ((bswap64(((v + w) * mul) & m64) + g) * mul) & m64
+        z = (e + f + c) & m64
+        a = (bswap64((((x + z) * mul) + y) & m64) + bv) & m64
+        bv = (shift_mix((((z + a) * mul) + d + h) & m64) * mul) & m64
+        return (bv + x) & m64
+    x = fetch64(n - 40)
+    y = (fetch64(n - 16) + fetch64(n - 56)) & m64
+    z = hash_len16((fetch64(n - 48) + n) & m64, fetch64(n - 24))
+    vlo, vhi = weak_hash32(n - 64, n, z)
+    wlo, whi = weak_hash32(n - 32, (y + k1) & m64, x)
+    x = (x * k1 + fetch64(0)) & m64
+    rem = (n - 1) & ~63
+    off = 0
+    while rem != 0:
+        x = (rot64((x + y + vlo + fetch64(off + 8)) & m64, 37) * k1) & m64
+        y = (rot64((y + vhi + fetch64(off + 48)) & m64, 42) * k1) & m64
+        x ^= whi
+        y = (y + vlo + fetch64(off + 40)) & m64
+        z = (rot64((z + wlo) & m64, 33) * k1) & m64
+        vlo, vhi = weak_hash32(off, (vhi * k1) & m64, (x + wlo) & m64)
+        wlo, whi = weak_hash32(off + 32, (z + whi) & m64, (y + fetch64(off + 16)) & m64)
+        z, x = x, z
+        off += 64
+        rem -= 64
+    return hash_len16(
+        (hash_len16(vlo, wlo) + shift_mix(y) * k1 + z) & m64,
+        (hash_len16(vhi, whi) + x) & m64,
+    )
+
+
+def _ue_script_import_index_bytes(script_object_path: str) -> bytes:
+    """Computes the exact 8-byte little-endian FPackageObjectIndex::FromScriptPath(script_object_path)."""
+    norm = script_object_path.replace(".", "/").replace(":", "/").lower()
+    h = _ue_cityhash64(norm.encode("utf-16-le")) & ~(3 << 62)
+    return struct.pack("<Q", (1 << 62) | h)
+
+
+def _collect_project_and_cooked_type_refs(
+    proj_dir: Path,
+    classes: Dict[str, Tuple[str, str]],
+    cooked_dir: Optional[Path] = None,
+) -> Tuple[Set[str], List[str]]:
+    """
+    Collects all U*/A* UCLASS names referenced by project C++ sources, project INIs, project Content/Plugins
+    loose .uasset/.umap files, and (when provided) cooked packages / Zen IoStore AssetRegistry / containers.
+    Matches:
+      1. '/Script/<Module>.<Class>' strings,
+      2. Separately serialized AND delimiter-free concatenated FName batch strings (ASCII and UTF-16LE, matching
+         UE5 SaveNameBatch/LoadNameBatch in UnrealNames.cpp), and
+      3. 8-byte FPackageObjectIndex::FromScriptPath hashed IoStore script imports (AsyncLoading2.cpp).
+    """
+    refs: Set[str] = set()
+    warnings: List[str] = []
+    ident_re = re.compile(r"\b([AU][A-Z][A-Za-z0-9_]{2,})\b")
+    script_cls_re = re.compile(rb"/Script/[A-Za-z0-9_]+\.([A-Za-z0-9_]{2,})")
+    ascii_tok_re = re.compile(rb"[A-Za-z_][A-Za-z0-9_]{2,}")
+    utf16_tok_re = re.compile(rb"(?:[A-Za-z_]\x00)(?:[A-Za-z0-9_]\x00){2,}")
+
+    short_to_cls: Dict[str, List[str]] = {}
+    # Precompute substring patterns (for concatenated UE5 FName batches) and 8-byte FPackageObjectIndex hashes
+    # for every Engine/Landscape UCLASS (plus Default__<ShortName> CDO script imports).
+    concat_ascii_patterns: List[Tuple[bytes, str]] = []
+    concat_utf16_patterns: List[Tuple[bytes, str]] = []
+    script_index_patterns: List[Tuple[bytes, str]] = []
+    for cls_name, (_base, rel) in classes.items():
+        short_to_cls.setdefault(cls_name, []).append(cls_name)
+        mod_name = rel.split("/", 1)[0]
+        short_name = cls_name[1:] if (len(cls_name) > 2 and cls_name[0] in ("U", "A") and cls_name[1].isupper()) else cls_name
+        # Match UhtUtilities.cs:217-219: UDEPRECATED_/ADEPRECATED_ UCLASSes register under the engine name without DEPRECATED_.
+        if short_name.startswith("DEPRECATED_"):
+            short_to_cls.setdefault(short_name, []).append(cls_name)
+            short_name = short_name[len("DEPRECATED_"):]
+        short_to_cls.setdefault(short_name, []).append(cls_name)
+        # Only use substring scan for sufficiently specific class names (>= 8 chars, covering e.g. SoundCue/Landscape/SoundNode*)
+        # to avoid tiny-word false matches; shorter names are still caught via whole-token + exact FPackageObjectIndex scan.
+        if len(short_name) >= 8:
+            concat_ascii_patterns.append((short_name.encode("ascii"), cls_name))
+            concat_utf16_patterns.append((short_name.encode("utf-16-le"), cls_name))
+        script_index_patterns.append((_ue_script_import_index_bytes(f"/Script/{mod_name}.{short_name}"), cls_name))
+        script_index_patterns.append((_ue_script_import_index_bytes(f"/Script/{mod_name}.Default__{short_name}"), cls_name))
+
+    def _scan_binary_file(fp: Path) -> None:
+        chunk_size = 8 * 1024 * 1024
+        overlap = 256
+        try:
+            with fp.open("rb") as fh:
+                tail = b""
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf = tail + chunk
+                    for m in script_cls_re.finditer(buf):
+                        try:
+                            raw_name = m.group(1).decode("ascii")
+                        except UnicodeDecodeError:
+                            continue
+                        refs.add(raw_name)
+                        refs.add("U" + raw_name)
+                        refs.add("A" + raw_name)
+                    for m in ascii_tok_re.finditer(buf):
+                        tok = m.group(0).decode("ascii")
+                        matched = short_to_cls.get(tok)
+                        if matched:
+                            refs.update(matched)
+                    for m in utf16_tok_re.finditer(buf):
+                        tok = m.group(0)[0::2].decode("ascii")
+                        matched = short_to_cls.get(tok)
+                        if matched:
+                            refs.update(matched)
+                    for pat, cls_name in concat_ascii_patterns:
+                        if cls_name not in refs and pat in buf:
+                            refs.add(cls_name)
+                    for pat, cls_name in concat_utf16_patterns:
+                        if cls_name not in refs and pat in buf:
+                            refs.add(cls_name)
+                    for sig, cls_name in script_index_patterns:
+                        if cls_name not in refs and sig in buf:
+                            refs.add(cls_name)
+                    tail = buf[-overlap:] if len(buf) > overlap else buf
+        except OSError:
+            return
+
+    def _scan_source_root(src_dir: Path) -> None:
+        if not src_dir.is_dir():
+            return
+        for ext in ("*.h", "*.hpp", "*.cpp", "*.inl"):
+            for sf in src_dir.rglob(ext):
+                for m in ident_re.finditer(read_text_safe(sf)):
+                    refs.add(m.group(1))
+
+    _scan_source_root(proj_dir / "Source")
+    plugins_dir = proj_dir / "Plugins"
+    if plugins_dir.is_dir():
+        _scan_source_root(plugins_dir)
+        for ext in ("*.uasset", "*.umap"):
+            for af in plugins_dir.rglob(ext):
+                if af.is_file():
+                    _scan_binary_file(af)
+
+    cfg_dir = proj_dir / "Config"
+    if cfg_dir.is_dir():
+        for ini in cfg_dir.rglob("*.ini"):
+            txt = read_text_safe(ini)
+            for m in ident_re.finditer(txt):
+                refs.add(m.group(1))
+            for m in re.finditer(r"/Script/[A-Za-z0-9_]+\.([A-Za-z0-9_]{2,})", txt):
+                raw_name = m.group(1)
+                refs.add(raw_name)
+                refs.add("U" + raw_name)
+                refs.add("A" + raw_name)
+
+    content_dir = proj_dir / "Content"
+    if content_dir.is_dir():
+        for ext in ("*.uasset", "*.umap"):
+            for af in content_dir.rglob(ext):
+                if af.is_file():
+                    _scan_binary_file(af)
+
+    if cooked_dir is not None and cooked_dir.is_dir():
+        saw_loose_assets = False
+        saw_compressed_container = False
+        for f in cooked_dir.rglob("*"):
+            if not f.is_file():
+                continue
+            fl = f.name.lower()
+            # Skip editor/cooker-only DevelopmentAssetRegistry.bin (never shipped at runtime)
+            if fl == "developmentassetregistry.bin":
+                continue
+            if fl.endswith((".uasset", ".umap")):
+                saw_loose_assets = True
+            if fl.endswith(".utoc"):
+                try:
+                    raw_hdr = f.read_bytes().lower()
+                    if any(tok in raw_hdr for tok in (b"zlib", b"oodle", b"zstd", b"gzip", b"lz4")):
+                        saw_compressed_container = True
+                except OSError:
+                    pass
+            elif fl.endswith(".pak"):
+                saw_compressed_container = True
+            if not (
+                fl.endswith((".uasset", ".umap", ".bin", ".ucas", ".utoc", ".json", ".txt"))
+                or fl == "ue.projectstore"
+            ):
+                continue
+            _scan_binary_file(f)
+        if saw_compressed_container and not saw_loose_assets:
+            warnings.append(
+                "Cooked directory contains compressed .utoc/.ucas or .pak containers without loose .uasset/.umap files; "
+                "compressed payload FNames cannot be token-scanned directly (prefer uncompressed cooked/staged dir or pin dynamically loaded types)."
+            )
+    return refs, warnings
+
+
+def generate_uht_deny_list(
+    uproject_path: Path,
+    out_path: Optional[Path] = None,
+    cooked_dir: Optional[Path] = None,
+    platform: Optional[str] = None,
+    pin_types: Optional[List[str]] = None,
+    preserve_file: Optional[Path] = None,
+    dry_run: bool = False,
+    json_output: bool = False,
+) -> int:
+    """
+    Automated cooked-asset + project-source UHTTypeDenyList generator:
+      - Scans project Source/, Config/, Content/, Plugins/, and optional cooked/Zen directory to build the referenced keep set.
+      - Computes transitive inheritance ancestors and native C++ co-dependencies across Engine/Landscape headers so no base
+        or runtime-instantiated/queried dependency of a used type is denied.
+      - Prunes only unreferenced, non-core leaf Engine subsystem families (MaterialExpressions incl. Substrate,
+        SoundNodes, BlueprintFunctionLibraries, DebugCheatAutomation, Physics components,
+        AnimNotifies/MetaData, Landscape) gated on project capabilities.
+    """
+    uproject_path = uproject_path.resolve()
+    proj_dir = uproject_path.parent
+    plat = normalize_ubt_platform(platform) if platform else "Wasm"
+    analysis = analyze_uproject(uproject_path, platform=plat)
+    enabled_caps = analysis.get("enabled", {})
+
+    classes = _scan_engine_uclass_hierarchy()
+    keep_types, scan_warnings = _collect_project_and_cooked_type_refs(proj_dir, classes, cooked_dir=cooked_dir)
+    for pt in (pin_types or []):
+        for item in pt.split(","):
+            s = item.strip()
+            if s:
+                keep_types.add(s)
+    if preserve_file is not None and preserve_file.is_file():
+        for raw_ln in read_text_safe(preserve_file).splitlines():
+            ln = raw_ln.split("#", 1)[0].strip()
+            if ln:
+                keep_types.add(ln)
+
+    # Core base classes and Engine C++ runtime-referenced classes (calling StaticClass()/GetSubsystem()/Cast<>
+    # unconditionally during world/player/game-instance/material-attribute startup or via UHT-retained Engine structs)
+    # that must NEVER be denied.
+    keep_types.update({
+        "UObject", "AActor", "UActorComponent", "USceneComponent", "UPrimitiveComponent",
+        "UMaterialExpression", "UMaterialExpressionCustomOutput",
+        # Registered unconditionally by FMaterialAttributeDefinitionMap::InitializeAttributeMap() at engine startup:
+        "UMaterialExpressionBentNormalCustomOutput",
+        "UMaterialExpressionClearCoatNormalCustomOutput",
+        "UMaterialExpressionTangentOutput",
+        "UMaterialExpressionThinTranslucentMaterialOutput",
+        "UMaterialExpressionFirstPersonOutput",
+        "UMaterialExpressionMaterialCache",
+        "UMaterialExpressionTemporalResponsivenessOutput",
+        "UMaterialExpressionMotionVectorWorldOffsetOutput",
+        "USoundNode", "UBlueprintFunctionLibrary",
+        "UCameraShakeBase", "UCameraShakePattern", "UCameraShakeSourceComponent",
+        "UAnimNotify", "UAnimNotifyState", "UAnimMetaData",
+        "UCheatManager", "UDemoNetDriver", "UDemoNetConnection", "UReplayNetConnection", "UReplaySubsystem",
+        "UNetworkPhysicsSystem",
+        # UNetworkPhysicsComponent is retained by FNetworkPhysicsRewindDataProxy::Owner and unconditionally queries
+        # FindComponentByClass<UNetworkPhysicsSettingsComponent>() during initialization (NetworkPhysicsComponent.cpp:866).
+        "UNetworkPhysicsComponent", "UNetworkPhysicsSettingsComponent", "UNetworkPhysicsSettingsDataAsset",
+    })
+    if enabled_caps.get("TYPED_ELEMENTS", False):
+        keep_types.add("UEngineElementsLibrary")
+
+    # Native C++ StaticClass()/FindComponentByClass<> co-dependencies between Engine classes
+    native_codeps: Dict[str, Set[str]] = {
+        "UNetworkPhysicsComponent": {"UNetworkPhysicsSettingsComponent", "UNetworkPhysicsSettingsDataAsset"},
+        "UNetworkPhysicsSettingsComponent": {"UNetworkPhysicsSettingsDataAsset"},
+        "APhysicsConstraintActor": {"UPhysicsConstraintComponent"},
+        "APhysicsThruster": {"UPhysicsThrusterComponent"},
+        "ARadialForceActor": {"URadialForceComponent"},
+    }
+
+    # Expand transitive inheritance closure + native co-dependencies of keep_types
+    keep_closure: Set[str] = set(keep_types)
+    work = list(keep_types)
+    # If any USoundCue or concrete USoundNode subclass is referenced by the project/cooked assets,
+    # SoundCue.cpp unconditionally casts nodes to these SoundNode subclasses during evaluation/lookup.
+    sound_cue_runtime_nodes = (
+        "USoundNodeQualityLevel", "USoundNodeAttenuation", "USoundNodeWavePlayer",
+        "USoundNodeAssetReferencer", "USoundNodeRandom", "USoundNodeSoundClass",
+    )
+    if "USoundCue" in keep_closure or any(c.startswith("USoundNode") and c != "USoundNode" for c in keep_closure):
+        for sn in sound_cue_runtime_nodes:
+            if sn not in keep_closure:
+                keep_closure.add(sn)
+                work.append(sn)
+    while work:
+        cur = work.pop()
+        if cur in classes:
+            base = classes[cur][0]
+            if base not in keep_closure:
+                keep_closure.add(base)
+                work.append(base)
+        for dep in native_codeps.get(cur, ()):
+            if dep not in keep_closure:
+                keep_closure.add(dep)
+                work.append(dep)
+
+    def _ancestors(cls_name: str) -> Set[str]:
+        anc: Set[str] = set()
+        visited: Set[str] = set()
+        cur = cls_name
+        while cur in classes and cur not in visited:
+            visited.add(cur)
+            base = classes[cur][0]
+            anc.add(base)
+            cur = base
+        return anc
+
+    allow_audio_prune = not enabled_caps.get("AUDIO", False)
+    allow_net_prune = not enabled_caps.get("NETWORKING", False)
+    allow_phys_prune = not enabled_caps.get("CHAOS_PHYSICS", False)
+    allow_landscape_prune = not enabled_caps.get("LANDSCAPE", False)
+
+    groups: Dict[str, List[str]] = {
+        "MaterialExpressions": [],
+        "SoundNodes": [],
+        "BlueprintFunctionLibraries": [],
+        "DebugCheatAutomation": [],
+        "NetworkPhysicsAndReplay": [],
+        "PhysicsComponentsAndActors": [],
+        "CameraShakes": [],
+        "AnimNotifiesAndMetaData": [],
+        "Landscape": [],
+    }
+
+    for cls_name in sorted(classes.keys()):
+        if cls_name in keep_closure:
+            continue
+        _base, rel = classes[cls_name]
+        anc = _ancestors(cls_name)
+        if rel.startswith("Landscape/"):
+            if allow_landscape_prune:
+                groups["Landscape"].append(cls_name)
+        elif "UMaterialExpression" in anc:
+            groups["MaterialExpressions"].append(cls_name)
+        elif "USoundNode" in anc:
+            if allow_audio_prune:
+                groups["SoundNodes"].append(cls_name)
+        elif "UBlueprintFunctionLibrary" in anc:
+            groups["BlueprintFunctionLibraries"].append(cls_name)
+        elif cls_name.startswith("UCheatManager") or "UCheatManagerExtension" in anc or cls_name == "UAutomationTestSettings":
+            groups["DebugCheatAutomation"].append(cls_name)
+        elif any(k in cls_name for k in ("NetworkPhysics", "DemoNet", "ReplayNet", "ReplaySubsystem")):
+            if allow_net_prune:
+                groups["NetworkPhysicsAndReplay"].append(cls_name)
+        elif cls_name.startswith((
+            "UPhysicsConstraint", "UPhysicalAnimation", "UPhysicsThruster", "URadialForce",
+            "UPhysicsSpring", "UPhysicsHandle", "APhysicsConstraint", "ARadialForce", "APhysicsThruster",
+        )):
+            if allow_phys_prune:
+                groups["PhysicsComponentsAndActors"].append(cls_name)
+        elif "UCameraShakeBase" in anc or cls_name.startswith(("UCameraShake", "ULegacyCameraShake")):
+            groups["CameraShakes"].append(cls_name)
+        elif "UAnimNotify" in anc or "UAnimNotifyState" in anc or "UAnimMetaData" in anc:
+            groups["AnimNotifiesAndMetaData"].append(cls_name)
+
+    total_denied = sum(len(v) for v in groups.values())
+    lines: List[str] = [
+        f"# Auto-generated safe UHT type deny list for {uproject_path.stem} ({plat})",
+        f"# Generated by ue59_auto_trim.py --generate-uht-denylist (total={total_denied} types; UhtTypeDenyListResolver preserves any reflection-reachable edge)",
+    ]
+    for gname, items in groups.items():
+        if not items:
+            continue
+        lines.append("")
+        lines.append(f"# {gname} ({len(items)})")
+        lines.extend(items)
+    content = "\n".join(lines) + "\n"
+
+    if out_path is not None and not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(content, encoding="utf-8")
+
+    summary = {
+        "status": "PASS",
+        "project": uproject_path.stem,
+        "platform": plat,
+        "cookedDir": str(cooked_dir) if cooked_dir else None,
+        "outFile": str(out_path) if out_path else None,
+        "dryRun": dry_run,
+        "referencedTypesKept": len(keep_closure),
+        "totalDeniedTypes": total_denied,
+        "countsByFamily": {k: len(v) for k, v in groups.items()},
+        "warnings": scan_warnings,
+    }
+    if json_output:
+        print(json.dumps(summary, indent=2))
+    else:
+        dest = str(out_path) if out_path else "(stdout/dry-run)"
+        print(f"[UE59 AutoTrim] Generated UHTTypeDenyList ({total_denied} types across {sum(1 for v in groups.values() if v)} families) -> {dest}")
+        for k, v in groups.items():
+            if v:
+                print(f"  - {k:<28}: {len(v)}")
+        for w in scan_warnings:
+            print(f"  WARNING: {w}", file=sys.stderr)
+    return EXIT_OK
+
+
 def prompt_developer_confirmation(analysis: dict) -> Optional[List[str]]:
     """
     Opt-in (--interactive) manual build review prompt.
@@ -10332,6 +10842,10 @@ def main():
     ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked / --verify-staged")
     ap.add_argument("--custom-config", default=None, help="Optional Unreal -CustomConfig=<Name> overlay for INI verification (defaults to UE_CUSTOM_CONFIG env var if set)")
     ap.add_argument("--skip-iostore", action="store_true", help="Indicates UAT -skipiostore was passed (causes Oodle-stripped verification to fail closed)")
+    ap.add_argument("--generate-uht-denylist", metavar="OUT_TXT", help="Generate a safe project/cooked-asset UHTTypeDenyList file pruning unreferenced Engine leaf UCLASS families")
+    ap.add_argument("--cooked", metavar="COOKED_DIR", help="Optional cooked directory (loose .uasset/.umap or Zen IoStore) scanned by --generate-uht-denylist")
+    ap.add_argument("--pin-type", action="append", default=[], help="Comma-separated UCLASS/USTRUCT names to preserve when running --generate-uht-denylist")
+    ap.add_argument("--preserve-types-file", metavar="TXT", help="Optional UHTTypePreserveListFile whose entries are preserved by --generate-uht-denylist")
     ap.add_argument("--verify-matrix", action="store_true", help="CI check: compile all-off, all-on, 7x 1-off, and 7x 1-on core #ifdef combinations (16 builds) for --target")
     ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default=None, help="Tier 1 core runtime: pbr | scene (or 'all' with --verify-matrix; defaults to Config Tier1Runtime or 'pbr')")
     ap.add_argument("--web-backend", choices=(*VALID_WEB_BACKENDS, "all"), default=None, help="Tier 1 scene Web graphics backend: auto (WebGPU default + WebGL2 fallback) | webgpu | webgl2 (or 'all' with --verify-matrix; default: auto)")
@@ -10385,6 +10899,21 @@ def main():
             cli_build_as_library=bool(args.build_as_library),
             custom_config=args.custom_config,
             skip_iostore=bool(args.skip_iostore),
+        )
+        sys.exit(rc)
+
+    if args.generate_uht_denylist:
+        if not args.uproject:
+            ap.error("--generate-uht-denylist requires <Game.uproject>")
+        rc = generate_uht_deny_list(
+            Path(args.uproject),
+            out_path=Path(args.generate_uht_denylist),
+            cooked_dir=Path(args.cooked) if args.cooked else None,
+            platform=args.platform,
+            pin_types=args.pin_type,
+            preserve_file=Path(args.preserve_types_file) if args.preserve_types_file else None,
+            dry_run=bool(args.dry_run),
+            json_output=args.json_output,
         )
         sys.exit(rc)
 

@@ -302,6 +302,10 @@ namespace Chaos
 
 	FArchive& FImplicitObject::SerializeLegacyHelper(FArchive& Ar, TUniquePtr<FImplicitObject>& Value)
 	{
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+		UE_LOG(LogChaos, Fatal, TEXT("FImplicitObject::SerializeLegacyHelper called with UE_COMPILE_CHAOS_COLLISION=0"));
+		return Ar;
+#else
 		bool bExists = Value.Get() != nullptr;
 		Ar << bExists;
 		if(bExists)
@@ -333,6 +337,7 @@ namespace Chaos
 			Ar << *Value;
 		}
 		return Ar;
+#endif
 	}
 
 	void FImplicitObject::SerializeImp(FArchive& Ar)
@@ -409,6 +414,22 @@ namespace Chaos
 
 	FImplicitObject* FImplicitObject::SerializationFactory(FChaosArchive& Ar, FImplicitObject* Obj)
 	{
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+		int8 ObjectType = Ar.IsLoading() ? 0 : (int8)Obj->Type;
+		Ar << ObjectType;
+		Ar.UsingCustomVersion(FExternalPhysicsCustomObjectVersion::GUID);
+		// Preserve FLevelSet deserialization for zero-recook FKSkinnedLevelSetElem / TWeightedLatticeImplicitObject<FLevelSet> assets
+		if ((EImplicitObjectType)ObjectType == ImplicitObjectType::LevelSet)
+		{
+			if (Ar.IsLoading())
+			{
+				return new FLevelSet();
+			}
+			return nullptr;
+		}
+		UE_LOG(LogChaos, Fatal, TEXT("FImplicitObject::SerializationFactory encountered stripped ImplicitObjectType %d with UE_COMPILE_CHAOS_COLLISION=0"), (int32)ObjectType);
+		return nullptr;
+#else
 		int8 ObjectType = Ar.IsLoading() ? 0 : (int8)Obj->Type;
 		Ar << ObjectType;
 
@@ -467,5 +488,6 @@ namespace Chaos
 			check(false);
 		}
 		return nullptr;
+#endif
 	}
 }

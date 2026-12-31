@@ -1,4 +1,4 @@
-# UE 5.9 Autonomous Cloud Optimization Report — `v1.8.0` Closeout & `v1.9` (Tier C + Tier A1)
+# UE 5.9 Autonomous Cloud Optimization Report — `v1.8.0` Closeout & `v1.9` (Tier C + Tier A1 + Milestone 3 Stretch)
 
 > **All measurements marked `[M]` below were captured directly from real `Engine/Source/` UE 5.9 builds, cooks, and live Chromium 159 WebGPU/WebGL2 runs on `cms-ue-gpu1` (NVIDIA L4 24 GiB VRAM).**
 >
@@ -119,9 +119,58 @@
 
 ---
 
-## 4. Milestone 3 (Stretch) — Opt-In Chaos/Physics Pruning & Automated UHT Type Pruning
+## 4. Milestone 3 (Stretch) — Opt-In Chaos Collision Pruning, `ChaosVDRuntime` Reflection Pruning & Automated UHT Type Pruning
 
-*(Pending — starting after Milestone 2 commit & push.)*
+### Architectural Summary (`feat/v1.9-tier-c-a1`)
+- **Opt-In `bCompileChaosCollision` Switch (`TargetRules.Trim.cs`, `UEBuildTarget.cs`, `TargetMakefile.cs`):**
+  - Added `[RequiresUniqueBuildEnvironment] public bool bCompileChaosCollision { get; set; } = true;` (defaults `true`; rejects `false` on Editor targets; emits `UE_COMPILE_CHAOS_COLLISION=0` ONLY when `false`; records `AutoTrim.bCompileChaosCollision` receipt property; bumped `TargetMakefile.CurrentVersion` `44 → 45`).
+  - Guarded Chaos collision geometry creation, serialization factories, and scene/component query roots under `#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION` / `#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION` across `SceneQueryLowLevel.cpp`, `SQAccelerator.cpp`, `BodySetup.cpp` (preserving `CookedFormatData.Serialize` for zero-recook `.uasset` compatibility), `BodyInstance.cpp`, `PhysInterface_Chaos.cpp`, `PrimitiveComponent.cpp` (cutting the 5 virtual `FPhysicsObjectCollisionInterface` → `Chaos::Utilities::CastHelper` roots), `PostProcessComponent.cpp`, and `ImplicitObject.cpp` (preserving `ImplicitObjectType::LevelSet` for zero-recook `FKSkinnedLevelSetElem` / `TWeightedLatticeImplicitObject<FLevelSet>` loading and failing closed via `UE_LOG(LogChaos, Fatal, ...)` for stripped shapes).
+  - Guarded `UWorld::SetupPhysicsTickFunctions` / `StartPhysicsSim` / `FinishPhysicsSim`, `FEndPhysicsTickFunction::ExecuteTick`, and `PostEngineInitialize` (`FChaosSolversModule::GetModule()`) in `PhysLevel.cpp` under `UE_COMPILE_PHYSICS_SIMULATION` so simulation-free targets dead-strip `FChaosSolversModule` / `FPhysScene_Chaos` / `FPBDRigidsEvolution*` cleanly without touching stock defaults.
+- **Explicit-Opt-Out `ChaosVDRuntime` + `FSerializedSolverScene` UHT Pruning (`TargetRules.cs`, `ReadOnlyTargetRules.cs`, `UEBuildTarget.cs`, `UEBuildWasm.cs`, `UhtCodeGenerator.cs`):**
+  - Added `IsChaosVisualDebuggerExplicitlyDisabled` (`bEnableChaosVisualDebuggerSupport == false`) and `SetPlatformDefaultChaosVisualDebuggerSupport(false)` on Wasm so **untrimmed** Shared and Unique Shipping builds (including stock Wasm Shipping) remain 100% stock-invariant.
+  - When a unique-environment Shipping target explicitly sets `bCompileChaosVisualDebuggerSupport = false`, UBT adds `"ChaosVDRuntime"` to Shipping `AutoDeniedModules` and `UhtCodeGenerator.cs` adds `"FSerializedSolverScene"` (the private `Chaos` struct that otherwise pinned all 43 `FChaosVD*`/`EChaosVD*` structs), dropping `ChaosVDRuntime` from `92.5 KiB` to `0.1 KiB` (`147 B`, `-99.8%`).
+- **Automated Cooked-Asset + Source `UHTTypeDenyList` Generator (`Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py`):**
+  - Added `--generate-uht-denylist <OUT_TXT> [--cooked <COOKED_DIR>] [--platform <Plat>] [--pin-type ...] [--preserve-types-file ...]`.
+  - Scans project `Source/`, `Config/`, `Content/`, `Plugins/`, and optional `--cooked` directory (skipping editor-only `DevelopmentAssetRegistry.bin`) using:
+    1. `/Script/<Mod>.<Class>` path matching,
+    2. Whole-token + delimiter-free concatenated ASCII & UTF-16LE FName batch matching (`>= 8` chars, matching UE5 `SaveNameBatch`/`LoadNameBatch`), and
+    3. Exact pure-Python UE `CityHash64` 8-byte `FPackageObjectIndex::FromScriptPath` hashed IoStore script-import matching (including `Default__` CDOs and `UDEPRECATED_`/`ADEPRECATED_` prefix stripping per `UhtUtilities.cs:217–219`).
+  - Expands transitive inheritance closure and native C++ `StaticClass()`/`FindComponentByClass<>` co-dependencies (including `FMaterialAttributeDefinitionMap::InitializeAttributeMap()`'s 9 custom output expressions, `UNetworkPhysicsComponent` → `UNetworkPhysicsSettingsComponent`/`DataAsset`, and `USoundCue` / concrete `USoundNode*` → 6 `SoundCue.cpp` runtime-cast `USoundNode*` subclasses).
+  - Generated `LowSpecBench/Config/TrimProfiles/LowSpecBenchAutoDenyTypes.txt` (`452` safe denied Engine/Landscape `UCLASS`es across 7 families) and enabled it + `"bCompileChaosCollision": false` in `WebLumenOptInUltimate.json`, `NativeBareMinLumenOptIn.json`, and `NativeBareMinOptIn.json`.
+
+### `[M]` Cross-Platform Binary Size Comparison (`LowSpecBench` Shipping — v1.8.0 & M2 vs Milestone 3 Final)
+
+| Target & Profile | Metric | v1.8.0 Baseline `[M]` | Milestone 2 `[M]` | Milestone 3 Final `[M]` | Delta vs M2 | Cumulative vs v1.8.0 | Symbol Proof `[M]` |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Wasm** (`WebLumenOptInUltimate`, EMSDK 6.0.10 ThinLTO) | Raw `.wasm` | `27,045,740 B` (`25.793 MiB`) | `25,502,610 B` (`24.321 MiB`) | **`24,489,160 B`** (`23.355 MiB`) | **`-0.967 MiB` (`-3.97%`)** | **`-2.438 MiB` (`-9.45%`)** | `ChaosVDRuntime` `0.1 KiB`, `PhysicsCore` `54.4 KiB`, `verify_staged_containers`: PASS |
+| **Wasm** (`WebLumenOptInUltimate`) | Br-11 `.wasm.br` | `6,569,354 B` (`6.265 MiB`) | `6,188,520 B` (`5.902 MiB`) | **`6,055,346 B`** (`5.775 MiB`) | **`-130.1 KiB` (`-2.15%`)** | **`-502.0 KiB` (`-7.82%`)** | Full 29-file 3-tier site: `46.62 MiB` raw / **`8.20 MiB` Br-11** |
+| **Android arm64 Lumen** (`NativeBareMinLumenOptIn`, safe dual GLES+Vulkan, Angelo Clang 24 NDK `27.2.12479018`) | Stripped `.so` | `28,370,704 B` (`27.056 MiB`) | `24,951,216 B` (`23.795 MiB`) | **`24,300,016 B`** (`23.174 MiB`) | **`-0.621 MiB` (`-2.61%`)** | **`-3.882 MiB` (`-14.35%`)** | `OodleLZ_=0`, `GJKRaycast2ImplSimd=0`, `ChaosVD=1` (empty init stub only) |
+| **Android arm64 Lumen** (safe dual GLES+Vulkan) | Br-11 / ZIP-9 `.so` | `9,289,546 B` (`8.859 MiB`) Br-11 | `8,089,498 B` (`7.715 MiB`) Br-11 / `10,468,514 B` (`9.984 MiB`) ZIP-9 | **`7,889,015 B`** (`7.524 MiB`) Br-11 / **`10,196,585 B`** (`9.724 MiB`) ZIP-9 | **`-2.48%`** Br-11 / **`-2.60%`** ZIP-9 | **`-15.08%`** Br-11 | — |
+| **Android arm64 Forward** (`NativeBareMinOptIn`, Angelo Clang 24 NDK `27.2.12479018`) | Stripped `.so` | `26,813,104 B` (`25.571 MiB`) | `23,926,744 B` (`22.818 MiB`) | **`23,275,416 B`** (`22.197 MiB`) | **`-0.621 MiB` (`-2.72%`)** | **`-3.374 MiB` (`-13.19%`)** | `OodleLZ_=0`, `GJKRaycast2ImplSimd=0`, `FDeferredShadingSceneRenderer=0`, `ChaosVD=1` |
+| **Android arm64 Forward** | Br-11 / ZIP-9 `.so` | `8,649,045 B` (`8.248 MiB`) Br-11 | `7,657,540 B` (`7.303 MiB`) Br-11 / `9,910,233 B` (`9.451 MiB`) ZIP-9 | **`7,455,524 B`** (`7.110 MiB`) Br-11 / **`9,637,023 B`** (`9.191 MiB`) ZIP-9 | **`-2.64%`** Br-11 / **`-2.76%`** ZIP-9 | **`-13.80%`** Br-11 | — |
+| **Linux x86_64 Lumen** (`NativeBareMinLumenOptIn`, Angelo Clang 24 + LLD 24) | Stripped ELF / Br-11 | `55,752,168 B` (`53.169 MiB`) / `14,993,520 B` (`14.299 MiB`) Br-11 | `52,931,904 B` (`50.480 MiB`) / `14,063,878 B` (`13.412 MiB`) Br-11 | **`51,879,616 B`** (`49.476 MiB`) / **`13,858,101 B`** (`13.216 MiB`) Br-11 | **`-1.004 MiB` (`-1.99%`)** raw / **`-1.46%`** Br-11 | **`-3.693 MiB` (`-6.95%`)** raw / **`-7.57%`** Br-11 | `.debug`: `OodleLZ_=0`, `GJKRaycast2ImplSimd=0`, `FMobileSceneRenderer=0`, `ChaosVD=1` |
+
+### `[M]` Live 5-Tier NVIDIA L4 Chrome 159 Verification (`cms-ue-gpu1`, `verify_v5_opt.py` — Milestone 3 Final Wasm)
+
+**Result: 5/5 PASS — `0` errors, `0` GL errors, `0` rejected draws, `0` Oodle stubs, `frames_differ=true` on all 5 tiers.**
+
+| Mode | Ready / First Frame | FPS `[M]` | emmalloc `used_mb` `[M]` | VRAM `[M]` | Renderer / GPU PSS | Live `UObjects` (vs M2) | Errors / Stubs |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `v5_auto_webgpu` (Lumen ST) | `6.53 s` / — | **`18.4`** | **`56.29 MiB`** | **`580 MiB`** | `459.7` / `354.2 MiB` | **`5,532`** (`-202`) | `0` / `0` |
+| `v5_auto_webgpu_mt` (Lumen MT) | `6.91 s` / — | **`19.6`** | **`88.06 MiB`** | **`580 MiB`** | `738.8` / `355.7 MiB` | **`5,538`** (`-202`) | `0` / `0` |
+| `v5_forward` (WebGPU ES31) | `4.88 s` / — | **`60.0`** | **`47.17 MiB`** | **`171 MiB`** | `364.8` / `233.6 MiB` | **`5,530`** (`-202`) | `0` / `0` |
+| `v5_auto_webgl2` | `4.98 s` / `4.57 s` | **`60.0`** | **`44.05 MiB`** | **`128 MiB`** | `381.6` / `212.6 MiB` | **`5,530`** (`-202`) | `0` / `0` (`gl=0, rej=0`) |
+| `v5_forced_webgl2` | `4.89 s` / `4.49 s` | **`60.0`** | **`44.17 MiB`** | **`128 MiB`** | `370.8` / `215.7 MiB` | **`5,530`** (`-202`) | `0` / `0` (`gl=0, rej=0`) |
+
+### Milestone 3 Verification & Audit Summary
+- **Stock / Editor & Unit-Test Parity:** `LowSpecBenchEditor` (Linux Development, Angelo Clang 24 + LLD 24, stock defaults) compiled and linked with **0 warnings / 0 errors**; `BuildUBT.sh` compiled with `0 Warning(s), 0 Error(s)`; `TrimProfileSharedEnvironmentTests` passed **9/9** (`Failed: 0, Passed: 9, Skipped: 0`).
+- **Astra 6.3 XHigh Audit (v1 → v4):** **Final Verdict `PASS` (`0 P0`, `0 P1`)**. All 9 C++ files cleared cleanly from v2 onward; all UBT/UHT invariance findings (`IsChaosVisualDebuggerExplicitlyDisabled` + `SetPlatformDefaultChaosVisualDebuggerSupport(false)` on Wasm), zero-recook `FLevelSet` deserialization in `ImplicitObject.cpp`, and Python generator findings (exact UE `CityHash64` IoStore `FPackageObjectIndex` scanning verified against `libUnrealEditor-Core.so`, concatenated ASCII/UTF-16LE FName scanning `>= 8` chars, `UDEPRECATED_`/`ADEPRECATED_` prefix stripping, and `SoundCue`/`NetworkPhysics` native co-dependency closure) verified with automated repro tests and real staged `.ucas` container checks.
+
+### Branch Commit Summary (`origin/feat/v1.9-tier-c-a1`)
+- **Step 0A (`origin/feat/v1.8.0-staging`):** `13b0341446707234e1898c0d1d6e526ca4682391`
+- **Milestone 1 (Tier C):** `1ff76d2548`
+- **Milestone 2 (Tier A1):** `400d047093`
+- **Milestone 3 (Stretch):** *(this commit — HEAD of `origin/feat/v1.9-tier-c-a1`)*
 
 ---
 
@@ -155,5 +204,5 @@ nm -gU LowSpecBench/Binaries/Mac/LowSpecBench-Mac-Shipping 2>/dev/null | grep -c
 
 # 6. Only after local Mac/iOS review passes, fast-forward main & tag v1.9.0:
 # git fetch origin && git checkout main && git merge --ff-only origin/feat/v1.9-tier-c-a1 && git push origin main
-# git tag -a 5.9.0-opt-v1.9.0 -m "UE 5.9 Opt v1.9.0 (Tier C + Tier A1)" && git push origin 5.9.0-opt-v1.9.0
+# git tag -a 5.9.0-opt-v1.9.0 -m "UE 5.9 Opt v1.9.0 (Tier C + Tier A1 + Milestone 3 Chaos/UHT Pruning)" && git push origin 5.9.0-opt-v1.9.0
 ```

@@ -1087,6 +1087,10 @@ namespace UnrealBuildTool
 				{
 					return bEnableChaosVisualDebuggerSupport.Value;
 				}
+				if (bPlatformDefaultChaosVisualDebuggerSupport.HasValue)
+				{
+					return bPlatformDefaultChaosVisualDebuggerSupport.Value;
+				}
 
 				// By default, if we didn't explicitly ask for CVD support, we should only enable it in non-shipping builds and only if trace is enabled
 				return Configuration != UnrealTargetConfiguration.Shipping && bEnableTrace;
@@ -1094,6 +1098,9 @@ namespace UnrealBuildTool
 			set => bEnableChaosVisualDebuggerSupport = value;
 		}
 		private bool? bEnableChaosVisualDebuggerSupport;
+		private bool? bPlatformDefaultChaosVisualDebuggerSupport;
+		internal bool IsChaosVisualDebuggerExplicitlyDisabled => bEnableChaosVisualDebuggerSupport == false;
+		internal void SetPlatformDefaultChaosVisualDebuggerSupport(bool bEnabled) => bPlatformDefaultChaosVisualDebuggerSupport = bEnabled;
 
 		/// <summary>
 		/// Whether to compile in RewindDebugger (RWD) support features to record traces for debug primitives and logs

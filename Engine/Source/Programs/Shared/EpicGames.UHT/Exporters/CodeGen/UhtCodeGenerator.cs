@@ -113,6 +113,12 @@ namespace EpicGames.UHT.Exporters.CodeGen
 				if (deniedModules.Count > 0)
 				{
 					denyList ??= new HashSet<string>(StringComparer.Ordinal);
+					if (deniedModules.Contains("ChaosVDRuntime"))
+					{
+						// FSerializedSolverScene (Chaos private struct) exists solely to hold ChaosVDRuntime data wrappers;
+						// adding it lets UhtTypeDenyListResolver prune the unreferenced ChaosVDRuntime struct graph too.
+						denyList.Add("FSerializedSolverScene");
+					}
 					foreach (UhtHeaderFile headerFile in factory.Session.HeaderFiles)
 					{
 						if (deniedModules.Contains(headerFile.Module.Module.Name))

@@ -421,6 +421,10 @@ FByteBulkData* UBodySetup::GetCookedFormatData()
 
 void UBodySetup::CreatePhysicsMeshes()
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	bCreatedPhysicsMeshes = true;
+	return;
+#else
 	// Create meshes from cooked data if not already done
 	if (bCreatedPhysicsMeshes)
 	{
@@ -490,13 +494,17 @@ void UBodySetup::CreatePhysicsMeshes()
 	}
 	
 	bCreatedPhysicsMeshes = true;
-
+#endif
 }
 
 void UBodySetup::CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished OnAsyncPhysicsCookFinished)
 {
 	check(IsInGameThread());
-
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	bCreatedPhysicsMeshes = true;
+	OnAsyncPhysicsCookFinished.ExecuteIfBound(false);
+	return;
+#else
 	// Don't start another cook cycle if one's already in progress
 	check(CurrentCookHelper == nullptr);
 
@@ -513,6 +521,7 @@ void UBodySetup::CreatePhysicsMeshesAsync(FOnAsyncPhysicsCookFinished OnAsyncPhy
 		delete NewCookHelper;
 		FinishCreatePhysicsMeshesAsync(nullptr, OnAsyncPhysicsCookFinished);
 	}
+#endif
 }
 
 void UBodySetup::AbortPhysicsMeshAsyncCreation()
@@ -1070,6 +1079,7 @@ void UBodySetup::Serialize(FArchive& Ar)
 		*/
 	}
 
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 	if (bCooked && Ar.IsLoading())
 	{
 		// Deserialize bulk inline data inside the serialize function to benefit from async loading thread when possible.
@@ -1078,6 +1088,7 @@ void UBodySetup::Serialize(FArchive& Ar)
 			ChaosDerivedDataReader = MakeUnique<FChaosDerivedDataReader<float, 3>>(FormatData);
 		}
 	}
+#endif
 }
 
 void UBodySetup::PostLoad()

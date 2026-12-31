@@ -3753,6 +3753,9 @@ bool UPrimitiveComponent::LineTraceComponent(struct FHitResult& OutHit, const FV
 
 bool UPrimitiveComponent::LineTraceComponent(FHitResult& OutHit, const FVector Start, const FVector End, ECollisionChannel TraceChannel, const struct FCollisionQueryParams& Params, const struct FCollisionResponseParams& ResponseParams, const struct FCollisionObjectQueryParams& ObjectParams)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	bool bHaveHit = false;
 
 	if (FBodyInstance* ThisBodyInstance = GetBodyInstance(); ThisBodyInstance && ThisBodyInstance->IsValidBodyInstance())
@@ -3796,6 +3799,7 @@ bool UPrimitiveComponent::LineTraceComponent(FHitResult& OutHit, const FVector S
 	}
 #endif //!(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 	return bHaveHit;
+#endif
 }
 
 bool UPrimitiveComponent::SweepComponent(struct FHitResult& OutHit, const FVector Start, const FVector End, const FQuat& ShapeWorldRotation, const FCollisionShape &CollisionShape, bool bTraceComplex)
@@ -3819,6 +3823,9 @@ bool UPrimitiveComponent::SweepComponent(struct FHitResult& OutHit, const FVecto
 
 bool UPrimitiveComponent::SweepComponent(FHitResult& OutHit, const FVector Start, const FVector End, const FQuat& ShapeWorldRotation, const FPhysicsGeometry& Geometry, ECollisionChannel TraceChannel, const struct FCollisionQueryParams& Params, const struct FCollisionResponseParams& ResponseParams, const struct FCollisionObjectQueryParams& ObjectParams)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	TArray<Chaos::FPhysicsObjectHandle> Objects = GetAllPhysicsObjects();
 	FLockedReadPhysicsObjectExternalInterface Interface = FPhysicsObjectExternalInterface::LockRead(Objects);
 	Objects = Objects.FilterByPredicate(
@@ -3849,10 +3856,14 @@ bool UPrimitiveComponent::SweepComponent(FHitResult& OutHit, const FVector Start
 	}
 
 	return false;
+#endif
 }
 
 bool UPrimitiveComponent::ComponentOverlapComponentImpl(class UPrimitiveComponent* PrimComp, const FVector Pos, const FQuat& Quat, const struct FCollisionQueryParams& Params)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	// if target is skeletalmeshcomponent and do not support singlebody physics
 	USkeletalMeshComponent * OtherComp = Cast<USkeletalMeshComponent>(PrimComp);
 	if (OtherComp)
@@ -3915,10 +3926,14 @@ bool UPrimitiveComponent::ComponentOverlapComponentImpl(class UPrimitiveComponen
 		}
 	}
 	return false;
+#endif
 }
 
 bool UPrimitiveComponent::ComponentOverlapComponentWithResultImpl(const class UPrimitiveComponent* const PrimComp, const FVector& Pos, const FQuat& Rot, const FCollisionQueryParams& Params, TArray<FOverlapResult>& OutOverlap) const
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	const FTransform InTransform{ Rot, Pos };
 	TArray<Chaos::FPhysicsObjectHandle> InObjects = PrimComp->GetAllPhysicsObjects();
 	TArray<Chaos::FPhysicsObjectHandle> ThisObjects = GetAllPhysicsObjects();
@@ -3960,6 +3975,7 @@ bool UPrimitiveComponent::ComponentOverlapComponentWithResultImpl(const class UP
 		}
 	}
 	return false;
+#endif
 }
 
 bool UPrimitiveComponent::OverlapComponent(const FVector& Pos, const FQuat& Rot, const struct FCollisionShape& CollisionShape) const
@@ -3981,6 +3997,9 @@ bool UPrimitiveComponent::OverlapComponentWithResult(const FVector& Pos, const F
 
 bool UPrimitiveComponent::OverlapComponentWithResult(const FVector& Pos, const FQuat& Rot, const FPhysicsGeometry& Geometry, ECollisionChannel TraceChannel, const struct FCollisionQueryParams& Params, const struct FCollisionResponseParams& ResponseParams, const struct FCollisionObjectQueryParams& ObjectParams, TArray<FOverlapResult>& OutOverlap) const
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	TArray<Chaos::FPhysicsObjectHandle> Objects = GetAllPhysicsObjects();
 	FLockedReadPhysicsObjectExternalInterface Interface = FPhysicsObjectExternalInterface::LockRead(Objects);
 	Objects = Objects.FilterByPredicate(
@@ -4007,6 +4026,7 @@ bool UPrimitiveComponent::OverlapComponentWithResult(const FVector& Pos, const F
 	}
 
 	return false;
+#endif
 }
 
 bool UPrimitiveComponent::ComputePenetration(FMTDResult& OutMTD, const FCollisionShape & CollisionShape, const FVector& Pos, const FQuat& Rot)

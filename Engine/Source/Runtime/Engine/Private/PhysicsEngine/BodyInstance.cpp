@@ -1760,6 +1760,9 @@ void FBodyInstance::InitBody(UBodySetup* Setup, const FTransform& Transform, UPr
 
 void FBodyInstance::InitBody(UBodySetup* Setup, const FTransform& Transform, UPrimitiveComponent* PrimComp, UObject* InSourceObject, FPhysScene* InRBScene, const FInitBodySpawnParams& SpawnParams, IPhysicsBodyInstanceOwner* InBodyInstanceOwner)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return;
+#else
 	if (CVarAllowCreatePhysxBodies.GetValueOnAnyThread() == 0)
 	{
 		return;
@@ -1788,6 +1791,7 @@ void FBodyInstance::InitBody(UBodySetup* Setup, const FTransform& Transform, UPr
 	}
 
 	UpdateInterpolateWhenSubStepping();
+#endif
 }
 
 FVector GetInitialLinearVelocity(const AActor* OwningActor, bool& bComponentAwake)
@@ -4908,6 +4912,9 @@ void FBodyInstance::BuildBodyFilterData(const FBodyInstance* InInstance, UPrimit
 
 void FBodyInstance::InitStaticBodies(const TArray<FBodyInstance*>& Bodies, const TArray<FTransform>& Transforms, UBodySetup* BodySetup, UPrimitiveComponent* PrimitiveComp, FPhysScene* InRBScene)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return;
+#else
 	SCOPE_CYCLE_COUNTER(STAT_StaticInitBodies);
 
 	check(BodySetup);
@@ -4929,10 +4936,14 @@ void FBodyInstance::InitStaticBodies(const TArray<FBodyInstance*>& Bodies, const
 
 	BodiesStatic.Reset();
 	TransformsStatic.Reset();
+#endif
 }
 
 void FBodyInstance::InitStaticBodies(TArray<FBodyInstance*>&& Bodies, TArray<FTransform>&& Transforms, UBodySetup* BodySetup, UPrimitiveComponent* PrimitiveComp, FPhysScene* InRBScene, IPhysicsBodyInstanceOwner* InBodyInstanceOwner)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return;
+#else
 	SCOPE_CYCLE_COUNTER(STAT_StaticInitBodies);
 	check(BodySetup);
 	check(InRBScene);
@@ -4940,6 +4951,7 @@ void FBodyInstance::InitStaticBodies(TArray<FBodyInstance*>&& Bodies, TArray<FTr
 	check(!InBodyInstanceOwner || InBodyInstanceOwner->IsStaticPhysics());
 	FInitBodiesHelperWithData<true> InitBodiesHelper(MoveTemp(Bodies), MoveTemp(Transforms), BodySetup, PrimitiveComp, InRBScene, FInitBodySpawnParams(PrimitiveComp), FPhysicsAggregateHandle(), InBodyInstanceOwner);
 	InitBodiesHelper.InitBodies();
+#endif
 }
 
 int32 SimCollisionEnabled = 1;

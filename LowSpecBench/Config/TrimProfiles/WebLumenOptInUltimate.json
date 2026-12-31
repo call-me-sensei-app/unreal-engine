@@ -77,6 +77,7 @@
   "bCompileLandscape": false,
   "bCompileTypedElements": false,
   "bCompilePhysicsSimulation": false,
+  "bCompileChaosCollision": false,
   "bCompileLensFlare": false,
   "bCompileMotionBlur": false,
   "bCompileDepthOfField": false,
@@ -86,7 +87,7 @@
   "bCompilePlanarReflections": false,
   "bCompileSSR": false,
   "bNoStaticDestructors": true,
-  "UHTTypeDenyListFile": "Config/TrimProfiles/WebMinimalDenyTypes.txt",
+  "UHTTypeDenyListFile": "Config/TrimProfiles/LowSpecBenchAutoDenyTypes.txt",
   "UHTFunctionKeepListFile": "Config/TrimProfiles/WebMinimalKeepFunctions.txt",
   "bWithGCBarrier": false,
   "Shipping": {

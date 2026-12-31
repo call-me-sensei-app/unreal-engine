@@ -905,6 +905,11 @@ void FinishSceneStat()
 
 bool FPhysInterface_Chaos::LineTrace_Geom(FHitResult& OutHit, const FBodyInstance* InInstance, const FVector& WorldStart, const FVector& WorldEnd, bool bTraceComplex, bool bExtractPhysMaterial)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	OutHit.TraceStart = WorldStart;
+	OutHit.TraceEnd = WorldEnd;
+	return false;
+#else
 	using namespace ChaosInterface;
 
 	// Need an instance to trace against
@@ -999,10 +1004,16 @@ bool FPhysInterface_Chaos::LineTrace_Geom(FHitResult& OutHit, const FBodyInstanc
 	}
 
 	return bHitSomething;
+#endif
 }
 
 bool FPhysInterface_Chaos::Sweep_Geom(FHitResult& OutHit, const FBodyInstance* InInstance, const FVector& InStart, const FVector& InEnd, const FQuat& InShapeRotation, const FCollisionShape& InShape, bool bSweepComplex)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	OutHit.TraceStart = InStart;
+	OutHit.TraceEnd = InEnd;
+	return false;
+#else
 	using namespace ChaosInterface;
 
 	bool bSweepHit = false;
@@ -1110,8 +1121,10 @@ bool FPhysInterface_Chaos::Sweep_Geom(FHitResult& OutHit, const FBodyInstance* I
 	}
 
 	return bSweepHit;
+#endif
 }
 
+#if !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 bool Overlap_GeomInternal(const FBodyInstance* InInstance, const Chaos::FImplicitObject& InGeom, const FTransform& GeomTransform, FMTDResult* OutOptResult, bool bTraceComplex)
 {
 	const FBodyInstance* TargetInstance = InInstance->WeldParent ? InInstance->WeldParent : InInstance;
@@ -1175,16 +1188,35 @@ bool Overlap_GeomInternal(const FBodyInstance* InInstance, const Chaos::FImplici
 
 	return bHasOverlap;
 }
+#endif // !defined(UE_COMPILE_CHAOS_COLLISION) || UE_COMPILE_CHAOS_COLLISION
 
 bool FPhysInterface_Chaos::Overlap_Geom(const FBodyInstance* InBodyInstance, const FPhysicsGeometryCollection& InGeometry, const FTransform& InShapeTransform, FMTDResult* OutOptResult, bool bTraceComplex)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	if (OutOptResult)
+	{
+		OutOptResult->Direction = FVector::ZeroVector;
+		OutOptResult->Distance = 0.0f;
+	}
+	return false;
+#else
 	return Overlap_GeomInternal(InBodyInstance, InGeometry.GetGeometry(), InShapeTransform, OutOptResult, bTraceComplex);
+#endif
 }
 
 bool FPhysInterface_Chaos::Overlap_Geom(const FBodyInstance* InBodyInstance, const FCollisionShape& InCollisionShape, const FQuat& InShapeRotation, const FTransform& InShapeTransform, FMTDResult* OutOptResult, bool bTraceComplex)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	if (OutOptResult)
+	{
+		OutOptResult->Direction = FVector::ZeroVector;
+		OutOptResult->Distance = 0.0f;
+	}
+	return false;
+#else
 	FPhysicsShapeAdapter Adaptor(InShapeRotation, InCollisionShape);
 	return Overlap_GeomInternal(InBodyInstance, Adaptor.GetGeometry(), Adaptor.GetGeomPose(InShapeTransform.GetTranslation()), OutOptResult, bTraceComplex);
+#endif
 }
 
 bool FPhysInterface_Chaos::GetSquaredDistanceToBody(const FBodyInstance* InInstance, const FVector& InPoint, float& OutDistanceSquared, FVector* OutOptPointOnBody)
@@ -1194,7 +1226,9 @@ bool FPhysInterface_Chaos::GetSquaredDistanceToBody(const FBodyInstance* InInsta
 		*OutOptPointOnBody = InPoint;
 		OutDistanceSquared = 0.f;
 	}
-
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return false;
+#else
 	float ReturnDistance = -1.f;
 	float MinPhi = UE_BIG_NUMBER;
 	bool bFoundValidBody = false;
@@ -1262,10 +1296,14 @@ bool FPhysInterface_Chaos::GetSquaredDistanceToBody(const FBodyInstance* InInsta
 	}
 
 	return bFoundValidBody;
+#endif
 }
 
 uint32 GetTriangleMeshExternalFaceIndex(const Chaos::FImplicitObject* Geom, uint32 InternalFaceIndex)
 {
+#if defined(UE_COMPILE_CHAOS_COLLISION) && !UE_COMPILE_CHAOS_COLLISION
+	return -1;
+#else
 	using namespace Chaos;
 	uint8 OuterType = Geom->GetType();
 	uint8 InnerType = GetInnerType(OuterType);
@@ -1291,6 +1329,7 @@ uint32 GetTriangleMeshExternalFaceIndex(const Chaos::FImplicitObject* Geom, uint
 	}
 
 	return -1;
+#endif
 }
 
 uint32 GetTriangleMeshExternalFaceIndex(const FPhysicsShape& Shape, uint32 InternalFaceIndex)

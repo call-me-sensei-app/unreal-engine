@@ -322,6 +322,13 @@ namespace UnrealBuildTool
 		public bool bCompilePhysicsSimulation { get; set; } = true;
 
 		/// <summary>
+		/// Modular physics switch: compile Chaos collision geometry cooking/deserialization, scene queries (raycast/sweep/overlap), and GJK/EPA narrow-phase paths.
+		/// Set false only on collision-free viewer/benchmark Shipping targets that do not use Chaos traces, overlaps, or BodySetup collision meshes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileChaosCollision { get; set; } = true;
+
+		/// <summary>
 		/// Modular renderer subsystem switch: include post-process Lens Flares passes. Default true.
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
@@ -1383,6 +1390,7 @@ namespace UnrealBuildTool
 		public bool bCompileLandscape => Inner.bCompileLandscape;
 		public bool bCompileTypedElements => Inner.bCompileTypedElements;
 		public bool bCompilePhysicsSimulation => Inner.bCompilePhysicsSimulation;
+		public bool bCompileChaosCollision => Inner.bCompileChaosCollision;
 		public bool bCompileLensFlare => Inner.bCompileLensFlare;
 		public bool bCompileMotionBlur => Inner.bCompileMotionBlur;
 		public bool bCompileDepthOfField => Inner.bCompileDepthOfField;

@@ -158,6 +158,7 @@ namespace UnrealBuildTool
 		public bool bCompileRewindDebuggerSupport => Inner.bCompileRewindDebuggerSupport;
 
 		public bool bCompileChaosVisualDebuggerSupport => Inner.bCompileChaosVisualDebuggerSupport;
+		internal bool IsChaosVisualDebuggerExplicitlyDisabled => Inner.IsChaosVisualDebuggerExplicitlyDisabled;
 	
 		public bool bCompileAsioSSLSupport => Inner.bCompileAsioSSLSupport;
 

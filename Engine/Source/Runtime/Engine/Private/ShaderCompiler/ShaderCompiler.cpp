@@ -2335,6 +2335,9 @@ void FShaderCompilingManager::ProcessCompiledShaderMaps(
 				}
 				else if (bSuccess)
 				{
+#if WITH_EDITOR
+					UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(CompilingShaderMap->GetTargetIniPlatformName());
+#endif
 					bool bIsComplete = CompilingShaderMap->IsComplete(Material, true) && (CompilingShaderMap->CompilingMaterialNumExternalDependencies == 0);
 
 					// If running a cook, only process complete shader maps, as there's no rendering of partially complete shader maps to worry about.
@@ -5101,6 +5104,8 @@ void VerifyGlobalShaders(EShaderPlatform Platform, const ITargetPlatform* Target
 	// Global shader request record: an enumeration of the map, not a renderer request.
 	UE_GLOBAL_SHADER_REQUEST_SUPPRESS_SCOPE();
 
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None);
+
 	UE_LOGF(LogMaterial, Verbose, "Verifying Global Shaders for %ls (%ls)", *LegacyShaderPlatformToShaderFormat(Platform).ToString(), *ShaderCompiler::GetTargetPlatformName(TargetPlatform));
 
 	// Ensure that the global shader map contains all global shader types.
@@ -5330,6 +5335,8 @@ void PrecacheComputePipelineStatesForGlobalShaders(ERHIFeatureLevel::Type Featur
 	
 	// Global shader request record: an enumeration of the map, not a renderer request.
 	UE_GLOBAL_SHADER_REQUEST_SUPPRESS_SCOPE();
+
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None);
 
 	// some RHIs (OpenGL) can only create shaders on the Render thread. Queue the creation instead of doing it here.
 	TArray<TShaderRef<FShader>> ComputeShadersToPrecache;

@@ -32,6 +32,7 @@ static TAutoConsoleVariable<bool> CVarSSRTiledCompositeVisualize(
 	ECVF_RenderThreadSafe | ECVF_Scalability);
 
 
+#if !defined(UE_COMPILE_SSR) || UE_COMPILE_SSR
 static float GetScreenSpaceReflectionMaxRoughnessScale(const FViewInfo& View)
 {
 	float MaxRoughness = CVarSSRTiledCompositeOverrideMaxRoughness.GetValueOnRenderThread();
@@ -42,6 +43,7 @@ static float GetScreenSpaceReflectionMaxRoughnessScale(const FViewInfo& View)
 	}
 	return MaxRoughness;
 }
+#endif
 
 bool UseSSRIndirectDraw(EShaderPlatform ShaderPlatform)
 {
@@ -94,7 +96,15 @@ class FSSRTileCategorisationMarkCS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FSSRTileCategorisationMarkCS, "/Engine/Private/DefaultSSRTiles.usf", "SSRTileCategorisationMarkCS", SF_Compute);
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 class FSSRTileClassificationBuildListsCS : public FGlobalShader
 {
@@ -129,11 +139,27 @@ class FSSRTileClassificationBuildListsCS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FSSRTileClassificationBuildListsCS, "/Engine/Private/DefaultSSRTiles.usf", "SSRTileClassificationBuildListsCS", SF_Compute);
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 bool IsDefaultSSRTileEnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::SSR))
+	{
+		return false;
+	}
 	return UseSSRIndirectDraw(View.GetShaderPlatform()) && CVarSSRTiledComposite.GetValueOnRenderThread();
+#endif
 }
 /**
  * Build lists of 8x8 tiles used by SSR pixels
@@ -142,7 +168,10 @@ bool IsDefaultSSRTileEnabled(const FViewInfo& View)
 FScreenSpaceReflectionTileClassification ClassifySSRTiles(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FSceneTextures& SceneTextures, const FRDGTextureRef& DepthPrepassTexture)
 {
 	FScreenSpaceReflectionTileClassification Result;
-	const bool bRunTiled = UseSSRIndirectDraw(View.GetShaderPlatform()) && CVarSSRTiledComposite.GetValueOnRenderThread();
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return Result;
+#else
+	const bool bRunTiled = !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::SSR) && UseSSRIndirectDraw(View.GetShaderPlatform()) && CVarSSRTiledComposite.GetValueOnRenderThread();
 	if (bRunTiled)
 	{
 		FIntPoint ViewRes(View.ViewRect.Width(), View.ViewRect.Height());
@@ -218,4 +247,5 @@ FScreenSpaceReflectionTileClassification ClassifySSRTiles(FRDGBuilder& GraphBuil
 		}
 	}
 	return Result;
+#endif
 }

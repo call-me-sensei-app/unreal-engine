@@ -384,6 +384,7 @@ void FRecordedMaterialResourceForCooking::Save(FCbWriter& Writer) const
 {
 	Writer.BeginArray();
 	Writer << ShaderPlatform;
+	Writer << TargetIniPlatformName;
 	Writer << ExpressionIncludes;
 	Writer.BeginObject();
 	FMaterialKeyGeneratorContext KeyGenContext(Writer, ShaderPlatform);
@@ -399,6 +400,10 @@ bool FRecordedMaterialResourceForCooking::TryLoad(FCbFieldView Field)
 
 	FCbFieldViewIterator ElementIter = Field.CreateViewIterator();
 	if (!LoadFromCompactBinary(ElementIter++, ShaderPlatform))
+	{
+		return false;
+	}
+	if (!LoadFromCompactBinary(ElementIter++, TargetIniPlatformName))
 	{
 		return false;
 	}
@@ -436,20 +441,22 @@ namespace UE::MaterialInterface::Private
 // can be loaded/saved to CompactBinary
 #define MATERIAL_CLASS_INCREMENTALCOOK_VER TEXT("961F0483-145A-4C7A-8DC3-60C382D81DDE")
 
-TMap<EShaderPlatform, FBlake3Hash> GShaderMapPlatformHashes;
+TMap<TPair<EShaderPlatform, FName>, FBlake3Hash> GShaderMapPlatformHashes;
 FRWLock GShaderMapPlatformHashesLock;
 
-FBlake3Hash GetShaderPlatformIncrementalCookHash(EShaderPlatform ShaderPlatform)
+FBlake3Hash GetShaderPlatformIncrementalCookHash(EShaderPlatform ShaderPlatform, FName TargetIniPlatformName)
 {
+	const TPair<EShaderPlatform, FName> CacheKey(ShaderPlatform, TargetIniPlatformName);
 	{
 		FReadScopeLock ScopeLock(GShaderMapPlatformHashesLock);
-		const FBlake3Hash* ExistingHash = GShaderMapPlatformHashes.Find(ShaderPlatform);
+		const FBlake3Hash* ExistingHash = GShaderMapPlatformHashes.Find(CacheKey);
 		if (ExistingHash)
 		{
 			return *ExistingHash;
 		}
 	}
 
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetIniPlatformName);
 	FBlake3 Hasher;
 	FShaderKeyGenerator KeyGen([&Hasher](const void* Data, uint64 Size)
 		{
@@ -459,7 +466,7 @@ FBlake3Hash GetShaderPlatformIncrementalCookHash(EShaderPlatform ShaderPlatform)
 	FBlake3Hash Hash = Hasher.Finalize();
 
 	FWriteScopeLock ScopeLock(GShaderMapPlatformHashesLock);
-	GShaderMapPlatformHashes.FindOrAdd(ShaderPlatform, Hash);
+	GShaderMapPlatformHashes.FindOrAdd(CacheKey, Hash);
 	return Hash;
 }
 
@@ -500,7 +507,7 @@ void HashMaterialStaticClassDependenciesForCook(FAppendToClassSchemaContext& Con
 	Context.Update(VersionString.GetData(), VersionString.Len() * sizeof(VersionString[0]));
 }
 
-constexpr int32 HashMaterialDependenciesForCookArgsVersion = 1;
+constexpr int32 HashMaterialDependenciesForCookArgsVersion = 2;
 void HashMaterialDependenciesForCook(FCbFieldViewIterator Args, UE::Cook::FCookDependencyContext& Context)
 {
 	int32 ArgsVersion = -1;
@@ -521,6 +528,7 @@ void HashMaterialDependenciesForCook(FCbFieldViewIterator Args, UE::Cook::FCookD
 
 	for (FRecordedMaterialResourceForCooking& Resource : CookResources)
 	{
+		UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(Resource.TargetIniPlatformName);
 		FMaterialKeyGeneratorContext KeyGenContext([&Context](const void* Data, uint64 Size)
 			{
 				Context.Update(Data, Size);
@@ -541,7 +549,7 @@ void HashMaterialDependenciesForCook(FCbFieldViewIterator Args, UE::Cook::FCookD
 			GetShaderPermutationFlags(Resource.ShaderMapId.LayoutParams), Resource.ShaderParameters);
 		Context.Update(&Layout.ShaderCompileHash.Hash, sizeof(Layout.ShaderCompileHash.Hash));
 
-		FBlake3Hash ShaderMapPlatformHash = GetShaderPlatformIncrementalCookHash(Resource.ShaderPlatform);
+		FBlake3Hash ShaderMapPlatformHash = GetShaderPlatformIncrementalCookHash(Resource.ShaderPlatform, Resource.TargetIniPlatformName);
 		Context.Update(&ShaderMapPlatformHash.GetBytes(), sizeof(ShaderMapPlatformHash.GetBytes()));
 	}
 }
@@ -572,6 +580,7 @@ void RecordMaterialDependenciesForCook(UE::Cook::FCookEventContext CookContext,
 
 		FRecordedMaterialResourceForCooking& RecordedResource = RecordedResources.Emplace_GetRef();
 		RecordedResource.ShaderPlatform = ResourceForCooking.Platform;
+		RecordedResource.TargetIniPlatformName = FName(TargetPlatform->IniPlatformName());
 		RecordedResource.ShaderParameters = FConservativeShaderParameters(&Resource);
 
 		EMaterialKeyInclude IncludeFlags = EMaterialKeyInclude::All & ~EMaterialKeyInclude::Globals;
@@ -2103,6 +2112,7 @@ struct FMaterialShaderMapAsyncLoadContext : public FMaterialShaderMap::FAsyncLoa
 	FString								DataKey;
 	FShaderCacheLoadContext				LoadContext;
 	EShaderPlatform						Platform;
+	FName								TargetIniPlatformName = NAME_None;
 	const FMaterial*					Material = nullptr;
 	UE::DerivedData::FRequestOwner		RequestOwner{ UE::DerivedData::EPriority::Normal };
 	TRefCountPtr<FMaterialShaderMap>	ShaderMap;
@@ -2134,11 +2144,13 @@ struct FMaterialShaderMapAsyncLoadContext : public FMaterialShaderMap::FAsyncLoa
 			COOK_STAT(Timer.AddHit(BytesReceived));
 
 			ShaderMap = new FMaterialShaderMap();
+			ShaderMap->SetTargetIniPlatformName(TargetIniPlatformName);
 			// Deserialize from the cached data
 			ShaderMap->Serialize(LoadContext);
 
 			check(Material != nullptr);
 
+			UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetIniPlatformName);
 			const FString InDataKey = GetMaterialShaderMapKeyString(ShaderMap->GetShaderMapId(), FConservativeShaderParameters(Material), Platform, true);
 
 			if (InDataKey != DataKey)
@@ -2175,6 +2187,8 @@ TSharedRef<FMaterialShaderMap::FAsyncLoadContext> FMaterialShaderMap::BeginLoadF
 	using namespace UE::DerivedData;
 
 	TSharedRef<FMaterialShaderMapAsyncLoadContext> Result = MakeShared<FMaterialShaderMapAsyncLoadContext>();
+	Result->TargetIniPlatformName = TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None;
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(Result->TargetIniPlatformName);
 
 	if (InShaderMap != nullptr)
 	{
@@ -2259,6 +2273,7 @@ void FMaterialShaderMap::SaveToDerivedDataCache(const FConservativeShaderParamet
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FMaterialShaderMap::SaveToDerivedDataCache);
 	COOK_STAT(auto Timer = MaterialShaderCookStats::UsageStats.TimeSyncWork());
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetIniPlatformName);
 
 	FShaderCacheSaveContext Ctx;
 	Serialize(Ctx);
@@ -3273,7 +3288,9 @@ public:
 
 	const FMaterialShaderMapLayout& AcquireLayout(EShaderPlatform Platform, EShaderPermutationFlags Flags, const FMaterialShaderParameters& MaterialParameters)
 	{
-		const uint64 ParameterHash = GetMaterialShaderParametersHash(MaterialParameters, (uint64)Platform | ((uint64)Flags << 32));
+		const uint32 MaterialDisabledFeatureMask = GetTargetDisabledShaderFeatureMask(Platform) & UE::ShaderFeatureMask::MaterialAffectingMask;
+		const uint64 Seed = ((uint64)Platform | ((uint64)Flags << 32)) ^ ((uint64)MaterialDisabledFeatureMask * 0x9E3779B97F4A7C15ull);
+		const uint64 ParameterHash = GetMaterialShaderParametersHash(MaterialParameters, Seed);
 
 		FMaterialShaderMapLayout* Layout = FindOrCreateLayout(Platform, Flags, ParameterHash, MaterialParameters);
 
@@ -3553,6 +3570,9 @@ int32 GetNumRetiredMaterialShaderMapLayouts()
 bool FMaterialShaderMap::IsComplete(const FMaterial* Material, bool bSilent)
 {
 	SCOPED_LOADTIMER(FMaterialShaderMap_IsComplete);
+#if WITH_EDITOR
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetIniPlatformName);
+#endif
 
 	const FMaterialShaderMapContent* LocalContent = GetContent();
 	const EShaderPlatform Platform = LocalContent->GetShaderPlatform();
@@ -4042,6 +4062,7 @@ FMaterialShaderMap* FMaterialShaderMap::AcquireFinalizedClone()
 
 	FMaterialShaderMap* Clone = new FMaterialShaderMap();
 	Clone->ShaderMapId = ShaderMapId;
+	Clone->TargetIniPlatformName = TargetIniPlatformName;
 	Clone->bCompilationFinalized = bCompilationFinalized;
 	Clone->bCompiledSuccessfully = bCompiledSuccessfully;
 	Clone->bIsPersistent = bIsPersistent;

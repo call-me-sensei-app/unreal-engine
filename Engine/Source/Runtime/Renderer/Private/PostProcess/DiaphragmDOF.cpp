@@ -197,8 +197,16 @@ TAutoConsoleVariable<int32> CVarPreferLowerBitDepth(
 
 bool DiaphragmDOF::IsSupported(const FStaticShaderPlatform ShaderPlatform)
 {
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DepthOfField))
+	{
+		return false;
+	}
 	// Only compile diaphragm DOF on platform it has been tested to ensure this is not blocking anyone else.
 	return FDataDrivenShaderPlatformInfo::GetSupportsDiaphragmDOF(ShaderPlatform);
+#endif
 }
 
 namespace
@@ -347,6 +355,7 @@ const int32 kMaxRecombineQuality = 2;
 const float kMinScatteringCocRadius = 3.0f;
 
 
+#if !defined(UE_COMPILE_DEPTH_OF_FIELD) || UE_COMPILE_DEPTH_OF_FIELD
 FIntPoint CocTileGridSize(FIntPoint FullResSize)
 {
 	uint32 TilesX = FMath::DivideAndRoundUp(FullResSize.X, kCocTileSize);
@@ -381,6 +390,7 @@ EDiaphragmDOFPostfilterMethod GetPostfilteringMethod()
 	}
 	return EDiaphragmDOFPostfilterMethod::None;
 }
+#endif // !defined(UE_COMPILE_DEPTH_OF_FIELD) || UE_COMPILE_DEPTH_OF_FIELD
 
 enum class EHybridScatterMode
 {
@@ -1465,6 +1475,11 @@ class FDiaphragmDOFRecombineCS : public FDiaphragmDOFShader
 	END_SHADER_PARAMETER_STRUCT()
 };
 
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFSetupCS,            "/Engine/Private/DiaphragmDOF/DOFSetup.usf",                     "SetupCS",                SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFCocFlattenCS,       "/Engine/Private/DiaphragmDOF/DOFCocTileFlatten.usf",            "CocFlattenMainCS",       SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFCocDilateCS,        "/Engine/Private/DiaphragmDOF/DOFCocTileDilate.usf",             "CocDilateMainCS",        SF_Compute);
@@ -1477,6 +1492,9 @@ IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFPostfilterCS,       "/Engine/Private/Diaphr
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFHybridScatterVS,    "/Engine/Private/DiaphragmDOF/DOFHybridScatterVertexShader.usf", "ScatterMainVS",          SF_Vertex);
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFHybridScatterPS,    "/Engine/Private/DiaphragmDOF/DOFHybridScatterPixelShader.usf",  "ScatterMainPS",          SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FDiaphragmDOFRecombineCS,        "/Engine/Private/DiaphragmDOF/DOFRecombine.usf",                 "RecombineMainCS",        SF_Compute);
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 } // namespace
 
@@ -1498,6 +1516,9 @@ namespace DiaphragmDOF
 
 bool DiaphragmDOF::IsEnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	return false;
+#else
 	static const auto CVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DepthOfFieldQuality"));
 	check(CVar);
 
@@ -1510,6 +1531,7 @@ bool DiaphragmDOF::IsEnabled(const FViewInfo& View)
 		!(View.Family->EngineShowFlags.PathTracing && PathTracing::UsesReferenceDOF(View)) &&
 		View.FinalPostProcessSettings.DepthOfFieldEnabled &&
 		(View.FinalPostProcessSettings.DepthOfFieldFocalDistance > 0.f || View.FinalPostProcessSettings.DepthOfFieldDepthBlurRadius > 0.f);
+#endif
 }
 
 bool DiaphragmDOF::AddPasses(
@@ -1521,6 +1543,10 @@ bool DiaphragmDOF::AddPasses(
 	FRDGTextureRef& OutputColor,
 	FRDGTextureRef OriginalSceneDepthForStencil)
 {
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	OutputColor = InputSceneColor;
+	return false;
+#else
 	if (View.Family->EngineShowFlags.VisualizeDOF)
 	{
 		// no need for this pass
@@ -3172,4 +3198,5 @@ bool DiaphragmDOF::AddPasses(
 
 	OutputColor = NewSceneColor;
 	return true;
+#endif
 }

@@ -3039,6 +3039,9 @@ FVector UGameplayStatics::RebaseZeroOriginOntoLocal(UObject* WorldContextObject,
 
 int32 UGameplayStatics::GrassOverlappingSphereCount(const UObject* WorldContextObject, const UStaticMesh* Mesh, FVector CenterPosition, float Radius)
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return 0;
+#else
 	int32 Count = 0;
 
 	UWorld* const World = GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull);
@@ -3064,6 +3067,7 @@ int32 UGameplayStatics::GrassOverlappingSphereCount(const UObject* WorldContextO
 	}
 
 	return Count;
+#endif
 }
 
 

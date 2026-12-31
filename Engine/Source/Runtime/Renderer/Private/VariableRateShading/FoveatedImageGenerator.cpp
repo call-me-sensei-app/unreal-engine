@@ -10,7 +10,7 @@
 #include "UnrealClient.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "SceneTexturesConfig.h"
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && (!defined(UE_WITH_VR) || UE_WITH_VR)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && (!defined(UE_WITH_VR) || UE_WITH_VR)
 #include "IEyeTracker.h"
 #endif
 #include "IHeadMountedDisplay.h"
@@ -173,7 +173,7 @@ void FFoveatedImageGenerator::PrepareImages(FRDGBuilder& GraphBuilder, const FSc
 	float FoveationCenterX = kFixedFoveationCenterX[VRSMaxLevel];
 	float FoveationCenterY = kFixedFoveationCenterY[VRSMaxLevel];
 
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && (!defined(UE_WITH_VR) || UE_WITH_VR)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && (!defined(UE_WITH_VR) || UE_WITH_VR)
 	// If gaze data is available and gaze-tracking is enabled, adjust foveation center point
 	if (IsGazeTrackingEnabled())
 	{

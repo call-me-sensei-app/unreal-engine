@@ -630,11 +630,144 @@ static bool IsGlobalShaderTypeLeftOutOfReducedWebSet(FName TypeName, EShaderPlat
 	return MobileLocalFogVolumes.Contains(TypeName) && AreLocalFogVolumesLeftOutOfWebReducedSet(Platform);
 }
 
+static bool IsGlobalShaderDisabledByFeatureMask(FName TypeName, uint32 DisabledMask)
+{
+	if ((DisabledMask & UE::ShaderFeatureMask::LensFlare) != 0u)
+	{
+		static const TSet<FName> LensFlareShaders =
+		{
+			TEXT("FLensFlareBlurVS"), TEXT("FLensFlareBlurPS"),
+			TEXT("FLensFlareCompositePS"), TEXT("FLensFlareCopyBloomPS"),
+		};
+		if (LensFlareShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::MotionBlur) != 0u)
+	{
+		// Note: FMotionBlurVelocityFlattenCS is intentionally preserved because TSR shares it.
+		static const TSet<FName> MotionBlurShaders =
+		{
+			TEXT("FMotionBlurVelocityDilateGatherCS"),
+			TEXT("FMotionBlurVelocityDilateScatterVS"), TEXT("FMotionBlurVelocityDilateScatterPS"),
+			TEXT("FMotionBlurFilterTileClassifyCS"), TEXT("FSetupMotionBlurFilterCS"),
+			TEXT("FMotionBlurFilterCS"), TEXT("FMotionBlurVisualizePS"),
+		};
+		if (MotionBlurShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::DepthOfField) != 0u)
+	{
+		static const TSet<FName> DepthOfFieldShaders =
+		{
+			TEXT("FDiaphragmDOFSetupCS"), TEXT("FDiaphragmDOFCocFlattenCS"), TEXT("FDiaphragmDOFCocDilateCS"),
+			TEXT("FDiaphragmDOFDownsampleCS"), TEXT("FDiaphragmDOFReduceCS"), TEXT("FDiaphragmDOFScatterGroupPackCS"),
+			TEXT("FDiaphragmDOFBuildBokehLUTCS"), TEXT("FDiaphragmDOFGatherCS"), TEXT("FDiaphragmDOFPostfilterCS"),
+			TEXT("FDiaphragmDOFHybridScatterVS"), TEXT("FDiaphragmDOFHybridScatterPS"), TEXT("FDiaphragmDOFRecombineCS"),
+			TEXT("FMobileDOFSetupPS"), TEXT("FMobileDOFRecombinePS"),
+			TEXT("FMobileDofDownPS"), TEXT("FMobileDofDownVS"), TEXT("FMobileDofNearPS"), TEXT("FMobileDofNearVS"),
+			TEXT("FMobileDofBlurPS"), TEXT("FMobileDofBlurVS"), TEXT("FMobileIntegrateDofPS"), TEXT("FMobileIntegrateDofVS"),
+		};
+		if (DepthOfFieldShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::VolumetricClouds) != 0u)
+	{
+		static const TSet<FName> VolumetricCloudShaders =
+		{
+			TEXT("FDrawDebugCloudShadowCS"), TEXT("FCloudShadowFilterCS"), TEXT("FCloudShadowTemporalProcessCS"),
+		};
+		if (VolumetricCloudShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::VolumetricFog) != 0u)
+	{
+		static const TSet<FName> VolumetricFogShaders =
+		{
+			TEXT("FVolumetricFogMaterialSetupCS"), TEXT("FWriteToBoundingSphereVS"),
+			TEXT("FInjectShadowedLocalLightPS"), TEXT("FInjectShadowedLocalLightRGS"),
+			TEXT("FRayTraceDirectionalLightVolumeShadowMapRGS"),
+			TEXT("FVolumetricFogLightScatteringCS"), TEXT("FVolumetricFogFinalIntegrationCS"),
+		};
+		if (VolumetricFogShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::SkyAtmosphere) != 0u)
+	{
+		static const TSet<FName> SkyAtmosphereShaders =
+		{
+			TEXT("FRenderSkyAtmosphereVS"), TEXT("FRenderSkyAtmospherePS"),
+			TEXT("FRenderTransmittanceLutCS"), TEXT("FRenderMultiScatteredLuminanceLutCS"),
+			TEXT("FRenderDistantSkyLightLutCS"), TEXT("FRenderSkyViewLutCS"),
+			TEXT("FRenderCameraAerialPerspectiveVolumeCS"),
+			TEXT("FRenderDebugSkyAtmospherePS"), TEXT("RenderSkyAtmosphereEditorHudPS"),
+		};
+		if (SkyAtmosphereShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::PlanarReflections) != 0u)
+	{
+		static const TSet<FName> PlanarReflectionShaders =
+		{
+			TEXT("FPlanarReflectionPS"),
+			TEXT("TPrefilterPlanarReflectionPS<false>"), TEXT("TPrefilterPlanarReflectionPS<true>"),
+		};
+		if (PlanarReflectionShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::SSR) != 0u)
+	{
+		// Note: shared SSGI shaders (FSSRTPrevFrameReductionCS, FSSRTDiffuseTileClassificationCS, FScreenSpaceCastStandaloneRayCS) are intentionally preserved.
+		static const TSet<FName> SSRShaders =
+		{
+			TEXT("FSSRTileCategorisationMarkCS"), TEXT("FSSRTileClassificationBuildListsCS"),
+			TEXT("FScreenSpaceReflectionsPS"), TEXT("FScreenSpaceReflectionsCS"),
+			TEXT("FScreenSpaceReflectionsTileVS"),
+			TEXT("FVisualizeTiledScreenSpaceReflectionsPS"), TEXT("FVisualizeTiledScreenSpaceReflectionsVS"),
+			TEXT("FScreenSpaceReflectionsStencilPS"),
+		};
+		if (SSRShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
 bool FShaderType::ShouldCompilePermutation(const FShaderPermutationParameters& Parameters) const
 {
-	if (GetGlobalShaderType() && IsWebReducedGlobalShaderPlatform(Parameters.Platform) && IsGlobalShaderTypeLeftOutOfReducedWebSet(GetFName(), Parameters.Platform))
+	if (GetGlobalShaderType())
 	{
-		return false;
+		if (IsWebReducedGlobalShaderPlatform(Parameters.Platform) && IsGlobalShaderTypeLeftOutOfReducedWebSet(GetFName(), Parameters.Platform))
+		{
+			return false;
+		}
+		const uint32 DisabledFeatureMask = GetTargetDisabledShaderFeatureMask(Parameters.Platform);
+		if (DisabledFeatureMask != 0u && IsGlobalShaderDisabledByFeatureMask(GetFName(), DisabledFeatureMask))
+		{
+			return false;
+		}
 	}
 	return ShouldCompileShaderFrequency((EShaderFrequency)Frequency, Parameters.Platform) && (*ShouldCompilePermutationRef)(Parameters);
 }
@@ -1955,6 +2088,16 @@ void ShaderMapAppendKey(EShaderPlatform Platform, FShaderKeyGenerator& KeyGen)
 		static const auto CVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("Compat.UseDXT5NormalMaps"));
 		KeyGen.AppendSeparator();
 		KeyGen.Append((CVar && CVar->GetValueOnAnyThread() != 0) ? TEXT("DXTN") : TEXT("BC5N"));
+	}
+
+	// Only append material-affecting disabled shader feature mask when nonzero (zero keeps stock DDC keys untouched).
+	{
+		const uint32 MaterialDisabledFeatureMask = GetTargetDisabledShaderFeatureMask(Platform) & UE::ShaderFeatureMask::MaterialAffectingMask;
+		if (MaterialDisabledFeatureMask != 0u)
+		{
+			KeyGen.AppendSeparator();
+			KeyGen.Append(FString::Printf(TEXT("DFM%08X"), MaterialDisabledFeatureMask));
+		}
 	}
 
 	{

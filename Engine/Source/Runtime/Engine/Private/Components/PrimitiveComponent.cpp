@@ -883,6 +883,10 @@ void UPrimitiveComponent::DestroyRenderState_Concurrent()
 
 void UPrimitiveComponent::OnCreatePhysicsState()
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	Super::OnCreatePhysicsState();
+	return;
+#else
 	Super::OnCreatePhysicsState();
 
 	// if we have a scene, we don't want to disable all physics and we have no bodyinstance already
@@ -972,6 +976,7 @@ void UPrimitiveComponent::OnCreatePhysicsState()
 
 		OnComponentPhysicsStateChanged.Broadcast(this, EComponentPhysicsStateChange::Created);
 	}
+#endif
 }
 
 void UPrimitiveComponent::OnAsyncCreatePhysicsStateBegin_GameThread(TSet<UObject*>& OutRootedObjects)

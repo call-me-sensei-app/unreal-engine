@@ -163,7 +163,15 @@ class TPrefilterPlanarReflectionPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+		return false;
+#else
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::PlanarReflections))
+		{
+			return false;
+		}
 		return bEnablePlanarReflectionPrefilter ? IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) : true;
+#endif
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -173,9 +181,18 @@ class TPrefilterPlanarReflectionPS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_SHADER_TYPE(template<>, TPrefilterPlanarReflectionPS<false>, TEXT("/Engine/Private/PlanarReflectionShaders.usf"), TEXT("PrefilterPlanarReflectionPS"), SF_Pixel);
 IMPLEMENT_SHADER_TYPE(template<>, TPrefilterPlanarReflectionPS<true>, TEXT("/Engine/Private/PlanarReflectionShaders.usf"), TEXT("PrefilterPlanarReflectionPS"), SF_Pixel);
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
+#if !defined(UE_COMPILE_PLANAR_REFLECTIONS) || UE_COMPILE_PLANAR_REFLECTIONS
 template<bool bEnablePlanarReflectionPrefilter>
 void PrefilterPlanarReflection(
 	FRDGBuilder& GraphBuilder,
@@ -424,6 +441,7 @@ static bool UpdatePlanarReflectionContents_RenderThread(
 
 	return true;
 }
+#endif // !defined(UE_COMPILE_PLANAR_REFLECTIONS) || UE_COMPILE_PLANAR_REFLECTIONS
 
 extern void BuildProjectionMatrix(FIntPoint RenderTargetSize, float FOV, float InNearClippingPlane, float InFarClippingPlane, FMatrix& ProjectionMatrix);
 
@@ -451,6 +469,13 @@ extern void SetupSceneViewExtensionsForSceneCapture(
 
 void FScene::UpdatePlanarReflectionContents(UPlanarReflectionComponent* CaptureComponent, FSceneRenderer& ParentSceneRenderer, ISceneRenderBuilder& SceneRenderBuilder)
 {
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+	return;
+#else
+	if (IsShaderFeatureDisabledForTarget(GetShaderPlatform(), UE::ShaderFeatureMask::PlanarReflections))
+	{
+		return;
+	}
 	using namespace UE::Renderer::SceneCapture::Private;
 	check(CaptureComponent);
 
@@ -654,6 +679,7 @@ void FScene::UpdatePlanarReflectionContents(UPlanarReflectionComponent* CaptureC
 
 		return UpdatePlanarReflectionContents_RenderThread(GraphBuilder, Inputs.Renderer, Inputs.SceneUpdateInputs, UpdateInputs);
 	});
+#endif
 }
 
 void FScene::AddPlanarReflection(UPlanarReflectionComponent* Component)
@@ -714,7 +740,15 @@ class FPlanarReflectionPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+		return false;
+#else
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::PlanarReflections))
+		{
+			return false;
+		}
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+#endif
 	}
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
@@ -728,10 +762,25 @@ class FPlanarReflectionPS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 };
 
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FPlanarReflectionPS, "/Engine/Private/PlanarReflectionShaders.usf", "PlanarReflectionPS", SF_Pixel);
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 bool FDeferredShadingSceneRenderer::HasDeferredPlanarReflections(const FViewInfo& View) const
 {
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::PlanarReflections))
+	{
+		return false;
+	}
 	if (View.bIsPlanarReflection || View.bIsReflectionCapture)
 	{
 		return false;
@@ -766,10 +815,14 @@ bool FDeferredShadingSceneRenderer::HasDeferredPlanarReflections(const FViewInfo
 	bool bComposePlanarReflections = Scene->PlanarReflections.Num() > 0 && bAnyVisiblePlanarReflections;
 
 	return bComposePlanarReflections;
+#endif
 }
 
 void FDeferredShadingSceneRenderer::RenderDeferredPlanarReflections(FRDGBuilder& GraphBuilder, const FSceneTextureParameters& SceneTextures, const FViewInfo& View, FRDGTextureRef& ReflectionsOutputTexture)
 {
+#if defined(UE_COMPILE_PLANAR_REFLECTIONS) && !UE_COMPILE_PLANAR_REFLECTIONS
+	return;
+#else
 	check(HasDeferredPlanarReflections(View));
 
 	// Allocate planar reflection texture
@@ -864,4 +917,5 @@ void FDeferredShadingSceneRenderer::RenderDeferredPlanarReflections(FRDGBuilder&
 				EDRF_UseTriangleOptimization);
 		}
 	});
+#endif
 }

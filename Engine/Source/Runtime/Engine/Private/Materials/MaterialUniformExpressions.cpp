@@ -1477,7 +1477,7 @@ void FUniformExpressionSet::FillUniformBuffer(const FMaterialRenderContext& Mate
 
 			// Get the uniform data associated with this tag
 			IMaterialCacheTagProvider*   TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-			FMaterialCacheTagUniformData Data        = TagProvider->GetUniformData(Tag.TagGuid);
+			FMaterialCacheTagUniformData Data        = TagProvider ? TagProvider->GetUniformData(Tag.TagGuid) : FMaterialCacheTagUniformData{};
 			
 			FUintVector4* VTPackedPageTableUniform = (FUintVector4*)BufferCursor;
 			*VTPackedPageTableUniform = Data.PackedTableUniform;
@@ -2159,13 +2159,15 @@ void FUniformExpressionSet::FillUniformBuffer(const FMaterialRenderContext& Mate
 
 			// Get the bindings associated with this tag
 			IMaterialCacheTagProvider*   TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-			FMaterialCacheTagBindingData Data        = TagProvider->GetBindingData(Stack.TagGuid);
-			
-			*(void**)((uint8*)BufferCursor + 0 * SHADER_PARAMETER_POINTER_ALIGNMENT) = Data.TagBufferSRV;
-			check(Data.TagBufferSRV);
-			
-			*(void**)((uint8*)BufferCursor + 1 * SHADER_PARAMETER_POINTER_ALIGNMENT) = Data.PageTableSRV;
-			check(Data.PageTableSRV);
+			FMaterialCacheTagBindingData Data        = TagProvider ? TagProvider->GetBindingData(Stack.TagGuid) : FMaterialCacheTagBindingData{};
+
+			FRHIShaderResourceView* TagBufferSRV = Data.TagBufferSRV ? Data.TagBufferSRV : static_cast<FRHIShaderResourceView*>(GEmptyStructuredBufferWithUAV->ShaderResourceViewRHI);
+			*(void**)((uint8*)BufferCursor + 0 * SHADER_PARAMETER_POINTER_ALIGNMENT) = TagBufferSRV;
+			check(TagBufferSRV);
+
+			FRHITexture* PageTableSRV = Data.PageTableSRV ? Data.PageTableSRV : static_cast<FRHITexture*>(GBlackUintTexture->TextureRHI);
+			*(void**)((uint8*)BufferCursor + 1 * SHADER_PARAMETER_POINTER_ALIGNMENT) = PageTableSRV;
+			check(PageTableSRV);
 			
 			for (uint32 LayerIndex = 0; LayerIndex < MaterialCacheMaxRuntimeLayers; LayerIndex++)
 			{

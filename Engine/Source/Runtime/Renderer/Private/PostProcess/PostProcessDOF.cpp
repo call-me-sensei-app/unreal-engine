@@ -80,10 +80,21 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FMobileDOFSetupPS, "/Engine/Private/PostProcessDOF.usf", "SetupPS", SF_Pixel);
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 FMobileDofSetupOutputs AddMobileDofSetupPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FMobileDofSetupInputs& Inputs)
 {
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	return FMobileDofSetupOutputs();
+#else
 	FRDGTextureDesc DofSetupDesc = Inputs.SceneColor.Texture->Desc;
 
 	const FIntPoint& BufferSize = Inputs.SceneColor.Texture->Desc.Extent;
@@ -137,6 +148,7 @@ FMobileDofSetupOutputs AddMobileDofSetupPass(FRDGBuilder& GraphBuilder, const FV
 	Outputs.DofSetupFar = DestRenderTarget0;
 	Outputs.DofSetupNear = Inputs.bFarBlur && Inputs.bNearBlur ? DestRenderTarget1 : DestRenderTarget0;
 	return MoveTemp(Outputs);
+#endif
 }
 
 /** Encapsulates the DOF setup pixel shader. */
@@ -187,10 +199,21 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FMobileDOFRecombinePS, "/Engine/Private/PostProcessDOF.usf", "MainRecombinePS", SF_Pixel);
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 FScreenPassTexture AddMobileDofRecombinePass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FMobileDofRecombineInputs& Inputs)
 {
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	return Inputs.SceneColor;
+#else
 	FRDGTextureDesc DofRecombineDesc = Inputs.SceneColor.Texture->Desc;
 	DofRecombineDesc.Reset();
 
@@ -234,4 +257,5 @@ FScreenPassTexture AddMobileDofRecombinePass(FRDGBuilder& GraphBuilder, const FV
 	AddDrawScreenPass(GraphBuilder, RDG_EVENT_NAME("DOFRecombine"), View, OutputViewport, InputViewport, PixelShader, PassParameters);
 
 	return MoveTemp(DofRecombinOutput);
+#endif
 }

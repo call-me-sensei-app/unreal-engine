@@ -1291,8 +1291,10 @@ void FMobileSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSceneRenderU
 			Settings.EnableFeedback(false);
 		}
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 		VirtualTextureUpdater = FVirtualTextureSystem::Get().BeginUpdate(GraphBuilder, FeatureLevel, this, Settings);
 		VirtualTextureFeedbackBegin(GraphBuilder, Views, SceneTexturesConfig.Extent);
+#endif
 	}
 
 	// Substrate initialization is always run even when not enabled.
@@ -1390,11 +1392,13 @@ void FMobileSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSceneRenderU
 	{
 		ClearDebugAux(GraphBuilder, ViewFamily, SceneTextures.DebugAux, SceneTextures.QuadOverdrawBuffer);
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 		if (bUseVirtualTexturing)
 		{
 			FVirtualTextureSystem::Get().EndUpdate(GraphBuilder, MoveTemp(VirtualTextureUpdater), FeatureLevel);
 			FVirtualTextureSystem::Get().FinalizeRequests(GraphBuilder, this);
 		}
+#endif
 
 		const bool bVisualizeCSMOverlay = Views.Num() > 0 && ShouldVisualizeCSMOverlay(Views[0]);
 		// The forward pass's light function atlas (r.Mobile.LightFunctionAtlas) needs the atlas update and the forward light data

@@ -2401,6 +2401,9 @@ void UActorComponent::OnDestroyPhysicsState()
 
 void UActorComponent::CreatePhysicsState(bool bAllowDeferral)
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 	LLM_SCOPE(ELLMTag::Chaos);
 	LLM_SCOPE_DYNAMIC_STAT_OBJECTPATH(GetPackage(), ELLMTagSet::Assets);
 	LLM_SCOPE_DYNAMIC_STAT_OBJECTPATH(UWorld::StaticClass(), ELLMTagSet::AssetClasses);
@@ -2457,6 +2460,7 @@ void UActorComponent::CreatePhysicsState(bool bAllowDeferral)
 			GlobalCreatePhysicsDelegate.Broadcast(this);
 		}
 	}
+#endif
 }
 
 void UActorComponent::DestroyPhysicsState()

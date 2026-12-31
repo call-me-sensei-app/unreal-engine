@@ -23,7 +23,7 @@ public class Core : ModuleRules
 		{
 			PrivateDependencyModuleNames.Add("GoogleGameSDK");
 			bool bNeedsVKQuality = true;
-			if (Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"))
+			if (Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"))
 			{
 				ConfigHierarchy AndroidIni = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, EpicGames.Core.DirectoryReference.FromFile(Target.ProjectFile), UnrealTargetPlatform.Android);
 				bool bIniVulkan = true;

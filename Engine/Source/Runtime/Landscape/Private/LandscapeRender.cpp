@@ -3724,9 +3724,17 @@ FLandscapeVertexFactory::FLandscapeVertexFactory(ERHIFeatureLevel::Type InFeatur
 
 bool FLandscapeVertexFactory::ShouldCompilePermutation(const FVertexFactoryShaderPermutationParameters& Parameters)
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::Landscape))
+	{
+		return false;
+	}
 	// only compile landscape materials for landscape vertex factory
 	// The special engine materials must be compiled for the landscape vertex factory because they are used with it for wireframe, etc.
 	return (Parameters.MaterialParameters.bIsUsedWithLandscape || Parameters.MaterialParameters.bIsSpecialEngineMaterial);
+#endif
 }
 
 void FLandscapeVertexFactory::ModifyCompilationEnvironment(const FVertexFactoryShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

@@ -29,7 +29,14 @@ static FAutoConsoleVariableRef CVarMobileMobileSSRIntensity(
 
 bool IsMobileSSREnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return false;
+#else
 	const EShaderPlatform Platform = View.GetShaderPlatform();
+	if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::SSR))
+	{
+		return false;
+	}
 	if (IsMobileHZBLeftOutOfWebReducedSet(Platform))
 	{
 		return false; // The reduced web shader set builds no HZB on this platform (r.Shaders.WebReducedGlobalShaders)
@@ -41,6 +48,7 @@ bool IsMobileSSREnabled(const FViewInfo& View)
 		bDeferredWithFullDepth = (MobileUsesFullDepthPrepass(Platform) || !MobileAllowFramebufferFetch(Platform));
 	}
 	return (GMobileScreenSpaceReflectionsSupported || bDeferredWithFullDepth) && ScreenSpaceRayTracing::ShouldRenderScreenSpaceReflections(View) && (GMobileMobileSSRIntensity < 0.0f || GMobileMobileSSRIntensity > 0.0f);
+#endif
 }
 
 EMobileSSRQuality ActiveMobileSSRQuality(const FViewInfo& View, bool bHasVelocityTexture)

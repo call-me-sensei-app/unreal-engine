@@ -1863,6 +1863,8 @@ public:
 #if WITH_EDITOR
 	bool IsFromMaterialStats() const { return bIsFromMaterialStats; }
 	void SetIsFromMaterialStats(bool bInIsFromMaterialStats) { bIsFromMaterialStats = bInIsFromMaterialStats; }
+	FName GetTargetIniPlatformName() const { return TargetIniPlatformName; }
+	void SetTargetIniPlatformName(FName InTargetIniPlatformName) { TargetIniPlatformName = InTargetIniPlatformName; }
 #endif
 
 #if WITH_EDITORONLY_DATA
@@ -2019,6 +2021,8 @@ private:
 #if WITH_EDITOR
 	/** Uniquely identifies this shader map during compilation, needed for deferred compilation where shaders from multiple shader maps are compiled together. */
 	uint32 CompilingId = 0;
+	/** Ini platform name for the target platform being cooked/compiled, so cross-platform shader feature masks resolve consistently on DDC saves. */
+	FName TargetIniPlatformName = NAME_None;
 #endif // WITH_EDITOR
 
 	mutable std::atomic<int32> NumRefs;

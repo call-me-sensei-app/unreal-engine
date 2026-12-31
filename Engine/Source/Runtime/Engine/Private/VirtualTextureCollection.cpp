@@ -980,9 +980,17 @@ void FVirtualTextureCollectionResource::InitRHI(FRHICommandListBase& RHICmdList)
 	VTDesc.ProducerHandle[0]     = ProducerHandle;
 	VTDesc.ProducerLayerIndex[0] = 0;
 	
-	AllocatedVT        = GetRendererModule().AllocateVirtualTexture(VTDesc);
-	PhysicalTextureSRV = AllocatedVT->GetPhysicalTextureSRV(0, bIsSRGB);
-	PageTable          = AllocatedVT->GetPageTableTexture(0);
+	AllocatedVT = GetRendererModule().AllocateVirtualTexture(VTDesc);
+	if (AllocatedVT != nullptr)
+	{
+		PhysicalTextureSRV = AllocatedVT->GetPhysicalTextureSRV(0, bIsSRGB);
+		PageTable          = AllocatedVT->GetPageTableTexture(0);
+	}
+	else
+	{
+		PhysicalTextureSRV = nullptr;
+		PageTable          = nullptr;
+	}
 
 	// Register destruction events
 	GetRendererModule().AddVirtualTextureProducerDestroyedCallback(
@@ -1029,8 +1037,12 @@ void FVirtualTextureCollectionResource::ReleaseRHI()
 	{
 		GetRendererModule().RemoveAllVirtualTextureProducerDestroyedCallbacks(this);
 		GetRendererModule().DestroyVirtualTexture(AllocatedVT);
-		GetRendererModule().ReleaseVirtualTextureProducer(ProducerHandle);
 		AllocatedVT = nullptr;
+	}
+	if (ProducerHandle.IsValid())
+	{
+		GetRendererModule().ReleaseVirtualTextureProducer(ProducerHandle);
+		ProducerHandle = FVirtualTextureProducerHandle();
 	}
 
 	FTextureCollectionResource::ReleaseRHI();
@@ -1236,8 +1248,11 @@ UE::HLSL::FIndirectVirtualTextureUniform FVirtualTextureCollectionResource::GetV
 		Out.UniformCountSub1 = Textures.Num() - 1;
 	}
 
-	AllocatedVT->GetPackedPageTableUniform(Out.PackedPageTableUniform);
-	AllocatedVT->GetPackedUniform(&Out.PackedUniform, 0);
+	if (AllocatedVT != nullptr)
+	{
+		AllocatedVT->GetPackedPageTableUniform(Out.PackedPageTableUniform);
+		AllocatedVT->GetPackedUniform(&Out.PackedUniform, 0);
+	}
 	
 	return Out;
 }

@@ -58,6 +58,8 @@ public:
 
 	inline EShaderPermutationFlags GetShaderPermutationFlags() const { return ::GetShaderPermutationFlags(LayoutParams); }
 
+	inline FName GetIniPlatformName() const { return IniPlatformName; }
+
 private:
 	FPlatformTypeLayoutParameters LayoutParams;
 	EShaderPlatform ShaderPlatform;

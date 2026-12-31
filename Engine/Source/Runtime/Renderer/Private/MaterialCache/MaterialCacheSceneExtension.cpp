@@ -14,7 +14,15 @@
 #include "MaterialCache/MaterialCacheVirtualTextureDescriptor.h"
 #include "MaterialCache/MaterialCacheDescriptor.h"
 
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+#pragma push_macro("UE_DISABLE_SCENE_EXTENSION_REGISTRATION")
+#undef UE_DISABLE_SCENE_EXTENSION_REGISTRATION
+#define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
+#endif
 IMPLEMENT_SCENE_EXTENSION(FMaterialCacheSceneExtension);
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+#pragma pop_macro("UE_DISABLE_SCENE_EXTENSION_REGISTRATION")
+#endif
 
 struct FMaterialCacheSceneExtensionData
 {
@@ -144,7 +152,11 @@ FMaterialCacheSceneExtension::FMaterialCacheSceneExtension(FScene& InScene) : IS
 
 bool FMaterialCacheSceneExtension::ShouldCreateExtension(FScene& Scene)
 {
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return false;
+#else
 	return IsMaterialCacheEnabled(Scene.GetShaderPlatform());
+#endif
 }
 
 ISceneExtensionUpdater* FMaterialCacheSceneExtension::CreateUpdater()

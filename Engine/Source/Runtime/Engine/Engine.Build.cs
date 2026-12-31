@@ -54,8 +54,9 @@ public class Engine : ModuleRules
 			}
 		);
 
-		bool bUseLeanMobileRuntimeEngine = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
-			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
+		bool bUseLeanMobileRuntimeEngine = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
 
 		if ((Target.Configuration != UnrealTargetConfiguration.Shipping && !bUseLeanMobileRuntimeEngine) || Target.bCompileAgainstEditor)
 		{
@@ -205,10 +206,9 @@ public class Engine : ModuleRules
 		}
 
 		// Cross platform Audio Codecs: (we build here, but don't depend on them directly)
-		bool bIsMobilePlatform = Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm;
-		bool bUseLeanMobileAudioDecoders = (Target.Platform == UnrealTargetPlatform.Android
-				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1"))
-			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_AUDIO_DECODERS=1"));
+		bool bUseLeanMobileAudioDecoders = Target.GlobalDefinitions.Contains("UE_LEAN_AUDIO_DECODERS=1")
+			|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_AUDIO_DECODERS=1")
+			|| (Target.Platform == UnrealTargetPlatform.Android && Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1"));
 		if (Target.bCompileAudio)
 		{
 			DynamicallyLoadedModuleNames.Add("BinkAudioDecoder");
@@ -221,9 +221,7 @@ public class Engine : ModuleRules
 			}
 		}
 		
-		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
-				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+		bool bUseLeanMobileRuntime = bUseLeanMobileRuntimeEngine;
 		if (!bUseLeanMobileRuntime && Target.bCompileVR)
 		{
 			DynamicallyLoadedModuleNames.Add("EyeTracker");
@@ -303,7 +301,10 @@ public class Engine : ModuleRules
 
 		// The AnimGraphRuntime module is not needed by Engine proper, but it is loaded in LaunchEngineLoop.cpp,
 		// and needs to be listed in an always-included module in order to be compiled into standalone games
-		DynamicallyLoadedModuleNames.Add("AnimGraphRuntime");
+		if (Target.bCompileAnimGraphRuntime)
+		{
+			DynamicallyLoadedModuleNames.Add("AnimGraphRuntime");
+		}
 
 		DynamicallyLoadedModuleNames.Add("StreamingPauseRendering");
 		if (Target.bCompileSequencer)

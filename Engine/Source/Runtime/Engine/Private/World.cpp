@@ -2460,6 +2460,7 @@ void UWorld::InitWorld(const InitializationValues IVS)
 	#endif
 
 
+#if !defined(UE_COMPILE_PHYSICS_SIMULATION) || UE_COMPILE_PHYSICS_SIMULATION
 		if (IVS.bCreatePhysicsScene)
 		{
 			// Create the physics scene
@@ -2467,6 +2468,9 @@ void UWorld::InitWorld(const InitializationValues IVS)
 		}
 
 		bShouldSimulatePhysics = IVS.bShouldSimulatePhysics;
+#else
+		bShouldSimulatePhysics = false;
+#endif
 		
 		// Save off the value used to create the scene, so this UWorld can recreate its scene later
 		bRequiresHitProxies = IVS.bRequiresHitProxies;
@@ -6808,6 +6812,9 @@ bool UWorld::AreActorsInitialized() const
 
 void UWorld::CreatePhysicsScene(const AWorldSettings* Settings)
 {
+#if defined(UE_COMPILE_PHYSICS_SIMULATION) && !UE_COMPILE_PHYSICS_SIMULATION
+	return;
+#else
 #if CHAOS_SOLVER_DEBUG_NAME
 	TStringBuilder<128> PhysicsSceneNameBuilder;
  	PhysicsSceneNameBuilder.Appendf(TEXT("%s | %s | World Type [%s]"), IsNetMode(NM_DedicatedServer) ? TEXT("Server") : TEXT("Client"), *GetMapName(), LexToString(WorldType));
@@ -6824,6 +6831,7 @@ void UWorld::CreatePhysicsScene(const AWorldSettings* Settings)
 #endif
 
 	SetPhysicsScene(NewScene);
+#endif
 }
 
 void UWorld::SetPhysicsScene(FPhysScene* InScene)
@@ -7924,7 +7932,7 @@ void UWorld::PreLoginCompleteSplit(const FString& ErrorMsg, TWeakObjectPtr<UNetC
 
 bool UWorld::Listen( FURL& InURL )
 {
-#if WITH_SERVER_CODE
+#if WITH_SERVER_CODE && (!defined(UE_WITH_NETWORKING) || UE_WITH_NETWORKING)
 	LLM_SCOPE(ELLMTag::Networking);
 
 	if( NetDriver )

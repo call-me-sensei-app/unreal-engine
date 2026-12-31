@@ -269,12 +269,16 @@ UE_NET_IMPLEMENT_NAMED_STRUCT_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_N
 
 FGameplayTagNetSerializer::FNetSerializerRegistryDelegates::~FNetSerializerRegistryDelegates()
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	UE_NET_UNREGISTER_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_NAME_GameplayTag);
+#endif
 }
 
 void FGameplayTagNetSerializer::FNetSerializerRegistryDelegates::OnPreFreezeNetSerializerRegistry()
 {
+#if !defined(UE_COMPILE_IRIS) || UE_COMPILE_IRIS
 	UE_NET_REGISTER_NETSERIALIZER_INFO(PropertyNetSerializerRegistry_NAME_GameplayTag);
+#endif
 }
 
 }

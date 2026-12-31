@@ -489,15 +489,23 @@ void GetSkyAtmosphereLightsUniformBuffers(
 
 bool ShouldRenderSkyAtmosphere(const FScene* Scene, const FEngineShowFlags& EngineShowFlags)
 {
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+	return false;
+#else
 	if (Scene && Scene->HasSkyAtmosphere() && EngineShowFlags.Atmosphere)
 	{
 		EShaderPlatform ShaderPlatform = Scene->GetShaderPlatform();
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::SkyAtmosphere))
+		{
+			return false;
+		}
 		const FSkyAtmosphereRenderSceneInfo* SkyAtmosphere = Scene->GetSkyAtmosphereSceneInfo();
 		check(SkyAtmosphere);
 
 		return FReadOnlyCVARCache::SupportSkyAtmosphere() && CVarSkyAtmosphere.GetValueOnRenderThread() > 0;
 	}
 	return false;
+#endif
 }
 
 void SkyAtmosphereOnRenderBegin(FScene& Scene, const FEngineShowFlags& EngineShowFlags)
@@ -837,6 +845,11 @@ class FRenderSkyAtmosphereVS : public FGlobalShader
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 	}
 };
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FRenderSkyAtmosphereVS, "/Engine/Private/SkyAtmosphere.usf", "SkyAtmosphereVS", SF_Vertex);
 
 class FRenderSkyAtmospherePS : public FGlobalShader
@@ -1227,8 +1240,16 @@ class FRenderDebugSkyAtmospherePS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+		return false;
+#else
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::SkyAtmosphere))
+		{
+			return false;
+		}
 		// TODO: Exclude when shipping.
 		return true;
+#endif
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1261,8 +1282,16 @@ class RenderSkyAtmosphereEditorHudPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+		return false;
+#else
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::SkyAtmosphere))
+		{
+			return false;
+		}
 		// TODO: Exclude when shipping.
 		return true;
+#endif
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1272,6 +1301,9 @@ class RenderSkyAtmosphereEditorHudPS : public FGlobalShader
 	}
 };
 IMPLEMENT_GLOBAL_SHADER(RenderSkyAtmosphereEditorHudPS, "/Engine/Private/SkyAtmosphere.usf", "RenderSkyAtmosphereEditorHudPS", SF_Pixel);
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 
 /*=============================================================================
@@ -2393,7 +2425,14 @@ void FSceneRenderer::RenderSkyAtmosphere(FRDGBuilder& GraphBuilder, const FMinim
 
 bool FSceneRenderer::ShouldRenderSkyAtmosphereEditorNotifications(TArrayView<FViewInfo> InViews)
 {
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+	return false;
+#else
 #if WITH_EDITOR
+	if (InViews.Num() > 0 && IsShaderFeatureDisabledForTarget(InViews[0].GetShaderPlatform(), UE::ShaderFeatureMask::SkyAtmosphere))
+	{
+		return false;
+	}
 	if (CVarSkyAtmosphereEditorNotifications.GetValueOnAnyThread() > 0)
 	{
 		bool bAnyViewHasSkyMaterial = false;
@@ -2406,11 +2445,19 @@ bool FSceneRenderer::ShouldRenderSkyAtmosphereEditorNotifications(TArrayView<FVi
 	}
 #endif
 	return false;
+#endif
 }
 
 void FSceneRenderer::RenderSkyAtmosphereEditorNotifications(FRDGBuilder& GraphBuilder, TArrayView<FViewInfo> InViews, FRDGTextureRef SceneColorTexture) const
 {
+#if defined(UE_COMPILE_SKY_ATMOSPHERE) && !UE_COMPILE_SKY_ATMOSPHERE
+	return;
+#else
 #if WITH_EDITOR
+	if (InViews.Num() > 0 && IsShaderFeatureDisabledForTarget(InViews[0].GetShaderPlatform(), UE::ShaderFeatureMask::SkyAtmosphere))
+	{
+		return;
+	}
 	RDG_EVENT_SCOPE_STAT(GraphBuilder, SkyAtmosphereEditor, "SkyAtmosphereEditor");
 
 	for (int32 ViewIndex = 0; ViewIndex < InViews.Num(); ViewIndex++)
@@ -2429,6 +2476,7 @@ void FSceneRenderer::RenderSkyAtmosphereEditorNotifications(FRDGBuilder& GraphBu
 			FPixelShaderUtils::AddFullscreenPass<RenderSkyAtmosphereEditorHudPS>(GraphBuilder, View.ShaderMap, RDG_EVENT_NAME("SkyAtmosphereEditor"), PixelShader, PassParameters, View.ViewRect);
 		}
 	}
+#endif
 #endif
 }
 

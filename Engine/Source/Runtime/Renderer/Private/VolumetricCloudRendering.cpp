@@ -296,8 +296,16 @@ static TAutoConsoleVariable<int32> CVarVolumetricCloudAllowAnalyticDerivatives(
 
 static bool ProjectSupportVolumetricCloud(const EShaderPlatform ShaderPlatform)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::VolumetricClouds))
+	{
+		return false;
+	}
 	static FShaderPlatformCachedIniValue<int32> CVar(TEXT("r.VolumetricCloud.Support"));
 	return CVar.Get(ShaderPlatform) > 0;
+#endif
 }
 
 static bool ShouldUseComputeForCloudTracing(const FStaticFeatureLevel InFeatureLevel)
@@ -321,6 +329,9 @@ static bool ShouldUseComputeCloudEmptySpaceSkipping()
 
 bool ShouldRenderVolumetricCloud(const FScene* Scene, const FEngineShowFlags& EngineShowFlags)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return false;
+#else
 	if (Scene && Scene->HasVolumetricCloud() && EngineShowFlags.Atmosphere && EngineShowFlags.Cloud &&
 		ProjectSupportVolumetricCloud(Scene->GetShaderPlatform()) && CVarVolumetricCloud.GetValueOnRenderThread() > 0)
 	{
@@ -339,13 +350,18 @@ bool ShouldRenderVolumetricCloud(const FScene* Scene, const FEngineShowFlags& En
 		return bCloudMaterialValid;
 	}
 	return false;
+#endif
 }
 
 bool ShouldRenderVolumetricCloudWithBlueNoise_GameThread(const FScene* Scene, const FSceneView& View)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+	return false;
+#else
 	// We cannot use Scene->HasVolumetricCloud() here because the proxy is set form the render thread.
 	// We cannot use View.Family->EngineShowFlags.Atmosphere && View.Family->EngineShowFlags.Cloud because those could cause sync loading texture during gameplay when toggled.
 	return CVarVolumetricCloud.GetValueOnGameThread() > 0;
+#endif
 }
 
 bool ShouldViewVisualizeVolumetricCloudConservativeDensity(const FViewInfo& ViewInfo, const FEngineShowFlags& EngineShowFlags)
@@ -810,7 +826,15 @@ public:
 private:
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FRenderVolumetricCloudVS, TEXT("/Engine/Private/VolumetricCloud.usf"), TEXT("MainVS"), SF_Vertex);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 
@@ -898,6 +922,11 @@ private:
 	typedef FRenderVolumetricCloudRenderViewPs<CloudPs_AtmoTrans##A##_SampleShad##B##_2ndLight##C> FCloudRenderViewPS##A##B##C; \
 	IMPLEMENT_MATERIAL_SHADER_TYPE(template<>, FCloudRenderViewPS##A##B##C, TEXT("/Engine/Private/VolumetricCloud.usf"), TEXT("MainPS"), SF_Pixel)
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_CLOUD_RENDERVIEW_PS(0, 0, 0);
 IMPLEMENT_CLOUD_RENDERVIEW_PS(1, 0, 0);
 IMPLEMENT_CLOUD_RENDERVIEW_PS(0, 1, 0);
@@ -906,6 +935,9 @@ IMPLEMENT_CLOUD_RENDERVIEW_PS(0, 0, 1);
 IMPLEMENT_CLOUD_RENDERVIEW_PS(1, 0, 1);
 IMPLEMENT_CLOUD_RENDERVIEW_PS(0, 1, 1);
 IMPLEMENT_CLOUD_RENDERVIEW_PS(1, 1, 1);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 #undef IMPLEMENT_CLOUD_RENDERVIEW_PS
 
@@ -1018,7 +1050,15 @@ class FRenderVolumetricCloudRenderViewCS : public FMeshMaterialShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FRenderVolumetricCloudRenderViewCS, TEXT("/Engine/Private/VolumetricCloud.usf"), TEXT("MainCS"), SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 
@@ -1101,7 +1141,15 @@ static float GetEmptySpaceSkippingSliceDepth()
 	return EmptySpaceSkippingVolumeDepth * (1.0f / FRenderVolumetricCloudEmptySpaceSkippingCS::ThreadGroupSizeZ);
 }
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FRenderVolumetricCloudEmptySpaceSkippingCS, TEXT("/Engine/Private/VolumetricCloud.usf"), TEXT("MainCS"), SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 
@@ -1425,7 +1473,15 @@ public:
 private:
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FVolumetricCloudShadowPS, TEXT("/Engine/Private/VolumetricCloud.usf"), TEXT("MainPS"), SF_Pixel);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 static const TCHAR* VolumetricCloudRenderShadowPassName = TEXT("VolumetricCloudRenderShadow");
 
@@ -1612,7 +1668,15 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FDrawDebugCloudShadowCS, "/Engine/Private/VolumetricCloud.usf", "MainDrawDebugShadowCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 
 
@@ -1646,7 +1710,15 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FCloudShadowFilterCS, "/Engine/Private/VolumetricCloud.usf", "MainShadowFilterCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 
 
@@ -1687,7 +1759,15 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FCloudShadowTemporalProcessCS, "/Engine/Private/VolumetricCloud.usf", "MainShadowTemporalProcessCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_CLOUDS) && !UE_COMPILE_VOLUMETRIC_CLOUDS
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 
 

@@ -5,6 +5,7 @@
 
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -213,28 +214,136 @@ namespace UnrealBuildTool
 		public bool bCompileMobileForwardOnlyRenderer { get; set; } = false;
 
 		/// <summary>
-		/// Modular renderer subsystem switches (all default true for full stock/Editor parity; set false to dead-strip via LTO).
+		/// Modular renderer subsystem switch: include Nanite virtualized geometry passes and TessellationTable.bin. Default true.
 		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileNanite { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include Virtual Shadow Maps (VSM). Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileVirtualShadowMaps { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include Streaming / Runtime Virtual Texturing. Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileVirtualTexturing { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include Groom / HairStrands rendering passes. Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileHairStrands { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include MegaLights stochastic direct lighting passes. Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileMegaLights { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include Substrate multi-slab material shading passes. Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileSubstrate { get; set; } = true;
 
+		/// <summary>
+		/// Modular renderer subsystem switch: include Heterogeneous Volumes and Sparse Volume Texture passes. Default true.
+		/// </summary>
 		[RequiresUniqueBuildEnvironment]
 		public bool bCompileHeterogeneousVolumes { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime component switch: include AnimGraphRuntime (AnimBlueprint node evaluation). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileAnimGraphRuntime { get; set; } = true;
+
+		/// <summary>
+		/// Modular codec switch: include libPNG decoding/encoding inside ImageWrapper. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompilePNG { get; set; } = true;
+
+		/// <summary>
+		/// Modular networking switch: include Iris replication system initialization and net-serializer registration. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileIris { get; set; } = true;
+
+		/// <summary>
+		/// Modular audio switch: include concrete AudioMixer device initialization and FMixerDevice creation. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileAudioMixer { get; set; } = true;
+
+		/// <summary>
+		/// Modular world switch: include Landscape terrain rendering, vertex factories, and runtime module startup. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileLandscape { get; set; } = true;
+
+		/// <summary>
+		/// Modular runtime switch: include TypedElementFramework / TypedElementRuntime engine element registration at init. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileTypedElements { get; set; } = true;
+
+		/// <summary>
+		/// Modular physics switch: create Chaos physics scenes and component physics states at runtime (set false for simulation-free viewer/kinematic worlds). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompilePhysicsSimulation { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include post-process Lens Flares passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileLensFlare { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include post-process Motion Blur passes (preserves TSR velocity generation). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileMotionBlur { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include post-process Depth of Field (Diaphragm / Mobile DOF) passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileDepthOfField { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include Volumetric Clouds rendering passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileVolumetricClouds { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include Volumetric Fog scattering/voxelization passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileVolumetricFog { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include physical Sky Atmosphere LUT and sky rendering passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileSkyAtmosphere { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include Planar Reflection capture and composition passes. Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompilePlanarReflections { get; set; } = true;
+
+		/// <summary>
+		/// Modular renderer subsystem switch: include Screen-Space Reflections (desktop &amp; mobile SSR; preserves shared SSGI). Default true.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		public bool bCompileSSR { get; set; } = true;
 
 		/// <summary>
 		/// Default dependency filter: drops a dependency on a plugin in <see cref="DisablePlugins"/> when
@@ -359,6 +468,27 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// True when ApplyAutoTrimProfile() wrote or updated Auto&lt;Platform&gt;Minimal.json during target construction,
+		/// so BuildMode discards any concurrently preloaded TargetMakefile validated before the update.
+		/// </summary>
+		internal bool bAutoTrimProfileUpdated { get; private set; }
+
+		/// <summary>
+		/// Path to the Auto&lt;Platform&gt;Minimal.json profile applied by ApplyAutoTrimProfile(), used by BuildMode
+		/// to invalidate preloaded makefiles of sibling targets/configurations sharing the same AutoProfile.
+		/// </summary>
+		internal FileReference? AutoTrimProfileFile { get; private set; }
+
+		/// <summary>
+		/// Effective AutoTrim enablement state bound directly into each individual TargetMakefile
+		/// ("" = not using AutoTrim, "disabled" = bypassed via env/config, "enabled:&lt;AutoProfile&gt;" = active)
+		/// so cross-target builds, retries, and env-only enable/disable switches never lose invalidation signals.
+		/// </summary>
+		internal string AutoTrimEffectiveState { get; private set; } = string.Empty;
+
+		private static readonly ConcurrentDictionary<string, object> AutoTrimProfileLocks = new(StringComparer.OrdinalIgnoreCase);
+
+		/// <summary>
 		/// UE 5.9 Fork: unified build-time auto-tree-shaking hook for ALL platforms (Wasm, Android, iOS, Mac, Win64, Linux).
 		/// Runs static 5-layer analysis (<c>Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py --ubt-only --platform &lt;Platform&gt;</c>)
 		/// to emit <c>&lt;Project&gt;/Config/TrimProfiles/AutoWebMinimal.json</c> (Wasm) or <c>Auto&lt;Platform&gt;Minimal.json</c>
@@ -428,6 +558,7 @@ namespace UnrealBuildTool
 
 			bool bEnabled = true;
 			bool bDevModeTreeShake = false;
+			string EffectiveMode = "standalone";
 			FileReference? ConfigFile = null;
 
 			if (ProjectFile != null)
@@ -436,15 +567,22 @@ namespace UnrealBuildTool
 				{
 					ExternalDependencies.Add(ProjectFile.FullName);
 				}
-				// Track Config/*.ini so edits to DefaultEngine.ini / DefaultGame.ini / platform INIs invalidate UBT makefile!
-				DirectoryReference ConfigDir = DirectoryReference.Combine(ProjectFile.Directory, "Config");
-				if (DirectoryReference.Exists(ConfigDir))
+				// Track Config/*.ini and Platforms/**/Config/*.ini so INI edits invalidate UBT makefile!
+				DirectoryReference[] IniRoots = new[]
 				{
-					foreach (FileReference IniFile in DirectoryReference.EnumerateFiles(ConfigDir, "*.ini", System.IO.SearchOption.AllDirectories))
+					DirectoryReference.Combine(ProjectFile.Directory, "Config"),
+					DirectoryReference.Combine(ProjectFile.Directory, "Platforms"),
+				};
+				foreach (DirectoryReference IniRoot in IniRoots)
+				{
+					if (DirectoryReference.Exists(IniRoot))
 					{
-						if (!ExternalDependencies.Contains(IniFile.FullName))
+						foreach (FileReference IniFile in DirectoryReference.EnumerateFiles(IniRoot, "*.ini", System.IO.SearchOption.AllDirectories))
 						{
-							ExternalDependencies.Add(IniFile.FullName);
+							if (!ExternalDependencies.Contains(IniFile.FullName))
+							{
+								ExternalDependencies.Add(IniFile.FullName);
+							}
 						}
 					}
 				}
@@ -528,6 +666,11 @@ namespace UnrealBuildTool
 							if (string.Equals(ModeStr, "off", StringComparison.OrdinalIgnoreCase))
 							{
 								bEnabled = false;
+								EffectiveMode = "off";
+							}
+							else
+							{
+								EffectiveMode = ModeStr.ToLowerInvariant();
 							}
 						}
 						if (Root.TryGetProperty("DevModeTreeShake", out JsonElement DevEl))
@@ -560,11 +703,13 @@ namespace UnrealBuildTool
 				if (string.Equals(EnvMode, "off", StringComparison.OrdinalIgnoreCase))
 				{
 					bEnabled = false;
+					EffectiveMode = "off";
 				}
 				else if (string.Equals(EnvMode, "standalone", StringComparison.OrdinalIgnoreCase)
 					|| string.Equals(EnvMode, "shared-core", StringComparison.OrdinalIgnoreCase))
 				{
 					bEnabled = true;
+					EffectiveMode = EnvMode.ToLowerInvariant();
 				}
 				else
 				{
@@ -572,29 +717,75 @@ namespace UnrealBuildTool
 				}
 			}
 
-			if (IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_AUTO_TRIM"))
-				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_WEB_TREE_SHAKE")))
-			{
-				Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled via UE_DISABLE_AUTO_TRIM / UE_DISABLE_WEB_TREE_SHAKE — skipping all auto-trimming (stock engine defaults active)", PlatformName);
-				return;
-			}
+			bool bDisabledByEnv = IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_AUTO_TRIM"))
+				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_DISABLE_WEB_TREE_SHAKE"));
 
-			if (ProjectFile == null || !bEnabled)
+			if (ProjectFile == null)
 			{
-				if (ProjectFile != null)
+				if (bDisabledByEnv)
 				{
-					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled by config/env (Mode=off / Enabled=false) — skipping all auto-trimming (stock engine defaults active)", PlatformName);
+					AutoTrimEffectiveState = "disabled";
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled via UE_DISABLE_AUTO_TRIM / UE_DISABLE_WEB_TREE_SHAKE — skipping all auto-trimming (stock engine defaults active)", PlatformName);
 				}
 				return;
 			}
 
 			FileReference ScriptFile = FileReference.Combine(Unreal.RootDirectory, "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
 			FileReference AutoProfile = FileReference.Combine(ProjectFile.Directory, "Config", "TrimProfiles", AutoProfileName + ".json");
+			AutoTrimProfileFile = AutoProfile;
+			FileReference StampFile = FileReference.Combine(ProjectFile.Directory, "Intermediate", "AutoTrim", AutoProfileName + ".stamp");
+			object ProfileLock = AutoTrimProfileLocks.GetOrAdd(AutoProfile.FullName, _ => new object());
+
+			if (bDisabledByEnv || !bEnabled)
+			{
+				AutoTrimEffectiveState = "disabled";
+				if (bDisabledByEnv)
+				{
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled via UE_DISABLE_AUTO_TRIM / UE_DISABLE_WEB_TREE_SHAKE — skipping all auto-trimming (stock engine defaults active)", PlatformName);
+				}
+				else
+				{
+					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): disabled by config/env (Mode=off / Enabled=false) — skipping all auto-trimming (stock engine defaults active)", PlatformName);
+				}
+				return;
+			}
+
+			AutoTrimEffectiveState = $"enabled:{AutoProfileName}";
+
+			FileReference ProjectBaseProfileFile = FileReference.Combine(ProjectFile.Directory, "Config", "TrimProfiles", BaseProfile + ".json");
+			FileReference EngineBaseProfileFile = FileReference.Combine(Unreal.EngineDirectory, "Config", "TrimProfiles", BaseProfile + ".json");
+			bool bProjectBaseExists = FileReference.Exists(ProjectBaseProfileFile);
+			FileReference? ActiveBaseProfileFile = bProjectBaseExists
+				? ProjectBaseProfileFile
+				: (FileReference.Exists(EngineBaseProfileFile) ? EngineBaseProfileFile : null);
+			if (ActiveBaseProfileFile != null && !ExternalDependencies.Contains(ActiveBaseProfileFile.FullName))
+			{
+				ExternalDependencies.Add(ActiveBaseProfileFile.FullName);
+			}
 			bool bBuildAsLibrary = (Platform == UnrealTargetPlatform.IOS && IOSPlatform.bBuildAsLibrary)
 				|| (Platform == UnrealTargetPlatform.Android && AndroidPlatform.bBuildAsLibrary)
 				|| bShouldCompileAsDLL;
+			string ExpectedModeToken = $"mode={EffectiveMode},";
+			string ExpectedBaseToken = $"base={BaseProfile},";
+			string ExpectedBaseSrcToken = bProjectBaseExists ? "baseSrc=project," : "baseSrc=engine,";
+			string ExpectedCfgToken = ConfigFile != null ? $"cfg={ConfigFile.GetFileName()}," : "cfg=none,";
+			string ExpectedRootsFlags =
+				(DirectoryReference.Exists(DirectoryReference.Combine(ProjectFile.Directory, "Source")) ? "S" : "")
+				+ (DirectoryReference.Exists(DirectoryReference.Combine(ProjectFile.Directory, "Content")) ? "C" : "")
+				+ (DirectoryReference.Exists(DirectoryReference.Combine(ProjectFile.Directory, "Plugins")) ? "P" : "")
+				+ (DirectoryReference.Exists(DirectoryReference.Combine(ProjectFile.Directory, "Platforms")) ? "L" : "")
+				+ (DirectoryReference.Exists(DirectoryReference.Combine(ProjectFile.Directory, "Intermediate", "Source")) ? "I" : "");
+			if (string.IsNullOrEmpty(ExpectedRootsFlags))
+			{
+				ExpectedRootsFlags = "none";
+			}
+			string ExpectedRootsToken = bBuildAsLibrary
+				? $"roots={ExpectedRootsFlags}, library=true)"
+				: $"roots={ExpectedRootsFlags})";
 			bool bForce = IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
 				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
+			lock (ProfileLock)
+			{
 			if (Configuration != UnrealTargetConfiguration.Shipping && !bDevModeTreeShake && !bForce)
 			{
 				bool bCanReuseAuto = FileReference.Exists(AutoProfile);
@@ -604,7 +795,12 @@ namespace UnrealBuildTool
 					{
 						string CachedText = System.IO.File.ReadAllText(AutoProfile.FullName);
 						bool bCachedIsLibrary = CachedText.Contains("library=true", StringComparison.Ordinal);
-						if (bCachedIsLibrary != bBuildAsLibrary)
+						if (bCachedIsLibrary != bBuildAsLibrary
+							|| !CachedText.Contains(ExpectedModeToken, StringComparison.Ordinal)
+							|| !CachedText.Contains(ExpectedBaseToken, StringComparison.Ordinal)
+							|| !CachedText.Contains(ExpectedBaseSrcToken, StringComparison.Ordinal)
+							|| !CachedText.Contains(ExpectedCfgToken, StringComparison.Ordinal)
+							|| !CachedText.Contains(ExpectedRootsToken, StringComparison.Ordinal))
 						{
 							bCanReuseAuto = false;
 						}
@@ -617,20 +813,212 @@ namespace UnrealBuildTool
 				if (bCanReuseAuto)
 				{
 					DateTime AutoMtime = FileReference.GetLastWriteTimeUtc(AutoProfile);
-					if (FileReference.GetLastWriteTimeUtc(ProjectFile) > AutoMtime
-						|| (ConfigFile != null && FileReference.GetLastWriteTimeUtc(ConfigFile) > AutoMtime)
-						|| (FileReference.Exists(ScriptFile) && FileReference.GetLastWriteTimeUtc(ScriptFile) > AutoMtime))
+					DateTime EffectiveStamp = AutoMtime;
+					if (FileReference.Exists(StampFile))
+					{
+						DateTime StampMtime = FileReference.GetLastWriteTimeUtc(StampFile);
+						if (StampMtime > EffectiveStamp)
+						{
+							EffectiveStamp = StampMtime;
+						}
+					}
+					if (FileReference.GetLastWriteTimeUtc(ProjectFile) > EffectiveStamp
+						|| System.IO.Directory.GetLastWriteTimeUtc(ProjectFile.Directory.FullName) > EffectiveStamp
+						|| (ConfigFile != null && FileReference.GetLastWriteTimeUtc(ConfigFile) > EffectiveStamp)
+						|| ActiveBaseProfileFile == null
+						|| FileReference.GetLastWriteTimeUtc(ActiveBaseProfileFile) > EffectiveStamp
+						|| (FileReference.Exists(ScriptFile) && FileReference.GetLastWriteTimeUtc(ScriptFile) > EffectiveStamp))
 					{
 						bCanReuseAuto = false;
 					}
 					if (bCanReuseAuto)
 					{
 						DirectoryReference CfgDir = DirectoryReference.Combine(ProjectFile.Directory, "Config");
+						DirectoryReference TrimProfilesDir = DirectoryReference.Combine(CfgDir, "TrimProfiles");
 						if (DirectoryReference.Exists(CfgDir))
 						{
-							foreach (FileReference Ini in DirectoryReference.EnumerateFiles(CfgDir, "*.ini", System.IO.SearchOption.AllDirectories))
+							// Check Config/ and non-TrimProfiles subdirs so deleted .ini / deleted AutoTrim.json invalidate cleanly!
+							if (System.IO.Directory.GetLastWriteTimeUtc(CfgDir.FullName) > EffectiveStamp)
 							{
-								if (FileReference.GetLastWriteTimeUtc(Ini) > AutoMtime)
+								bCanReuseAuto = false;
+							}
+							if (bCanReuseAuto)
+							{
+								foreach (DirectoryReference CfgSub in DirectoryReference.EnumerateDirectories(CfgDir, "*", System.IO.SearchOption.AllDirectories))
+								{
+									if (CfgSub == TrimProfilesDir || CfgSub.IsUnderDirectory(TrimProfilesDir))
+									{
+										continue;
+									}
+									if (System.IO.Directory.GetLastWriteTimeUtc(CfgSub.FullName) > EffectiveStamp)
+									{
+										bCanReuseAuto = false;
+										break;
+									}
+								}
+							}
+							if (bCanReuseAuto)
+							{
+								foreach (FileReference Ini in DirectoryReference.EnumerateFiles(CfgDir, "*.ini", System.IO.SearchOption.AllDirectories))
+								{
+									if (FileReference.GetLastWriteTimeUtc(Ini) > EffectiveStamp)
+									{
+										bCanReuseAuto = false;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (bCanReuseAuto)
+					{
+						// Also invalidate cached AutoProfile if Engine plugins or Build.cs deps were added/removed/updated
+						// (including deleting an entire Engine/Platforms/<Plat>/Plugins dir or in-place Engine *.Build.cs edits)!
+						DirectoryReference EnginePluginsDir = DirectoryReference.Combine(Unreal.EngineDirectory, "Plugins");
+						DirectoryReference EnginePlatformsDir = DirectoryReference.Combine(Unreal.EngineDirectory, "Platforms");
+						DirectoryReference EngineRuntimeDir = DirectoryReference.Combine(Unreal.EngineDirectory, "Source", "Runtime");
+						List<DirectoryReference> EnginePluginRoots = new();
+						if (DirectoryReference.Exists(EnginePluginsDir))
+						{
+							EnginePluginRoots.Add(EnginePluginsDir);
+						}
+						if (DirectoryReference.Exists(EnginePlatformsDir))
+						{
+							if (System.IO.Directory.GetLastWriteTimeUtc(EnginePlatformsDir.FullName) > EffectiveStamp)
+							{
+								bCanReuseAuto = false;
+							}
+							if (bCanReuseAuto)
+							{
+								foreach (DirectoryReference PlatDir in DirectoryReference.EnumerateDirectories(EnginePlatformsDir))
+								{
+									if (System.IO.Directory.GetLastWriteTimeUtc(PlatDir.FullName) > EffectiveStamp)
+									{
+										bCanReuseAuto = false;
+										break;
+									}
+									DirectoryReference PlatPlDir = DirectoryReference.Combine(PlatDir, "Plugins");
+									if (DirectoryReference.Exists(PlatPlDir))
+									{
+										EnginePluginRoots.Add(PlatPlDir);
+									}
+								}
+							}
+						}
+						foreach (DirectoryReference EpRoot in EnginePluginRoots)
+						{
+							if (!bCanReuseAuto)
+							{
+								break;
+							}
+							if (System.IO.Directory.GetLastWriteTimeUtc(EpRoot.FullName) > EffectiveStamp)
+							{
+								bCanReuseAuto = false;
+								break;
+							}
+							foreach (DirectoryReference SubDir in DirectoryReference.EnumerateDirectories(EpRoot, "*", System.IO.SearchOption.AllDirectories))
+							{
+								if (System.IO.Directory.GetLastWriteTimeUtc(SubDir.FullName) > EffectiveStamp)
+								{
+									bCanReuseAuto = false;
+									break;
+								}
+							}
+							if (!bCanReuseAuto)
+							{
+								break;
+							}
+							foreach (FileReference EpFile in DirectoryReference.EnumerateFiles(EpRoot, "*", System.IO.SearchOption.AllDirectories))
+							{
+								string EpName = EpFile.GetFileName();
+								if ((EpName.EndsWith(".uplugin", StringComparison.OrdinalIgnoreCase)
+									|| EpName.EndsWith(".build.cs", StringComparison.OrdinalIgnoreCase))
+									&& FileReference.GetLastWriteTimeUtc(EpFile) > EffectiveStamp)
+								{
+									bCanReuseAuto = false;
+									break;
+								}
+							}
+						}
+						if (bCanReuseAuto && DirectoryReference.Exists(EngineRuntimeDir))
+						{
+							if (System.IO.Directory.GetLastWriteTimeUtc(EngineRuntimeDir.FullName) > EffectiveStamp)
+							{
+								bCanReuseAuto = false;
+							}
+							if (bCanReuseAuto)
+							{
+								foreach (DirectoryReference RtSub in DirectoryReference.EnumerateDirectories(EngineRuntimeDir, "*", System.IO.SearchOption.AllDirectories))
+								{
+									if (System.IO.Directory.GetLastWriteTimeUtc(RtSub.FullName) > EffectiveStamp)
+									{
+										bCanReuseAuto = false;
+										break;
+									}
+								}
+							}
+							if (bCanReuseAuto)
+							{
+								foreach (FileReference RtFile in DirectoryReference.EnumerateFiles(EngineRuntimeDir, "*", System.IO.SearchOption.AllDirectories))
+								{
+									if (RtFile.GetFileName().EndsWith(".build.cs", StringComparison.OrdinalIgnoreCase)
+										&& FileReference.GetLastWriteTimeUtc(RtFile) > EffectiveStamp)
+									{
+										bCanReuseAuto = false;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (bCanReuseAuto)
+					{
+						// Also invalidate cached AutoProfile when scanned Source, Content, Plugins, or Platforms files/dirs change!
+						string[] ScannedExts = new[] { ".cs", ".uplugin", ".ini", ".h", ".hpp", ".cpp", ".cc", ".cxx", ".inl", ".inc", ".c", ".m", ".mm", ".uasset", ".umap" };
+						DirectoryReference[] DepRoots = new[]
+						{
+							DirectoryReference.Combine(ProjectFile.Directory, "Source"),
+							DirectoryReference.Combine(ProjectFile.Directory, "Intermediate", "Source"),
+							DirectoryReference.Combine(ProjectFile.Directory, "Content"),
+							DirectoryReference.Combine(ProjectFile.Directory, "Plugins"),
+							DirectoryReference.Combine(ProjectFile.Directory, "Platforms"),
+						};
+						foreach (DirectoryReference DepRoot in DepRoots)
+						{
+							if (!bCanReuseAuto || !DirectoryReference.Exists(DepRoot))
+							{
+								continue;
+							}
+							if (System.IO.Directory.GetLastWriteTimeUtc(DepRoot.FullName) > EffectiveStamp)
+							{
+								bCanReuseAuto = false;
+								break;
+							}
+							foreach (DirectoryReference SubDir in DirectoryReference.EnumerateDirectories(DepRoot, "*", System.IO.SearchOption.AllDirectories))
+							{
+								if (System.IO.Directory.GetLastWriteTimeUtc(SubDir.FullName) > EffectiveStamp)
+								{
+									bCanReuseAuto = false;
+									break;
+								}
+							}
+							if (!bCanReuseAuto)
+							{
+								break;
+							}
+							foreach (FileReference DepFile in DirectoryReference.EnumerateFiles(DepRoot, "*", System.IO.SearchOption.AllDirectories))
+							{
+								string FileName = DepFile.GetFileName();
+								bool bRelevant = false;
+								foreach (string Ext in ScannedExts)
+								{
+									if (FileName.EndsWith(Ext, StringComparison.OrdinalIgnoreCase))
+									{
+										bRelevant = true;
+										break;
+									}
+								}
+								if (bRelevant && FileReference.GetLastWriteTimeUtc(DepFile) > EffectiveStamp)
 								{
 									bCanReuseAuto = false;
 									break;
@@ -646,15 +1034,8 @@ namespace UnrealBuildTool
 					ApplyTrimProfile(AutoProfileName);
 					return;
 				}
-				if (ConfigFile == null && !FileReference.Exists(AutoProfile))
-				{
-					Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — applying base '{Profile}' for fast iteration (set UE_FORCE_AUTO_TRIM=1 or DevModeTreeShake=true to analyze Dev builds)",
-						PlatformName, Configuration, BaseProfile);
-					ApplyTrimProfile(BaseProfile);
-					return;
-				}
-				// Config, INI, analyzer script, or .uproject is newer than AutoProfile: fall through to run fast (<0.3s) analyzer so Dev stays fresh!
-				Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — refreshing stale '{Auto}'",
+				// Missing or stale AutoProfile: run fast (<0.3s) analyzer so clean Development builds never blindly strip project features via a static base profile!
+				Logger.LogInformation("ApplyAutoTrimProfile ({Platform}): non-Shipping ({Config}) — generating/refreshing '{Auto}'",
 					PlatformName, Configuration, AutoProfileName);
 			}
 
@@ -698,6 +1079,11 @@ namespace UnrealBuildTool
 				return OperatingSystem.IsWindows() ? "py" : "python3";
 			}
 
+			byte[]? AutoBytesBefore = null;
+			if (FileReference.Exists(AutoProfile))
+			{
+				try { AutoBytesBefore = System.IO.File.ReadAllBytes(AutoProfile.FullName); } catch { }
+			}
 			try
 			{
 				using System.Diagnostics.Process Proc = new();
@@ -751,6 +1137,20 @@ namespace UnrealBuildTool
 					}
 					if (FileReference.Exists(AutoProfile))
 					{
+						try
+						{
+							byte[] AutoBytesAfter = System.IO.File.ReadAllBytes(AutoProfile.FullName);
+							if (AutoBytesBefore == null || !AutoBytesBefore.AsSpan().SequenceEqual(AutoBytesAfter))
+							{
+								bAutoTrimProfileUpdated = true;
+							}
+							DirectoryReference.CreateDirectory(StampFile.Directory);
+							System.IO.File.WriteAllText(StampFile.FullName, DateTime.UtcNow.ToString("O"));
+						}
+						catch
+						{
+							bAutoTrimProfileUpdated = true;
+						}
 						ApplyTrimProfile(AutoProfileName);
 						return;
 					}
@@ -767,6 +1167,7 @@ namespace UnrealBuildTool
 			{
 				throw new BuildException(Ex, "ApplyAutoTrimProfile ({0}): could not launch python analyzer ({1}). Refusing to silently strip; set UE_DISABLE_AUTO_TRIM=1 to bypass.",
 					PlatformName, Ex.Message);
+			}
 			}
 		}
 
@@ -948,6 +1349,21 @@ namespace UnrealBuildTool
 		public bool bCompileMegaLights => Inner.bCompileMegaLights;
 		public bool bCompileSubstrate => Inner.bCompileSubstrate;
 		public bool bCompileHeterogeneousVolumes => Inner.bCompileHeterogeneousVolumes;
+		public bool bCompileAnimGraphRuntime => Inner.bCompileAnimGraphRuntime;
+		public bool bCompilePNG => Inner.bCompilePNG;
+		public bool bCompileIris => Inner.bCompileIris;
+		public bool bCompileAudioMixer => Inner.bCompileAudioMixer;
+		public bool bCompileLandscape => Inner.bCompileLandscape;
+		public bool bCompileTypedElements => Inner.bCompileTypedElements;
+		public bool bCompilePhysicsSimulation => Inner.bCompilePhysicsSimulation;
+		public bool bCompileLensFlare => Inner.bCompileLensFlare;
+		public bool bCompileMotionBlur => Inner.bCompileMotionBlur;
+		public bool bCompileDepthOfField => Inner.bCompileDepthOfField;
+		public bool bCompileVolumetricClouds => Inner.bCompileVolumetricClouds;
+		public bool bCompileVolumetricFog => Inner.bCompileVolumetricFog;
+		public bool bCompileSkyAtmosphere => Inner.bCompileSkyAtmosphere;
+		public bool bCompilePlanarReflections => Inner.bCompilePlanarReflections;
+		public bool bCompileSSR => Inner.bCompileSSR;
 #pragma warning restore CS1591
 	}
 }

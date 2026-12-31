@@ -6532,7 +6532,11 @@ void UNetDriver::ReinitBase()
 
 void UNetDriver::PostCreation(bool bInitializeWithIris, bool bEnableParallelNetTick)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	bIsUsingIris = false;
+#else
 	bIsUsingIris = bInitializeWithIris;
+#endif
 	bIsUsingParallelNetTick = bEnableParallelNetTick;
 
 	if (NetDriverDefinition == NAME_GameNetDriver)
@@ -7541,6 +7545,9 @@ void UNetDriver::RecreateIrisSystem()
 
 void UNetDriver::CreateReplicationSystem(bool bInitAsClient)
 {
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+	return;
+#else
 	LLM_SCOPE_BYTAG(Iris);
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_NetDriver_CreateReplicationSystem);
 
@@ -7593,6 +7600,7 @@ void UNetDriver::CreateReplicationSystem(bool bInitAsClient)
 	{
 		UE_LOGF(LogNet, Error, "Failed to initialize ReplicationSystem");
 	}
+#endif
 }
 
 void UNetDriver::UpdateIrisReplicationViews() const

@@ -113,10 +113,9 @@ public class Launch : ModuleRules
 				});
 			}
 
-			bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
-					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
-					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+			bool bUseLeanMobileRuntime = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
+				|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
+				|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
 			if (!bUseLeanMobileRuntime && Target.bCompileAudio)
 			{
 				DynamicallyLoadedModuleNames.AddRange(new string[] {
@@ -127,20 +126,29 @@ public class Launch : ModuleRules
 			if (Target.Platform.IsInGroup(UnrealPlatformGroup.Windows))
 			{
 				PrivateDependencyModuleNames.Add("AgilitySDK");
-				DynamicallyLoadedModuleNames.AddRange(new string[] {
-					"AudioMixerXAudio2",
-					"AudioMixerWasapi",
-				});
+				if (Target.bCompileAudio)
+				{
+					DynamicallyLoadedModuleNames.AddRange(new string[] {
+						"AudioMixerXAudio2",
+						"AudioMixerWasapi",
+					});
+				}
 			}
 			else if (Target.Platform == UnrealTargetPlatform.Mac)
 			{
-				DynamicallyLoadedModuleNames.AddRange(new string[] {
-					"AudioMixerCoreAudio",
-				});
+				if (Target.bCompileAudio)
+				{
+					DynamicallyLoadedModuleNames.AddRange(new string[] {
+						"AudioMixerCoreAudio",
+					});
+				}
 			}
 			else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Unix))
 			{
-				DynamicallyLoadedModuleNames.Add("AudioMixerSDL");
+				if (Target.bCompileAudio)
+				{
+					DynamicallyLoadedModuleNames.Add("AudioMixerSDL");
+				}
 				PrivateDependencyModuleNames.Add("Json");
 			}
 
@@ -209,10 +217,9 @@ public class Launch : ModuleRules
 				DynamicallyLoadedModuleNames.Add("MediaAssets");
 			}
 
-			bool bUseLeanMobileRuntimeCloth = (Target.Platform == UnrealTargetPlatform.Android
-					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
-					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+			bool bUseLeanMobileRuntimeCloth = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
+				|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
+				|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
 			if (!bUseLeanMobileRuntimeCloth)
 			{
 				PrivateDependencyModuleNames.Add("ClothingSystemRuntimeNv");
@@ -227,8 +234,9 @@ public class Launch : ModuleRules
 			}
 		}
 
-		bool bLeanMobileLaunch = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
-			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
+		bool bLeanMobileLaunch = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
 		if (Target.Configuration != UnrealTargetConfiguration.Shipping && !bLeanMobileLaunch)
 		{
 			DynamicallyLoadedModuleNames.AddRange(new string[] {
@@ -287,7 +295,10 @@ public class Launch : ModuleRules
 			{
 				PrivateDependencyModuleNames.Add("OpenGLDrv");
 			}
-			PrivateDependencyModuleNames.Add("AudioMixerAndroid");
+			if (Target.bCompileAudio)
+			{
+				PrivateDependencyModuleNames.Add("AudioMixerAndroid");
+			}
 
 			// these are, for now, only for basic android
 			if (Target.Platform == UnrealTargetPlatform.Android)

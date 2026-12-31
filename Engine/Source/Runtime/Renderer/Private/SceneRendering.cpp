@@ -2250,7 +2250,11 @@ void FViewInfo::SetupUniformBufferParameters(
 	VirtualTexture::GetFeedbackShaderParams(VirtualTextureFrameIndex, VirtualTextureFeedbackTileSize, Params);
 	VirtualTexture::UpdateViewUniformShaderParameters(Params, ViewUniformShaderParameters);
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	ViewUniformShaderParameters.GlobalVirtualTextureMipBias = FVirtualTextureSystem::Get().GetGlobalMipBias();
+#else
+	ViewUniformShaderParameters.GlobalVirtualTextureMipBias = FVector4f::Zero();
+#endif
 
 	// GGX/Sheen LTC (used as BSDF or for rect light integration)
 	if (GSystemTextures.GGXLTCMat.IsValid() && GSystemTextures.GGXLTCAmp.IsValid())
@@ -4213,9 +4217,11 @@ IVisibilityTaskData* FSceneRenderer::OnRenderBegin(FRDGBuilder& GraphBuilder, co
 {
 	check(!FDeferredUpdateResource::IsUpdateNeeded());
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	// This is called prior to scene update to avoid a race condition with the MDC caching task.
 	FVirtualTextureSystem::Get().CallPendingCallbacks();
 	FMaterialCacheTagProvider::Get().CallPendingCallbacks();
+#endif
 
 	// This is called prior to scene update
 	OIT::OnRenderBegin(Scene->OITSceneData);
@@ -5664,7 +5670,8 @@ void FRendererModule::BeginRenderingViewFamilies(FCanvas* Canvas, TConstArrayVie
 		TArray<FSceneRenderer*, FConcurrentLinearArrayAllocator> SceneRenderers = SceneRenderBuilder.CreateLinkedSceneRenderers(ViewFamilies, Canvas->GetHitProxyConsumer());
 		SetupDebugViewModes(SceneRenderers);
 
-		if (!bShowHitProxies)
+#if !defined(UE_COMPILE_PLANAR_REFLECTIONS) || UE_COMPILE_PLANAR_REFLECTIONS
+		if (!bShowHitProxies && !IsShaderFeatureDisabledForTarget(Scene->GetShaderPlatform(), UE::ShaderFeatureMask::PlanarReflections))
 		{
 			for (int32 ReflectionIndex = 0; ReflectionIndex < Scene->PlanarReflections_GameThread.Num(); ReflectionIndex++)
 			{
@@ -5679,6 +5686,7 @@ void FRendererModule::BeginRenderingViewFamilies(FCanvas* Canvas, TConstArrayVie
 				}
 			}
 		}
+#endif
 
 		FSceneRenderer::PreallocateCrossGPUFences(SceneRenderers);
 
@@ -5944,106 +5952,191 @@ IScenePrimitiveRenderingContext* FRendererModule::BeginScenePrimitiveRendering(F
 
 IMaterialCacheTagProvider* FRendererModule::GetMaterialCacheTagProvider()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return &FMaterialCacheTagProvider::Get();
+#else
+	return nullptr;
+#endif
 }
 
 IMaterialCacheVirtualTextureAllocator* FRendererModule::GetMaterialCacheVirtualTextureAllocator()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return &FMaterialCacheVirtualTextureAllocator::Get();
+#else
+	return nullptr;
+#endif
 }
 
 IAllocatedVirtualTexture* FRendererModule::AllocateVirtualTexture(FRHICommandListBase& RHICmdList, const FAllocatedVTDescription& Desc)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return FVirtualTextureSystem::Get().AllocateVirtualTexture(RHICmdList, Desc);
+#else
+	return nullptr;
+#endif
 }
 
 void FRendererModule::DestroyVirtualTexture(IAllocatedVirtualTexture* AllocatedVT)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().DestroyVirtualTexture(AllocatedVT);
+#endif
 }
 
 IAdaptiveVirtualTexture* FRendererModule::AllocateAdaptiveVirtualTexture(FRHICommandListBase& RHICmdList, const FAdaptiveVTDescription& AdaptiveVTDesc, const FAllocatedVTDescription& AllocatedVTDesc)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return FVirtualTextureSystem::Get().AllocateAdaptiveVirtualTexture(RHICmdList, AdaptiveVTDesc, AllocatedVTDesc);
+#else
+	return nullptr;
+#endif
 }
 
 void FRendererModule::DestroyAdaptiveVirtualTexture(IAdaptiveVirtualTexture* AdaptiveVT)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().DestroyAdaptiveVirtualTexture(AdaptiveVT);
+#endif
 }
+
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+namespace UE::VirtualTexturingStub::Private
+{
+	static FCriticalSection& GetLock()
+	{
+		static FCriticalSection* Lock = new FCriticalSection();
+		return *Lock;
+	}
+
+	static TMap<uint32, IVirtualTexture*>& GetProducers()
+	{
+		static TMap<uint32, IVirtualTexture*>* Producers = new TMap<uint32, IVirtualTexture*>();
+		return *Producers;
+	}
+
+	static uint32 GNextProducerId = 1u;
+}
+#endif
 
 FVirtualTextureProducerHandle FRendererModule::RegisterVirtualTextureProducer(FRHICommandListBase& RHICmdList, const FVTProducerDescription& Desc, IVirtualTexture* Producer)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return FVirtualTextureSystem::Get().RegisterProducer(RHICmdList, Desc, Producer);
+#else
+	if (Producer == nullptr)
+	{
+		return FVirtualTextureProducerHandle();
+	}
+	FScopeLock ScopeLock(&UE::VirtualTexturingStub::Private::GetLock());
+	uint32 Id = UE::VirtualTexturingStub::Private::GNextProducerId++;
+	if (Id == 0u)
+	{
+		Id = UE::VirtualTexturingStub::Private::GNextProducerId++;
+	}
+	UE::VirtualTexturingStub::Private::GetProducers().Add(Id, Producer);
+	return FVirtualTextureProducerHandle(Id);
+#endif
 }
 
 void FRendererModule::ReleaseVirtualTextureProducer(const FVirtualTextureProducerHandle& Handle)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().ReleaseProducer(Handle);
+#else
+	if (Handle.IsValid())
+	{
+		IVirtualTexture* Producer = nullptr;
+		{
+			FScopeLock ScopeLock(&UE::VirtualTexturingStub::Private::GetLock());
+			UE::VirtualTexturingStub::Private::GetProducers().RemoveAndCopyValue(Handle.PackedValue, Producer);
+		}
+		delete Producer;
+	}
+#endif
 }
 
 void FRendererModule::ReleaseVirtualTexturePendingResources()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().ReleasePendingResources();
+#endif
 }
 
 void FRendererModule::AddVirtualTextureProducerDestroyedCallback(const FVirtualTextureProducerHandle& Handle, FVTProducerDestroyedFunction* Function, void* Baton)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().AddProducerDestroyedCallback(Handle, Function, Baton);
+#endif
 }
 
 uint32 FRendererModule::RemoveAllVirtualTextureProducerDestroyedCallbacks(const void* Baton)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	return FVirtualTextureSystem::Get().RemoveAllProducerDestroyedCallbacks(Baton);
+#else
+	return 0;
+#endif
 }
 
 void FRendererModule::RequestVirtualTextureTiles(const FVector2D& InScreenSpaceSize, int32 InMipLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().RequestTiles(InScreenSpaceSize, InMipLevel);
+#endif
 }
 
 void FRendererModule::RequestVirtualTextureTiles(const FMaterialRenderProxy* InMaterialRenderProxy, const FVector2D& InScreenSpaceSize, ERHIFeatureLevel::Type InFeatureLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().RequestTiles(InMaterialRenderProxy, InScreenSpaceSize, InFeatureLevel);
+#endif
 }
 
 void FRendererModule::RequestVirtualTextureTiles(IAllocatedVirtualTexture* AllocatedVT, const FVector2D& InScreenSpaceSize, const FVector2D& InViewportPosition, const FVector2D& InViewportSize, const FVector2D& InUV0, const FVector2D& InUV1, int32 InMipLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().RequestTiles(AllocatedVT, InScreenSpaceSize, InViewportPosition, InViewportSize, InUV0, InUV1, InMipLevel);
+#endif
 }
 
 IVirtualTexture* FRendererModule::FindProducer(const FVirtualTextureProducerHandle& Handle)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (FVirtualTextureProducer* Producer = FVirtualTextureSystem::Get().FindProducer(Handle))
 	{
 		return Producer->GetVirtualTexture();
 	}
-
+#endif
 	return nullptr;
 }
 
 void FRendererModule::LoadPendingVirtualTextureTiles(FRHICommandListImmediate& RHICmdList, ERHIFeatureLevel::Type FeatureLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FRDGBuilder GraphBuilder(RHICmdList);
 	FVirtualTextureSystem::Get().LoadPendingTiles(GraphBuilder, FeatureLevel);
 	GraphBuilder.Execute();
+#endif
 }
 
 void FRendererModule::LockVirtualTextureTiles(FVirtualTextureProducerHandle ProducerHandle, int32 InMipLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().SetMipLevelToLock(ProducerHandle, InMipLevel);
+#endif
 }
 
 void FRendererModule::SetVirtualTextureRequestRecordBuffer(uint64 Handle)
 {
-#if WITH_EDITOR
+#if WITH_EDITOR && (!defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING)
 	FVirtualTextureSystem::Get().SetRequestRecordBuffer(Handle);
 #endif
 }
 
 uint64 FRendererModule::GetVirtualTextureRequestRecordBuffer(TMap<uint64, uint32>& OutRequestData)
 {
-#if WITH_EDITOR
+#if WITH_EDITOR && (!defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING)
 	return FVirtualTextureSystem::Get().GetRequestRecordBuffer(OutRequestData);
 #else
 	return (uint64)-1;
@@ -6052,7 +6145,7 @@ uint64 FRendererModule::GetVirtualTextureRequestRecordBuffer(TMap<uint64, uint32
 
 void FRendererModule::PackVirtualTextureRequestsToStream(TMap<uint64, uint32> const& InPageRequests, TArray<uint32>& OutRequestStream)
 {
-#if WITH_EDITOR
+#if WITH_EDITOR && (!defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING)
 	FVirtualTextureSystem::PackRequestsToStream(InPageRequests, OutRequestStream);
 #else
 	OutRequestStream.Reset();
@@ -6061,16 +6154,21 @@ void FRendererModule::PackVirtualTextureRequestsToStream(TMap<uint64, uint32> co
 
 void FRendererModule::RequestVirtualTextureTiles(TArray<uint32>&& InRequestStream, FIntPoint const& InCaptureResolution)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().RequestRecordedTiles(MoveTemp(InRequestStream), InCaptureResolution);
+#endif
 }
 
 void FRendererModule::FlushVirtualTextureCache()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().FlushCache();
+#endif
 }
 
 void FRendererModule::FlushVirtualTextureCache(IAllocatedVirtualTexture* AllocatedVT, const FVector2f& InUV0, const FVector2f& InUV1)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (AllocatedVT != nullptr)
 	{
 		const uint32 NumLayers = AllocatedVT->GetNumTextureLayers();
@@ -6088,15 +6186,18 @@ void FRendererModule::FlushVirtualTextureCache(IAllocatedVirtualTexture* Allocat
 			FVirtualTextureSystem::Get().FlushCache(AllocatedVT->GetProducerHandle(LayerIndex), SpaceID, TextureRect, MaxLevel, MaxAgeToKeepMapped, EVTInvalidatePriority::Normal);
 		}
 	}
+#endif
 }
 
 void FRendererModule::SyncVirtualTextureUpdates(FRHICommandListImmediate& RHICmdList, ERHIFeatureLevel::Type FeatureLevel)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FRDGBuilder GraphBuilder(RHICmdList);
 	FVirtualTextureUpdateSettings Settings;
 	Settings.EnableThrottling(false);
 	FVirtualTextureSystem::Get().Update(GraphBuilder, FeatureLevel, nullptr, Settings);
 	GraphBuilder.Execute();
+#endif
 }
 
 uint64 FRendererModule::GetNaniteRequestRecordBuffer(TMap<uint64, uint32>& OutPageRequests)

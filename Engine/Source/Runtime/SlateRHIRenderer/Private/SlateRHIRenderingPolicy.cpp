@@ -1230,7 +1230,11 @@ FSlateRenderBatchOp* CreateSlateRenderBatchOp(
 
 				if (UTexture* TextureObj = TextureObjectResource->GetTextureObject())
 				{
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 					bIsVirtualTexture = TextureObj->IsCurrentlyVirtualTextured();
+#else
+					bIsVirtualTexture = false;
+#endif
 
 					if (TextureObj->CompressionSettings == TC_Alpha)
 					{
@@ -1294,7 +1298,11 @@ FSlateRenderBatchOp* CreateSlateRenderBatchOp(
 					TextureResource = TextureObj->GetResource();
 
 					Filter = GetSamplerFilter(Inputs.TextureLODGroups, TextureObj);
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 					bIsVirtualTexture = TextureObj->IsCurrentlyVirtualTextured();
+#else
+					bIsVirtualTexture = false;
+#endif
 				}
 			}
 			else

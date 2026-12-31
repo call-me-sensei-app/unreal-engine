@@ -12,6 +12,7 @@
 
 #include "CoreMinimal.h"
 #include "GlobalShader.h"
+#include "RenderUtils.h"
 #include "ShaderSymbolExport.h"
 #include "Interfaces/ITargetPlatform.h"
 #include "Interfaces/ITargetPlatformManagerModule.h"
@@ -175,6 +176,7 @@ FShader* FGlobalShaderTypeCompiler::FinishCompileShader(const FGlobalShaderType*
 FString GetGlobalShaderMapKeyString(const FGlobalShaderMapId& ShaderMapId, EShaderPlatform Platform, TArray<FShaderTypeDependency> const& Dependencies)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(GetGlobalShaderMapKeyString);
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(ShaderMapId.GetIniPlatformName());
 	FName Format = LegacyShaderPlatformToShaderFormat(Platform);
 	FString ShaderMapKeyString = Format.ToString() + TEXT("_") + FString(FString::FromInt(GetTargetPlatformManagerRef().ShaderFormatVersion(Format))) + TEXT("_");
 	ShaderMapAppendKeyString(Platform, ShaderMapKeyString);

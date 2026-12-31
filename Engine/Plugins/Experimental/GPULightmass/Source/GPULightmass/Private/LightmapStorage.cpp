@@ -216,17 +216,27 @@ void CreateLightmapPreviewVirtualTexture(FLightmapRenderStateRef LightmapRenderS
 	{
 		IAllocatedVirtualTexture* AllocatedVT = LightmapRenderState->LightmapPreviewVirtualTexture->AllocatedVT;
 
-		check(AllocatedVT);
-
-		AllocatedVT->GetPackedPageTableUniform(&LightmapRenderState->LightmapVTPackedPageTableUniform[0]);
-		uint32 NumLightmapVTLayers = AllocatedVT->GetNumTextureLayers();
-		for (uint32 LayerIndex = 0u; LayerIndex < NumLightmapVTLayers; ++LayerIndex)
+		if (AllocatedVT != nullptr)
 		{
-			AllocatedVT->GetPackedUniform(&LightmapRenderState->LightmapVTPackedUniform[LayerIndex], LayerIndex);
+			AllocatedVT->GetPackedPageTableUniform(&LightmapRenderState->LightmapVTPackedPageTableUniform[0]);
+			uint32 NumLightmapVTLayers = AllocatedVT->GetNumTextureLayers();
+			for (uint32 LayerIndex = 0u; LayerIndex < NumLightmapVTLayers; ++LayerIndex)
+			{
+				AllocatedVT->GetPackedUniform(&LightmapRenderState->LightmapVTPackedUniform[LayerIndex], LayerIndex);
+			}
+			for (uint32 LayerIndex = NumLightmapVTLayers; LayerIndex < 5u; ++LayerIndex)
+			{
+				LightmapRenderState->LightmapVTPackedUniform[LayerIndex] = FUintVector4(ForceInitToZero);
+			}
 		}
-		for (uint32 LayerIndex = NumLightmapVTLayers; LayerIndex < 5u; ++LayerIndex)
+		else
 		{
-			LightmapRenderState->LightmapVTPackedUniform[LayerIndex] = FUintVector4(ForceInitToZero);
+			LightmapRenderState->LightmapVTPackedPageTableUniform[0] = FUintVector4(ForceInitToZero);
+			LightmapRenderState->LightmapVTPackedPageTableUniform[1] = FUintVector4(ForceInitToZero);
+			for (uint32 LayerIndex = 0u; LayerIndex < 5u; ++LayerIndex)
+			{
+				LightmapRenderState->LightmapVTPackedUniform[LayerIndex] = FUintVector4(ForceInitToZero);
+			}
 		}
 	}
 				

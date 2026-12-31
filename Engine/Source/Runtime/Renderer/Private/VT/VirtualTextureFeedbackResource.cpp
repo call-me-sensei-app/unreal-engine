@@ -144,6 +144,9 @@ void FVirtualTextureFeedbackBufferResource::End(FRDGBuilder& GraphBuilder)
 
 	// If there are no allocated VTs then we can assume that no GPU feedback was generated.
 	// So early out here to avoid paying any GPU cost compacting the empty feedback buffer.
+#if defined(UE_COMPILE_VIRTUAL_TEXTURING) && !UE_COMPILE_VIRTUAL_TEXTURING
+	return;
+#else
 	if (!FVirtualTextureSystem::Get().HasAllocatedVirtualTextures())
 	{
 		return;
@@ -285,6 +288,7 @@ void FVirtualTextureFeedbackBufferResource::End(FRDGBuilder& GraphBuilder)
 	CompactedDesc.bPageAndCount = true;
 
 	SubmitVirtualTextureFeedbackBuffer(GraphBuilder, CompactedFeedbackBuffer, CompactedDesc);
+#endif
 }
 
 FRDGBuffer* FVirtualTextureFeedbackBufferResource::ResolveExtendedDebugBuffer(FRDGBuilder& GraphBuilder)

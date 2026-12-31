@@ -36,7 +36,15 @@ FAutoConsoleVariableRef CVarVolumetricFogVoxelizationShowOnlyPassIndex(
 
 static bool DoesPlatformSupportVolumetricFogVoxelization(const FStaticShaderPlatform Platform)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::VolumetricFog))
+	{
+		return false;
+	}
 	return RHISupportsGeometryShaders(Platform) || RHISupportsVertexShaderLayer(Platform) || VolumetricFogWritesOneSlicePerPass(Platform);
+#endif
 }
 
 static void SetVoxelizationOneSlicePerPassDefine(const FStaticShaderPlatform Platform, FShaderCompilerEnvironment& OutEnvironment)
@@ -262,8 +270,16 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumeVS<VMode_Primitive_Sphere>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizeVS"),SF_Vertex); 
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumeVS<VMode_Object_Box>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizeVS"),SF_Vertex); 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 class FVoxelizeVolumeGS : public FMeshMaterialShader
 {
@@ -337,8 +353,16 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumeGS<VMode_Primitive_Sphere>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizeGS"),SF_Geometry); 
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumeGS<VMode_Object_Box>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizeGS"),SF_Geometry); 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 class FVoxelizeVolumePS : public FMeshMaterialShader
 {
@@ -394,8 +418,16 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumePS<VMode_Primitive_Sphere>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizePS"),SF_Pixel); 
 IMPLEMENT_MATERIAL_SHADER_TYPE(template<>,TVoxelizeVolumePS<VMode_Object_Box>,TEXT("/Engine/Private/VolumetricFogVoxelization.usf"),TEXT("VoxelizePS"),SF_Pixel);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 class FVoxelizeVolumeMeshProcessor : public FMeshPassProcessor
 {

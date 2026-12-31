@@ -6844,7 +6844,10 @@ void APlayerController::ClientAckTimeDilation_Implementation(float TimeDilation,
 {
 	if (UWorld* World = GetWorld())
 	{
-		World->GetPhysicsScene()->SetNetworkDeltaTimeScale(TimeDilation);
+		if (FPhysScene* PhysScene = World->GetPhysicsScene())
+		{
+			PhysScene->SetNetworkDeltaTimeScale(TimeDilation);
+		}
 	}
 }
 

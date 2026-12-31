@@ -73,6 +73,11 @@ public:
 	END_SHADER_PARAMETER_STRUCT()
 };
 
+#if defined(UE_COMPILE_LENS_FLARE) && !UE_COMPILE_LENS_FLARE
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FLensFlareBlurVS, "/Engine/Private/PostProcessLensFlares.usf", "LensFlareBlurVS", SF_Vertex);
 
 class FLensFlareBlurPS : public FLensFlareShader
@@ -120,6 +125,9 @@ class FLensFlareCopyBloomPS : public FLensFlareShader
 };
 
 IMPLEMENT_GLOBAL_SHADER(FLensFlareCopyBloomPS, "/Engine/Private/PostProcessLensFlares.usf", "LensFlareCopyBloomPS", SF_Pixel);
+#if defined(UE_COMPILE_LENS_FLARE) && !UE_COMPILE_LENS_FLARE
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 } //!namespace
 
 ELensFlareQuality GetLensFlareQuality()
@@ -144,13 +152,20 @@ public:
 	}
 };
 
+#if !defined(UE_COMPILE_LENS_FLARE) || UE_COMPILE_LENS_FLARE
 FLensFlareTransitionBuffer* GLensFlareTransitionBuffer = new TGlobalResource<FLensFlareTransitionBuffer, FRenderResource::EInitPhase::Pre>;
+#else
+FLensFlareTransitionBuffer* GLensFlareTransitionBuffer = nullptr;
+#endif
 
 FScreenPassTexture AddLensFlaresPass(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
 	const FLensFlareInputs& Inputs)
 {
+#if defined(UE_COMPILE_LENS_FLARE) && !UE_COMPILE_LENS_FLARE
+	return FScreenPassTexture();
+#else
 	check(Inputs.Flare.IsValid());
 	check(Inputs.Bloom.IsValid());
 	check(Inputs.BokehShapeTexture);
@@ -383,10 +398,18 @@ FScreenPassTexture AddLensFlaresPass(
 	}
 
 	return FScreenPassTexture(LensFlareTexture, OutputViewRect);
+#endif
 }
 
 bool IsLensFlaresEnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_LENS_FLARE) && !UE_COMPILE_LENS_FLARE
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LensFlare))
+	{
+		return false;
+	}
 	const ELensFlareQuality LensFlareQuality = GetLensFlareQuality();
 
 	const FPostProcessSettings& Settings = View.FinalPostProcessSettings;
@@ -395,6 +418,7 @@ bool IsLensFlaresEnabled(const FViewInfo& View)
 		!Settings.LensFlareTint.IsAlmostBlack() &&
 		Settings.LensFlareBokehSize > SMALL_NUMBER &&
 		Settings.LensFlareIntensity > SMALL_NUMBER);
+#endif
 }
 
 FScreenPassTexture AddLensFlaresPass(
@@ -404,6 +428,9 @@ FScreenPassTexture AddLensFlaresPass(
 	FScreenPassTextureSlice QualitySceneDownsample,
 	FScreenPassTextureSlice DefaultSceneDownsample)
 {
+#if defined(UE_COMPILE_LENS_FLARE) && !UE_COMPILE_LENS_FLARE
+	return Bloom;
+#else
 	ensure(IsLensFlaresEnabled(View));
 
 	const FPostProcessSettings& Settings = View.FinalPostProcessSettings;
@@ -451,4 +478,5 @@ FScreenPassTexture AddLensFlaresPass(
 	}
 
 	return AddLensFlaresPass(GraphBuilder, View, LensFlareInputs);
+#endif
 }

@@ -1078,17 +1078,23 @@ namespace UnrealBuildTool
 			}
 		}
 
-		// Function that will load makefile and check if it is valid. (First round of targets will have their makefiles loaded in parallel with other work)
-		private static (TargetMakefile? makefile, bool ranPrebuildScripts) LoadMakefile(FileReference location, TargetDescriptor descriptor, ISourceFileWorkingSet workingSet, ILogger logger)
+		// Deserialize makefile from disk without executing PreBuildScripts yet so AutoTrim state validation
+		// runs AFTER target rules evaluation and BEFORE any cached custom pre-build steps can execute.
+		private static TargetMakefile? LoadRawMakefile(FileReference location, TargetDescriptor descriptor, ILogger logger)
 		{
 			string? ReasonNotLoaded;
 			TargetMakefile? makefile = TargetMakefile.Load(location, descriptor.ProjectFile, descriptor.Platform, descriptor.AdditionalArguments.GetRawArray(), logger, out ReasonNotLoaded);
 			if (makefile == null)
 			{
 				logger.LogInformation("Creating makefile for {DescriptorName} ({ReasonNotLoaded})", descriptor.Name, ReasonNotLoaded);
-				return (null, false);
+				return null;
 			}
+			return makefile;
+		}
 
+		// Execute cached pre-build scripts and validate source-file freshness for a makefile whose AutoTrim state matched.
+		private static (TargetMakefile? makefile, bool ranPrebuildScripts) ValidateLoadedMakefile(TargetMakefile makefile, TargetDescriptor descriptor, ISourceFileWorkingSet workingSet, ILogger logger)
+		{
 			// Execute the scripts.
 			EngineBuildLock.CheckCustomSteps(makefile.PreBuildScripts);
 			Utils.ExecuteCustomBuildSteps(makefile.PreBuildScripts, logger);
@@ -1139,10 +1145,10 @@ namespace UnrealBuildTool
 				UEBuildTarget[] buildTargets = new UEBuildTarget[descriptorCount];
 				IReadOnlyList<FileReference>[] manifestFileNames = new IReadOnlyList<FileReference>[descriptorCount];
 
-				// Start loading unique makefiles
+				// Start loading unique makefiles (raw deserialization only; pre-build scripts run only after rules + AutoTrim state validation)
 				// Note, there are (very) rare instances of this being the wrong makefile
 				// and that is when target rules change name of target. so there is a tiny chance we will waste some time loading a makefile that is not being used
-				Dictionary<FileReference, Task<(TargetMakefile?, bool)>> preLoadedMakefiles = [];
+				Dictionary<FileReference, Task<TargetMakefile?>> preLoadedMakefiles = [];
 				if (buildConfiguration.bUseUBTMakefiles && buildConfiguration.bParallelMakefileGeneration) // Only preload if parallel is enabled to prevent workingSet from being called from multiple threads
 				{
 					for (int index = 0; index != descriptorCount; ++index)
@@ -1151,7 +1157,7 @@ namespace UnrealBuildTool
 						FileReference makefileLocation = TargetMakefile.GetLocation(descriptor.ProjectFile, descriptor.Name, descriptor.Platform, descriptor.Architectures, descriptor.Configuration, descriptor.IntermediateEnvironment);
 						if (!preLoadedMakefiles.ContainsKey(makefileLocation))
 						{
-							preLoadedMakefiles.Add(makefileLocation, Task.Run(() => { return LoadMakefile(makefileLocation, descriptor, workingSet, logger); }));
+							preLoadedMakefiles.Add(makefileLocation, Task.Run(() => { return LoadRawMakefile(makefileLocation, descriptor, logger); }));
 						}
 					}
 				}
@@ -1217,6 +1223,17 @@ namespace UnrealBuildTool
 				UEBuildTarget.BuildContext?[] buildContexts = new UEBuildTarget.BuildContext?[descriptorCount];
 				TargetMakefile?[] makefiles = new TargetMakefile?[descriptorCount];
 				TelemetrySpan?[] targetTimelines = new TelemetrySpan?[descriptorCount];
+
+				// Collect every AutoTrim profile updated by ANY target in this batch so sibling targets/configurations
+				// sharing the same AutoProfile also discard makefiles preloaded prior to target rules evaluation!
+				HashSet<FileReference> updatedAutoTrimProfiles = new();
+				for (int index = 0; index != descriptorCount; ++index)
+				{
+					if (buildTargets[index].Rules.bAutoTrimProfileUpdated && buildTargets[index].Rules.AutoTrimProfileFile != null)
+					{
+						updatedAutoTrimProfiles.Add(buildTargets[index].Rules.AutoTrimProfileFile!);
+					}
+				}
 
 				// Will be populated with prebuild targets if there are any
 				List<TargetDescriptor> newDescriptors = [];
@@ -1294,7 +1311,7 @@ namespace UnrealBuildTool
 
 								if (makefileLocation != null)
 								{
-									Task<(TargetMakefile?, bool)>? makefileTask = null;
+									Task<TargetMakefile?>? makefileTask = null;
 									lock (preLoadedMakefiles)
 									{
 										if (preLoadedMakefiles.TryGetValue(makefileLocation, out makefileTask))
@@ -1304,14 +1321,31 @@ namespace UnrealBuildTool
 									}
 									if (makefileTask != null)
 									{
-										(makefile, ranPrebuildScripts) = makefileTask.Result;
+										makefile = makefileTask.Result;
 									}
 									else
 									{
 										// Need to make sure to wait on previous run's makefile
 										lastSaveMakefileTasks.TryRemove(makefileLocation, out Task? lastMakefileSave);
 										lastMakefileSave?.Wait();
-										(makefile, ranPrebuildScripts) = LoadMakefile(makefileLocation, descriptor, workingSet, logger);
+										makefile = LoadRawMakefile(makefileLocation, descriptor, logger);
+									}
+									if (makefile != null)
+									{
+										TargetMakefile loadedMakefile = makefile;
+										bool bAutoTrimStale = targetRules.bAutoTrimProfileUpdated
+											|| (targetRules.AutoTrimProfileFile != null && updatedAutoTrimProfiles.Contains(targetRules.AutoTrimProfileFile))
+											|| !String.Equals(loadedMakefile.AutoTrimEffectiveState, targetRules.AutoTrimEffectiveState, StringComparison.Ordinal)
+											|| (targetRules.AutoTrimProfileFile != null && FileReference.Exists(targetRules.AutoTrimProfileFile) && FileReference.GetLastWriteTimeUtc(targetRules.AutoTrimProfileFile) > loadedMakefile.CreateTimeUtc);
+										if (bAutoTrimStale)
+										{
+											logger.LogInformation("Invalidating cached makefile for {Target} because AutoTrim state/profile changed during target rules evaluation.", targetRules.Name);
+											makefile = null;
+										}
+										else
+										{
+											(makefile, ranPrebuildScripts) = ValidateLoadedMakefile(loadedMakefile, descriptor, workingSet, logger);
+										}
 									}
 								}
 
@@ -1522,7 +1556,7 @@ namespace UnrealBuildTool
 				outTargetsPasses.Insert(0, outTargets);
 
 				// In the very rare scenario we preload the wrong makefiles we want to make sure to wait for them in case there are prebuildtargets that use them
-				foreach (Task<(TargetMakefile?, bool)> task in preLoadedMakefiles.Values)
+				foreach (Task<TargetMakefile?> task in preLoadedMakefiles.Values)
 				{
 					task?.Wait();
 				}

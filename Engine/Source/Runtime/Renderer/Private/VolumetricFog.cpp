@@ -392,7 +392,15 @@ public:
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FVolumetricFogMaterialSetupCS, "/Engine/Private/VolumetricFog.usf", "MaterialSetupCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 /** Vertex shader used to write to a range of slices of a 3d volume texture. */
 class FWriteToBoundingSphereVS : public FGlobalShader
@@ -418,7 +426,15 @@ class FWriteToBoundingSphereVS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FWriteToBoundingSphereVS, "/Engine/Private/VolumetricFog.usf", "WriteToBoundingSphereVS", SF_Vertex);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 BEGIN_SHADER_PARAMETER_STRUCT(FInjectShadowedLocalLightCommonParameters, )
 	SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
@@ -559,7 +575,15 @@ class FInjectShadowedLocalLightPS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FInjectShadowedLocalLightPS, "/Engine/Private/VolumetricFog.usf", "InjectShadowedLocalLightPS", SF_Pixel);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 static bool ShouldInjectRayTracedLights(EShaderPlatform ShaderPlatform)
 {
@@ -625,7 +649,15 @@ class FInjectShadowedLocalLightRGS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FInjectShadowedLocalLightRGS, "/Engine/Private/VolumetricFog.usf", "InjectShadowedLocalLightRGS", SF_RayGen);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 class FRayTraceDirectionalLightVolumeShadowMapRGS : public FGlobalShader
 {
@@ -667,7 +699,15 @@ class FRayTraceDirectionalLightVolumeShadowMapRGS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FRayTraceDirectionalLightVolumeShadowMapRGS, "/Engine/Private/VolumetricFog.usf", "InjectShadowedDirectionalLightRGS", SF_RayGen);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 static void RenderRaytracedDirectionalShadowVolume(
 	FRDGBuilder& GraphBuilder,
@@ -1484,7 +1524,15 @@ class FVolumetricFogLightScatteringCS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FVolumetricFogLightScatteringCS, "/Engine/Private/VolumetricFog.usf", "LightScatteringCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 uint32 VolumetricFogIntegrationGroupSize = 8;
 
@@ -1510,10 +1558,21 @@ class FVolumetricFogFinalIntegrationCS : public FGlobalShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FVolumetricFogFinalIntegrationCS, "/Engine/Private/VolumetricFog.usf", "FinalIntegrationCS", SF_Compute);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 bool ShouldRenderVolumetricFog(const FScene* Scene, const FSceneViewFamily& ViewFamily)
 {
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+	return false;
+#else
 	return ShouldRenderFog(ViewFamily)
 		&& Scene
 		&& GVolumetricFog
@@ -1523,7 +1582,9 @@ bool ShouldRenderVolumetricFog(const FScene* Scene, const FSceneViewFamily& View
 		&& Scene->ExponentialFogs[0].VolumetricFogDistance > 0
 		// The mobile tier of the reduced web shader set has no volumetric fog (r.Shaders.WebReducedGlobalShaders); answering here keeps
 		// the view's volumetric fog distance at 0 too, so height fog covers the whole view
-		&& !IsWebMobileReducedGlobalShaderPlatform(Scene->GetShaderPlatform());
+		&& !IsWebMobileReducedGlobalShaderPlatform(Scene->GetShaderPlatform())
+		&& !IsShaderFeatureDisabledForTarget(Scene->GetShaderPlatform(), UE::ShaderFeatureMask::VolumetricFog);
+#endif
 }
 
 FVector GetVolumetricFogGridZParams(float VolumetricFogStartDistance, float NearPlane, float FarPlane, int32 GridSizeZ)

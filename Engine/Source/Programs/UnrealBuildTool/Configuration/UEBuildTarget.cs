@@ -2899,6 +2899,21 @@ namespace UnrealBuildTool
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMegaLights", Rules.bCompileMegaLights ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileSubstrate", Rules.bCompileSubstrate ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHeterogeneousVolumes", Rules.bCompileHeterogeneousVolumes ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileAnimGraphRuntime", Rules.bCompileAnimGraphRuntime ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompilePNG", Rules.bCompilePNG ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileIris", Rules.bCompileIris ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileAudioMixer", Rules.bCompileAudioMixer ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileLandscape", Rules.bCompileLandscape ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileTypedElements", Rules.bCompileTypedElements ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompilePhysicsSimulation", Rules.bCompilePhysicsSimulation ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileLensFlare", Rules.bCompileLensFlare ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMotionBlur", Rules.bCompileMotionBlur ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileDepthOfField", Rules.bCompileDepthOfField ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVolumetricClouds", Rules.bCompileVolumetricClouds ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileVolumetricFog", Rules.bCompileVolumetricFog ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileSkyAtmosphere", Rules.bCompileSkyAtmosphere ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompilePlanarReflections", Rules.bCompilePlanarReflections ? "true" : "false"));
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileSSR", Rules.bCompileSSR ? "true" : "false"));
 				bool bIsLibraryTarget = (Rules.Platform == UnrealTargetPlatform.IOS && Rules.IOSPlatform.bBuildAsLibrary)
 					|| (Rules.Platform == UnrealTargetPlatform.Android && Rules.AndroidPlatform.bBuildAsLibrary)
 					|| Rules.bShouldCompileAsDLL;
@@ -3113,6 +3128,7 @@ namespace UnrealBuildTool
 				Rules.ConfigValueTracker, bDeployAfterCompile, UbtPlugins?.ToArray(), EnabledUbtPlugins?.ToArray(),
 				EnabledUhtPlugins?.ToArray());
 			Makefile.IsTestTarget = Rules.IsTestTarget;
+			Makefile.AutoTrimEffectiveState = Rules.AutoTrimEffectiveState;
 
 			// Get diagnostic info to be printed before each build
 			TargetToolChain.GetVersionInfo(Makefile.Diagnostics);
@@ -7265,6 +7281,21 @@ namespace UnrealBuildTool
 			if (!Rules.bCompileMegaLights) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MEGALIGHTS=0"); }
 			if (!Rules.bCompileSubstrate) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_SUBSTRATE=0"); }
 			if (!Rules.bCompileHeterogeneousVolumes) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_HETEROGENEOUS_VOLUMES=0"); }
+			if (!Rules.bCompileAnimGraphRuntime) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_ANIM_GRAPH_RUNTIME=0"); }
+			if (!Rules.bCompilePNG) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_PNG=0"); }
+			if (!Rules.bCompileIris) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_IRIS=0"); }
+			if (!Rules.bCompileAudioMixer) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_AUDIO_MIXER=0"); }
+			if (!Rules.bCompileLandscape) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LANDSCAPE=0"); }
+			if (!Rules.bCompileTypedElements) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_TYPED_ELEMENTS=0"); }
+			if (!Rules.bCompilePhysicsSimulation) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_PHYSICS_SIMULATION=0"); }
+			if (!Rules.bCompileLensFlare) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_LENS_FLARE=0"); }
+			if (!Rules.bCompileMotionBlur) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_MOTION_BLUR=0"); }
+			if (!Rules.bCompileDepthOfField) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_DEPTH_OF_FIELD=0"); }
+			if (!Rules.bCompileVolumetricClouds) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VOLUMETRIC_CLOUDS=0"); }
+			if (!Rules.bCompileVolumetricFog) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_VOLUMETRIC_FOG=0"); }
+			if (!Rules.bCompileSkyAtmosphere) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_SKY_ATMOSPHERE=0"); }
+			if (!Rules.bCompilePlanarReflections) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_PLANAR_REFLECTIONS=0"); }
+			if (!Rules.bCompileSSR) { GlobalCompileEnvironment.Definitions.Add("UE_COMPILE_SSR=0"); }
 
 			GlobalCompileEnvironment.Definitions.Add(String.Format("UE_FNAME_OUTLINE_NUMBER={0}", Rules.bFNameOutlineNumber ? 1 : 0));
 

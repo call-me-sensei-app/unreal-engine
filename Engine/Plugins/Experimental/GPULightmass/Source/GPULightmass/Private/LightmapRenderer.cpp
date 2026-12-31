@@ -3756,6 +3756,11 @@ void FLightmapRenderer::BackgroundTick(FRHICommandListImmediate& RHICmdList)
 						continue;
 					}
 
+					if (!Lightmap->LightmapPreviewVirtualTexture)
+					{
+						continue;
+					}
+
 					bool bAnyTileSelected = false;
 
 					for (int32 Y = 0; Y < Lightmap->GetPaddedSizeInTiles().Y; Y++)

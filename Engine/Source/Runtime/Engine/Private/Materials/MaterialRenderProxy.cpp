@@ -505,9 +505,11 @@ void FMaterialRenderProxy::EvaluateUniformExpressions(FRHICommandListBase& RHICm
 		const FMaterialCacheTagStack& Stack = UniformExpressionSet.MaterialCacheTagStacks[TagIndex];
 
 		// Subscribe to tag changes which require rebinding
-		IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-		TagProvider->AddTagSceneInvalidationCallback(Stack.TagGuid, &OnTagChangedCB, const_cast<FMaterialRenderProxy*>(this));
-		bHasMaterialCacheCallbacks = true;
+		if (IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider())
+		{
+			TagProvider->AddTagSceneInvalidationCallback(Stack.TagGuid, &OnTagChangedCB, const_cast<FMaterialRenderProxy*>(this));
+			bHasMaterialCacheCallbacks = true;
+		}
 	}
 
 	for (int32 VTCIndex = 0; VTCIndex < UniformExpressionSet.UniformTextureCollectionParameters.Num(); ++VTCIndex)
@@ -714,8 +716,10 @@ void FMaterialRenderProxy::InvalidateUniformExpressionCache(bool bRecreateUnifor
 
 	if (bHasMaterialCacheCallbacks)
 	{
-		IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-		TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		if (IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider())
+		{
+			TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		}
 		bHasMaterialCacheCallbacks = false;
 	}
 
@@ -792,8 +796,10 @@ FMaterialRenderProxy::~FMaterialRenderProxy()
 
 	if (bHasMaterialCacheCallbacks)
 	{
-		IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-		TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		if (IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider())
+		{
+			TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		}
 		bHasMaterialCacheCallbacks = false;
 	}
 
@@ -861,8 +867,10 @@ void FMaterialRenderProxy::ReleaseResource()
 
 	if (bHasMaterialCacheCallbacks)
 	{
-		IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-		TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		if (IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider())
+		{
+			TagProvider->RemoveTagSceneInvalidationCallbacks(this);
+		}
 		bHasMaterialCacheCallbacks = false;
 	}
 }

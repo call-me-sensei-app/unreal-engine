@@ -87,6 +87,9 @@ void RegisterEngineSMInstanceElements()
 
 void RegisterEngineElements()
 {
+#if defined(UE_COMPILE_TYPED_ELEMENTS) && !UE_COMPILE_TYPED_ELEMENTS
+	return;
+#else
 	// Ensure the framework and base interfaces are also loaded
 	FModuleManager::Get().LoadModuleChecked("TypedElementFramework");
 	FModuleManager::Get().LoadModuleChecked("TypedElementRuntime");
@@ -101,4 +104,5 @@ void RegisterEngineElements()
 	GetDefault<UEngineElementsLibrary>();
 
 	OnRegisterEngineElementsDelegate.Broadcast();
+#endif
 }

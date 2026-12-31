@@ -59,7 +59,10 @@ FLightmapPreviewVirtualTexture::FLightmapPreviewVirtualTexture(FLightmapRenderSt
 		}
 
 		AllocatedVT = GetRendererModule().AllocateVirtualTexture(Desc);
-		ensure(AllocatedVT->GetVirtualAddress() != ~0u);
+		if (AllocatedVT != nullptr)
+		{
+			ensure(AllocatedVT->GetVirtualAddress() != ~0u);
+		}
 	}
 }
 

@@ -276,13 +276,203 @@ def inspect_uasset_runtime_symbols(path: Path) -> Tuple[Set[str], Set[str], Set[
 _PLUGIN_INDEX_CACHE: Dict[str, dict] = {}
 
 
+_ALL_UBT_CONFIGS = ("Debug", "DebugGame", "Development", "Test", "Shipping")
+
+
+def _extract_opt_str_list(obj: dict, *keys: str) -> Optional[List[str]]:
+    """Returns None if none of the keys are present as a list, or the exact list (preserving explicitly empty [])."""
+    for k in keys:
+        if k in obj and isinstance(obj[k], list):
+            return [str(x) for x in obj[k] if isinstance(x, str)]
+    return None
+
+
+def _plugin_ref_allowed_configs(ref: dict) -> List[str]:
+    """Returns the subset of UBT target configurations permitted by TargetConfigurationAllowList/DenyList."""
+    cfg_allow = _extract_opt_str_list(ref, "TargetConfigurationAllowList", "WhitelistTargetConfigurations")
+    cfg_deny = _extract_opt_str_list(ref, "TargetConfigurationDenyList", "BlacklistTargetConfigurations")
+    allowed = list(_ALL_UBT_CONFIGS)
+    if cfg_allow is not None and len(cfg_allow) > 0:
+        allow_l = {c.strip().lower() for c in cfg_allow}
+        allowed = [c for c in allowed if c.lower() in allow_l]
+    if cfg_deny is not None and len(cfg_deny) > 0:
+        deny_l = {c.strip().lower() for c in cfg_deny}
+        allowed = [c for c in allowed if c.lower() not in deny_l]
+    return allowed
+
+
+def _plugin_ref_allows_platform(ref: dict, platform: Optional[str], target_type: str = "Game") -> bool:
+    """
+    Matches UBT PluginReferenceDescriptor.IsEnabledForTarget / IsEnabledForPlatform / IsSupportedTargetPlatform
+    (PluginReferenceDescriptor.cs:325-447) across .uproject and .uplugin references.
+    - When Enabled=false, UBT ignores platform/target/config restrictions (line 325).
+    - Enforces target_type (default 'Game' for packaged game targets, rejecting Editor/Client-only or Game-denied refs).
+    - Uses TryGetStringArrayFieldWithDeprecatedFallback priority (PlatformAllowList > WhitelistPlatforms,
+      PlatformDenyList > BlacklistPlatforms) and ordinal platform matching matching C# string[].Contains(Platform.ToString()).
+    - When HasExplicitPlatforms=true, BOTH SupportedTargetPlatforms AND PlatformAllowList must explicitly include platform!
+    """
+    if ref.get("Enabled") is False:
+        return True
+    target_allow = _extract_opt_str_list(ref, "TargetAllowList", "WhitelistTargets")
+    if target_allow is not None and len(target_allow) > 0:
+        if not any(t.strip().lower() == target_type.lower() for t in target_allow):
+            return False
+    target_deny = _extract_opt_str_list(ref, "TargetDenyList", "BlacklistTargets")
+    if target_deny is not None and any(t.strip().lower() == target_type.lower() for t in target_deny):
+        return False
+    if not _plugin_ref_allowed_configs(ref):
+        return False
+    if platform is None:
+        return True
+    plat_str = platform.strip()
+    has_explicit = bool(ref.get("HasExplicitPlatforms", False))
+    # Exact match to PluginReferenceDescriptor.cs:327-328 & 364-447 (ordinal string[].Contains(Platform.ToString()))
+    deny_list = _extract_opt_str_list(ref, "PlatformDenyList", "BlacklistPlatforms")
+    if deny_list is not None and plat_str in deny_list:
+        return False
+
+    stp = _extract_opt_str_list(ref, "SupportedTargetPlatforms")
+    pal = _extract_opt_str_list(ref, "PlatformAllowList", "WhitelistPlatforms")
+    if has_explicit:
+        # PluginReferenceDescriptor.cs:370-375 (IsEnabledForPlatform) AND 439-441 (IsSupportedTargetPlatform) MUST BOTH pass!
+        if stp is None or plat_str not in stp:
+            return False
+        if pal is None or plat_str not in pal:
+            return False
+    else:
+        if stp is not None and len(stp) > 0 and plat_str not in stp:
+            return False
+        if pal is not None and len(pal) > 0 and plat_str not in pal:
+            return False
+    return True
+
+
+def _union_ci(dst: List[str], src: List[str]) -> List[str]:
+    out = list(dst)
+    seen = {x.lower() for x in out}
+    for x in src:
+        if x.lower() not in seen:
+            seen.add(x.lower())
+            out.append(x)
+    return out
+
+
+def _union_ord(dst: List[str], src: List[str]) -> List[str]:
+    out = list(dst)
+    seen = set(out)
+    for x in src:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+_CANON_MOD_HOST_TYPE: Dict[str, str] = {
+    t.lower(): t
+    for t in (
+        "Default", "Runtime", "RuntimeNoCommandlet", "RuntimeAndProgram",
+        "CookedOnly", "UncookedOnly", "Developer", "DeveloperTool",
+        "Editor", "EditorNoCommandlet", "EditorAndProgram",
+        "Program", "ServerOnly", "ClientOnly", "ClientOnlyNoCommandlet", "External",
+    )
+}
+_ALWAYS_NON_GAME_MOD_TYPES = {"Editor", "EditorNoCommandlet", "EditorAndProgram", "UncookedOnly", "Program", "Developer"}
+_GAME_ALL_CFG_MOD_TYPES = {
+    "Runtime", "RuntimeNoCommandlet", "RuntimeAndProgram",
+    "CookedOnly", "ServerOnly", "ClientOnly", "ClientOnlyNoCommandlet",
+}
+_DEV_TOOL_CONFIGS = {"Debug", "DebugGame", "Development"}
+
+
+def _normalize_module_host_type(raw_type: Any) -> str:
+    """Case-insensitive ModuleHostType enum parsing matching ModuleDescriptor.cs:266 & JsonObject.cs:596."""
+    s = str(raw_type if raw_type is not None else "Runtime").strip()
+    if not s:
+        return "Runtime"
+    return _CANON_MOD_HOST_TYPE.get(s.lower(), s)
+
+
+def _discover_rules_files_recursively(root_dir: Path, want_ext: str) -> List[Path]:
+    """
+    Exact recursive rules file discovery matching EpicGames.Build.System.Rules.PopulateRecursively()
+    (Rules.cs:319-428) — respects .build.cs, .uplugin, .csproj, .ubtignore, and __External* boundaries!
+    """
+    out: List[Path] = []
+    if not root_dir.is_dir():
+        return out
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            entries = sorted(cur.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        b_search_sub = True
+        b_is_plugin = False
+        b_is_csproj = False
+        for ent in entries:
+            if not ent.is_file():
+                continue
+            nl = ent.name.lower()
+            if nl.endswith(".build.cs"):
+                if want_ext == ".build.cs":
+                    out.append(ent)
+                b_search_sub = False
+            elif nl.endswith(".target.cs"):
+                if want_ext == ".target.cs":
+                    out.append(ent)
+            elif nl.endswith(".automation.csproj") or nl.endswith(".ubtplugin.csproj"):
+                b_search_sub = False
+            elif nl.endswith(".uplugin"):
+                b_is_plugin = True
+                b_search_sub = False
+            elif nl.endswith(".csproj"):
+                b_is_csproj = True
+            elif ent.name == ".ubtignore":
+                b_search_sub = False
+        if b_is_plugin:
+            for sub_name in ("Source", "Build"):
+                sd = cur / sub_name
+                if sd.is_dir():
+                    stack.append(sd)
+        if not b_search_sub:
+            continue
+        for ent in entries:
+            if not ent.is_dir():
+                continue
+            dn = ent.name
+            if b_is_csproj:
+                if dn in ("bin", "obj"):
+                    continue
+            elif dn.startswith("__External"):
+                continue
+            stack.append(ent)
+    return sorted(out)
+
+
+def _parse_single_module_desc(m: dict) -> dict:
+    return {
+        "Name": m["Name"],
+        "Type": _normalize_module_host_type(m.get("Type", "Runtime")),
+        "PlatformAllowList": _extract_opt_str_list(m, "PlatformAllowList", "WhitelistPlatforms"),
+        "PlatformDenyList": _extract_opt_str_list(m, "PlatformDenyList", "BlacklistPlatforms"),
+        "HasExplicitPlatforms": bool(m.get("HasExplicitPlatforms", False)),
+        "TargetAllowList": _extract_opt_str_list(m, "TargetAllowList", "WhitelistTargets"),
+        "TargetDenyList": _extract_opt_str_list(m, "TargetDenyList", "BlacklistTargets"),
+        "TargetConfigurationAllowList": _extract_opt_str_list(m, "TargetConfigurationAllowList", "WhitelistTargetConfigurations"),
+        "TargetConfigurationDenyList": _extract_opt_str_list(m, "TargetConfigurationDenyList", "BlacklistTargetConfigurations"),
+        "GameTargetAllowList": _extract_opt_str_list(m, "GameTargetAllowList"),
+        "GameTargetDenyList": _extract_opt_str_list(m, "GameTargetDenyList"),
+    }
+
+
 def index_all_plugins(proj_dir: Path) -> dict:
     """
-    Scans Engine/Plugins/**/*.uplugin and <Project>/Plugins/**/*.uplugin once to build:
-      - plugins: name -> {path, isProject, modules: [{Name, Type}], deps: [depName], enabledByDefault}
-      - module_to_plugin: ModuleName -> PluginName
+    Indexes all Engine and Project .uplugin descriptors (module -> plugin name, transitive plugin deps including
+    optional edges, runtime module types, and platform-extension merges matching UBT Plugins.cs:425-677). Cached per project.
     """
-    cache_key = str(proj_dir.resolve())
+    proj_dir = proj_dir.resolve()
+    cache_key = str(proj_dir)
     if cache_key in _PLUGIN_INDEX_CACHE:
         return _PLUGIN_INDEX_CACHE[cache_key]
 
@@ -290,83 +480,271 @@ def index_all_plugins(proj_dir: Path) -> dict:
     module_to_plugin: Dict[str, str] = {}
     module_types: Dict[str, str] = {}
 
-    roots = [
-        (ENGINE_ROOT / "Engine" / "Plugins", False),
-        (proj_dir / "Plugins", True),
+    roots: List[Tuple[Path, bool, Optional[str]]] = [
+        (ENGINE_ROOT / "Engine" / "Plugins", False, None),
+        (proj_dir / "Plugins", True, None),
     ]
-    for root, is_proj in roots:
+    # Also discover platform plugins & extensions (<Engine|Project>/Platforms/<Plat>/Plugins/**/*.uplugin)
+    for base_plat_root, is_proj in ((ENGINE_ROOT / "Engine" / "Platforms", False), (proj_dir / "Platforms", True)):
+        if base_plat_root.is_dir():
+            for psub in sorted(base_plat_root.iterdir()):
+                pl_dir = psub / "Plugins"
+                if pl_dir.is_dir():
+                    roots.append((pl_dir, is_proj, psub.name))
+
+    _non_rt = {"Editor", "EditorNoCommandlet", "EditorAndProgram", "UncookedOnly", "Program", "Developer"}
+    parsed_entries: List[Tuple[Path, bool, Optional[str], Optional[str], str, dict, bool]] = []
+    for root, is_proj, plat_ext in roots:
         if not root.exists():
             continue
+        ext_plat_norm = ("Win64" if plat_ext.lower() == "windows" else plat_ext) if plat_ext else None
         for up in sorted(root.rglob("*.uplugin")):
-            pname = up.stem
             try:
                 raw = parse_jsonc(read_text_safe(up), str(up))
             except SystemExit:
                 continue
-            _non_rt = {"Editor", "EditorNoCommandlet", "UncookedOnly", "Program", "Developer", "DeveloperTool"}
-            mods = []
-            for m in raw.get("Modules", []) or []:
-                if isinstance(m, dict) and isinstance(m.get("Name"), str):
-                    mtype = str(m.get("Type", "Runtime"))
-                    allow_plats = [str(p) for p in (m.get("PlatformAllowList") or m.get("WhitelistPlatforms") or []) if isinstance(p, str)]
-                    deny_plats = [str(p) for p in (m.get("PlatformDenyList") or m.get("BlacklistPlatforms") or []) if isinstance(p, str)]
-                    mods.append({
-                        "Name": m["Name"],
-                        "Type": mtype,
-                        "PlatformAllowList": allow_plats,
-                        "PlatformDenyList": deny_plats,
-                    })
-                    module_to_plugin[m["Name"]] = pname
-                    module_types[m["Name"]] = mtype
-            has_runtime = (not mods) or any(m["Type"] not in _non_rt for m in mods)
-            supported_plats = [str(p) for p in (raw.get("SupportedTargetPlatforms") or raw.get("WhitelistPlatforms") or []) if isinstance(p, str)]
-            deps = []
-            for p in (raw.get("Plugins", []) or []):
-                if not (isinstance(p, dict) and p.get("Enabled", False) and isinstance(p.get("Name"), str)):
-                    continue
-                if p.get("Optional", False):
-                    continue
-                allow = p.get("TargetAllowList")
-                if isinstance(allow, list) and allow and not any(t in ("Game", "Client") for t in allow):
-                    continue
-                deps.append(p["Name"])
-            plugins[pname] = {
-                "path": up,
-                "dir": up.parent,
-                "isProject": is_proj,
-                "modules": mods,
-                "hasRuntime": has_runtime,
-                "supportedPlatforms": supported_plats,
-                "deps": deps,
-                "enabledByDefault": bool(raw.get("EnabledByDefault", False)),
-            }
+            is_ext = bool(raw.get("bIsPluginExtension", False))
+            parsed_entries.append((up, is_proj, plat_ext, ext_plat_norm, up.stem, raw, is_ext))
+
+    def _parse_mods_and_deps(raw: dict) -> Tuple[List[dict], List[dict]]:
+        mods: List[dict] = []
+        for m in raw.get("Modules", []) or []:
+            if isinstance(m, dict) and isinstance(m.get("Name"), str):
+                mods.append(_parse_single_module_desc(m))
+        deps: List[dict] = []
+        for p in (raw.get("Plugins", []) or []):
+            if not (isinstance(p, dict) and isinstance(p.get("Name"), str)):
+                continue
+            # Exact match to PluginReferenceDescriptor.cs:325-348:
+            # - Keep ALL dep entries including Enabled=false (Plugins.cs:585 uses disabled parent to block child re-enable)
+            # - ONLY parse platform/target/config lists when Enabled == true (disabled refs discard restrictions!)
+            # - Normalize deprecated Whitelist/Blacklist fields up front and preserve Optional=true edges.
+            is_dep_enabled = bool(p.get("Enabled", False))
+            deps.append({
+                "Name": p["Name"],
+                "Enabled": is_dep_enabled,
+                "Optional": bool(p.get("Optional", False)),
+                "SupportedTargetPlatforms": _extract_opt_str_list(p, "SupportedTargetPlatforms") if is_dep_enabled else None,
+                "PlatformAllowList": _extract_opt_str_list(p, "PlatformAllowList", "WhitelistPlatforms") if is_dep_enabled else None,
+                "PlatformDenyList": _extract_opt_str_list(p, "PlatformDenyList", "BlacklistPlatforms") if is_dep_enabled else None,
+                "HasExplicitPlatforms": bool(p.get("HasExplicitPlatforms", False)) if is_dep_enabled else False,
+                "TargetAllowList": _extract_opt_str_list(p, "TargetAllowList", "WhitelistTargets") if is_dep_enabled else None,
+                "TargetDenyList": _extract_opt_str_list(p, "TargetDenyList", "BlacklistTargets") if is_dep_enabled else None,
+                "TargetConfigurationAllowList": _extract_opt_str_list(p, "TargetConfigurationAllowList", "WhitelistTargetConfigurations") if is_dep_enabled else None,
+                "TargetConfigurationDenyList": _extract_opt_str_list(p, "TargetConfigurationDenyList", "BlacklistTargetConfigurations") if is_dep_enabled else None,
+            })
+        return mods, deps
+
+    # Pass 1 (Plugins.cs:647-663): register all non-extension parent/standalone plugins first
+    for up, is_proj, plat_ext, ext_plat_norm, pname, raw, is_ext in parsed_entries:
+        if is_ext:
+            continue
+        mods, deps = _parse_mods_and_deps(raw)
+        has_runtime = (not mods) or any(m["Type"] not in _non_rt for m in mods)
+        has_explicit_platforms = bool(raw.get("HasExplicitPlatforms", False))
+        supported_plats = _extract_opt_str_list(raw, "SupportedTargetPlatforms", "WhitelistPlatforms")
+        if ext_plat_norm and supported_plats is None and not has_explicit_platforms:
+            # Standalone platform plugin (e.g. Platforms/Wasm/Plugins/.../WasmDeviceProfileSelector.uplugin)
+            supported_plats = [ext_plat_norm]
+        for m in mods:
+            module_to_plugin[m["Name"]] = pname
+            module_types[m["Name"]] = m["Type"]
+        raw_enabled_by_default = raw.get("EnabledByDefault", None)
+        plugins[pname] = {
+            "name": pname,
+            "path": up,
+            "dir": up.parent,
+            "isProject": is_proj,
+            "platformExtension": plat_ext,
+            "modules": mods,
+            "hasRuntime": has_runtime,
+            "hasExplicitPlatforms": has_explicit_platforms,
+            "supportedPlatforms": supported_plats,
+            "deps": deps,
+            # Preserve tri-state EnabledByDefault (True / False / None) matching Plugins.cs:116-133 IsEnabledByDefault()!
+            "enabledByDefault": bool(raw_enabled_by_default) if isinstance(raw_enabled_by_default, bool) else None,
+            "extraDirs": [],
+        }
+
+    # Pass 2 (Plugins.cs:425-618, 666-669): merge ONLY bIsPluginExtension=true child plugins into matching parents
+    for up, is_proj, plat_ext, ext_plat_norm, pname, raw, is_ext in parsed_entries:
+        if not is_ext:
+            continue
+        if "_" not in pname:
+            continue
+        cand_parent = pname.rsplit("_", 1)[0]
+        merged_parent_key = None
+        for existing_k, existing_info in plugins.items():
+            if existing_k.lower() == cand_parent.lower() and existing_info.get("isProject") == is_proj:
+                merged_parent_key = existing_k
+                break
+        if merged_parent_key is None:
+            continue
+        parent = plugins[merged_parent_key]
+        mods, deps = _parse_mods_and_deps(raw)
+        # Merge SupportedTargetPlatforms (Plugins.cs:470-480)
+        child_sp = _extract_opt_str_list(raw, "SupportedTargetPlatforms", "WhitelistPlatforms")
+        if child_sp is not None:
+            if parent["supportedPlatforms"] is None:
+                parent["supportedPlatforms"] = list(child_sp)
+            else:
+                parent["supportedPlatforms"] = _union_ci(parent["supportedPlatforms"], child_sp)
+        # Merge Modules (Plugins.cs:483-520)
+        for m in mods:
+            module_to_plugin[m["Name"]] = merged_parent_key
+            module_types.setdefault(m["Name"], m["Type"])
+            existing_mod = next(
+                (pm for pm in parent["modules"] if pm["Name"] == m["Name"] and pm["Type"] == m["Type"]),
+                None,
+            )
+            if existing_mod is not None:
+                if m["PlatformAllowList"] is not None:
+                    if existing_mod["PlatformAllowList"] is None:
+                        existing_mod["PlatformAllowList"] = list(m["PlatformAllowList"])
+                    else:
+                        existing_mod["PlatformAllowList"] = _union_ci(existing_mod["PlatformAllowList"], m["PlatformAllowList"])
+                if m["PlatformDenyList"] is not None:
+                    if existing_mod["PlatformDenyList"] is None:
+                        existing_mod["PlatformDenyList"] = list(m["PlatformDenyList"])
+                    else:
+                        existing_mod["PlatformDenyList"] = _union_ci(existing_mod["PlatformDenyList"], m["PlatformDenyList"])
+            else:
+                parent["modules"].append(m)
+                if m["Type"] not in _non_rt:
+                    parent["hasRuntime"] = True
+        # Merge Plugins deps matching UBT Plugins.cs:575-616 verbatim:
+        # - Match by Name (ordinal), including Enabled=false parent entries (never flips parent Enabled or Optional
+        #   and never merges SupportedTargetPlatforms on PluginReferenceDescriptor!)
+        # - Merge PlatformAllowList ONLY when both parent and child have one (ordinal Union);
+        #   merge PlatformDenyList when child has one (ordinal Union). Disabled child entries have None lists!
+        for d in deps:
+            existing_dep = next((pd for pd in parent["deps"] if pd["Name"] == d["Name"]), None)
+            if existing_dep is not None:
+                if existing_dep["PlatformAllowList"] is not None and d["PlatformAllowList"] is not None:
+                    existing_dep["PlatformAllowList"] = _union_ord(existing_dep["PlatformAllowList"], d["PlatformAllowList"])
+                if d["PlatformDenyList"] is not None:
+                    if existing_dep["PlatformDenyList"] is None:
+                        existing_dep["PlatformDenyList"] = list(d["PlatformDenyList"])
+                    else:
+                        existing_dep["PlatformDenyList"] = _union_ord(existing_dep["PlatformDenyList"], d["PlatformDenyList"])
+            else:
+                parent["deps"].append(d)
+        parent["extraDirs"].append((up.parent, ext_plat_norm))
 
     res = {"plugins": plugins, "module_to_plugin": module_to_plugin, "module_types": module_types}
     _PLUGIN_INDEX_CACHE[cache_key] = res
     return res
 
 
-def plugin_supports_platform(info: Optional[dict], platform: str) -> bool:
-    """Returns True when a plugin descriptor has runtime support on the target UBT platform."""
+def plugin_descriptor_supports_platform(info: Optional[dict], platform: str) -> bool:
+    """
+    Plugin-level eligibility matching PluginDescriptor.SupportsTargetPlatform() (PluginDescriptor.cs:780-790).
+    Separate from per-module compilation eligibility so content-bearing / Editor-module / platform-excluded-module
+    plugins still traverse their .uplugin dependencies identically to UEBuildTarget.cs:6469, 6518-6565!
+    """
     if not info:
         return True
     plat_l = platform.strip().lower()
-    supported = info.get("supportedPlatforms") or []
-    if supported and not any(p.strip().lower() == plat_l for p in supported):
+    supported = info.get("supportedPlatforms")
+    has_explicit = bool(info.get("hasExplicitPlatforms", False))
+    if has_explicit:
+        if supported is None or not any(p.strip().lower() == plat_l for p in supported):
+            return False
+    else:
+        if supported is not None and len(supported) > 0 and not any(p.strip().lower() == plat_l for p in supported):
+            return False
+    return True
+
+
+def module_is_compiled_on_platform(
+    m: dict,
+    platform: str,
+    target_type: str = "Game",
+    target_config: Optional[str] = None,
+    target_names: Optional[Set[str]] = None,
+) -> bool:
+    """
+    Per-module compilation eligibility matching ModuleDescriptor.IsCompiledInConfiguration()
+    (ModuleDescriptor.cs:678-814) and TargetRules.bBuildDeveloperTools (TargetRules.cs:1267).
+    """
+    plat_l = platform.strip().lower()
+    allow = m.get("PlatformAllowList")
+    deny = m.get("PlatformDenyList")
+    # ModuleDescriptor.cs:685: non-null PlatformAllowList (even empty []) disallows platforms not listed!
+    if allow is not None and not any(p.strip().lower() == plat_l for p in allow):
         return False
-    _non_rt = {"Editor", "EditorNoCommandlet", "UncookedOnly", "Program", "Developer", "DeveloperTool"}
-    rt_mods = [m for m in (info.get("modules") or []) if m.get("Type") not in _non_rt]
-    if not rt_mods:
-        return bool(info.get("hasRuntime", True))
-    for m in rt_mods:
-        allow = m.get("PlatformAllowList") or []
-        deny = m.get("PlatformDenyList") or []
-        if deny and any(p.strip().lower() == plat_l for p in deny):
-            continue
-        if allow and not any(p.strip().lower() == plat_l for p in allow):
-            continue
+    if deny is not None and any(p.strip().lower() == plat_l for p in deny):
+        return False
+    t_allow = m.get("TargetAllowList")
+    if isinstance(t_allow, list) and len(t_allow) > 0 and not any(t.strip().lower() == target_type.lower() for t in t_allow):
+        return False
+    t_deny = m.get("TargetDenyList")
+    if isinstance(t_deny, list) and any(t.strip().lower() == target_type.lower() for t in t_deny):
+        return False
+    if target_config is not None:
+        cfg_l = target_config.strip().lower()
+        c_allow = m.get("TargetConfigurationAllowList")
+        if isinstance(c_allow, list) and len(c_allow) > 0 and not any(c.strip().lower() == cfg_l for c in c_allow):
+            return False
+        c_deny = m.get("TargetConfigurationDenyList")
+        if isinstance(c_deny, list) and any(c.strip().lower() == cfg_l for c in c_deny):
+            return False
+    if target_type.lower() != "program" and target_names:
+        gt_allow = m.get("GameTargetAllowList")
+        gt_deny = m.get("GameTargetDenyList")
+        if not any(
+            (gt_allow is None or len(gt_allow) == 0 or tn in gt_allow)
+            and (gt_deny is None or tn not in gt_deny)
+            for tn in target_names
+        ):
+            return False
+    mtype = _normalize_module_host_type(m.get("Type", "Runtime"))
+    tt_l = target_type.lower()
+    if tt_l == "game":
+        if mtype in _GAME_ALL_CFG_MOD_TYPES:
+            return True
+        if mtype == "DeveloperTool":
+            # TargetRules.cs:1267: bBuildDeveloperTools defaults to Configuration != Test && Configuration != Shipping
+            return target_config is None or target_config in _DEV_TOOL_CONFIGS
+        return False
+    if mtype in _ALWAYS_NON_GAME_MOD_TYPES:
+        return False
+    return True
+
+
+def module_allowed_configs(
+    m: dict,
+    platform: str,
+    target_type: str = "Game",
+    target_names: Optional[Set[str]] = None,
+) -> List[str]:
+    """Returns the exact UBT configurations in which ModuleDescriptor m is compiled."""
+    return [
+        c for c in _ALL_UBT_CONFIGS
+        if module_is_compiled_on_platform(m, platform, target_type=target_type, target_config=c, target_names=target_names)
+    ]
+
+
+def plugin_supports_platform(
+    info: Optional[dict],
+    platform: str,
+    target_type: str = "Game",
+    target_names: Optional[Set[str]] = None,
+) -> bool:
+    """
+    Returns True when a plugin descriptor has at least one eligible module in any UBT config (or no modules).
+    """
+    if not plugin_descriptor_supports_platform(info, platform):
+        return False
+    if not info:
         return True
-    return False
+    mods = info.get("modules") or []
+    if not mods:
+        return bool(info.get("hasRuntime", True))
+    return any(
+        bool(module_allowed_configs(m, platform, target_type=target_type, target_names=target_names))
+        for m in mods
+    )
 
 
 def expand_transitive_plugins(
@@ -374,25 +752,73 @@ def expand_transitive_plugins(
     disabled_plugins: Set[str],
     pindex: dict,
     platform: Optional[str] = None,
+    include_optional: bool = False,
+    unconditional_configs_only: bool = True,
+    target_config: Optional[str] = None,
+    descriptor_only_eligibility: bool = False,
+    blocked_dep_plugins: Optional[Set[str]] = None,
+    pinned_plugins: Optional[Set[str]] = None,
 ) -> Set[str]:
-    """Computes transitive runtime .uplugin dependency closure starting from seed_plugins (respecting disabled_plugins and platform support)."""
+    """
+    Computes transitive .uplugin dependency closure starting from seed_plugins (case-insensitive like UBT,
+    respecting disabled_plugins for direct seeds, blocked_dep_plugins for TargetRules.ShouldIgnorePluginDependency(),
+    pinned_plugins for explicit ForceIncludePlugins overrides, per-reference platform/target/config lists,
+    optional edges, and plugin eligibility).
+    When descriptor_only_eligibility=True, mirrors UEBuildTarget.cs:6469,6518-6565 by checking ONLY
+    PluginDescriptor.SupportsTargetPlatform() during graph traversal (keeping module eligibility separate!).
+    """
     plugins = pindex["plugins"]
-    out = set(
-        p for p in seed_plugins
-        if p not in disabled_plugins
-        and (p not in plugins or (plugins[p].get("hasRuntime", True) and (platform is None or plugin_supports_platform(plugins[p], platform))))
-    )
+    canon = {k.lower(): k for k in plugins}
+    disabled_lower = {d.lower() for d in disabled_plugins}
+    dep_blocked_lower = disabled_lower if blocked_dep_plugins is None else {d.lower() for d in blocked_dep_plugins}
+    pinned_lower = {p.lower() for p in (pinned_plugins or ())}
+    def _eligible(pinfo: dict) -> bool:
+        if descriptor_only_eligibility:
+            return platform is None or plugin_descriptor_supports_platform(pinfo, platform)
+        return bool(pinfo.get("hasRuntime", True)) and (platform is None or plugin_supports_platform(pinfo, platform))
+    out: Set[str] = set()
+    for raw_p in seed_plugins:
+        p = canon.get(raw_p.lower(), raw_p)
+        is_pinned = p.lower() in pinned_lower
+        if not is_pinned and p.lower() in disabled_lower:
+            continue
+        if not is_pinned and p in plugins and not _eligible(plugins[p]):
+            continue
+        out.add(p)
     queue = list(out)
     while queue:
         cur = queue.pop()
         info = plugins.get(cur)
         if not info:
             continue
-        for dep in info["deps"]:
+        for dep_entry in info["deps"]:
+            if isinstance(dep_entry, dict):
+                if not dep_entry.get("Enabled", True):
+                    continue
+                is_opt_dep = bool(dep_entry.get("Optional", False))
+                if is_opt_dep and not include_optional:
+                    continue
+                if not _plugin_ref_allows_platform(dep_entry, platform):
+                    continue
+                allowed_cfgs = _plugin_ref_allowed_configs(dep_entry)
+                if target_config is not None:
+                    if target_config not in allowed_cfgs:
+                        continue
+                elif unconditional_configs_only and len(allowed_cfgs) < len(_ALL_UBT_CONFIGS):
+                    continue
+                raw_dep = dep_entry["Name"]
+            else:
+                is_opt_dep = False
+                raw_dep = str(dep_entry)
+            dep = canon.get(raw_dep.lower(), raw_dep)
             dep_info = plugins.get(dep)
-            if dep_info and (not dep_info.get("hasRuntime", True) or (platform is not None and not plugin_supports_platform(dep_info, platform))):
+            dep_pinned = dep.lower() in pinned_lower
+            # Never emit a missing optional transitive dependency (UEBuildTarget.cs:6456-6461)
+            if is_opt_dep and dep_info is None:
                 continue
-            if dep not in disabled_plugins and dep not in out:
+            if not dep_pinned and dep_info and not _eligible(dep_info):
+                continue
+            if (dep_pinned or dep.lower() not in dep_blocked_lower) and dep not in out:
                 out.add(dep)
                 queue.append(dep)
     return out
@@ -579,7 +1005,7 @@ FEATURE_RULES = {
     "UI_UMG": {
         "kind": "ubt_only",
         "tier1_effect": "Escalates project to Tier 2 (full UE C++ required for Slate/UMG)",
-        "tier2_effect": "Toggles bCompileFreeType + bCompileHarfBuzz (when I18N_ICU is ON)",
+        "tier2_effect": "Toggles bCompileUMG + bCompileFreeType + bCompileHarfBuzz (when I18N_ICU is ON)",
         "desc": "Slate/UMG widget UI or Canvas/TextRender font rendering + FreeType/HarfBuzz shaping",
         "modules": ["UMG", "Slate", "SlateCore", "CommonUI"],
         "plugins": ["CommonUI"],
@@ -632,8 +1058,8 @@ FEATURE_RULES = {
     "LANDSCAPE": {
         "kind": "ubt_only",
         "tier1_effect": "Escalates project to Tier 2 (full UE C++ required for Landscape/Foliage)",
-        "tier2_effect": "Tier 2 escalation signal only (no UBT flag; Landscape is built into Engine)",
-        "desc": "Terrain Landscape & Foliage streaming (Tier-2 escalation signal)",
+        "tier2_effect": "Toggles bCompileLandscape (prunes Landscape startup load, scene proxy, grass queries & vertex factory)",
+        "desc": "Terrain Landscape & Foliage streaming",
         "modules": ["Landscape", "Foliage"],
         "cpp_patterns": [r'\bALandscape\b', r'\bULandscapeComponent\b'],
         "asset_classes": ["/Script/Landscape.Landscape", "/Script/Landscape"],
@@ -677,12 +1103,219 @@ FEATURE_RULES = {
         "desc": "ICU localization & regex engine (kept ON by default on non-Wasm so DeviceProfile CMP_Regex & HarfBuzz work)",
         "cpp_patterns": [r'\bFInternationalization::Get\s*\(\s*\)\.SetCurrentCulture\b', r'\bFRegexPattern\b', r'\bFRegexMatcher\b'],
     },
+    "CINEMATIC_CAMERA": {
+        "kind": "ubt_only",
+        "tier1_effect": "Escalates project to Tier 2 (full UE C++ required for CinematicCamera)",
+        "tier2_effect": "Toggles bCompileCinematicCamera in Auto<Platform>Minimal.json (also kept ON when SEQUENCER is active)",
+        "desc": "CinematicCamera (ACineCameraActor / UCineCameraComponent / CameraRig)",
+        "modules": ["CinematicCamera"],
+        "cpp_patterns": [r'\bACineCameraActor\b', r'\bUCineCameraComponent\b', r'\bACameraRig_Crane\b', r'\bACameraRig_Rail\b'],
+        "asset_classes": ["/Script/CinematicCamera", "/Script/CinematicCamera.CineCameraActor", "/Script/CinematicCamera.CineCameraComponent"],
+        "asset_pairs": [("/Script/CinematicCamera", "CineCameraComponent"), ("/Script/CinematicCamera", "CineCameraActor")],
+    },
+    # --- Opt-In Desktop Renderer Subsystems (Cross-Platform Tier 2 Dead-Stripping; never escalate Tier 1) ---
+    "NANITE": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileNanite (UE_COMPILE_NANITE=0 dead-strips Nanite renderer passes & TessellationTable.bin)",
+        "desc": "Nanite virtualized micropolygon geometry",
+        "cpp_patterns": [r'\bFNaniteResources\b', r'\bSetAllowNanite\s*\(\s*true\s*\)', r'\bNaniteSettings\.bEnabled\s*=\s*true\b'],
+    },
+    "VIRTUAL_SHADOW_MAPS": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileVirtualShadowMaps (UE_COMPILE_VIRTUAL_SHADOW_MAPS=0 dead-strips VSM passes)",
+        "desc": "Virtual Shadow Maps (VSM; requires Nanite)",
+        "cpp_patterns": [r'\bFVirtualShadowMapArray\b', r'\bFVirtualShadowMapClipmap\b'],
+    },
+    "VIRTUAL_TEXTURING": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileVirtualTexturing (UE_COMPILE_VIRTUAL_TEXTURING=0 dead-strips VT page table/feedback passes)",
+        "desc": "Streaming & Runtime Virtual Texturing (SVT / RVT / VirtualTextureCollection)",
+        "cpp_patterns": [
+            r'\bURuntimeVirtualTexture\b', r'\bURuntimeVirtualTextureComponent\b',
+            r'\bARuntimeVirtualTextureVolume\b', r'\bUVirtualTexture2D\b',
+            r'\bUVirtualTextureCollection\b', r'\bUMaterialCacheVirtualTexture\b',
+            r'\bVirtualTextureStreaming\s*=\s*true\b', r'\bSetVirtualTextureStreaming\s*\(\s*true\s*\)',
+        ],
+        "asset_classes": [
+            "/Script/Engine.RuntimeVirtualTexture", "/Script/Engine.RuntimeVirtualTextureComponent",
+            "/Script/Engine.RuntimeVirtualTextureVolume", "/Script/Engine.VirtualTexture2D",
+            "/Script/Engine.VirtualTextureBuilder", "/Script/Engine.VirtualTextureCollection",
+            "/Script/Engine.MaterialCacheVirtualTexture",
+        ],
+        "asset_pairs": [
+            ("/Script/Engine", "RuntimeVirtualTexture"),
+            ("/Script/Engine", "RuntimeVirtualTextureComponent"),
+            ("/Script/Engine", "VirtualTexture2D"),
+            ("/Script/Engine", "VirtualTextureCollection"),
+            ("/Script/Engine", "MaterialCacheVirtualTexture"),
+        ],
+    },
+    "HAIR_STRANDS": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileHairStrands (UE_COMPILE_HAIR_STRANDS=0 dead-strips Groom/HairStrands passes)",
+        "desc": "Groom / HairStrands simulation & rasterization",
+        "modules": ["HairStrandsCore"],
+        "plugins": ["HairStrands", "HairModelingToolset", "HairCardGenerator"],
+        "cpp_patterns": [r'\bUGroomComponent\b', r'\bUGroomAsset\b', r'\bUGroomBindingAsset\b'],
+        "asset_classes": ["/Script/HairStrandsCore", "/Script/HairStrandsCore.GroomAsset", "/Script/HairStrandsCore.GroomComponent"],
+        "asset_pairs": [("/Script/HairStrandsCore", "GroomComponent"), ("/Script/HairStrandsCore", "GroomAsset")],
+    },
+    "MEGALIGHTS": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileMegaLights (UE_COMPILE_MEGALIGHTS=0 dead-strips MegaLights stochastic lighting passes)",
+        "desc": "MegaLights stochastic direct lighting",
+        "cpp_patterns": [r'\bMegaLights\b'],
+    },
+    "SUBSTRATE": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileSubstrate (UE_COMPILE_SUBSTRATE=0 dead-strips Substrate multi-slab GBuffer passes)",
+        "desc": "Substrate material shading framework",
+        "cpp_patterns": [r'\bFSubstrateMaterial\b', r'\bSubstrate::'],
+    },
+    "HETEROGENEOUS_VOLUMES": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileHeterogeneousVolumes (UE_COMPILE_HETEROGENEOUS_VOLUMES=0 dead-strips volumetric/SVT passes)",
+        "desc": "Heterogeneous Volumes & Sparse Volume Textures (SVT)",
+        "cpp_patterns": [
+            r'\bUHeterogeneousVolumeComponent\b', r'\bAHeterogeneousVolume\b',
+            r'\bUSparseVolumeTexture\b', r'\bUAnimatedSparseVolumeTexture\b',
+        ],
+        "asset_classes": [
+            "/Script/Engine.HeterogeneousVolume", "/Script/Engine.HeterogeneousVolumeComponent",
+            "/Script/Engine.SparseVolumeTexture", "/Script/Engine.AnimatedSparseVolumeTexture",
+        ],
+        "asset_pairs": [("/Script/Engine", "HeterogeneousVolumeComponent"), ("/Script/Engine", "SparseVolumeTexture")],
+    },
+    # --- Modular Engine & PostProcess/Atmosphere Renderer Subsystems (Cross-Platform Opt-In Pruning) ---
+    "ANIM_GRAPH_RUNTIME": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileAnimGraphRuntime (also kept ON whenever SEQUENCER or AnimBlueprints are present)",
+        "desc": "AnimGraphRuntime AnimBlueprint nodes (IK, BlendSpaces, AimOffset, CopyPose, etc.)",
+        "modules": ["AnimGraphRuntime"],
+        "plugins": ["RigVM", "ControlRig"],
+        "cpp_patterns": [r'\bUAnimBlueprint\b', r'\bUAnimBlueprintGeneratedClass\b', r'\bFAnimNode_\w+\b', r'\bUKismetAnimationLibrary\b'],
+        "asset_classes": ["/Script/AnimGraphRuntime", "/Script/Engine.AnimBlueprint", "/Script/Engine.AnimBlueprintGeneratedClass"],
+        "asset_pairs": [("/Script/AnimGraphRuntime", "AnimNode_"), ("/Script/Engine", "AnimBlueprintGeneratedClass")],
+    },
+    "PNG_CODEC": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompilePNG (WITH_UNREALPNG & UElibPNG in ImageWrapper)",
+        "desc": "Runtime PNG decode/encode (libPNG via ImageWrapper)",
+        "cpp_patterns": [r'\bEImageFormat::PNG\b', r'\bFPngImageWrapper\b', r'\bFImageUtils::ImportFileAsTexture2D\b', r'\bFImageUtils::PNGCompressImageArray\b'],
+    },
+    "TYPED_ELEMENTS": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileTypedElements (UE_COMPILE_TYPED_ELEMENTS=0 skips RegisterEngineElements)",
+        "desc": "TypedElementFramework runtime registry & engine element registration",
+        "modules": ["TypedElementFramework", "TypedElementRuntime"],
+        "cpp_patterns": [r'\bUTypedElementRegistry\b', r'\bFTypedElementHandle\b', r'\bUEngineElementsLibrary\b'],
+        "asset_classes": ["/Script/TypedElementFramework", "/Script/TypedElementRuntime"],
+    },
+    "PHYSICS_SIMULATION": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect (use CHAOS_PHYSICS for Tier 1 nano_physics)",
+        "tier2_effect": "Opt-in ForceStrip ONLY: toggles bCompilePhysicsSimulation (UE_COMPILE_PHYSICS_SIMULATION=0 omits FPhysScene creation & collision queries for showcase-only apps)",
+        "desc": "Chaos physics scene simulation & world collision queries (kept ON by default; opt-in ForceStrip for showcase/camera-only apps)",
+    },
+    "LENS_FLARE": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileLensFlare (UE_COMPILE_LENS_FLARE=0 dead-strips LensFlare shaders & passes)",
+        "desc": "Post-process Lens Flares",
+        "cpp_patterns": [r'\bLensFlareIntensity\b', r'\bLensFlareBokehSize\b'],
+        "asset_pairs": [("/Script/Engine", "bOverride_LensFlareIntensity")],
+    },
+    "MOTION_BLUR": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileMotionBlur (UE_COMPILE_MOTION_BLUR=0 dead-strips MotionBlur while keeping TSR velocity)",
+        "desc": "Post-process Motion Blur",
+        "cpp_patterns": [r'\bMotionBlurAmount\b', r'\bMotionBlurMax\b'],
+        "asset_pairs": [("/Script/Engine", "bOverride_MotionBlurAmount")],
+    },
+    "DEPTH_OF_FIELD": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileDepthOfField (UE_COMPILE_DEPTH_OF_FIELD=0 dead-strips Diaphragm & Mobile DOF)",
+        "desc": "Post-process Depth of Field (Diaphragm + Mobile DOF)",
+        "cpp_patterns": [r'\bDepthOfFieldFstop\b', r'\bDepthOfFieldFocalDistance\b', r'\bDiaphragmDOF\b'],
+        "asset_pairs": [("/Script/Engine", "bOverride_DepthOfFieldFocalDistance"), ("/Script/Engine", "bOverride_DepthOfFieldFstop")],
+    },
+    "VOLUMETRIC_CLOUDS": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileVolumetricClouds (UE_COMPILE_VOLUMETRIC_CLOUDS=0 dead-strips VolumetricCloud passes)",
+        "desc": "Volumetric Cloud ray-marching & shadows",
+        "cpp_patterns": [r'\bAVolumetricCloud\b', r'\bUVolumetricCloudComponent\b'],
+        "asset_classes": ["/Script/Engine.VolumetricCloud", "/Script/Engine.VolumetricCloudComponent"],
+        "asset_pairs": [("/Script/Engine", "VolumetricCloudComponent")],
+    },
+    "VOLUMETRIC_FOG": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileVolumetricFog (UE_COMPILE_VOLUMETRIC_FOG=0 dead-strips VolumetricFog froxel passes)",
+        "desc": "Volumetric Fog froxel scattering & voxelization",
+        "cpp_patterns": [r'\bbEnableVolumetricFog\b', r'\bSetVolumetricFog\s*\(\s*true\s*\)'],
+        "asset_pairs": [("/Script/Engine", "bEnableVolumetricFog")],
+    },
+    "SKY_ATMOSPHERE": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileSkyAtmosphere (UE_COMPILE_SKY_ATMOSPHERE=0 dead-strips SkyAtmosphere LUTs & raymarch)",
+        "desc": "Physical SkyAtmosphere scattering",
+        "cpp_patterns": [r'\bASkyAtmosphere\b', r'\bUSkyAtmosphereComponent\b'],
+        "asset_classes": ["/Script/Engine.SkyAtmosphere", "/Script/Engine.SkyAtmosphereComponent"],
+        "asset_pairs": [("/Script/Engine", "SkyAtmosphereComponent")],
+    },
+    "SSR": {
+        "kind": "ubt_only",
+        "escalates_tier2": False,
+        "tier1_effect": "No Tier 1 effect",
+        "tier2_effect": "Toggles bCompileSSR (UE_COMPILE_SSR=0 dead-strips SSR while preserving shared SSGI)",
+        "desc": "Screen Space Reflections (Desktop, Water & Mobile SSR)",
+        "cpp_patterns": [
+            r'\bScreenSpaceReflectionIntensity\s*=\s*(?!0+(?:\.0*)?[fFdD]?\b)[0-9.]',
+            r'\bEReflectionMethod::ScreenSpace\b',
+        ],
+    },
 }
 
 # Capabilities whose ForceInclude actually changes Tier 2 UBT output (used for honest verifier recommendations!)
 TIER2_EFFECTIVE_CAPABILITIES = {
-    "SKINNING", "EMBED_BRIDGE", "NIAGARA_VFX", "NETWORKING", "AUDIO",
-    "SECONDARY_MOTION", "UI_UMG", "SEQUENCER", "NAVMESH", "MEDIA", "VR_XR", "I18N_ICU",
+    "SKINNING", "PLANAR_REFL", "EMBED_BRIDGE", "CHAOS_PHYSICS", "NIAGARA_VFX", "NETWORKING", "AUDIO",
+    "SECONDARY_MOTION", "UI_UMG", "SEQUENCER", "CINEMATIC_CAMERA", "NAVMESH", "LANDSCAPE", "MEDIA", "VR_XR", "I18N_ICU",
+    "NANITE", "VIRTUAL_SHADOW_MAPS", "VIRTUAL_TEXTURING", "HAIR_STRANDS",
+    "MEGALIGHTS", "SUBSTRATE", "HETEROGENEOUS_VOLUMES",
+    "ANIM_GRAPH_RUNTIME", "PNG_CODEC", "TYPED_ELEMENTS", "PHYSICS_SIMULATION",
+    "LENS_FLARE", "MOTION_BLUR", "DEPTH_OF_FIELD",
+    "VOLUMETRIC_CLOUDS", "VOLUMETRIC_FOG", "SKY_ATMOSPHERE", "SSR",
 }
 
 
@@ -783,7 +1416,7 @@ def load_project_config(
     if not cfg["Enabled"]:
         cfg["Mode"] = "off"
 
-    env_mode = (os.environ.get("UE_AUTO_TRIM_MODE") or os.environ.get("UE_WEB_TREE_SHAKE_MODE") or "").strip().lower()
+    env_mode = ((os.environ.get("UE_AUTO_TRIM_MODE") or "").strip() or (os.environ.get("UE_WEB_TREE_SHAKE_MODE") or "").strip()).lower()
     if env_mode:
         cfg["Mode"] = env_mode
 
@@ -830,13 +1463,15 @@ def load_project_config(
 
     for pfield in ("ForceIncludePlugins", "ForceStripPlugins"):
         pnorm = []
+        pseen_lower: Set[str] = set()
         for item in cfg[pfield]:
             nm = item.strip()
             if not nm:
                 continue
             if not re.fullmatch(r'[A-Za-z0-9_.-]+', nm):
                 fail_config(f"Invalid plugin name '{item}' in {pfield}")
-            if nm not in pnorm:
+            if nm.lower() not in pseen_lower:
+                pseen_lower.add(nm.lower())
                 pnorm.append(nm)
         cfg[pfield] = pnorm
 
@@ -844,9 +1479,12 @@ def load_project_config(
     if conflict:
         fail_config(f"Capability listed in both ForceInclude and ForceStrip: {', '.join(sorted(conflict))}")
 
-    pconflict = set(cfg["ForceIncludePlugins"]) & set(cfg["ForceStripPlugins"])
-    if pconflict:
-        fail_config(f"Plugin listed in both ForceIncludePlugins and ForceStripPlugins: {', '.join(sorted(pconflict))}")
+    inc_lower = {p.lower(): p for p in cfg["ForceIncludePlugins"]}
+    strip_lower = {p.lower(): p for p in cfg["ForceStripPlugins"]}
+    pconflict_keys = set(inc_lower.keys()) & set(strip_lower.keys())
+    if pconflict_keys:
+        pconflict = sorted(inc_lower[k] for k in pconflict_keys)
+        fail_config(f"Plugin listed in both ForceIncludePlugins and ForceStripPlugins: {', '.join(pconflict)}")
 
     if cfg["Mode"] == "shared-core":
         bad_strips = [f for f in cfg["ForceStrip"] if FEATURE_RULES[f]["kind"] == "core_define"]
@@ -886,12 +1524,62 @@ def analyze_uproject(
     pindex = index_all_plugins(proj_dir)
 
     evidence: Dict[str, List[dict]] = {k: [] for k in FEATURE_RULES}
+    mandatory_evidence_caps: Set[str] = set()
+    optional_evidence_caps: Set[str] = set()
+    scoped_mandatory_caps: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    scoped_optional_caps: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
     dynamic_load_warnings: List[dict] = []
     tier1_blockers: List[str] = []
     discovered_script_modules: Set[str] = set()
     discovered_build_modules: Set[str] = set()
+    discovered_optional_modules: Set[str] = set()
+    discovered_scoped_mandatory_modules: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    discovered_scoped_optional_modules: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    uses_umg_widgets = False
 
-    def add_ev(feat: str, source: str, detail: str):
+    def add_ev(
+        feat: str,
+        source: str,
+        detail: str,
+        *,
+        optional_only: bool = False,
+        provenance: Optional[str] = None,
+        configs: Optional[List[str]] = None,
+    ):
+        prov = provenance if provenance is not None else ("optional" if optional_only else "mandatory")
+        if prov == "mandatory":
+            mandatory_evidence_caps.add(feat)
+        elif prov == "optional":
+            optional_evidence_caps.add(feat)
+        elif prov == "scoped":
+            for _c in (configs or ()):
+                scoped_mandatory_caps[_c].add(feat)
+        elif prov == "scoped_optional":
+            for _c in (configs or ()):
+                scoped_optional_caps[_c].add(feat)
+        if len(evidence[feat]) < 8:
+            evidence[feat].append({"source": source, "detail": detail})
+
+    def add_ev_cfgs(
+        feat: str,
+        source: str,
+        detail: str,
+        mand_cfgs: Set[str],
+        opt_cfgs: Set[str],
+    ):
+        eff_opt = opt_cfgs - mand_cfgs
+        if not mand_cfgs and not eff_opt:
+            return
+        if len(mand_cfgs) == len(_ALL_UBT_CONFIGS):
+            mandatory_evidence_caps.add(feat)
+        else:
+            for _c in mand_cfgs:
+                scoped_mandatory_caps[_c].add(feat)
+        if len(eff_opt) == len(_ALL_UBT_CONFIGS):
+            optional_evidence_caps.add(feat)
+        else:
+            for _c in eff_opt:
+                scoped_optional_caps[_c].add(feat)
         if len(evidence[feat]) < 8:
             evidence[feat].append({"source": source, "detail": detail})
 
@@ -899,67 +1587,492 @@ def analyze_uproject(
         if reason not in tier1_blockers and len(tier1_blockers) < 16:
             tier1_blockers.append(reason)
 
-    # Identify Editor/Program modules from BOTH .uproject AND project .uplugin descriptors!
-    _NON_RUNTIME_MOD_TYPES = {"Editor", "EditorNoCommandlet", "UncookedOnly", "Program", "Developer", "DeveloperTool"}
-    editor_only_modules = {
-        mod["Name"] for mod in uproj.get("Modules", [])
-        if mod.get("Type") in _NON_RUNTIME_MOD_TYPES
+    # Discover project Game target names recursively matching Rules.PopulateRecursively() (Rules.cs:319-428)
+    # and RulesCompiler.cs:360-388 (including Intermediate/Source!) for GameTargetAllowList/GameTargetDenyList!
+    # Platform & UnrealPlatformGroup memberships match UEBuild*.cs RegisterPlatformWithGroup() verbatim.
+    _PLATFORM_RULE_GROUPS: Dict[str, Tuple[str, ...]] = {
+        "Wasm": (),
+        "Android": ("Android", "ThirtyHz"),
+        "IOS": ("Apple", "IOS"),
+        "Mac": ("Apple", "Desktop", "PosixOS"),
+        "Win64": ("Windows", "Microsoft", "Desktop"),
+        "Linux": ("Linux", "Unix", "Desktop", "PosixOS"),
     }
-    runtime_proj_modules = [
-        mod["Name"] for mod in uproj.get("Modules", [])
-        if mod.get("Type") not in _NON_RUNTIME_MOD_TYPES and isinstance(mod.get("Name"), str)
-    ]
+    plat_ext_names = list(dict.fromkeys([platform] + list(_PLATFORM_RULE_GROUPS.get(platform, ()))))
+    plat_ext_names_lower = {p.lower() for p in plat_ext_names}
+    game_target_names: Set[str] = set()
+    game_target_extra_modules_lower: Set[str] = set()
+    game_target_extra_modules_canon: Dict[str, str] = {}
+    all_discovered_target_files: List[Path] = []
+    for _tdir in [proj_dir / "Source", proj_dir / "Intermediate" / "Source"] + [proj_dir / "Platforms" / pn / "Source" for pn in plat_ext_names]:
+        all_discovered_target_files.extend(_discover_rules_files_recursively(_tdir, ".target.cs"))
+    _extra_mod_re = re.compile(r'ExtraModuleNames\s*(?:\.Add(?:Range)?\s*\(([^;]+)\)|\+=\s*([^;]+))', re.DOTALL)
+    _cs_str_re = re.compile(r'@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\'')
+    for _tf in all_discovered_target_files:
+        _tname = _tf.name[:-len(".target.cs")]
+        _ttxt = strip_comments(read_text_safe(_tf))
+        _ttxt_no_str = _cs_str_re.sub('""', _ttxt)
+        # Match actual TargetType assignments (e.g. Type = TargetType.Editor), never comparisons (Type != TargetType.Editor) or string literals!
+        _assigns_game = bool(re.search(r'(?<![!=<>])\bType\s*=\s*TargetType\.Game\b', _ttxt_no_str))
+        _assigns_non_game = bool(re.search(r'(?<![!=<>])\bType\s*=\s*TargetType\.(?:Editor|Server|Client|Program)\b', _ttxt_no_str))
+        _is_game_target = _assigns_game or (
+            not _assigns_non_game
+            and not (_tname.lower().endswith("editor") or _tname.lower().endswith("server") or _tname.lower().endswith("client"))
+        )
+        if _is_game_target:
+            game_target_names.add(_tname)
+            for _em in _extra_mod_re.finditer(_ttxt):
+                _egrp = _em.group(1) or _em.group(2) or ""
+                for _mn in re.findall(r'"([A-Za-z0-9_]+)"', _egrp):
+                    game_target_extra_modules_lower.add(_mn.lower())
+                    game_target_extra_modules_canon.setdefault(_mn.lower(), _mn)
+    if not game_target_names:
+        game_target_names.add(proj_name)
+
+    # Parse .uproject Modules with full UBT ModuleDescriptor eligibility (handles DeveloperTool, EditorAndProgram, platform/target/config lists!)
+    _NON_RUNTIME_MOD_TYPES = _ALWAYS_NON_GAME_MOD_TYPES
+    uproj_parsed_modules: Dict[str, dict] = {}
+    editor_only_modules: Set[str] = set()
+    runtime_proj_modules: List[str] = []
+    for mod in uproj.get("Modules", []) or []:
+        if not (isinstance(mod, dict) and isinstance(mod.get("Name"), str)):
+            continue
+        pm = _parse_single_module_desc(mod)
+        uproj_parsed_modules[pm["Name"].lower()] = pm
+        _mcfgs = module_allowed_configs(pm, platform, target_type="Game", target_names=game_target_names)
+        if _mcfgs or pm["Name"].lower() in game_target_extra_modules_lower:
+            runtime_proj_modules.append(pm["Name"])
+        else:
+            editor_only_modules.add(pm["Name"])
+    # Union explicit Game Target.cs ExtraModuleNames (UEBuildTarget.cs:5585) into runtime project modules
+    # even when absent from .uproject Modules or restricted by a ModuleDescriptor allow/deny list!
+    _rt_proj_lower = {m.lower() for m in runtime_proj_modules}
+    for _eml, _em_canon in sorted(game_target_extra_modules_canon.items()):
+        if _eml not in _rt_proj_lower:
+            runtime_proj_modules.append(_em_canon)
+            _rt_proj_lower.add(_eml)
     if runtime_proj_modules:
         add_blocker(f"Runtime C++ project module(s): {', '.join(runtime_proj_modules)}")
 
-    # Layer 1: .uproject Plugins (respecting Enabled: false!) + Transitive .uplugin Closure
-    explicit_enabled_plugins = {pl["Name"] for pl in uproj.get("Plugins", []) if pl.get("Enabled", False)}
-    explicit_disabled_plugins = {pl["Name"] for pl in uproj.get("Plugins", []) if not pl.get("Enabled", True)}
+    # Layer 1: Resolve base TrimProfile policy, explicit ForceIncludePlugins / ForceStripPlugins pins,
+    # and .uproject Plugins BEFORE source/content root construction so pins & disabled-dependency policy apply uniformly!
+    canon_plugin_map = {k.lower(): k for k in pindex["plugins"]}
+    def _canon_plugin(name: str) -> str:
+        return canon_plugin_map.get(name.lower(), name)
 
-    # Also auto-include project plugins under <Project>/Plugins unless explicitly disabled in .uproject
-    project_plugin_seeds = set(explicit_enabled_plugins)
-    for pname, info in pindex["plugins"].items():
-        if info["isProject"] and pname not in explicit_disabled_plugins:
-            project_plugin_seeds.add(pname)
+    base_prof = cfg.get("TrackABaseProfile") or DEFAULT_BASE_PROFILES.get(platform, "WebLowSpecAndroid")
+    _bp_path_early = resolve_base_profile_path(proj_dir, base_prof)
+    _bp_data_early = parse_jsonc(read_text_safe(_bp_path_early), str(_bp_path_early))
+
+    force_include_plugins_canon: Set[str] = {_canon_plugin(p) for p in cfg.get("ForceIncludePlugins", [])}
+    force_stripped_plugins: Set[str] = {_canon_plugin(p) for p in cfg.get("ForceStripPlugins", [])}
+    for cap in cfg.get("ForceStrip", []):
+        force_stripped_plugins |= {_canon_plugin(p) for p in FEATURE_RULES[cap].get("plugins", [])}
+    force_stripped_plugins -= force_include_plugins_canon
+
+    # Resolve raw per-config bDisabledPluginsOverrideDependencies, base DisablePlugins, and base Enable/OptionalPlugins
+    # matching TargetRules.Trim.cs:353-361, 435-452 and UEBuildTarget.cs:6188-6275!
+    override_deps_by_cfg: Dict[str, bool] = {}
+    base_disable_raw_by_cfg: Dict[str, Set[str]] = {}
+    base_enable_raw_by_cfg: Dict[str, Set[str]] = {}
+    base_optional_raw_by_cfg: Dict[str, Set[str]] = {}
+    _bp_plat_early = _bp_data_early.get("Platforms", {}).get(platform) if isinstance(_bp_data_early.get("Platforms"), dict) else None
+    for _c in _ALL_UBT_CONFIGS:
+        _ov = False
+        _dis_bp: Set[str] = set()
+        _en_bp: Set[str] = set()
+        _opt_bp: Set[str] = set()
+        for _sec in (
+            _bp_data_early,
+            _bp_plat_early if isinstance(_bp_plat_early, dict) else None,
+            _bp_data_early.get(_c) if isinstance(_bp_data_early.get(_c), dict) else None,
+            _bp_plat_early.get(_c) if isinstance(_bp_plat_early, dict) and isinstance(_bp_plat_early.get(_c), dict) else None,
+        ):
+            if not isinstance(_sec, dict):
+                continue
+            if isinstance(_sec.get("bDisabledPluginsOverrideDependencies"), bool):
+                _ov = _sec["bDisabledPluginsOverrideDependencies"]
+            if isinstance(_sec.get("DisablePlugins"), list):
+                for _dp in _sec["DisablePlugins"]:
+                    if isinstance(_dp, str):
+                        _dis_bp.add(_canon_plugin(_dp))
+            if isinstance(_sec.get("EnablePlugins"), list):
+                for _ep in _sec["EnablePlugins"]:
+                    if isinstance(_ep, str):
+                        _en_bp.add(_canon_plugin(_ep))
+            if isinstance(_sec.get("OptionalPlugins"), list):
+                for _op in _sec["OptionalPlugins"]:
+                    if isinstance(_op, str):
+                        _opt_bp.add(_canon_plugin(_op))
+        override_deps_by_cfg[_c] = _ov
+        base_disable_raw_by_cfg[_c] = _dis_bp
+        base_enable_raw_by_cfg[_c] = _en_bp
+        base_optional_raw_by_cfg[_c] = _opt_bp
+
+    uproject_listed_plugins: Set[str] = set()
+    explicit_enabled_plugins: Set[str] = set()
+    explicit_optional_plugins: Set[str] = set()
+    explicit_disabled_plugins: Set[str] = set()
+    # Config-scoped plugin references (e.g. TargetConfigurationDenyList: ["Shipping"]) never become unconditional root EnablePlugins!
+    config_scoped_mandatory: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    config_scoped_optional: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    for pl in uproj.get("Plugins", []):
+        if not (isinstance(pl, dict) and isinstance(pl.get("Name"), str)):
+            continue
+        cp = _canon_plugin(pl["Name"])
+        uproject_listed_plugins.add(cp)
+        if not pl.get("Enabled", False):
+            # PluginReferenceDescriptor.cs:325: Enabled=false disables unconditionally (platform/target fields ignored)
+            explicit_disabled_plugins.add(cp)
+            continue
+        if not _plugin_ref_allows_platform(pl, platform):
+            continue
+        allowed_cfgs = _plugin_ref_allowed_configs(pl)
+        if not allowed_cfgs:
+            continue
+        is_opt = bool(pl.get("Optional", False))
+        if len(allowed_cfgs) == len(_ALL_UBT_CONFIGS):
+            if is_opt:
+                explicit_optional_plugins.add(cp)
+            else:
+                explicit_enabled_plugins.add(cp)
+        else:
+            for c in allowed_cfgs:
+                if is_opt:
+                    config_scoped_optional[c].add(cp)
+                else:
+                    config_scoped_mandatory[c].add(cp)
+
+    # Apply explicit ForceIncludePlugins pin precedence BEFORE exclusion tracking, dependency expansion, and source/content scanning!
+    explicit_disabled_plugins -= force_include_plugins_canon
+    explicit_enabled_plugins |= (force_include_plugins_canon - force_stripped_plugins)
+
+    # Preserve explicit .uproject exclusions even when platform/target/config intersection yields ZERO allowed configs!
+    uproject_excluded_plugins: Set[str] = set(explicit_disabled_plugins)
+    for _up_pl in uproject_listed_plugins:
+        if (
+            _up_pl not in explicit_enabled_plugins
+            and _up_pl not in explicit_optional_plugins
+            and _up_pl not in force_include_plugins_canon
+            and not any(_up_pl in config_scoped_mandatory[c] or _up_pl in config_scoped_optional[c] for c in _ALL_UBT_CONFIGS)
+        ):
+            uproject_excluded_plugins.add(_up_pl)
+
+    # Compute effective base DisablePlugins AFTER .uproject optionality conversion & config pruning!
+    # An inherited root EnablePlugins entry that .uproject converts to OptionalPlugins (or excludes / scopes out of _c)
+    # no longer occupies mandatory EnablePlugins in _c, so DisablePlugins in _c takes exact UBT precedence (UEBuildTarget.cs:6188-6216)!
+    _base_removable_cap_plugins = {
+        "ACLPlugin", "Niagara", "ChaosCloth", "OnlineSubsystem", "OnlineSubsystemUtils",
+        "AndroidMedia", "AndroidMoviePlayer", "AvfMedia", "AppleMoviePlayer", "WmfMedia", "GameplayStateTree",
+    }
+    _uproj_scoped_any: Set[str] = set()
+    _uproj_opt_all_orig: Set[str] = set(explicit_optional_plugins)
+    for _c in _ALL_UBT_CONFIGS:
+        _uproj_scoped_any |= config_scoped_mandatory[_c] | config_scoped_optional[_c]
+        _uproj_opt_all_orig |= config_scoped_optional[_c]
+    plugins_map = pindex["plugins"]
+    effective_seed_disabled: Set[str] = (explicit_disabled_plugins | force_stripped_plugins) - force_include_plugins_canon
+
+    # Auto-include project plugins under <Project>/Plugins ONLY when not explicitly listed in .uproject
+    # AND IsEnabledByDefault() is true (matching Plugins.cs:116-133) AND not disabled by explicit/base DisablePlugins (UEBuildTarget.cs:6198,6258)!
+    default_enabled_project_plugins: Set[str] = set()
+    all_config_scoped_seeds: Set[str] = set()
+    for _c in _ALL_UBT_CONFIGS:
+        all_config_scoped_seeds |= config_scoped_mandatory[_c] | config_scoped_optional[_c]
+    for pname, info in plugins_map.items():
+        if (
+            info["isProject"]
+            and info.get("enabledByDefault") is not False
+            and pname not in uproject_listed_plugins
+            and pname not in effective_seed_disabled
+        ):
+            default_enabled_project_plugins.add(pname)
             for m in info["modules"]:
-                if m["Type"] in _NON_RUNTIME_MOD_TYPES:
+                if not module_allowed_configs(m, platform, target_type="Game", target_names=game_target_names):
+                    editor_only_modules.add(m["Name"])
+        elif info["isProject"] and (pname in explicit_enabled_plugins or pname in explicit_optional_plugins or pname in all_config_scoped_seeds):
+            for m in info["modules"]:
+                if not module_allowed_configs(m, platform, target_type="Game", target_names=game_target_names):
                     editor_only_modules.add(m["Name"])
 
-    enabled_plugins = expand_transitive_plugins(project_plugin_seeds, explicit_disabled_plugins, pindex, platform=platform)
+    # Compute exact per-config base DisablePlugins + project/uproject/pinned plugin expansion with 2-pass monotonic fixed-point
+    # so even transitive optional dependencies that demote a base EnablePlugins entry into OptionalPlugins converge identically to UBT!
+    _demoted_opt_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    base_disable_plugins_by_cfg: Dict[str, Set[str]] = {}
+    seed_disabled_by_cfg: Dict[str, Set[str]] = {}
+    dep_blocked_by_cfg: Dict[str, Set[str]] = {}
+    _proj_mand_by_cfg: Dict[str, Set[str]] = {}
+    _proj_opt_by_cfg: Dict[str, Set[str]] = {}
+    _missing_scoped_mand_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    _missing_scoped_opt_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    for _fp_iter in range(2):
+        for _c in _ALL_UBT_CONFIGS:
+            _eff_base_mand_c = {
+                _ep for _ep in base_enable_raw_by_cfg[_c]
+                if _ep not in force_stripped_plugins
+                and _ep not in _base_removable_cap_plugins
+                and _ep not in uproject_excluded_plugins
+                and _ep not in explicit_optional_plugins
+                and _ep not in config_scoped_optional[_c]
+                and _ep not in _demoted_opt_by_cfg[_c]
+                and not (
+                    _ep in _uproj_scoped_any
+                    and _ep not in explicit_enabled_plugins
+                    and _ep not in config_scoped_mandatory[_c]
+                )
+            }
+            base_disable_plugins_by_cfg[_c] = base_disable_raw_by_cfg[_c] - force_include_plugins_canon - _eff_base_mand_c
+            seed_disabled_by_cfg[_c] = (explicit_disabled_plugins | force_stripped_plugins | base_disable_plugins_by_cfg[_c]) - force_include_plugins_canon
+            if override_deps_by_cfg[_c]:
+                dep_blocked_by_cfg[_c] = (explicit_disabled_plugins | force_stripped_plugins | base_disable_plugins_by_cfg[_c]) - force_include_plugins_canon
+            else:
+                dep_blocked_by_cfg[_c] = set()
+        for _c in _ALL_UBT_CONFIGS:
+            _sd_c = seed_disabled_by_cfg[_c]
+            _db_c = dep_blocked_by_cfg[_c]
+            _m_seeds_c = (
+                (explicit_enabled_plugins | config_scoped_mandatory[_c] | default_enabled_project_plugins)
+                - _sd_c
+            ) | (force_include_plugins_canon - force_stripped_plugins)
+            _o_seeds_c = {
+                p for p in (explicit_optional_plugins | config_scoped_optional[_c])
+                if p in plugins_map and p not in _sd_c
+            }
+            _m_exp_c = expand_transitive_plugins(
+                _m_seeds_c, _sd_c, pindex, platform=platform,
+                include_optional=False, target_config=_c, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_c, pinned_plugins=force_include_plugins_canon,
+            )
+            _all_exp_c = expand_transitive_plugins(
+                _m_seeds_c | _o_seeds_c, _sd_c, pindex, platform=platform,
+                include_optional=True, target_config=_c, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_c, pinned_plugins=force_include_plugins_canon,
+            )
+            _proj_mand_by_cfg[_c] = _m_exp_c
+            _proj_opt_by_cfg[_c] = _all_exp_c - _m_exp_c
+            _missing_scoped_mand_by_cfg[_c] = (config_scoped_mandatory[_c] - set(plugins_map.keys())) - _sd_c
+            _missing_scoped_opt_by_cfg[_c] = (config_scoped_optional[_c] - set(plugins_map.keys())) - _sd_c
+        _any_new_demote = False
+        for _c in _ALL_UBT_CONFIGS:
+            _new_dem_c = (_proj_opt_by_cfg[_c] - _proj_mand_by_cfg[_c]) & base_enable_raw_by_cfg[_c]
+            if not _new_dem_c.issubset(_demoted_opt_by_cfg[_c]):
+                _demoted_opt_by_cfg[_c] |= _new_dem_c
+                _any_new_demote = True
+        if not _any_new_demote:
+            break
+    any_cfg_dep_blocked: Set[str] = set().union(*dep_blocked_by_cfg.values()) if dep_blocked_by_cfg else set()
+    any_cfg_seed_disabled: Set[str] = set().union(*seed_disabled_by_cfg.values()) if seed_disabled_by_cfg else set()
 
-    uproj_deps = {
-        d for mod in uproj.get("Modules", [])
-        if mod.get("Name") not in editor_only_modules
-        for d in mod.get("AdditionalDependencies", [])
+    mandatory_enabled_plugins: Set[str] = set.intersection(*(_proj_mand_by_cfg[_c] for _c in _ALL_UBT_CONFIGS))
+    optional_enabled_plugins: Set[str] = set.intersection(*((_proj_mand_by_cfg[_c] | _proj_opt_by_cfg[_c]) for _c in _ALL_UBT_CONFIGS)) - mandatory_enabled_plugins
+    installed_optional_seeds: Set[str] = {
+        p for p in explicit_optional_plugins
+        if p in plugins_map and p not in any_cfg_seed_disabled
     }
-    discovered_build_modules |= uproj_deps
+    config_scoped_enabled_any: Set[str] = set()
+    for _c in _ALL_UBT_CONFIGS:
+        config_scoped_mandatory[_c] = (_proj_mand_by_cfg[_c] - mandatory_enabled_plugins) | _missing_scoped_mand_by_cfg[_c]
+        config_scoped_optional[_c] = (
+            (_proj_opt_by_cfg[_c] - mandatory_enabled_plugins - optional_enabled_plugins - config_scoped_mandatory[_c])
+            | _missing_scoped_opt_by_cfg[_c]
+            | {
+                p for p in (explicit_optional_plugins - set(plugins_map.keys()))
+                if p not in seed_disabled_by_cfg[_c] and p in any_cfg_seed_disabled
+            }
+        )
+        config_scoped_enabled_any |= {p for p in (_proj_mand_by_cfg[_c] | _proj_opt_by_cfg[_c]) if p in plugins_map} - mandatory_enabled_plugins - optional_enabled_plugins
+
+    # Also resolve surviving non-capability base-profile plugin seeds & their eligible dependencies BEFORE source/content root registration!
+    # Preserves mandatory, optional, and per-config provenance — including original .uproject config-scoped plugins even when
+    # their last eligible configuration was disabled (never leaking inactive scoped plugins into excluded configurations)!
+    _uproj_scoped_only_all = (
+        (
+            {p for _c in _ALL_UBT_CONFIGS for p in (config_scoped_mandatory[_c] | config_scoped_optional[_c])}
+            | _uproj_scoped_any
+        )
+        - mandatory_enabled_plugins
+        - optional_enabled_plugins
+        - force_include_plugins_canon
+    )
+    _base_mand_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    _base_opt_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    if cfg["Mode"] != "off":
+        for _c in _ALL_UBT_CONFIGS:
+            _sd_c = seed_disabled_by_cfg[_c]
+            _db_c = dep_blocked_by_cfg[_c]
+            _bm_seeds_c: Set[str] = set()
+            _bo_seeds_c: Set[str] = set()
+            for _cp in base_enable_raw_by_cfg[_c]:
+                if _cp in _base_removable_cap_plugins or _cp in force_stripped_plugins:
+                    continue
+                if _cp in uproject_excluded_plugins and _cp not in force_include_plugins_canon:
+                    continue
+                if _cp in _uproj_scoped_only_all and _cp not in _proj_mand_by_cfg[_c] and _cp not in _proj_opt_by_cfg[_c]:
+                    continue
+                # Preserve .uproject optionality (e.g. EnhancedInput or ZBridge listed Optional=true in .uproject):
+                # once converted to optional, base DisablePlugins in _c takes precedence over OptionalPlugins (UEBuildTarget.cs:6198-6216)!
+                if _cp in _uproj_opt_all_orig or _cp in optional_enabled_plugins or (_cp in _proj_opt_by_cfg[_c] and _cp not in _proj_mand_by_cfg[_c]):
+                    if _cp not in _sd_c and _cp in plugins_map:
+                        _bo_seeds_c.add(_cp)
+                elif _cp not in _sd_c:
+                    _bm_seeds_c.add(_cp)
+            for _cp in base_optional_raw_by_cfg[_c]:
+                if _cp in _base_removable_cap_plugins or _cp in force_stripped_plugins or _cp in _sd_c:
+                    continue
+                if _cp in uproject_excluded_plugins and _cp not in force_include_plugins_canon:
+                    continue
+                if _cp in _uproj_scoped_only_all and _cp not in _proj_mand_by_cfg[_c] and _cp not in _proj_opt_by_cfg[_c]:
+                    continue
+                if _cp in plugins_map and plugin_descriptor_supports_platform(plugins_map.get(_cp), platform):
+                    _bo_seeds_c.add(_cp)
+            if _bm_seeds_c or _bo_seeds_c:
+                _bm_exp = expand_transitive_plugins(
+                    _bm_seeds_c, force_stripped_plugins, pindex, platform=platform,
+                    include_optional=False, target_config=_c, descriptor_only_eligibility=True,
+                    blocked_dep_plugins=_db_c, pinned_plugins=force_include_plugins_canon,
+                )
+                _ba_exp = expand_transitive_plugins(
+                    _bm_seeds_c | _bo_seeds_c, force_stripped_plugins, pindex, platform=platform,
+                    include_optional=True, target_config=_c, descriptor_only_eligibility=True,
+                    blocked_dep_plugins=_db_c, pinned_plugins=force_include_plugins_canon,
+                )
+                _base_mand_by_cfg[_c] = _bm_exp
+                _base_opt_by_cfg[_c] = _ba_exp - _bm_exp
+
+    active_mand_by_cfg: Dict[str, Set[str]] = {
+        _c: _proj_mand_by_cfg[_c] | _base_mand_by_cfg[_c] for _c in _ALL_UBT_CONFIGS
+    }
+    active_opt_by_cfg: Dict[str, Set[str]] = {
+        _c: (_proj_opt_by_cfg[_c] | _base_opt_by_cfg[_c]) - active_mand_by_cfg[_c] for _c in _ALL_UBT_CONFIGS
+    }
+    enabled_plugins: Set[str] = set()
+    for _c in _ALL_UBT_CONFIGS:
+        enabled_plugins |= active_mand_by_cfg[_c] | active_opt_by_cfg[_c]
+    for pname in enabled_plugins:
+        info = plugins_map.get(pname)
+        if info and info["isProject"]:
+            for m in info["modules"]:
+                if not module_allowed_configs(m, platform, target_type="Game", target_names=game_target_names):
+                    editor_only_modules.add(m["Name"])
+
+    # Honor per-module eligibility on .uproject AdditionalDependencies for ROOT seeding, AND retain ALL
+    # .uproject AdditionalDependencies for hard-dependency traversal (UEBuildTarget.cs:7533: any module UBT
+    # constructs receives its .uproject AdditionalDependencies even if its descriptor has a deny list)!
+    uproj_deps_all: Set[str] = set()
+    uproj_additional_deps_by_mod_lower: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    uproj_all_additional_deps_by_mod_lower: Dict[str, Set[str]] = {}
+    for mod in uproj.get("Modules", []) or []:
+        if not (isinstance(mod, dict) and isinstance(mod.get("Name"), str)):
+            continue
+        _mod_l = mod["Name"].lower()
+        _mdeps = set(mod.get("AdditionalDependencies", []) or [])
+        if not _mdeps:
+            continue
+        uproj_all_additional_deps_by_mod_lower.setdefault(_mod_l, set()).update(_mdeps)
+        _pm = uproj_parsed_modules.get(_mod_l)
+        _mcfgs = set(module_allowed_configs(_pm, platform, target_type="Game", target_names=game_target_names)) if _pm else set()
+        if _mod_l in game_target_extra_modules_lower:
+            _mcfgs |= set(_ALL_UBT_CONFIGS)
+        if not _mcfgs:
+            continue
+        uproj_deps_all |= _mdeps
+        uproj_additional_deps_by_mod_lower[_mod_l] = (_mcfgs, _mdeps)
+        if len(_mcfgs) == len(_ALL_UBT_CONFIGS):
+            discovered_build_modules |= _mdeps
+        else:
+            for _mc in _mcfgs:
+                discovered_scoped_mandatory_modules[_mc] |= _mdeps
+        for feat, rule in FEATURE_RULES.items():
+            for dep in rule.get("modules", []):
+                if dep in _mdeps:
+                    add_ev_cfgs(feat, uproject_path.name, f"AdditionalDependency: {dep}", _mcfgs, set())
+    if "CommonUI" in enabled_plugins or "CommonUI" in uproj_deps_all or "UMG" in uproj_deps_all:
+        uses_umg_widgets = True
     for feat, rule in FEATURE_RULES.items():
         for pl in rule.get("plugins", []):
-            if pl in enabled_plugins:
-                add_ev(feat, uproject_path.name, f"Plugin enabled (direct/transitive): {pl}")
-        for dep in rule.get("modules", []):
-            if dep in uproj_deps:
-                add_ev(feat, uproject_path.name, f"AdditionalDependency: {dep}")
+            _pl_mcfgs = {c for c in _ALL_UBT_CONFIGS if pl in active_mand_by_cfg[c]}
+            _pl_ocfgs = {c for c in _ALL_UBT_CONFIGS if pl in active_opt_by_cfg[c]} - _pl_mcfgs
+            if _pl_mcfgs or _pl_ocfgs:
+                _lbl = (
+                    f"Plugin enabled (direct/transitive): {pl}" if len(_pl_mcfgs) == len(_ALL_UBT_CONFIGS)
+                    else f"Optional plugin enabled: {pl}" if (not _pl_mcfgs and len(_pl_ocfgs) == len(_ALL_UBT_CONFIGS))
+                    else f"Config-scoped plugin enabled (mand={','.join(sorted(_pl_mcfgs)) or '-'}, opt={','.join(sorted(_pl_ocfgs)) or '-'}): {pl}"
+                )
+                add_ev_cfgs(feat, uproject_path.name, _lbl, _pl_mcfgs, _pl_ocfgs)
 
-    # Collect runtime Source & Content roots (project + platform extensions + ONLY enabled project Plugins!)
-    source_roots = [proj_dir / "Source", proj_dir / "Platforms" / platform / "Source"]
-    content_roots = [proj_dir / "Content"]
+    # Collect runtime Source & Content roots with FULL dual provenance (mand_cfgs, opt_cfgs) + module descriptor maps!
+    # Deduplicating by path merges provenance sets instead of discarding optional configs when mandatory configs also exist.
+    _src_root_entries: Dict[Path, Dict[str, Any]] = {}
+    _cnt_root_entries: Dict[Path, Dict[str, Any]] = {}
+    def _register_src_root(root_path: Path, mand_cfgs: Set[str], opt_cfgs: Set[str], mods_map: Dict[str, dict], is_plugin_root: bool):
+        entry = _src_root_entries.get(root_path)
+        if entry is None:
+            _src_root_entries[root_path] = {
+                "mand": set(mand_cfgs),
+                "opt": set(opt_cfgs),
+                "mods": dict(mods_map),
+                "is_plugin": is_plugin_root,
+            }
+        else:
+            entry["mand"] |= mand_cfgs
+            entry["opt"] |= opt_cfgs
+            entry["mods"].update(mods_map)
+            entry["is_plugin"] = entry["is_plugin"] and is_plugin_root
+
+    def _register_cnt_root(root_path: Path, mand_cfgs: Set[str], opt_cfgs: Set[str]):
+        entry = _cnt_root_entries.get(root_path)
+        if entry is None:
+            _cnt_root_entries[root_path] = {"mand": set(mand_cfgs), "opt": set(opt_cfgs)}
+        else:
+            entry["mand"] |= mand_cfgs
+            entry["opt"] |= opt_cfgs
+
+    _all_cfgs_set = set(_ALL_UBT_CONFIGS)
+    _register_src_root(proj_dir / "Source", _all_cfgs_set, set(), uproj_parsed_modules, False)
+    if (proj_dir / "Intermediate" / "Source").is_dir():
+        _register_src_root(proj_dir / "Intermediate" / "Source", _all_cfgs_set, set(), uproj_parsed_modules, False)
+    _register_cnt_root(proj_dir / "Content", _all_cfgs_set, set())
+    for pn in plat_ext_names:
+        _register_src_root(proj_dir / "Platforms" / pn / "Source", _all_cfgs_set, set(), uproj_parsed_modules, False)
+        _register_cnt_root(proj_dir / "Platforms" / pn / "Content", _all_cfgs_set, set())
+
+    _scanned_proj_plugin_cfgs: Dict[str, Tuple[Set[str], Set[str]]] = {}
     for pname in sorted(enabled_plugins):
-        info = pindex["plugins"].get(pname)
+        info = plugins_map.get(pname)
         if not info or not info["isProject"]:
             continue
-        pdir = info["dir"]
-        if (pdir / "Source").exists():
-            source_roots.append(pdir / "Source")
-        if (pdir / "Content").exists():
-            content_roots.append(pdir / "Content")
+        p_mand_cfgs = {c for c in _ALL_UBT_CONFIGS if pname in active_mand_by_cfg[c]}
+        p_opt_cfgs = {c for c in _ALL_UBT_CONFIGS if pname in active_opt_by_cfg[c]} - p_mand_cfgs
+        if not p_mand_cfgs and not p_opt_cfgs:
+            continue
+        _scanned_proj_plugin_cfgs[pname] = (set(p_mand_cfgs), set(p_opt_cfgs))
+        p_mods_map = {m["Name"].lower(): m for m in info.get("modules", []) if isinstance(m.get("Name"), str)}
+        pdirs_for_scan = [Path(info["dir"])]
+        for ed_entry in info.get("extraDirs", []):
+            ed_path, ed_plat = ed_entry if isinstance(ed_entry, tuple) else (ed_entry, None)
+            if ed_plat is None or ed_plat.lower() in plat_ext_names_lower:
+                pdirs_for_scan.append(Path(ed_path))
+        for pdir in pdirs_for_scan:
+            if (pdir / "Source").exists():
+                _register_src_root(pdir / "Source", p_mand_cfgs, p_opt_cfgs, p_mods_map, True)
+            if (pdir / "Content").exists():
+                _register_cnt_root(pdir / "Content", p_mand_cfgs, p_opt_cfgs)
 
-    runtime_mod_names_lower = {m.lower() for m in runtime_proj_modules}
+    source_roots: List[Tuple[Path, Set[str], Set[str], Dict[str, dict], bool]] = [
+        (rp, ent["mand"], ent["opt"] - ent["mand"], ent["mods"], ent["is_plugin"])
+        for rp, ent in _src_root_entries.items()
+    ]
+    content_roots: List[Tuple[Path, Set[str], Set[str]]] = [
+        (rp, ent["mand"], ent["opt"] - ent["mand"])
+        for rp, ent in _cnt_root_entries.items()
+    ]
+
+    runtime_mod_names_lower = {m.lower() for m in runtime_proj_modules} | set(game_target_extra_modules_lower)
     for pname in enabled_plugins:
         info = pindex["plugins"].get(pname)
         if info and info["isProject"]:
             for m in info["modules"]:
-                if m["Type"] not in _NON_RUNTIME_MOD_TYPES:
+                if module_allowed_configs(m, platform, target_type="Game", target_names=game_target_names):
                     runtime_mod_names_lower.add(m["Name"].lower())
 
     def is_editor_path(p: Path) -> bool:
@@ -983,47 +2096,2817 @@ def analyze_uproject(
                     return True
         return False
 
-    # Layer 2: Runtime *.Build.cs Module Dependencies (matches Public/PrivateDependencyModuleNames, DynamicallyLoaded, +=, [...], etc.)
+    # Layer 2: Discover ALL *.Build.cs module rules matching Rules.PopulateRecursively() (Rules.cs:319-428),
+    # associate platform/platform-group ModuleRules subclasses matching RulesAssembly.cs:514-605,
+    # seed eligible descriptor modules, and recursively propagate provenance to referenced helper modules
+    # (including AdditionalDependencies, AddEngineThirdPartyPrivate{Static,Dynamic}Dependencies, and
+    # hard module references traversing disabled project plugins without activating them)
+    # while keeping genuinely unreferenced helpers and foreign-platform subclasses excluded!
     dep_block_re = re.compile(
         r'(?:(?:Public|Private)(?:Dependency|IncludePath)ModuleNames'
         r'|DynamicallyLoadedModuleNames|CircularlyReferencedDependentModules)'
-        r'\s*(?:\.Add(?:Range)?\s*\(([^;]+)\)|\+=\s*([^;]+))',
+        r'\s*(?:\.Add(?:Range)?\s*\(([^;]+)\)|\+=\s*([^;]+))'
+        r'|AddEngineThirdPartyPrivate(?:Static|Dynamic)Dependencies\s*\(([^;]+)\)',
         re.DOTALL,
     )
-    for sroot in source_roots:
-        if not sroot.exists():
-            continue
-        for bcs in sorted(sroot.rglob("*.Build.cs")):
-            if is_editor_path(bcs):
-                continue
-            rel = str(bcs.relative_to(proj_dir))
-            txt = strip_comments(read_text_safe(bcs))
-            quoted = set()
-            for bm in dep_block_re.finditer(txt):
-                grp = bm.group(1) or bm.group(2) or ""
-                quoted |= set(re.findall(r'"([A-Za-z0-9_]+)"', grp))
-            discovered_build_modules |= quoted
-            for feat, rule in FEATURE_RULES.items():
-                for mod in rule.get("modules", []):
-                    if mod in quoted:
-                        add_ev(feat, rel, f"Build.cs dependency: \"{mod}\"")
+    _cs_type_decl_re = re.compile(
+        r'\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)'
+    )
+    _cs_using_static_re = re.compile(
+        r'\busing\s+static\s+((?:global\s*::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)*[A-Za-z_][A-Za-z0-9_]*)\s*;'
+    )
+    _cs_using_alias_re = re.compile(
+        r'\busing\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*'
+        r'((?:global\s*::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)*[A-Za-z_][A-Za-z0-9_]*)\s*;'
+    )
+    _cs_ext_method_re = re.compile(
+        r'\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{};]+>)?\s*\(\s*this\s+'
+    )
+    # True C# reserved keywords only (NEVER contextual keywords like add/init/get/set/remove/value/var/async/partial/where/record/dynamic/nameof,
+    # which are 100% legal C# method/field identifiers!)
+    _CS_NON_MEMBER_KEYWORDS: Set[str] = {
+        "public", "private", "protected", "internal", "static", "readonly", "const", "volatile",
+        "virtual", "override", "abstract", "sealed", "extern", "unsafe", "new",
+        "class", "struct", "interface", "enum", "delegate", "event", "operator", "implicit",
+        "explicit", "void", "bool", "byte", "sbyte", "short", "ushort", "int", "uint", "long", "ulong",
+        "float", "double", "decimal", "char", "string", "object", "ref", "out", "in",
+        "params", "this", "base", "return", "if", "else", "for", "foreach", "while", "do", "switch",
+        "case", "default", "break", "continue", "goto", "try", "catch", "finally", "throw", "using",
+        "lock", "fixed", "checked", "unchecked", "typeof", "sizeof", "stackalloc", "is", "as",
+        "true", "false", "null", "namespace",
+    }
+    _ALL_KNOWN_PLAT_SUFFIXES_LOWER: Set[str] = {
+        "wasm", "android", "thirtyhz", "ios", "tvos", "visionos", "apple", "mac",
+        "win64", "windows", "microsoft", "desktop", "linux", "linuxarm64", "unix", "posixos",
+        "ps4", "ps5", "xboxone", "xsx", "switch", "gdk", "hololens", "stadia", "lumin", "sony", "nintendo",
+    }
 
-    # Layer 3: Platform-Aware Config INI Hierarchy (Default*.ini -> Config/<Platform>/*.ini -> Platforms/<Platform>/Config/*.ini)
+    def _skip_cs_literal(txt: str, i: int, n: int) -> int:
+        if txt[i] == "@" and i + 1 < n and txt[i + 1] == '"':
+            i += 2
+            while i < n:
+                if txt[i] == '"':
+                    if i + 1 < n and txt[i + 1] == '"':
+                        i += 2
+                    else:
+                        return i + 1
+                else:
+                    i += 1
+            return n
+        if txt[i] == '"':
+            i += 1
+            while i < n:
+                if txt[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif txt[i] == '"':
+                    return i + 1
+                else:
+                    i += 1
+            return n
+        if txt[i] == "'":
+            i += 1
+            while i < n:
+                if txt[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif txt[i] == "'":
+                    return i + 1
+                else:
+                    i += 1
+            return n
+        return i
+
+    def _extract_cs_declared_members(body: str, cls_name_exact: str) -> Tuple[Set[str], Set[str]]:
+        """
+        Extracts exact-case declared member identifiers (methods vs properties/fields) at top-level depth 0
+        of a C# class/struct body, skipping nested `{ ... }` bodies, `=> ...;` expression bodies, `= ...;`
+        initializers, `[...]` attributes, and string/char literals. Preserves C# case sensitivity so valid
+        PascalCase method names like `Add` and `Init` are never discarded by lowercase contextual keywords.
+        """
+        top_chars: List[str] = []
+        n = len(body)
+        i = 0
+        bdepth = 0
+        adepth = 0
+        while i < n:
+            ch = body[i]
+            if (ch == "@" and i + 1 < n and body[i + 1] == '"') or ch == '"' or ch == "'":
+                i = _skip_cs_literal(body, i, n)
+                if bdepth == 0 and adepth == 0:
+                    top_chars.append(" ")
+                continue
+            if bdepth == 0 and adepth == 0 and ch == "=" and i + 1 < n and body[i + 1] == ">":
+                # Expression-bodied member: keep `=>` marker, then skip the entire expression up to top-level `;`
+                top_chars.append(" => ; ")
+                i += 2
+                edep_p = 0
+                edep_b = 0
+                while i < n:
+                    ec = body[i]
+                    if (ec == "@" and i + 1 < n and body[i + 1] == '"') or ec == '"' or ec == "'":
+                        i = _skip_cs_literal(body, i, n)
+                        continue
+                    if ec == "(":
+                        edep_p += 1
+                    elif ec == ")" and edep_p > 0:
+                        edep_p -= 1
+                    elif ec == "{":
+                        edep_b += 1
+                    elif ec == "}" and edep_b > 0:
+                        edep_b -= 1
+                    elif ec == ";" and edep_p == 0 and edep_b == 0:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if bdepth == 0 and adepth == 0 and ch == "=" and (i == 0 or body[i - 1] not in ("=", "!", "<", ">")) and (i + 1 >= n or body[i + 1] != "="):
+                # Field/property initializer: keep `=` marker, then skip initializer expression up to top-level `;`
+                top_chars.append(" = ; ")
+                i += 1
+                edep_p = 0
+                edep_b = 0
+                while i < n:
+                    ec = body[i]
+                    if (ec == "@" and i + 1 < n and body[i + 1] == '"') or ec == '"' or ec == "'":
+                        i = _skip_cs_literal(body, i, n)
+                        continue
+                    if ec == "(":
+                        edep_p += 1
+                    elif ec == ")" and edep_p > 0:
+                        edep_p -= 1
+                    elif ec == "{":
+                        edep_b += 1
+                    elif ec == "}" and edep_b > 0:
+                        edep_b -= 1
+                    elif ec == ";" and edep_p == 0 and edep_b == 0:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if ch == "{":
+                if bdepth == 0 and adepth == 0:
+                    top_chars.append(" { ")
+                bdepth += 1
+                i += 1
+            elif ch == "}":
+                bdepth = max(0, bdepth - 1)
+                if bdepth == 0 and adepth == 0:
+                    top_chars.append(" ; ")
+                i += 1
+            elif bdepth == 0 and ch == "[":
+                adepth += 1
+                i += 1
+            elif bdepth == 0 and ch == "]" and adepth > 0:
+                adepth -= 1
+                i += 1
+            else:
+                if bdepth == 0 and adepth == 0:
+                    top_chars.append(ch)
+                i += 1
+        top_txt = "".join(top_chars)
+        methods: Set[str] = set()
+        fields: Set[str] = set()
+        for mm in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{};]+>)?\s*\(', top_txt):
+            nm = mm.group(1)
+            if nm != cls_name_exact and nm not in _CS_NON_MEMBER_KEYWORDS:
+                methods.add(nm)
+        for pm in re.finditer(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:=>|\{|=|;)', top_txt):
+            nm = pm.group(1)
+            if nm != cls_name_exact and nm not in _CS_NON_MEMBER_KEYWORDS and nm not in methods:
+                fields.add(nm)
+        return methods, fields
+
+    _CS_TOK_RE = re.compile(
+        r'=>|->|::|\?\.|\?\?|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<|>>|\+\+|--'
+        r'|[A-Za-z_][A-Za-z0-9_]*'
+        r'|\d+(?:\.\d+)?'
+        r'|[^\s]'
+    )
+    _CS_DECL_MODIFIERS: Set[str] = {
+        "public", "private", "protected", "internal", "static", "readonly", "const", "volatile",
+        "virtual", "override", "abstract", "sealed", "extern", "unsafe", "async", "partial",
+        "new", "ref", "scoped", "required", "file", "event", "delegate", "implicit", "explicit",
+    }
+    _CS_PRIMITIVE_TYPES: Set[str] = {
+        "void", "bool", "byte", "sbyte", "short", "ushort", "int", "uint", "long", "ulong",
+        "float", "double", "decimal", "char", "string", "object", "dynamic", "var", "nint", "nuint",
+    }
+    _CS_EXPR_PREFIX_KEYWORDS: Set[str] = {
+        "return", "throw", "yield", "await", "case", "else", "do", "goto", "new", "ref", "out", "in",
+        "is", "as", "and", "or", "not", "where", "select", "from", "let", "by", "on", "equals",
+        "into", "join", "orderby", "group", "when", "typeof", "sizeof", "default", "checked",
+        "unchecked", "stackalloc", "params", "this", "base",
+    }
+    _CS_ACCESSOR_KEYWORDS: Set[str] = {"get", "set", "init", "add", "remove"}
+    _CS_ACCESSOR_MODIFIERS: Set[str] = {"public", "private", "protected", "internal", "readonly"}
+    _CS_INFIX_ID_KEYWORDS: Set[str] = {
+        "is", "as", "in", "switch", "where", "select", "orderby", "group", "into", "join",
+        "let", "by", "on", "equals", "and", "or", "when",
+    }
+
+    def _extract_cs_unqualified_usage(body_no_str: str) -> Tuple[Set[str], Set[str]]:
+        """
+        Extracts exact-case unqualified method invocations (`Ident(...)`) and unqualified value/method-group
+        references from a C# class body using lexical brace/parameter/lambda scoping:
+        - Strictly excludes member accesses (`.Ident`, `::Ident`, `->Ident`, `?.Ident`), `new Ident(...)`,
+          named-argument labels, and contextual syntax positions (`{ get; set; }`, `var x = 1;`, `where T :`).
+        - Resolves local-function, local-variable, parameter, loop-header, lambda-parameter, and accessor
+          `value` shadowing strictly within each declaration's enclosing lexical scope (never leaking across
+          sibling methods or out of completed inner `{ ... }` blocks).
+        - Retains valid lowercase contextual method/ref usages (`add(this)`, `init(this)`, `get(this)`,
+          `var(this)`, `Action<ModuleRules> f = get;`) as well as expression-bodied constructors and lambdas.
+        """
+        unqual_calls: Set[str] = set()
+        unqual_refs: Set[str] = set()
+
+        tokens: List[Tuple[str, str]] = []
+        for tm in _CS_TOK_RE.finditer(body_no_str):
+            t = tm.group(0)
+            c0 = t[0]
+            if c0.isalpha() or c0 == "_":
+                tokens.append(("ID", t))
+            elif c0.isdigit():
+                tokens.append(("NUM", t))
+            elif len(t) > 1:
+                tokens.append(("OP", t))
+            else:
+                tokens.append(("PUNCT", t))
+        nt = len(tokens)
+        if nt == 0:
+            return unqual_calls, unqual_refs
+
+        match_paren: Dict[int, int] = {}
+        match_paren_rev: Dict[int, int] = {}
+        match_brace: Dict[int, int] = {}
+        match_bracket: Dict[int, int] = {}
+        match_bracket_rev: Dict[int, int] = {}
+        st_p: List[int] = []
+        st_b: List[int] = []
+        st_k: List[int] = []
+        for idx, (kind, txt) in enumerate(tokens):
+            if kind == "PUNCT":
+                if txt == "(":
+                    st_p.append(idx)
+                elif txt == ")" and st_p:
+                    op_i = st_p.pop()
+                    match_paren[op_i] = idx
+                    match_paren_rev[idx] = op_i
+                elif txt == "{":
+                    st_b.append(idx)
+                elif txt == "}" and st_b:
+                    match_brace[st_b.pop()] = idx
+                elif txt == "[":
+                    st_k.append(idx)
+                elif txt == "]" and st_k:
+                    ok_i = st_k.pop()
+                    match_bracket[ok_i] = idx
+                    match_bracket_rev[idx] = ok_i
+
+        def _skip_generic_angle(pos: int, limit: int) -> Optional[int]:
+            """If tokens[pos] is '<' starting a valid type-argument list, returns index after matching '>'."""
+            if pos >= limit or tokens[pos] != ("PUNCT", "<"):
+                return None
+            q = pos + 1
+            adep = 1
+            while q < limit and adep > 0:
+                tk, tv = tokens[q]
+                if tk == "PUNCT":
+                    if tv == "<":
+                        adep += 1
+                    elif tv == ">":
+                        adep -= 1
+                    elif tv not in (".", ",", "?", "[", "]", "(", ")"):
+                        return None
+                elif tk == "OP":
+                    if tv == ">>" and adep >= 2:
+                        adep -= 2
+                    elif tv != "::":
+                        return None
+                elif tk != "ID":
+                    return None
+                q += 1
+            return q if adep == 0 else None
+
+        def _try_parse_type_end(pos: int, limit: int, allow_trailing_nullable: bool = True) -> Optional[int]:
+            """If a C# type starts at `pos`, returns the token index right after the type, else None."""
+            if pos >= limit:
+                return None
+            tk, tv = tokens[pos]
+            if tk == "PUNCT" and tv == "(":
+                p_end = match_paren.get(pos)
+                if p_end is None or p_end >= limit or p_end == pos + 1:
+                    return None
+                # Ensure tuple type contains only type-like / identifier / comma tokens
+                has_comma = False
+                for ti in range(pos + 1, p_end):
+                    ttk, ttv = tokens[ti]
+                    if ttk == "PUNCT" and ttv == ",":
+                        has_comma = True
+                    elif ttk == "PUNCT" and ttv in (".", "<", ">", "?", "[", "]", "(", ")"):
+                        continue
+                    elif ttk == "OP" and ttv in ("::", ">>"):
+                        continue
+                    elif ttk != "ID":
+                        return None
+                if not has_comma:
+                    return None
+                q = p_end + 1
+            elif tk == "ID":
+                if tv != "global" and tv not in _CS_PRIMITIVE_TYPES and (
+                    tv in _CS_NON_MEMBER_KEYWORDS or tv in _CS_EXPR_PREFIX_KEYWORDS or tv in _CS_DECL_MODIFIERS
+                ):
+                    return None
+                q = pos + 1
+                while q < limit:
+                    if tokens[q] in (("PUNCT", "."), ("OP", "::")) and q + 1 < limit and tokens[q + 1][0] == "ID":
+                        q += 2
+                        continue
+                    if tokens[q] == ("PUNCT", "<"):
+                        gq = _skip_generic_angle(q, limit)
+                        if gq is None:
+                            break
+                        q = gq
+                        continue
+                    break
+            else:
+                return None
+            while q < limit:
+                if tokens[q] == ("PUNCT", "?"):
+                    if not allow_trailing_nullable:
+                        break
+                    q += 1
+                elif tokens[q] == ("PUNCT", "["):
+                    ke = match_bracket.get(q)
+                    if ke is not None and ke < limit and all(tokens[ri] == ("PUNCT", ",") for ri in range(q + 1, ke)):
+                        q = ke + 1
+                    else:
+                        break
+                else:
+                    break
+            return q
+
+        def _extract_param_names(p_open: int, p_close: int, allow_untyped: bool = False) -> Set[str]:
+            """Extracts parameter names from a C# parameter list `( ... )`."""
+            names: Set[str] = set()
+            if p_close <= p_open + 1:
+                return names
+            seg_start = p_open + 1
+            pdep = 0
+            adep = 0
+            kdep = 0
+            segs: List[Tuple[int, int]] = []
+            for idx in range(p_open + 1, p_close):
+                tk, tv = tokens[idx]
+                if tk == "PUNCT":
+                    if tv == "(":
+                        pdep += 1
+                    elif tv == ")":
+                        pdep = max(0, pdep - 1)
+                    elif tv == "[":
+                        kdep += 1
+                    elif tv == "]":
+                        kdep = max(0, kdep - 1)
+                    elif tv == "<":
+                        adep += 1
+                    elif tv == ">":
+                        adep = max(0, adep - 1)
+                    elif tv == "," and pdep == 0 and adep == 0 and kdep == 0:
+                        segs.append((seg_start, idx))
+                        seg_start = idx + 1
+                elif tk == "OP" and tv == ">>" and adep >= 2:
+                    adep -= 2
+            segs.append((seg_start, p_close))
+            for s, e in segs:
+                while s < e and tokens[s] == ("PUNCT", "["):
+                    ke = match_bracket.get(s)
+                    if ke is not None and ke < e:
+                        s = ke + 1
+                    else:
+                        break
+                # Trim default value `= expr`
+                eff_e = e
+                dp = 0
+                for idx in range(s, e):
+                    if tokens[idx] in (("PUNCT", "("), ("PUNCT", "["), ("PUNCT", "{")):
+                        dp += 1
+                    elif tokens[idx] in (("PUNCT", ")"), ("PUNCT", "]"), ("PUNCT", "}")):
+                        dp = max(0, dp - 1)
+                    elif dp == 0 and tokens[idx] == ("PUNCT", "="):
+                        eff_e = idx
+                        break
+                while s < eff_e and tokens[s][0] == "ID" and tokens[s][1] in ("this", "params", "ref", "out", "in", "scoped", "readonly"):
+                    s += 1
+                if eff_e <= s:
+                    continue
+                if eff_e - s == 1:
+                    if allow_untyped and tokens[s][0] == "ID" and tokens[s][1] not in _CS_NON_MEMBER_KEYWORDS:
+                        names.add(tokens[s][1])
+                elif tokens[eff_e - 1][0] == "ID" and tokens[eff_e - 1][1] not in _CS_NON_MEMBER_KEYWORDS:
+                    names.add(tokens[eff_e - 1][1])
+            return names
+
+        def _extract_deconstruct_names(p_open: int, p_close: int) -> Set[str]:
+            """
+            Recursively extracts declared variable names from a C# deconstruction `( ... )` such as
+            `(a, b)`, `(int a, var b)`, `((int a, int b), int c)`, or `((int X, int Y) pair, int z)`,
+            never confusing named elements of a nested tuple type `(int X, int Y) pair` with locals.
+            """
+            names: Set[str] = set()
+            if p_close <= p_open + 1:
+                return names
+            segs: List[Tuple[int, int]] = []
+            seg_s = p_open + 1
+            pdep = 0
+            adep = 0
+            kdep = 0
+            for idx in range(p_open + 1, p_close):
+                tk, tv = tokens[idx]
+                if tk == "PUNCT":
+                    if tv == "(":
+                        pdep += 1
+                    elif tv == ")":
+                        pdep = max(0, pdep - 1)
+                    elif tv == "[":
+                        kdep += 1
+                    elif tv == "]":
+                        kdep = max(0, kdep - 1)
+                    elif tv == "<":
+                        adep += 1
+                    elif tv == ">":
+                        adep = max(0, adep - 1)
+                    elif tv == "," and pdep == 0 and adep == 0 and kdep == 0:
+                        segs.append((seg_s, idx))
+                        seg_s = idx + 1
+                elif tk == "OP" and tv == ">>" and adep >= 2:
+                    adep -= 2
+            segs.append((seg_s, p_close))
+            for s, e in segs:
+                if e <= s:
+                    continue
+                # Nested `var (...)` deconstruction
+                if s + 1 < e and tokens[s] == ("ID", "var") and tokens[s + 1] == ("PUNCT", "("):
+                    inner_e = match_paren.get(s + 1)
+                    if inner_e is not None and inner_e == e - 1:
+                        names.update(_extract_deconstruct_names(s + 1, inner_e))
+                        continue
+                # Nested `(...)` deconstruction (only when closing `)` is the final token of the segment,
+                # distinguishing nested deconstruction `((int a, int b), int c)` from tuple-typed var `((int X, int Y) pair, int z)`)
+                if tokens[s] == ("PUNCT", "("):
+                    inner_e = match_paren.get(s)
+                    if inner_e is not None and inner_e == e - 1:
+                        names.update(_extract_deconstruct_names(s, inner_e))
+                        continue
+                # Leaf declarator (`int z`, `var z`, `(int X, int Y) pair`, or `z`): declared name is the last token
+                if tokens[e - 1][0] == "ID":
+                    nm = tokens[e - 1][1]
+                    if nm != "_" and nm not in _CS_NON_MEMBER_KEYWORDS:
+                        names.add(nm)
+            return names
+
+        def _find_stmt_end(pos: int, limit: int) -> int:
+            """Finds the index of the next top-level `;` (skipping balanced (), [], {})."""
+            k = pos
+            while k < limit:
+                tk, tv = tokens[k]
+                if tk == "PUNCT":
+                    if tv == ";":
+                        return k
+                    if tv == "(":
+                        k = match_paren.get(k, k) + 1
+                        continue
+                    if tv == "[":
+                        k = match_bracket.get(k, k) + 1
+                        continue
+                    if tv == "{":
+                        k = match_brace.get(k, k) + 1
+                        continue
+                k += 1
+            return limit
+
+        _CS_NOT_EXPR_START = {
+            ("PUNCT", ":"), ("PUNCT", ")"), ("PUNCT", "]"), ("PUNCT", "}"), ("PUNCT", ";"), ("PUNCT", ","),
+            ("PUNCT", "?"), ("PUNCT", "."), ("PUNCT", ">"), ("PUNCT", "<"), ("PUNCT", "="),
+            ("PUNCT", "|"), ("PUNCT", "/"), ("PUNCT", "%"),
+            ("OP", "&&"), ("OP", "||"), ("OP", "=="), ("OP", "!="), ("OP", "<="), ("OP", ">="),
+            ("OP", "??"), ("OP", "=>"), ("OP", "?."), ("OP", "->"), ("OP", "::"),
+            ("OP", "<<"), ("OP", ">>"), ("OP", "+="), ("OP", "-="), ("OP", "*="), ("OP", "/="),
+            ("OP", "%="), ("OP", "&="), ("OP", "|="), ("OP", "^="),
+        }
+        _CS_TERNARY_ONLY_KEYWORDS = {
+            "true", "false", "null", "new", "default", "typeof", "sizeof", "nameof",
+            "await", "this", "base", "stackalloc", "checked", "unchecked", "delegate", "throw",
+        }
+        _CS_TERNARY_AFTER_ID_TOKENS = {
+            ("PUNCT", "("), ("PUNCT", "."), ("PUNCT", "["), ("PUNCT", "+"), ("PUNCT", "-"),
+            ("PUNCT", "*"), ("PUNCT", "/"), ("PUNCT", "%"), ("PUNCT", "<"), ("PUNCT", ">"),
+            ("OP", "->"), ("OP", "::"), ("OP", "?."), ("OP", "=>"), ("OP", "++"), ("OP", "--"),
+            ("OP", "<<"), ("OP", ">>"), ("OP", "<="), ("OP", ">="), ("OP", "??"),
+        }
+
+        def _is_bracket_ternary_candidate(q_pos: int, limit: int) -> bool:
+            """
+            For `?` immediately followed by `[`, returns True ONLY if the matching `]` (after any postfix `!`)
+            is immediately followed by `:`. A C# 12 collection expression `[...]` has no natural type and cannot
+            be followed by `==`, `.`, `&&`, etc., so `arr?[0] == 1` or `arr?[0]! == 1` is always null-conditional.
+            """
+            if q_pos + 1 >= limit or tokens[q_pos + 1] != ("PUNCT", "["):
+                return False
+            br_e = match_bracket.get(q_pos + 1)
+            if br_e is None:
+                return False
+            after = br_e + 1
+            while after < limit and tokens[after] == ("PUNCT", "!"):
+                after += 1
+            return after < limit and tokens[after] == ("PUNCT", ":")
+
+        def _is_generic_closer_before(close_idx: int) -> bool:
+            """Returns True iff `>` or `>>` at `close_idx` closes a valid generic type-argument list on an identifier."""
+            if close_idx <= 1:
+                return False
+            ck, cv = tokens[close_idx]
+            if ck == "PUNCT" and cv == ">":
+                adep = 1
+            elif ck == "OP" and cv == ">>":
+                adep = 2
+            else:
+                return False
+            j = close_idx - 1
+            while j >= 0 and adep > 0:
+                tk, tv = tokens[j]
+                if tk == "PUNCT":
+                    if tv == ">":
+                        adep += 1
+                    elif tv == "<":
+                        adep -= 1
+                    elif tv == ")":
+                        op = match_paren_rev.get(j)
+                        if op is None:
+                            return False
+                        j = op
+                    elif tv not in (".", ",", "?", "[", "]"):
+                        return False
+                elif tk == "OP":
+                    if tv == ">>":
+                        adep += 2
+                    elif tv != "::":
+                        return False
+                elif tk != "ID":
+                    return False
+                j -= 1
+            if adep != 0:
+                return False
+            lt_idx = j + 1
+            if lt_idx <= 0:
+                return False
+            pk, pv = tokens[lt_idx - 1]
+            is_escaped = (lt_idx >= 2 and tokens[lt_idx - 2] == ("PUNCT", "@"))
+            if pk != "ID" or (not is_escaped and pv in _CS_NON_MEMBER_KEYWORDS):
+                return False
+            return _skip_generic_angle(lt_idx, close_idx + 1) == close_idx + 1
+
+        async_ctx: List[bool] = [False]
+        _CS_EXPR_START_BEFORE_CONTEXTUAL = {
+            ("PUNCT", ";"), ("PUNCT", "{"), ("PUNCT", "="), ("PUNCT", "("),
+            ("PUNCT", ","), ("PUNCT", "["), ("PUNCT", "?"), ("PUNCT", ":"),
+            ("PUNCT", "~"), ("PUNCT", "+"), ("PUNCT", "-"), ("PUNCT", "*"), ("PUNCT", "/"),
+            ("PUNCT", "%"), ("PUNCT", "&"), ("PUNCT", "|"), ("PUNCT", "^"), ("PUNCT", "<"),
+            ("PUNCT", ">"),
+            ("OP", "=>"), ("OP", "&&"), ("OP", "||"), ("OP", "??"), ("OP", "=="), ("OP", "!="),
+            ("OP", "<="), ("OP", ">="), ("OP", "<<"), ("OP", ">>"), ("OP", "+="), ("OP", "-="),
+            ("OP", "*="), ("OP", "/="), ("OP", "%="), ("OP", "&="), ("OP", "|="), ("OP", "^="),
+            ("ID", "return"), ("ID", "throw"), ("ID", "await"),
+        }
+
+        def _is_invocation_arg_paren(paren_idx: int, locals_set: frozenset, expr_start: int = 0) -> bool:
+            """
+            Returns True iff `(` at `paren_idx` starts an invocation argument list (e.g. `Pick<int, int>(Setup)`,
+            `where<int, int>(Setup)`, `where(Setup)`, `@default(Setup)`, `GetPicker()(Setup)`, `GetPicker()!(Setup)`,
+            `arr[0]!(Setup)`, `((Func<...>)f)(Setup)`), and False when `(` starts a parenthesized type cast such as
+            `(Setup)(obj)`, `3 > (Setup)(obj)`, `3 >> (Setup)(obj)`, `(int)(Setup)(obj)`, `!(Setup)(obj)`,
+            `from x in xs! where (Setup)(x) select x`, `from x in new object[] { true } where (Setup)(x)`,
+            or `async` `await (Setup)(obj)`.
+            """
+            prev = paren_idx - 1
+            while prev >= expr_start and tokens[prev] == ("PUNCT", "!"):
+                prev -= 1
+            if prev < expr_start:
+                return False
+            pk, pv = tokens[prev]
+            if pk == "PUNCT" and pv == "]":
+                return True
+            if pk == "ID":
+                if prev >= 1 and tokens[prev - 1] == ("PUNCT", "@"):
+                    return True
+                if pv in _CS_NON_MEMBER_KEYWORDS:
+                    return False
+                if pv in _CS_EXPR_PREFIX_KEYWORDS:
+                    if _is_member_access(prev):
+                        return True
+                    if pv == "await":
+                        return not async_ctx[0]
+                    if prev <= expr_start:
+                        return True
+                    if tokens[prev - 1] == ("PUNCT", "!"):
+                        # Prefix `!where(...)` starts an expression; postfix `xs! where (Setup)(x)` precedes a LINQ clause.
+                        p2 = prev - 2
+                        while p2 >= expr_start and tokens[p2] == ("PUNCT", "!"):
+                            p2 -= 1
+                        return p2 < expr_start or tokens[p2] in _CS_EXPR_START_BEFORE_CONTEXTUAL
+                    return tokens[prev - 1] in _CS_EXPR_START_BEFORE_CONTEXTUAL
+                return True
+            if (pk == "PUNCT" and pv == ">") or (pk == "OP" and pv == ">>"):
+                return _is_generic_closer_before(prev)
+            if pk == "PUNCT" and pv == ")":
+                op_idx = match_paren_rev.get(prev)
+                if op_idx is None or op_idx < expr_start:
+                    return False
+                if _is_invocation_arg_paren(op_idx, locals_set, expr_start):
+                    return True
+                # Parenthesized local variable `(f)(Setup)` is a callable delegate invocation, not a cast.
+                if prev - op_idx == 2 and tokens[op_idx + 1][0] == "ID" and tokens[op_idx + 1][1] in locals_set:
+                    return True
+                # A pure type inside `(Type)` such as `(int)` or `(System.Int32)` is a cast, not a callable target.
+                if _try_parse_type_end(op_idx + 1, prev) == prev:
+                    return False
+                return True
+            return False
+
+        def _classify_is_as_qmark(kw: str, q_pos: int, limit: int) -> str:
+            """Classifies `?` right after `is <Type>` or `as <Type>` as 'nullable', 'ternary', or 'ambiguous'."""
+            nxt = tokens[q_pos + 1] if q_pos + 1 < limit else None
+            if nxt is None or nxt in _CS_NOT_EXPR_START:
+                return "nullable"
+            if nxt == ("PUNCT", "["):
+                return "ambiguous" if _is_bracket_ternary_candidate(q_pos, limit) else "nullable"
+            if kw == "as":
+                if nxt[0] == "ID" and nxt[1] in _CS_INFIX_ID_KEYWORDS:
+                    return "nullable"
+                return "ternary"
+            # `is <Type> ? <nxt>`
+            if nxt[0] == "NUM" or nxt in (("PUNCT", "("), ("PUNCT", "!"), ("PUNCT", "~"), ("PUNCT", "-"), ("PUNCT", "+"), ("OP", "++"), ("OP", "--")):
+                return "ternary"
+            if nxt[0] == "ID":
+                if nxt[1] in _CS_TERNARY_ONLY_KEYWORDS:
+                    return "ternary"
+                if nxt[1] in ("is", "as", "in", "switch"):
+                    return "nullable"
+                nxt2 = tokens[q_pos + 2] if q_pos + 2 < limit else None
+                if nxt2 in _CS_TERNARY_AFTER_ID_TOKENS:
+                    return "ternary"
+            return "ambiguous"
+
+        def _count_top_level_colons_and_def_q(start: int, limit: int) -> Tuple[int, int]:
+            """Counts top-level `:` and definitely-ternary `?` tokens from `start` until top-level `, ) ] } ;`."""
+            colons = 0
+            def_q = 0
+            k = start
+            while k < limit:
+                tk, tv = tokens[k]
+                if tk == "ID" and tv in ("is", "as"):
+                    t_base = _try_parse_type_end(k + 1, limit, allow_trailing_nullable=False)
+                    if t_base is not None:
+                        k = t_base
+                        if k < limit and tokens[k] == ("PUNCT", "?"):
+                            if _classify_is_as_qmark(tv, k, limit) == "ternary":
+                                def_q += 1
+                            k += 1
+                        continue
+                if tk == "PUNCT":
+                    if tv in (",", ")", "]", "}", ";"):
+                        break
+                    if tv == "(":
+                        k = match_paren.get(k, k) + 1
+                        continue
+                    if tv == "[":
+                        k = match_bracket.get(k, k) + 1
+                        continue
+                    if tv == "{":
+                        k = match_brace.get(k, k) + 1
+                        continue
+                    if tv == "<":
+                        gq = _skip_generic_angle(k, limit)
+                        if gq is not None:
+                            k = gq
+                            continue
+                    if tv == ":":
+                        colons += 1
+                    elif tv == "?":
+                        nxt = tokens[k + 1] if k + 1 < limit else None
+                        if nxt is not None and nxt not in _CS_NOT_EXPR_START and nxt != ("PUNCT", "["):
+                            def_q += 1
+                k += 1
+            return colons, def_q
+
+        def _find_lambda_expr_end(pos: int, limit: int, outer_colons: int = 0) -> int:
+            """
+            Finds end of an expression-bodied lambda (stops before top-level , ) ] } ;,
+            and before an unmatched ternary `:` ONLY when inside an enclosing ternary then-branch `outer_colons > 0`).
+            """
+            k = pos
+            qdepth = 0
+            while k < limit:
+                tk, tv = tokens[k]
+                if outer_colons > 0 and tk == "ID" and tv in ("is", "as"):
+                    t_base = _try_parse_type_end(k + 1, limit, allow_trailing_nullable=False)
+                    if t_base is not None:
+                        k = t_base
+                        if k < limit and tokens[k] == ("PUNCT", "?"):
+                            cls = _classify_is_as_qmark(tv, k, limit)
+                            if cls == "nullable":
+                                k += 1
+                                continue
+                            if cls == "ternary":
+                                qdepth += 1
+                                k += 1
+                                continue
+                            rem_colons, rem_def_q = _count_top_level_colons_and_def_q(k + 1, limit)
+                            if rem_colons < qdepth + outer_colons + rem_def_q + 1:
+                                k += 1
+                                continue
+                            qdepth += 1
+                            k += 1
+                            continue
+                        continue
+                if tk == "PUNCT":
+                    if tv in (",", ")", "]", "}", ";"):
+                        return k
+                    if outer_colons > 0 and tv == "?":
+                        nxt = tokens[k + 1] if k + 1 < limit else None
+                        if nxt is not None and nxt not in _CS_NOT_EXPR_START:
+                            if nxt == ("PUNCT", "["):
+                                if _is_bracket_ternary_candidate(k, limit):
+                                    rem_colons, rem_def_q = _count_top_level_colons_and_def_q(k + 1, limit)
+                                    if rem_colons >= qdepth + outer_colons + rem_def_q + 1:
+                                        qdepth += 1
+                            else:
+                                qdepth += 1
+                        k += 1
+                        continue
+                    if outer_colons > 0 and tv == ":":
+                        if qdepth == 0:
+                            return k
+                        qdepth -= 1
+                        k += 1
+                        continue
+                    if tv == "(":
+                        k = match_paren.get(k, k) + 1
+                        continue
+                    if tv == "[":
+                        k = match_bracket.get(k, k) + 1
+                        continue
+                    if tv == "{":
+                        k = match_brace.get(k, k) + 1
+                        continue
+                    if tv == "<":
+                        gq = _skip_generic_angle(k, limit)
+                        if gq is not None:
+                            k = gq
+                            continue
+                k += 1
+            return limit
+
+        def _is_member_access(idx: int) -> bool:
+            if idx <= 0:
+                return False
+            pk, pv = tokens[idx - 1]
+            return (pk == "PUNCT" and pv == ".") or (pk == "OP" and pv in ("::", "->", "?."))
+
+        def _collect_inline_expr_decls(start: int, end: int) -> Set[str]:
+            """
+            Collects inline `out var x`, `out Type x`, `is Type x` declarations directly scoped to [start..end),
+            skipping nested `{ ... }` blocks AND nested lambdas (`(params) => ...` / `x => ...`) whose
+            expression variables belong strictly to the lambda's own lexical scope.
+            """
+            out: Set[str] = set()
+            tstack: List[int] = [0]
+            k = start
+            while k < end:
+                tk, tv = tokens[k]
+                if tk == "PUNCT" and tv == "{":
+                    k = match_brace.get(k, k) + 1
+                    continue
+                # Skip parenthesized lambda `(params) => body`
+                if tk == "PUNCT" and tv == "(":
+                    p_end = match_paren.get(k)
+                    if p_end is not None and p_end + 1 < end and tokens[p_end + 1] == ("OP", "=>"):
+                        body_s = p_end + 2
+                        if body_s < end and tokens[body_s] == ("PUNCT", "{"):
+                            k = match_brace.get(body_s, body_s) + 1
+                        else:
+                            k = _find_lambda_expr_end(body_s, end, outer_colons=tstack[-1])
+                        continue
+                    tstack.append(0)
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "[":
+                    tstack.append(0)
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv in (")", "]"):
+                    if len(tstack) > 1:
+                        tstack.pop()
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "?":
+                    nxt = tokens[k + 1] if k + 1 < end else None
+                    if nxt is not None and nxt not in _CS_NOT_EXPR_START:
+                        if nxt == ("PUNCT", "["):
+                            if _is_bracket_ternary_candidate(k, end):
+                                rem_colons, rem_def_q = _count_top_level_colons_and_def_q(k + 1, end)
+                                if rem_colons >= tstack[-1] + rem_def_q + 1:
+                                    tstack[-1] += 1
+                        else:
+                            rem_colons, _ = _count_top_level_colons_and_def_q(k + 1, end)
+                            if rem_colons > tstack[-1]:
+                                tstack[-1] += 1
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == ":":
+                    if tstack[-1] > 0:
+                        tstack[-1] -= 1
+                    k += 1
+                    continue
+                # Skip single-parameter lambda `ident => body`
+                if tk == "ID" and k + 1 < end and tokens[k + 1] == ("OP", "=>") and not _is_member_access(k):
+                    body_s = k + 2
+                    if body_s < end and tokens[body_s] == ("PUNCT", "{"):
+                        k = match_brace.get(body_s, body_s) + 1
+                    else:
+                        k = _find_lambda_expr_end(body_s, end, outer_colons=tstack[-1])
+                    continue
+                if tk == "ID" and tv == "as":
+                    t_base = _try_parse_type_end(k + 1, end, allow_trailing_nullable=False)
+                    if t_base is not None:
+                        if t_base < end and tokens[t_base] == ("PUNCT", "?") and _classify_is_as_qmark("as", t_base, end) == "nullable":
+                            k = t_base + 1
+                        else:
+                            k = t_base
+                        continue
+                if tk == "ID" and tv in ("out", "is"):
+                    t_base = _try_parse_type_end(k + 1, end, allow_trailing_nullable=False)
+                    t_end = t_base
+                    if t_end is not None and t_end < end and tokens[t_end] == ("PUNCT", "?"):
+                        cls = _classify_is_as_qmark("is", t_end, end) if tv == "is" else "nullable"
+                        if cls == "nullable":
+                            t_end += 1
+                        elif cls == "ambiguous":
+                            rem_colons, rem_def_q = _count_top_level_colons_and_def_q(t_end + 1, end)
+                            if rem_colons < tstack[-1] + rem_def_q + 1:
+                                t_end += 1
+                    if t_end is not None and t_end < end and tokens[t_end][0] == "ID":
+                        nm = tokens[t_end][1]
+                        nxt = tokens[t_end + 1] if t_end + 1 < end else None
+                        if nm not in _CS_NON_MEMBER_KEYWORDS and (
+                            nxt is None
+                            or (
+                                nxt not in (("PUNCT", "("), ("PUNCT", "."), ("PUNCT", "["), ("OP", "->"), ("OP", "::"), ("OP", "?."))
+                                and (nxt[0] != "ID" or nxt[1] in _CS_INFIX_ID_KEYWORDS)
+                            )
+                        ):
+                            out.add(nm)
+                            k = t_end + 1
+                            continue
+                    if t_end is not None:
+                        k = t_end
+                        continue
+                k += 1
+            return out
+
+        def _is_escaped_id(idx: int) -> bool:
+            return idx > 0 and tokens[idx - 1] == ("PUNCT", "@")
+
+        def _has_async_prefix(idx: int, start: int) -> bool:
+            """
+            Returns True iff a lambda/delegate starting at `idx` has an `async` modifier, including
+            C# 10 explicitly-typed lambdas such as `async Task (object v) => ...`, `async ValueTask<int> (v) => ...`,
+            `static async Task (v) => ...`, or `[Attr] async Task (v) => ...`.
+            """
+            j = idx - 1
+            while j >= start:
+                jk, jv = tokens[j]
+                if jk == "ID" and jv == "async" and not _is_escaped_id(j):
+                    return True
+                if jk == "ID" and jv in ("static", "ref", "readonly"):
+                    j -= 1
+                    continue
+                if jk == "PUNCT" and jv == "]":
+                    ok = match_bracket_rev.get(j)
+                    if ok is not None and ok >= start:
+                        j = ok - 1
+                        continue
+                    return False
+                if jk == "PUNCT" and jv == ")":
+                    op = match_paren_rev.get(j)
+                    if op is not None and op >= start:
+                        j = op - 1
+                        continue
+                    return False
+                if (jk == "PUNCT" and jv == ">") or (jk == "OP" and jv == ">>"):
+                    adep = 1 if jv == ">" else 2
+                    j -= 1
+                    while j >= start and adep > 0:
+                        tk2, tv2 = tokens[j]
+                        if tk2 == "PUNCT":
+                            if tv2 == ">":
+                                adep += 1
+                            elif tv2 == "<":
+                                adep -= 1
+                            elif tv2 == ")":
+                                op = match_paren_rev.get(j)
+                                if op is None or op < start:
+                                    return False
+                                j = op
+                            elif tv2 not in (".", ",", "?", "[", "]"):
+                                return False
+                        elif tk2 == "OP":
+                            if tv2 == ">>":
+                                adep += 2
+                            elif tv2 != "::":
+                                return False
+                        elif tk2 != "ID":
+                            return False
+                        j -= 1
+                    if adep != 0:
+                        return False
+                    continue
+                if jk == "PUNCT" and jv in (".", "?"):
+                    j -= 1
+                    continue
+                if jk == "OP" and jv == "::":
+                    j -= 1
+                    continue
+                if jk == "ID":
+                    if jv not in _CS_PRIMITIVE_TYPES and (jv in _CS_NON_MEMBER_KEYWORDS or jv in _CS_EXPR_PREFIX_KEYWORDS):
+                        return False
+                    j -= 1
+                    continue
+                return False
+            return False
+
+        def _walk_expr(start: int, end: int, locals_set: frozenset, in_obj_init: bool = False) -> None:
+            tstack: List[int] = [0]
+            k = start
+            while k < end:
+                tk, tv = tokens[k]
+                # Anonymous method `delegate [(params)] { ... }`
+                if tk == "ID" and tv == "delegate" and not _is_escaped_id(k):
+                    body_s = k + 1
+                    dm_params: Set[str] = set()
+                    if body_s < end and tokens[body_s] == ("PUNCT", "("):
+                        p_end = match_paren.get(body_s)
+                        if p_end is not None and p_end < end:
+                            dm_params = _extract_param_names(body_s, p_end)
+                            body_s = p_end + 1
+                    if body_s < end and tokens[body_s] == ("PUNCT", "{"):
+                        b_end = match_brace.get(body_s)
+                        if b_end is not None and b_end < end:
+                            prev_async = async_ctx[0]
+                            async_ctx[0] = _has_async_prefix(k, start)
+                            try:
+                                _walk_block(body_s, b_end, locals_set | dm_params)
+                            finally:
+                                async_ctx[0] = prev_async
+                            k = b_end + 1
+                            continue
+                # Walk nested object/collection initializer blocks `{ Prop = expr, ... }`
+                if tk == "PUNCT" and tv == "{":
+                    b_end = match_brace.get(k)
+                    if b_end is not None and b_end < end:
+                        _walk_expr(k + 1, b_end, locals_set, in_obj_init=True)
+                        k = b_end + 1
+                        continue
+                # Parenthesized lambda `(params) => body`
+                if tk == "PUNCT" and tv == "(":
+                    p_end = match_paren.get(k)
+                    if p_end is not None and p_end + 1 < end and tokens[p_end + 1] == ("OP", "=>"):
+                        lam_params = _extract_param_names(k, p_end, allow_untyped=True)
+                        lam_locals = locals_set | lam_params
+                        body_s = p_end + 2
+                        is_async_lam = _has_async_prefix(k, start)
+                        if body_s < end and tokens[body_s] == ("PUNCT", "{"):
+                            b_end = match_brace.get(body_s)
+                            if b_end is not None and b_end < end:
+                                prev_async = async_ctx[0]
+                                async_ctx[0] = is_async_lam
+                                try:
+                                    _walk_block(body_s, b_end, lam_locals)
+                                finally:
+                                    async_ctx[0] = prev_async
+                                k = b_end + 1
+                                continue
+                        lam_e = _find_lambda_expr_end(body_s, end, outer_colons=tstack[-1])
+                        lam_inline = _collect_inline_expr_decls(body_s, lam_e)
+                        prev_async = async_ctx[0]
+                        async_ctx[0] = is_async_lam
+                        try:
+                            _walk_expr(body_s, lam_e, lam_locals | lam_inline)
+                        finally:
+                            async_ctx[0] = prev_async
+                        k = lam_e
+                        continue
+                    tstack.append(0)
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "[":
+                    tstack.append(0)
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv in (")", "]"):
+                    if len(tstack) > 1:
+                        tstack.pop()
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "?":
+                    nxt = tokens[k + 1] if k + 1 < end else None
+                    if nxt is not None and nxt not in _CS_NOT_EXPR_START:
+                        if nxt == ("PUNCT", "["):
+                            if _is_bracket_ternary_candidate(k, end):
+                                rem_colons, rem_def_q = _count_top_level_colons_and_def_q(k + 1, end)
+                                if rem_colons >= tstack[-1] + rem_def_q + 1:
+                                    tstack[-1] += 1
+                        else:
+                            rem_colons, _ = _count_top_level_colons_and_def_q(k + 1, end)
+                            if rem_colons > tstack[-1]:
+                                tstack[-1] += 1
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == ":":
+                    if tstack[-1] > 0:
+                        tstack[-1] -= 1
+                    k += 1
+                    continue
+                # Single-parameter lambda `ident => body`
+                if tk == "ID" and k + 1 < end and tokens[k + 1] == ("OP", "=>") and not _is_member_access(k):
+                    lam_locals = locals_set | {tv}
+                    body_s = k + 2
+                    is_async_lam = _has_async_prefix(k, start)
+                    if body_s < end and tokens[body_s] == ("PUNCT", "{"):
+                        b_end = match_brace.get(body_s)
+                        if b_end is not None and b_end < end:
+                            prev_async = async_ctx[0]
+                            async_ctx[0] = is_async_lam
+                            try:
+                                _walk_block(body_s, b_end, lam_locals)
+                            finally:
+                                async_ctx[0] = prev_async
+                            k = b_end + 1
+                            continue
+                    lam_e = _find_lambda_expr_end(body_s, end, outer_colons=tstack[-1])
+                    lam_inline = _collect_inline_expr_decls(body_s, lam_e)
+                    prev_async = async_ctx[0]
+                    async_ctx[0] = is_async_lam
+                    try:
+                        _walk_expr(body_s, lam_e, lam_locals | lam_inline)
+                    finally:
+                        async_ctx[0] = prev_async
+                    k = lam_e
+                    continue
+                # `typeof(T)` / `sizeof(T)` / `default(T)` — skip type argument inside parens (unless `@`-escaped!)
+                if tk == "ID" and tv in ("typeof", "sizeof", "default") and not _is_escaped_id(k) and k + 1 < end and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end < end:
+                        k = p_end + 1
+                        continue
+                # `new <Type>(...)` — skip constructed type name, still walk `(...)` args and `{...}` init!
+                if tk == "ID" and tv == "new" and not _is_escaped_id(k):
+                    t_end = _try_parse_type_end(k + 1, end)
+                    if t_end is not None:
+                        k = t_end
+                        continue
+                    k += 1
+                    continue
+                # `as <Type>[?]` — skip target type and nullable suffix without confusing `?` with ternary
+                if tk == "ID" and tv == "as" and not _is_escaped_id(k):
+                    t_base = _try_parse_type_end(k + 1, end, allow_trailing_nullable=False)
+                    if t_base is not None:
+                        if t_base < end and tokens[t_base] == ("PUNCT", "?") and _classify_is_as_qmark("as", t_base, end) == "nullable":
+                            k = t_base + 1
+                        else:
+                            k = t_base
+                        continue
+                    k += 1
+                    continue
+                # Inline `out var x` / `out Type x` / `is Type x` — skip type & declared variable name
+                if tk == "ID" and tv in ("out", "is") and not _is_escaped_id(k):
+                    t_base = _try_parse_type_end(k + 1, end, allow_trailing_nullable=False)
+                    t_end = t_base
+                    if t_end is not None and t_end < end and tokens[t_end] == ("PUNCT", "?"):
+                        cls = _classify_is_as_qmark("is", t_end, end) if tv == "is" else "nullable"
+                        if cls == "nullable":
+                            t_end += 1
+                        elif cls == "ambiguous":
+                            rem_colons, rem_def_q = _count_top_level_colons_and_def_q(t_end + 1, end)
+                            if rem_colons < tstack[-1] + rem_def_q + 1:
+                                t_end += 1
+                    if t_end is not None and t_end < end and tokens[t_end][0] == "ID":
+                        nm = tokens[t_end][1]
+                        nxt = tokens[t_end + 1] if t_end + 1 < end else None
+                        if nm not in _CS_NON_MEMBER_KEYWORDS and (
+                            nxt is None
+                            or (
+                                nxt not in (("PUNCT", "("), ("PUNCT", "."), ("PUNCT", "["), ("OP", "->"), ("OP", "::"), ("OP", "?."))
+                                and (nxt[0] != "ID" or nxt[1] in _CS_INFIX_ID_KEYWORDS)
+                            )
+                        ):
+                            k = t_end + 1
+                            continue
+                    if t_end is not None:
+                        k = t_end
+                        continue
+                    k += 1
+                    continue
+                # Identifier usage check
+                if tk == "ID":
+                    if tv in _CS_NON_MEMBER_KEYWORDS or _is_member_access(k):
+                        k += 1
+                        continue
+                    # Named argument label `argName: value`
+                    if k + 1 < end and tokens[k + 1] == ("PUNCT", ":") and k > 0 and tokens[k - 1] in (("PUNCT", "("), ("PUNCT", ",")):
+                        k += 1
+                        continue
+                    # Object initializer member target `{ Prop = expr, Prop2 = expr }`
+                    if in_obj_init and k + 1 < end and tokens[k + 1] == ("PUNCT", "=") and k > 0 and tokens[k - 1] in (("PUNCT", "{"), ("PUNCT", ",")):
+                        k += 1
+                        continue
+                    # Contextual `var (a, b) = ...` deconstruction (not a call `var(this)`)
+                    if tv == "var" and k + 1 < end and tokens[k + 1] == ("PUNCT", "("):
+                        p_end = match_paren.get(k + 1)
+                        if p_end is not None and p_end + 1 < end and (
+                            tokens[p_end + 1] == ("PUNCT", "=") or tokens[p_end + 1] == ("ID", "in")
+                        ):
+                            k = p_end + 1
+                            continue
+                    # Type/contextual-modifier immediately preceding another identifier (`var x`, `async Task`, `dynamic x`, `where T`)
+                    if k + 1 < end and tokens[k + 1][0] == "ID" and tokens[k + 1][1] not in _CS_INFIX_ID_KEYWORDS:
+                        k += 1
+                        continue
+                    # Contextual keyword `get`/`set`/`init`/`add`/`remove` only skipped in accessor syntax (handled in _walk_accessor_block)
+                    if tv in locals_set:
+                        k += 1
+                        continue
+                    q = k + 1
+                    if q < end and tokens[q] == ("PUNCT", "<"):
+                        gq = _skip_generic_angle(q, end)
+                        if gq is not None:
+                            q = gq
+                    if q < end and tokens[q] == ("PUNCT", "("):
+                        unqual_calls.add(tv)
+                    else:
+                        # Exclude cast type `(Type)expr` when identifier is sole type inside parens followed by expression
+                        # (never a cast if `(` starts an invocation argument list, e.g. `Pick<int, int>(Setup)(r)` or `GetPicker()!(Setup)(r)`)
+                        if k > 0 and tokens[k - 1] == ("PUNCT", "(") and q < end and tokens[q] == ("PUNCT", ")"):
+                            is_call_arg = _is_invocation_arg_paren(k - 1, locals_set, start)
+                            after_p = tokens[q + 1] if q + 1 < end else None
+                            if not is_call_arg and after_p is not None and (
+                                after_p[0] in ("ID", "NUM")
+                                or after_p in (("PUNCT", "("), ("PUNCT", "!"), ("PUNCT", "~"))
+                            ) and not (after_p[0] == "ID" and after_p[1] in _CS_INFIX_ID_KEYWORDS):
+                                k = q + 1
+                                continue
+                        unqual_refs.add(tv)
+                k += 1
+
+        def _skip_embedded_stmt(pos: int, limit: int) -> int:
+            """Skips one embedded statement (block `{...}` or nested control-flow or up to `;`) without leaking its inline decls."""
+            if pos >= limit:
+                return pos
+            tk, tv = tokens[pos]
+            if tk == "ID" and tv == "await" and pos + 1 < limit and tokens[pos + 1] in (("ID", "foreach"), ("ID", "using")):
+                return _skip_embedded_stmt(pos + 1, limit)
+            if tk == "PUNCT" and tv == "{":
+                return match_brace.get(pos, pos) + 1
+            if tk == "ID" and tv == "do":
+                nxt = _skip_embedded_stmt(pos + 1, limit)
+                if nxt < limit and tokens[nxt] == ("ID", "while") and nxt + 1 < limit and tokens[nxt + 1] == ("PUNCT", "("):
+                    wp_e = match_paren.get(nxt + 1)
+                    if wp_e is not None and wp_e < limit:
+                        return min(_find_stmt_end(wp_e + 1, limit) + 1, limit)
+                return nxt
+            if tk == "ID" and tv in ("if", "while", "for", "foreach", "using", "lock", "fixed") and pos + 1 < limit and tokens[pos + 1] == ("PUNCT", "("):
+                p_end = match_paren.get(pos + 1)
+                if p_end is not None and p_end < limit:
+                    nxt = _skip_embedded_stmt(p_end + 1, limit)
+                    if tv == "if" and nxt < limit and tokens[nxt] == ("ID", "else"):
+                        return _skip_embedded_stmt(nxt + 1, limit)
+                    return nxt
+            return min(_find_stmt_end(pos, limit) + 1, limit)
+
+        def _scan_block_direct_decls(b_open: int, b_close: int) -> Set[str]:
+            """
+            Pass 1 over direct statements in `{ ... }` (never descending into nested `{ ... }` blocks,
+            embedded control-flow statements, or `for`/`foreach`/`using`/`catch` headers): collects local
+            function names, local variable names, `using var` declarations, deconstructions, and inline
+            `out`/`is` declarations scoped directly to THIS block.
+            """
+            decls: Set[str] = set()
+            k = b_open + 1
+            while k < b_close:
+                tk, tv = tokens[k]
+                if tk == "PUNCT" and tv == ";":
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "{":
+                    k = match_brace.get(k, k) + 1
+                    continue
+                # Skip attributes `[Attr]` before local functions
+                while k < b_close and tokens[k] == ("PUNCT", "["):
+                    ke = match_bracket.get(k)
+                    if ke is not None and ke < b_close:
+                        k = ke + 1
+                    else:
+                        break
+                if k >= b_close:
+                    break
+                tk, tv = tokens[k]
+                # Control-flow headers: `if`/`switch` condition inline decls leak to enclosing block;
+                # embedded bodies and `for`/`foreach`/`while`/`catch`/`lock`/`fixed`/`when` stay scoped!
+                if tk == "ID" and tv in ("for", "foreach", "catch", "when", "if", "while", "switch", "lock", "fixed"):
+                    if k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                        p_end = match_paren.get(k + 1)
+                        if p_end is not None and p_end < b_close:
+                            if tv in ("if", "switch"):
+                                decls.update(_collect_inline_expr_decls(k + 2, p_end))
+                            if tv in ("for", "foreach", "if", "while", "lock", "fixed"):
+                                nxt = _skip_embedded_stmt(p_end + 1, b_close)
+                                if tv == "if" and nxt < b_close and tokens[nxt] == ("ID", "else"):
+                                    nxt = _skip_embedded_stmt(nxt + 1, b_close)
+                                k = nxt
+                                continue
+                            k = p_end + 1
+                            continue
+                    k += 1
+                    continue
+                if tk == "ID" and tv == "case":
+                    scan_c = k + 1
+                    while scan_c < b_close and tokens[scan_c] != ("PUNCT", ":"):
+                        if tokens[scan_c] == ("PUNCT", "("):
+                            scan_c = match_paren.get(scan_c, scan_c) + 1
+                            continue
+                        scan_c += 1
+                    decls.update(_collect_inline_expr_decls(k + 1, scan_c))
+                    k = min(scan_c + 1, b_close)
+                    continue
+                if tk == "ID" and tv == "default" and k + 1 < b_close and tokens[k + 1] == ("PUNCT", ":"):
+                    k += 2
+                    continue
+                if tk == "ID" and tv == "using":
+                    if k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                        p_end = match_paren.get(k + 1)
+                        if p_end is not None and p_end < b_close:
+                            k = _skip_embedded_stmt(p_end + 1, b_close)
+                            continue
+                    # C# 8 `using var x = ...;` — scoped to THIS block!
+                    k += 1
+                    if k >= b_close:
+                        break
+                    tk, tv = tokens[k]
+                if tk == "ID" and tv == "await" and k + 1 < b_close and tokens[k + 1] in (("ID", "foreach"), ("ID", "using")):
+                    k += 1
+                    continue
+                if tk == "ID" and tv == "else":
+                    k = _skip_embedded_stmt(k + 1, b_close)
+                    continue
+                if tk == "ID" and tv == "do":
+                    k = _skip_embedded_stmt(k, b_close)
+                    continue
+                if tk == "ID" and tv in ("try", "finally"):
+                    k += 1
+                    continue
+                # Check `var (a, b) = ...;` deconstruction
+                if tk == "ID" and tv == "var" and k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end + 1 < b_close and tokens[p_end + 1] == ("PUNCT", "="):
+                        decls.update(_extract_deconstruct_names(k + 1, p_end))
+                        stmt_e = _find_stmt_end(p_end + 2, b_close)
+                        decls.update(_collect_inline_expr_decls(p_end + 2, stmt_e))
+                        k = stmt_e + 1
+                        continue
+                # Check local function or local variable declaration: `[modifiers] <Type> <Name> ...`
+                t_start = k
+                while t_start < b_close and tokens[t_start][0] == "ID" and tokens[t_start][1] in _CS_DECL_MODIFIERS:
+                    t_start += 1
+                t_end = _try_parse_type_end(t_start, b_close)
+                if t_end is not None and t_end < b_close and tokens[t_end][0] == "ID":
+                    decl_name = tokens[t_end][1]
+                    if decl_name not in _CS_NON_MEMBER_KEYWORDS:
+                        after_n = t_end + 1
+                        if after_n < b_close and tokens[after_n] == ("PUNCT", "<"):
+                            gq = _skip_generic_angle(after_n, b_close)
+                            if gq is not None:
+                                after_n = gq
+                        # Local function: `<Type> <Name>[<T>](...) [where ...] ({...} | => ...;)`
+                        if after_n < b_close and tokens[after_n] == ("PUNCT", "("):
+                            p_end = match_paren.get(after_n)
+                            if p_end is not None and p_end < b_close:
+                                body_k = p_end + 1
+                                while body_k < b_close and tokens[body_k] == ("ID", "where"):
+                                    body_k += 1
+                                    while body_k < b_close and tokens[body_k] not in (("PUNCT", "{"), ("OP", "=>"), ("PUNCT", ";")):
+                                        body_k += 1
+                                if body_k < b_close and tokens[body_k] == ("PUNCT", "{"):
+                                    decls.add(decl_name)
+                                    k = match_brace.get(body_k, body_k) + 1
+                                    continue
+                                if body_k < b_close and tokens[body_k] == ("OP", "=>"):
+                                    decls.add(decl_name)
+                                    k = _find_stmt_end(body_k + 1, b_close) + 1
+                                    continue
+                        # Local variable: `<Type> <Name> (= ... | ; | , <Name2> ...)`
+                        if after_n < b_close and tokens[after_n] in (("PUNCT", "="), ("PUNCT", ";"), ("PUNCT", ",")):
+                            decls.add(decl_name)
+                            stmt_e = _find_stmt_end(after_n, b_close)
+                            # Scan for additional comma-separated declarators `, name2 [= expr]`
+                            scan = after_n
+                            while scan < stmt_e:
+                                st_k, st_v = tokens[scan]
+                                if st_k == "PUNCT":
+                                    if st_v == "(":
+                                        scan = match_paren.get(scan, scan) + 1
+                                        continue
+                                    if st_v == "[":
+                                        scan = match_bracket.get(scan, scan) + 1
+                                        continue
+                                    if st_v == "{":
+                                        scan = match_brace.get(scan, scan) + 1
+                                        continue
+                                    if st_v == "<":
+                                        gq = _skip_generic_angle(scan, stmt_e)
+                                        if gq is not None:
+                                            scan = gq
+                                            continue
+                                    if st_v == "," and scan + 1 < stmt_e and tokens[scan + 1][0] == "ID":
+                                        nm2 = tokens[scan + 1][1]
+                                        if nm2 not in _CS_NON_MEMBER_KEYWORDS:
+                                            decls.add(nm2)
+                                scan += 1
+                            decls.update(_collect_inline_expr_decls(after_n, stmt_e))
+                            k = stmt_e + 1
+                            continue
+                # Ordinary statement — advance to `;` and collect inline `out`/`is` decls
+                stmt_e = _find_stmt_end(k, b_close)
+                decls.update(_collect_inline_expr_decls(k, stmt_e))
+                k = stmt_e + 1
+            return decls
+
+        def _extract_header_vars(kw: str, p_open: int, p_close: int) -> Tuple[Set[str], List[Tuple[int, int]]]:
+            """
+            Extracts header-scoped variable names and non-decl expression ranges from
+            `for (...)`, `foreach (...)`, `using (...)`, or `catch (...)`.
+            """
+            hvars: Set[str] = set()
+            expr_ranges: List[Tuple[int, int]] = []
+            if kw == "catch":
+                # `catch (Exception e)` — last ID before `)` if >= 2 tokens
+                if p_close - p_open >= 3 and tokens[p_close - 1][0] == "ID":
+                    nm = tokens[p_close - 1][1]
+                    if nm not in _CS_NON_MEMBER_KEYWORDS:
+                        hvars.add(nm)
+                return hvars, expr_ranges
+            if kw == "foreach":
+                # `foreach (var x in expr)` or `foreach (var (a, b) in expr)`
+                in_idx = None
+                for idx in range(p_open + 1, p_close):
+                    if tokens[idx] == ("ID", "in"):
+                        in_idx = idx
+                        break
+                if in_idx is not None:
+                    if p_open + 2 < in_idx and tokens[p_open + 1] == ("ID", "var") and tokens[p_open + 2] == ("PUNCT", "("):
+                        dp_e = match_paren.get(p_open + 2)
+                        if dp_e is not None and dp_e == in_idx - 1:
+                            hvars.update(_extract_deconstruct_names(p_open + 2, dp_e))
+                    elif p_open + 1 < in_idx and tokens[p_open + 1] == ("PUNCT", "("):
+                        dp_e = match_paren.get(p_open + 1)
+                        if dp_e is not None and dp_e == in_idx - 1:
+                            hvars.update(_extract_deconstruct_names(p_open + 1, dp_e))
+                        elif in_idx - 1 > p_open and tokens[in_idx - 1][0] == "ID":
+                            nm = tokens[in_idx - 1][1]
+                            if nm not in _CS_NON_MEMBER_KEYWORDS:
+                                hvars.add(nm)
+                    elif in_idx - 1 > p_open and tokens[in_idx - 1][0] == "ID":
+                        nm = tokens[in_idx - 1][1]
+                        if nm not in _CS_NON_MEMBER_KEYWORDS:
+                            hvars.add(nm)
+                    if in_idx + 1 < p_close:
+                        expr_ranges.append((in_idx + 1, p_close))
+                else:
+                    expr_ranges.append((p_open + 1, p_close))
+                return hvars, expr_ranges
+            # `for (init; cond; iter)` or `using (Type x = expr)`
+            init_end = p_close
+            if kw == "for":
+                init_end = _find_stmt_end(p_open + 1, p_close)
+                if init_end + 1 < p_close:
+                    expr_ranges.append((init_end + 1, p_close))
+            t_end = _try_parse_type_end(p_open + 1, init_end)
+            if t_end is not None and t_end < init_end and tokens[t_end][0] == "ID":
+                nm = tokens[t_end][1]
+                after_n = t_end + 1
+                if nm not in _CS_NON_MEMBER_KEYWORDS and (
+                    after_n >= init_end or tokens[after_n] in (("PUNCT", "="), ("PUNCT", ","))
+                ):
+                    hvars.add(nm)
+                    scan = after_n
+                    while scan < init_end:
+                        if tokens[scan] == ("PUNCT", "("):
+                            scan = match_paren.get(scan, scan) + 1
+                            continue
+                        if tokens[scan] == ("PUNCT", "["):
+                            scan = match_bracket.get(scan, scan) + 1
+                            continue
+                        if tokens[scan] == ("PUNCT", "{"):
+                            scan = match_brace.get(scan, scan) + 1
+                            continue
+                        if tokens[scan] == ("PUNCT", "<"):
+                            gq = _skip_generic_angle(scan, init_end)
+                            if gq is not None:
+                                scan = gq
+                                continue
+                        if tokens[scan] == ("PUNCT", "="):
+                            e_start = scan + 1
+                            e_end = e_start
+                            while e_end < init_end:
+                                if tokens[e_end] == ("PUNCT", "("):
+                                    e_end = match_paren.get(e_end, e_end) + 1
+                                    continue
+                                if tokens[e_end] == ("PUNCT", "["):
+                                    e_end = match_bracket.get(e_end, e_end) + 1
+                                    continue
+                                if tokens[e_end] == ("PUNCT", "{"):
+                                    e_end = match_brace.get(e_end, e_end) + 1
+                                    continue
+                                if tokens[e_end] == ("PUNCT", "<"):
+                                    gq = _skip_generic_angle(e_end, init_end)
+                                    if gq is not None:
+                                        e_end = gq
+                                        continue
+                                if tokens[e_end] == ("PUNCT", ","):
+                                    break
+                                e_end += 1
+                            expr_ranges.append((e_start, e_end))
+                            if e_end < init_end and tokens[e_end] == ("PUNCT", ",") and e_end + 1 < init_end and tokens[e_end + 1][0] == "ID":
+                                nm2 = tokens[e_end + 1][1]
+                                if nm2 not in _CS_NON_MEMBER_KEYWORDS:
+                                    hvars.add(nm2)
+                            scan = e_end
+                        scan += 1
+                    return hvars, expr_ranges
+            expr_ranges.append((p_open + 1, init_end))
+            return hvars, expr_ranges
+
+        def _walk_single_stmt(pos: int, limit: int, locals_set: frozenset) -> int:
+            """Walks one statement starting at `pos` (either `{ ... }`, control-flow statement, or up to `;`)."""
+            if pos >= limit:
+                return pos
+            tk, tv = tokens[pos]
+            if tk == "ID" and tv == "await" and pos + 1 < limit and tokens[pos + 1] in (("ID", "foreach"), ("ID", "using")):
+                return _walk_single_stmt(pos + 1, limit, locals_set)
+            if tk == "PUNCT" and tv == "{":
+                b_end = match_brace.get(pos)
+                if b_end is not None and b_end < limit:
+                    _walk_block(pos, b_end, locals_set)
+                    return b_end + 1
+            if tk == "ID" and tv == "do":
+                nxt = _walk_single_stmt(pos + 1, limit, locals_set)
+                if nxt < limit and tokens[nxt] == ("ID", "while") and nxt + 1 < limit and tokens[nxt + 1] == ("PUNCT", "("):
+                    wp_e = match_paren.get(nxt + 1)
+                    if wp_e is not None and wp_e < limit:
+                        _walk_expr(nxt + 2, wp_e, locals_set | _collect_inline_expr_decls(nxt + 2, wp_e))
+                        return min(_find_stmt_end(wp_e + 1, limit) + 1, limit)
+                return nxt
+            if tk == "ID" and tv in ("if", "while", "switch", "lock", "fixed") and pos + 1 < limit and tokens[pos + 1] == ("PUNCT", "("):
+                p_end = match_paren.get(pos + 1)
+                if p_end is not None and p_end < limit:
+                    cond_inline = _collect_inline_expr_decls(pos + 2, p_end) if tv in ("if", "while", "switch") else set()
+                    cond_locals = locals_set | cond_inline
+                    _walk_expr(pos + 2, p_end, cond_locals)
+                    nxt = _walk_single_stmt(p_end + 1, limit, cond_locals)
+                    if tv == "if" and nxt < limit and tokens[nxt] == ("ID", "else"):
+                        return _walk_single_stmt(nxt + 1, limit, cond_locals)
+                    return nxt
+            if tk == "ID" and tv in ("for", "foreach", "using") and pos + 1 < limit and tokens[pos + 1] == ("PUNCT", "("):
+                p_end = match_paren.get(pos + 1)
+                if p_end is not None and p_end < limit:
+                    hvars, expr_ranges = _extract_header_vars(tv, pos + 1, p_end)
+                    hdr_inline: Set[str] = set()
+                    for rs, re_i in expr_ranges:
+                        hdr_inline.update(_collect_inline_expr_decls(rs, re_i))
+                    hdr_locals = locals_set | hvars | hdr_inline
+                    hdr_eval_locals = (locals_set | hdr_inline) if tv == "foreach" else hdr_locals
+                    for rs, re_i in expr_ranges:
+                        _walk_expr(rs, re_i, hdr_eval_locals)
+                    return _walk_single_stmt(p_end + 1, limit, hdr_locals)
+            stmt_e = _find_stmt_end(pos, limit)
+            _walk_expr(pos, stmt_e, locals_set | _collect_inline_expr_decls(pos, stmt_e))
+            return min(stmt_e + 1, limit)
+
+        def _walk_block(b_open: int, b_close: int, inherited_locals: frozenset) -> None:
+            block_decls = _scan_block_direct_decls(b_open, b_close)
+            cur_locals = inherited_locals | block_decls
+            k = b_open + 1
+            while k < b_close:
+                tk, tv = tokens[k]
+                if tk == "PUNCT" and tv == ";":
+                    k += 1
+                    continue
+                if tk == "PUNCT" and tv == "{":
+                    inner_e = match_brace.get(k)
+                    if inner_e is not None and inner_e < b_close:
+                        _walk_block(k, inner_e, cur_locals)
+                        k = inner_e + 1
+                        continue
+                # Skip attributes `[Attr]`
+                while k < b_close and tokens[k] == ("PUNCT", "["):
+                    ke = match_bracket.get(k)
+                    if ke is not None and ke < b_close:
+                        k = ke + 1
+                    else:
+                        break
+                if k >= b_close:
+                    break
+                tk, tv = tokens[k]
+                # Header-scoped control flow (`for`, `foreach`, `using (...)`, `catch (...)`)
+                if tk == "ID" and tv in ("for", "foreach", "using", "catch") and k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end < b_close:
+                        hvars, expr_ranges = _extract_header_vars(tv, k + 1, p_end)
+                        hdr_inline: Set[str] = set()
+                        for rs, re_i in expr_ranges:
+                            hdr_inline.update(_collect_inline_expr_decls(rs, re_i))
+                        hdr_locals = cur_locals | hvars | hdr_inline
+                        hdr_eval_locals = (cur_locals | hdr_inline) if tv == "foreach" else hdr_locals
+                        for rs, re_i in expr_ranges:
+                            _walk_expr(rs, re_i, hdr_eval_locals)
+                        body_k = p_end + 1
+                        # Optional `when (cond)` filter on `catch`
+                        if tv == "catch" and body_k < b_close and tokens[body_k] == ("ID", "when") and body_k + 1 < b_close and tokens[body_k + 1] == ("PUNCT", "("):
+                            wp_e = match_paren.get(body_k + 1)
+                            if wp_e is not None and wp_e < b_close:
+                                wp_inline = _collect_inline_expr_decls(body_k + 2, wp_e)
+                                hdr_locals = hdr_locals | wp_inline
+                                _walk_expr(body_k + 2, wp_e, hdr_locals)
+                                body_k = wp_e + 1
+                        k = _walk_single_stmt(body_k, b_close, hdr_locals)
+                        continue
+                # C# 8 `using var x = ...;`
+                if tk == "ID" and tv == "using":
+                    k += 1
+                    if k >= b_close:
+                        break
+                    tk, tv = tokens[k]
+                if tk == "ID" and tv in ("if", "while", "lock", "fixed") and k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end < b_close:
+                        cond_inline = _collect_inline_expr_decls(k + 2, p_end) if tv == "while" else set()
+                        cond_locals = cur_locals | cond_inline
+                        _walk_expr(k + 2, p_end, cond_locals)
+                        nxt = _walk_single_stmt(p_end + 1, b_close, cond_locals)
+                        if tv == "if" and nxt < b_close and tokens[nxt] == ("ID", "else"):
+                            nxt = _walk_single_stmt(nxt + 1, b_close, cond_locals)
+                        k = nxt
+                        continue
+                if tk == "ID" and tv in ("switch", "when") and k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end < b_close:
+                        _walk_expr(k + 2, p_end, cur_locals | _collect_inline_expr_decls(k + 2, p_end))
+                        k = p_end + 1
+                        continue
+                if tk == "ID" and tv == "case":
+                    scan_c = k + 1
+                    while scan_c < b_close and tokens[scan_c] != ("PUNCT", ":"):
+                        if tokens[scan_c] == ("PUNCT", "("):
+                            scan_c = match_paren.get(scan_c, scan_c) + 1
+                            continue
+                        scan_c += 1
+                    _walk_expr(k + 1, scan_c, cur_locals)
+                    k = min(scan_c + 1, b_close)
+                    continue
+                if tk == "ID" and tv == "default" and k + 1 < b_close and tokens[k + 1] == ("PUNCT", ":"):
+                    k += 2
+                    continue
+                if tk == "ID" and tv == "await" and k + 1 < b_close and tokens[k + 1] in (("ID", "foreach"), ("ID", "using")):
+                    k += 1
+                    continue
+                if tk == "ID" and tv == "do":
+                    k = _walk_single_stmt(k, b_close, cur_locals)
+                    continue
+                if tk == "ID" and tv in ("else", "try", "finally"):
+                    k += 1
+                    continue
+                # `var (a, b) = expr;` deconstruction
+                if tk == "ID" and tv == "var" and k + 1 < b_close and tokens[k + 1] == ("PUNCT", "("):
+                    p_end = match_paren.get(k + 1)
+                    if p_end is not None and p_end + 1 < b_close and tokens[p_end + 1] == ("PUNCT", "="):
+                        stmt_e = _find_stmt_end(p_end + 2, b_close)
+                        _walk_expr(p_end + 2, stmt_e, cur_locals)
+                        k = stmt_e + 1
+                        continue
+                # Local function or local variable declaration
+                t_start = k
+                is_async_local = False
+                while t_start < b_close and tokens[t_start][0] == "ID" and tokens[t_start][1] in _CS_DECL_MODIFIERS:
+                    if tokens[t_start][1] == "async":
+                        is_async_local = True
+                    t_start += 1
+                t_end = _try_parse_type_end(t_start, b_close)
+                if t_end is not None and t_end < b_close and tokens[t_end][0] == "ID":
+                    decl_name = tokens[t_end][1]
+                    if decl_name not in _CS_NON_MEMBER_KEYWORDS:
+                        after_n = t_end + 1
+                        if after_n < b_close and tokens[after_n] == ("PUNCT", "<"):
+                            gq = _skip_generic_angle(after_n, b_close)
+                            if gq is not None:
+                                after_n = gq
+                        # Local function
+                        if after_n < b_close and tokens[after_n] == ("PUNCT", "("):
+                            p_end = match_paren.get(after_n)
+                            if p_end is not None and p_end < b_close:
+                                body_k = p_end + 1
+                                while body_k < b_close and tokens[body_k] == ("ID", "where"):
+                                    body_k += 1
+                                    while body_k < b_close and tokens[body_k] not in (("PUNCT", "{"), ("OP", "=>"), ("PUNCT", ";")):
+                                        body_k += 1
+                                if body_k < b_close and tokens[body_k] == ("PUNCT", "{"):
+                                    fn_params = _extract_param_names(after_n, p_end)
+                                    fn_end = match_brace.get(body_k)
+                                    if fn_end is not None and fn_end < b_close:
+                                        prev_async = async_ctx[0]
+                                        async_ctx[0] = is_async_local
+                                        try:
+                                            _walk_block(body_k, fn_end, cur_locals | fn_params)
+                                        finally:
+                                            async_ctx[0] = prev_async
+                                        k = fn_end + 1
+                                        continue
+                                if body_k < b_close and tokens[body_k] == ("OP", "=>"):
+                                    fn_params = _extract_param_names(after_n, p_end)
+                                    stmt_e = _find_stmt_end(body_k + 1, b_close)
+                                    prev_async = async_ctx[0]
+                                    async_ctx[0] = is_async_local
+                                    try:
+                                        _walk_expr(body_k + 1, stmt_e, cur_locals | fn_params | _collect_inline_expr_decls(body_k + 1, stmt_e))
+                                    finally:
+                                        async_ctx[0] = prev_async
+                                    k = stmt_e + 1
+                                    continue
+                        # Local variable: skip type & declared name(s), walk each `= initializer` expr!
+                        if after_n < b_close and tokens[after_n] in (("PUNCT", "="), ("PUNCT", ";"), ("PUNCT", ",")):
+                            stmt_e = _find_stmt_end(after_n, b_close)
+                            scan = after_n
+                            while scan < stmt_e:
+                                if tokens[scan] == ("PUNCT", "="):
+                                    init_s = scan + 1
+                                    init_e = init_s
+                                    while init_e < stmt_e:
+                                        ik, iv = tokens[init_e]
+                                        if ik == "PUNCT":
+                                            if iv == "(":
+                                                init_e = match_paren.get(init_e, init_e) + 1
+                                                continue
+                                            if iv == "[":
+                                                init_e = match_bracket.get(init_e, init_e) + 1
+                                                continue
+                                            if iv == "{":
+                                                init_e = match_brace.get(init_e, init_e) + 1
+                                                continue
+                                            if iv == "<":
+                                                gq = _skip_generic_angle(init_e, stmt_e)
+                                                if gq is not None:
+                                                    init_e = gq
+                                                    continue
+                                            if iv == ",":
+                                                break
+                                        init_e += 1
+                                    _walk_expr(init_s, init_e, cur_locals)
+                                    scan = init_e
+                                scan += 1
+                            k = stmt_e + 1
+                            continue
+                # Ordinary statement — skip goto label `Label:` if at statement start
+                stmt_s = k
+                if tk == "ID" and k + 1 < b_close and tokens[k + 1] == ("PUNCT", ":"):
+                    stmt_s = k + 2
+                stmt_e = _find_stmt_end(stmt_s, b_close)
+                _walk_expr(stmt_s, stmt_e, cur_locals)
+                k = stmt_e + 1
+
+        def _walk_accessor_block(b_open: int, b_close: int, inherited_locals: frozenset) -> None:
+            """Walks a property/indexer/event `{ get; set; init; add; remove; }` block without treating accessor keywords as refs."""
+            k = b_open + 1
+            while k < b_close:
+                while k < b_close and tokens[k] == ("PUNCT", "["):
+                    ke = match_bracket.get(k)
+                    if ke is not None and ke < b_close:
+                        k = ke + 1
+                    else:
+                        break
+                while k < b_close and tokens[k][0] == "ID" and tokens[k][1] in _CS_ACCESSOR_MODIFIERS:
+                    k += 1
+                if k >= b_close:
+                    break
+                if tokens[k][0] == "ID" and tokens[k][1] in _CS_ACCESSOR_KEYWORDS:
+                    acc_kw = tokens[k][1]
+                    acc_locals = inherited_locals | ({"value"} if acc_kw in ("set", "init", "add", "remove") else set())
+                    nxt = k + 1
+                    if nxt < b_close and tokens[nxt] == ("PUNCT", ";"):
+                        k = nxt + 1
+                        continue
+                    if nxt < b_close and tokens[nxt] == ("PUNCT", "{"):
+                        ab_end = match_brace.get(nxt)
+                        if ab_end is not None and ab_end < b_close:
+                            _walk_block(nxt, ab_end, acc_locals)
+                            k = ab_end + 1
+                            continue
+                    if nxt < b_close and tokens[nxt] == ("OP", "=>"):
+                        stmt_e = _find_stmt_end(nxt + 1, b_close)
+                        _walk_expr(nxt + 1, stmt_e, acc_locals | _collect_inline_expr_decls(nxt + 1, stmt_e))
+                        k = stmt_e + 1
+                        continue
+                k += 1
+
+        def _walk_class_body(start: int, end: int) -> None:
+            k = start
+            while k < end:
+                # Skip top-level attributes `[Attr(...)]`
+                while k < end and tokens[k] == ("PUNCT", "["):
+                    ke = match_bracket.get(k)
+                    if ke is not None and ke < end:
+                        k = ke + 1
+                    else:
+                        break
+                if k >= end:
+                    break
+                if tokens[k] == ("PUNCT", ";"):
+                    k += 1
+                    continue
+                # Skip member modifiers
+                is_async_member = False
+                while k < end and tokens[k][0] == "ID" and tokens[k][1] in _CS_DECL_MODIFIERS:
+                    if tokens[k][1] == "async":
+                        is_async_member = True
+                    k += 1
+                if k >= end:
+                    break
+                # Nested type declarations
+                if tokens[k][0] == "ID" and tokens[k][1] in ("class", "struct", "interface", "enum", "record"):
+                    nt_kw = tokens[k][1]
+                    scan = k + 1
+                    while scan < end and tokens[scan] not in (("PUNCT", "{"), ("PUNCT", ";")):
+                        if tokens[scan] == ("PUNCT", "("):
+                            scan = match_paren.get(scan, scan) + 1
+                            continue
+                        scan += 1
+                    if scan < end and tokens[scan] == ("PUNCT", "{"):
+                        nb_end = match_brace.get(scan)
+                        if nb_end is not None and nb_end < end:
+                            if nt_kw in ("class", "struct", "record"):
+                                _walk_class_body(scan + 1, nb_end)
+                            k = nb_end + 1
+                            continue
+                    k = min(scan + 1, end)
+                    continue
+                # Scan header up to first top-level `(`, `{`, `=>`, `=`, or `;`
+                scan = k
+                first_delim: Optional[str] = None
+                delim_idx = end
+                indexer_params: Set[str] = set()
+                while scan < end:
+                    sk, sv = tokens[scan]
+                    if sk == "PUNCT" and sv == "[":
+                        ke = match_bracket.get(scan)
+                        if ke is not None and ke < end:
+                            # Indexer `this[int idx]`
+                            if scan > k and tokens[scan - 1] == ("ID", "this"):
+                                indexer_params = _extract_param_names(scan, ke)
+                            scan = ke + 1
+                            continue
+                    if sk == "PUNCT" and sv == "<":
+                        gq = _skip_generic_angle(scan, end)
+                        if gq is not None:
+                            scan = gq
+                            continue
+                    if (sk == "PUNCT" and sv in ("(", "{", "=", ";")) or (sk == "OP" and sv == "=>"):
+                        first_delim = sv
+                        delim_idx = scan
+                        break
+                    scan += 1
+                if first_delim is None:
+                    break
+                if first_delim == ";":
+                    k = delim_idx + 1
+                    continue
+                if first_delim == "{":
+                    # Property / indexer / event accessor block `{ get; set; } [= init;]`
+                    b_end = match_brace.get(delim_idx)
+                    if b_end is not None and b_end < end:
+                        _walk_accessor_block(delim_idx, b_end, frozenset(indexer_params))
+                        k = b_end + 1
+                        if k < end and tokens[k] == ("PUNCT", "="):
+                            stmt_e = _find_stmt_end(k + 1, end)
+                            _walk_expr(k + 1, stmt_e, frozenset())
+                            k = stmt_e + 1
+                        continue
+                    k = delim_idx + 1
+                    continue
+                if first_delim == "=>":
+                    # Expression-bodied property / indexer
+                    stmt_e = _find_stmt_end(delim_idx + 1, end)
+                    _walk_expr(delim_idx + 1, stmt_e, frozenset(indexer_params) | _collect_inline_expr_decls(delim_idx + 1, stmt_e))
+                    k = stmt_e + 1
+                    continue
+                if first_delim == "=":
+                    # Field initializer(s) `private Action _f = Setup, _g = Other;`
+                    stmt_e = _find_stmt_end(delim_idx, end)
+                    fscan = delim_idx
+                    while fscan < stmt_e:
+                        if tokens[fscan] == ("PUNCT", "="):
+                            is_s = fscan + 1
+                            is_e = is_s
+                            while is_e < stmt_e:
+                                ik, iv = tokens[is_e]
+                                if ik == "PUNCT":
+                                    if iv == "(":
+                                        is_e = match_paren.get(is_e, is_e) + 1
+                                        continue
+                                    if iv == "[":
+                                        is_e = match_bracket.get(is_e, is_e) + 1
+                                        continue
+                                    if iv == "{":
+                                        is_e = match_brace.get(is_e, is_e) + 1
+                                        continue
+                                    if iv == "<":
+                                        gq = _skip_generic_angle(is_e, stmt_e)
+                                        if gq is not None:
+                                            is_e = gq
+                                            continue
+                                    if iv == ",":
+                                        break
+                                is_e += 1
+                            _walk_expr(is_s, is_e, frozenset(_collect_inline_expr_decls(is_s, is_e)))
+                            fscan = is_e
+                        fscan += 1
+                    k = stmt_e + 1
+                    continue
+                # `first_delim == "("` -> constructor or method declaration!
+                p_end = match_paren.get(delim_idx)
+                if p_end is None or p_end >= end:
+                    k = delim_idx + 1
+                    continue
+                m_params = frozenset(_extract_param_names(delim_idx, p_end))
+                body_k = p_end + 1
+                # Optional constructor initializer `: base(...)` / `: this(...)`
+                if body_k < end and tokens[body_k] == ("PUNCT", ":"):
+                    init_s = body_k + 1
+                    init_e = init_s
+                    while init_e < end and tokens[init_e] not in (("PUNCT", "{"), ("OP", "=>"), ("PUNCT", ";")):
+                        if tokens[init_e] == ("PUNCT", "("):
+                            init_e = match_paren.get(init_e, init_e) + 1
+                            continue
+                        init_e += 1
+                    _walk_expr(init_s, init_e, m_params)
+                    body_k = init_e
+                # Optional generic constraints `where T : ...`
+                while body_k < end and tokens[body_k] == ("ID", "where"):
+                    body_k += 1
+                    while body_k < end and tokens[body_k] not in (("PUNCT", "{"), ("OP", "=>"), ("PUNCT", ";")):
+                        body_k += 1
+                if body_k < end and tokens[body_k] == ("PUNCT", "{"):
+                    mb_end = match_brace.get(body_k)
+                    if mb_end is not None and mb_end < end:
+                        prev_async = async_ctx[0]
+                        async_ctx[0] = is_async_member
+                        try:
+                            _walk_block(body_k, mb_end, m_params)
+                        finally:
+                            async_ctx[0] = prev_async
+                        k = mb_end + 1
+                        continue
+                if body_k < end and tokens[body_k] == ("OP", "=>"):
+                    stmt_e = _find_stmt_end(body_k + 1, end)
+                    prev_async = async_ctx[0]
+                    async_ctx[0] = is_async_member
+                    try:
+                        _walk_expr(body_k + 1, stmt_e, m_params | _collect_inline_expr_decls(body_k + 1, stmt_e))
+                    finally:
+                        async_ctx[0] = prev_async
+                    k = stmt_e + 1
+                    continue
+                k = min(body_k + 1, end)
+
+        _walk_class_body(0, nt)
+        return unqual_calls, unqual_refs
+
+    def _parse_build_cs_info(
+        bcs_path: Path,
+    ) -> Tuple[Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]:
+        """
+        Parses a *.Build.cs file returning:
+          (all_file_deps, class_bases, class_deps, class_tokens, ext_method_owners, class_using_statics,
+           class_declared_members, class_unqual_usage)
+        where keys are lowercase C# type names, while declared members and unqualified usages keep exact C# case.
+        """
+        txt = strip_comments(read_text_safe(bcs_path))
+        deps: Set[str] = set()
+        for bm in dep_block_re.finditer(txt):
+            grp = bm.group(1) or bm.group(2) or bm.group(3) or ""
+            deps |= set(re.findall(r'"([A-Za-z0-9_]+)"', grp))
+        using_aliases: Dict[str, str] = {}
+        for am in _cs_using_alias_re.finditer(txt):
+            al = am.group(1).lower()
+            if al == "static":
+                continue
+            tgt = re.sub(r'\s+', '', am.group(2)).split("::")[-1].split(".")[-1].lower()
+            using_aliases[al] = tgt
+        def _resolve_alias(name_l: str) -> str:
+            seen_a: Set[str] = set()
+            cur_a = name_l
+            while cur_a in using_aliases and cur_a not in seen_a:
+                seen_a.add(cur_a)
+                cur_a = using_aliases[cur_a]
+            return cur_a
+        using_statics: Set[str] = {
+            _resolve_alias(re.sub(r'\s+', '', um.group(1)).split("::")[-1].split(".")[-1].lower())
+            for um in _cs_using_static_re.finditer(txt)
+        }
+        class_bases: Dict[str, Set[str]] = {}
+        class_deps: Dict[str, Set[str]] = {}
+        class_tokens: Dict[str, Set[str]] = {}
+        ext_method_owners: Dict[str, Set[str]] = {}
+        class_using_statics: Dict[str, Set[str]] = {}
+        class_declared_members: Dict[str, Tuple[Set[str], Set[str]]] = {}
+        class_unqual_usage: Dict[str, Tuple[Set[str], Set[str]]] = {}
+
+        n = len(txt)
+        i = 0
+        while i < n:
+            ch = txt[i]
+            if (ch == "@" and i + 1 < n and txt[i + 1] == '"') or ch == '"' or ch == "'":
+                i = _skip_cs_literal(txt, i, n)
+                continue
+            if ch.isalpha() or ch == "_":
+                w_start = i
+                while i < n and (txt[i].isalnum() or txt[i] == "_"):
+                    i += 1
+                word = txt[w_start:i]
+                if word in ("class", "struct"):
+                    prev_j = w_start - 1
+                    while prev_j >= 0 and txt[prev_j].isspace():
+                        prev_j -= 1
+                    if prev_j >= 0 and txt[prev_j] in (".", ":", ","):
+                        continue
+                    k = i
+                    while k < n and txt[k].isspace():
+                        k += 1
+                    if k >= n or not (txt[k].isalpha() or txt[k] == "_"):
+                        continue
+                    id_start = k
+                    while k < n and (txt[k].isalnum() or txt[k] == "_"):
+                        k += 1
+                    cls_exact = txt[id_start:k]
+                    cls_l = cls_exact.lower()
+                    hdr_start = k
+                    j = k
+                    ang_depth = 0
+                    found_open = False
+                    while j < n:
+                        cj = txt[j]
+                        if (cj == "@" and j + 1 < n and txt[j + 1] == '"') or cj == '"' or cj == "'":
+                            j = _skip_cs_literal(txt, j, n)
+                            continue
+                        if cj == "<":
+                            ang_depth += 1
+                            j += 1
+                        elif cj == ">" and ang_depth > 0:
+                            ang_depth -= 1
+                            j += 1
+                        elif cj == ";" and ang_depth == 0:
+                            break
+                        elif cj == "{" and ang_depth == 0:
+                            found_open = True
+                            break
+                        else:
+                            j += 1
+                    if not found_open:
+                        i = j + 1
+                        continue
+                    hdr_txt = txt[hdr_start:j]
+                    hdr_clean = re.sub(r'^\s*<[^>{};]*>', '', hdr_txt)
+                    hdr_clean = re.split(r'\bwhere\b', hdr_clean, maxsplit=1)[0]
+                    colon_idx = hdr_clean.find(":")
+                    if colon_idx != -1:
+                        base_list_txt = hdr_clean[colon_idx + 1:]
+                        cur_seg: List[str] = []
+                        g_dep = 0
+                        base_segs: List[str] = []
+                        for bc in base_list_txt:
+                            if bc == "<":
+                                g_dep += 1
+                            elif bc == ">" and g_dep > 0:
+                                g_dep -= 1
+                            elif bc == "," and g_dep == 0:
+                                base_segs.append("".join(cur_seg))
+                                cur_seg = []
+                                continue
+                            if g_dep == 0:
+                                cur_seg.append(bc)
+                        if cur_seg:
+                            base_segs.append("".join(cur_seg))
+                        for seg in base_segs:
+                            bm_base = re.search(
+                                r'((?:global\s*::\s*)?(?:[A-Za-z_][A-Za-z0-9_]*\s*\.\s*)*[A-Za-z_][A-Za-z0-9_]*)',
+                                seg,
+                            )
+                            if bm_base:
+                                base_simple = _resolve_alias(
+                                    re.sub(r'\s+', '', bm_base.group(1)).split("::")[-1].split(".")[-1].lower()
+                                )
+                                class_bases.setdefault(cls_l, set()).add(base_simple)
+                    body_start = j + 1
+                    depth = 1
+                    j += 1
+                    while j < n and depth > 0:
+                        cj = txt[j]
+                        if (cj == "@" and j + 1 < n and txt[j + 1] == '"') or cj == '"' or cj == "'":
+                            j = _skip_cs_literal(txt, j, n)
+                            continue
+                        if cj == "{":
+                            depth += 1
+                        elif cj == "}":
+                            depth -= 1
+                        j += 1
+                    body = txt[body_start:j - 1] if depth == 0 else txt[body_start:]
+                    cdeps: Set[str] = set()
+                    for bm in dep_block_re.finditer(body):
+                        grp = bm.group(1) or bm.group(2) or bm.group(3) or ""
+                        cdeps |= set(re.findall(r'"([A-Za-z0-9_]+)"', grp))
+                    class_deps.setdefault(cls_l, set()).update(cdeps)
+                    body_no_str = _cs_str_re.sub('""', body)
+                    raw_toks = {t.lower() for t in re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', body_no_str)}
+                    toks = set(raw_toks)
+                    if using_aliases:
+                        for rt in raw_toks:
+                            if rt in using_aliases:
+                                toks.add(_resolve_alias(rt))
+                    class_tokens.setdefault(cls_l, set()).update(toks)
+                    if using_statics:
+                        class_using_statics.setdefault(cls_l, set()).update(using_statics)
+                    dm_m, dm_f = _extract_cs_declared_members(body, cls_exact)
+                    prev_dm = class_declared_members.get(cls_l)
+                    if prev_dm is None:
+                        class_declared_members[cls_l] = (dm_m, dm_f)
+                    else:
+                        prev_dm[0].update(dm_m)
+                        prev_dm[1].update(dm_f)
+                    uq_c, uq_r = _extract_cs_unqualified_usage(body_no_str)
+                    prev_uq = class_unqual_usage.get(cls_l)
+                    if prev_uq is None:
+                        class_unqual_usage[cls_l] = (uq_c, uq_r)
+                    else:
+                        prev_uq[0].update(uq_c)
+                        prev_uq[1].update(uq_r)
+                    for em in _cs_ext_method_re.finditer(body_no_str):
+                        ext_method_owners.setdefault(em.group(1).lower(), set()).add(cls_l)
+                    i = j
+                    continue
+                continue
+            i += 1
+        return deps, class_bases, class_deps, class_tokens, ext_method_owners, class_using_statics, class_declared_members, class_unqual_usage
+
+    def _merge_platform_rule_subclasses(
+        entries_by_lower: Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]],
+        target_plat: str,
+        extra_class_bases: Optional[Dict[str, Set[str]]] = None,
+        extra_class_deps: Optional[Dict[str, Set[str]]] = None,
+        extra_class_tokens: Optional[Dict[str, Set[str]]] = None,
+        extra_ext_methods: Optional[Dict[str, Set[str]]] = None,
+        extra_using_statics: Optional[Dict[str, Set[str]]] = None,
+        extra_declared_members: Optional[Dict[str, Tuple[Set[str], Set[str]]]] = None,
+        extra_unqual_usage: Optional[Dict[str, Tuple[Set[str], Set[str]]]] = None,
+    ) -> Dict[str, Set[str]]:
+        """
+        Merges partial class declarations (order-independent across interfaces & base classes), reachable
+        static/aliased/using-static/extension helper classes (using case-sensitive unqualified invocation/ref
+        matching for `using static`), shared ModuleRules ancestor constructors, and applicable
+        `<Module>_<Platform>` / `<Module>_<PlatformGroup>` ModuleRules subclass chains matching UBT
+        RulesAssembly.cs:514-605, while strictly isolating foreign-platform subclasses and helpers.
+        Returns map: base_mod_lower -> set of selected active subclass mod_lowers.
+        """
+        all_class_bases: Dict[str, Set[str]] = {k: set(v) for k, v in extra_class_bases.items()} if extra_class_bases else {}
+        all_class_deps: Dict[str, Set[str]] = {k: set(v) for k, v in extra_class_deps.items()} if extra_class_deps else {}
+        all_class_tokens: Dict[str, Set[str]] = {k: set(v) for k, v in extra_class_tokens.items()} if extra_class_tokens else {}
+        all_ext_methods: Dict[str, Set[str]] = {k: set(v) for k, v in extra_ext_methods.items()} if extra_ext_methods else {}
+        all_using_statics: Dict[str, Set[str]] = {k: set(v) for k, v in extra_using_statics.items()} if extra_using_statics else {}
+        all_declared_members: Dict[str, Tuple[Set[str], Set[str]]] = {
+            k: (set(v[0]), set(v[1])) for k, v in extra_declared_members.items()
+        } if extra_declared_members else {}
+        all_unqual_usage: Dict[str, Tuple[Set[str], Set[str]]] = {
+            k: (set(v[0]), set(v[1])) for k, v in extra_unqual_usage.items()
+        } if extra_unqual_usage else {}
+        for _, (_, _, cb, cd, ct, ce, cus, cdm, cuq) in entries_by_lower.items():
+            for bk, bvs in cb.items():
+                all_class_bases.setdefault(bk, set()).update(bvs)
+            for ck, cdeps in cd.items():
+                all_class_deps.setdefault(ck, set()).update(cdeps)
+            for ck, ctoks in ct.items():
+                all_class_tokens.setdefault(ck, set()).update(ctoks)
+            for ek, eowners in ce.items():
+                all_ext_methods.setdefault(ek, set()).update(eowners)
+            for uk, uvals in cus.items():
+                all_using_statics.setdefault(uk, set()).update(uvals)
+            for dk, (dm_m, dm_f) in cdm.items():
+                cur_d = all_declared_members.setdefault(dk, (set(), set()))
+                cur_d[0].update(dm_m)
+                cur_d[1].update(dm_f)
+            for qk, (uq_c, uq_r) in cuq.items():
+                cur_q = all_unqual_usage.setdefault(qk, (set(), set()))
+                cur_q[0].update(uq_c)
+                cur_q[1].update(uq_r)
+
+        def _is_modulerules_hierarchy(cls_l: str) -> bool:
+            if cls_l in entries_by_lower and bool(all_class_bases.get(cls_l)):
+                return True
+            if "_" in cls_l and cls_l.rsplit("_", 1)[1] in _ALL_KNOWN_PLAT_SUFFIXES_LOWER and all_class_bases.get(cls_l):
+                return True
+            seen_m: Set[str] = {cls_l}
+            q_m: List[str] = [cls_l]
+            qi_m = 0
+            while qi_m < len(q_m):
+                cur_m = q_m[qi_m]
+                qi_m += 1
+                for nxt_m in all_class_bases.get(cur_m, ()):
+                    if nxt_m == "modulerules" or (nxt_m in entries_by_lower and bool(all_class_bases.get(nxt_m))):
+                        return True
+                    if nxt_m not in seen_m:
+                        seen_m.add(nxt_m)
+                        q_m.append(nxt_m)
+            return False
+
+        helper_classes: Set[str] = {
+            ck for ck in all_class_deps.keys()
+            if not _is_modulerules_hierarchy(ck)
+        }
+
+        resolved_class_deps: Dict[str, Set[str]] = {}
+        for ck in all_class_deps.keys():
+            rdeps: Set[str] = set(all_class_deps.get(ck, ()))
+            visited_h: Set[str] = {ck}
+            q_h: List[str] = [ck]
+            qi_h = 0
+            while qi_h < len(q_h):
+                cur_c = q_h[qi_h]
+                qi_h += 1
+                if cur_c in helper_classes:
+                    for hb in all_class_bases.get(cur_c, ()):
+                        if hb in helper_classes and hb not in visited_h:
+                            visited_h.add(hb)
+                            rdeps.update(all_class_deps.get(hb, ()))
+                            q_h.append(hb)
+                cur_toks = all_class_tokens.get(cur_c, ())
+                for tok in cur_toks:
+                    if tok in helper_classes and tok not in visited_h:
+                        visited_h.add(tok)
+                        rdeps.update(all_class_deps.get(tok, ()))
+                        q_h.append(tok)
+                    if tok in all_ext_methods:
+                        for ext_owner in all_ext_methods[tok]:
+                            if ext_owner in helper_classes and ext_owner not in visited_h:
+                                visited_h.add(ext_owner)
+                                rdeps.update(all_class_deps.get(ext_owner, ()))
+                                q_h.append(ext_owner)
+                # Bind `using static Helper;` when `cur_c` makes a case-sensitive unqualified invocation OR
+                # method-group/delegate/field reference to any member declared on `Helper` (excluding members
+                # declared on `cur_c` itself or shadowed by local functions/variables)!
+                own_m, own_f = all_declared_members.get(cur_c, (set(), set()))
+                uq_calls, uq_refs = all_unqual_usage.get(cur_c, (set(), set()))
+                eff_unqual = (uq_calls | uq_refs) - (own_m | own_f)
+                for us_h in all_using_statics.get(cur_c, ()):
+                    if us_h in helper_classes and us_h not in visited_h:
+                        h_methods, h_fields = all_declared_members.get(us_h, (set(), set()))
+                        h_all_members = h_methods | h_fields
+                        if h_all_members and (eff_unqual & h_all_members):
+                            visited_h.add(us_h)
+                            rdeps.update(all_class_deps.get(us_h, ()))
+                            q_h.append(us_h)
+            resolved_class_deps[ck] = rdeps
+
+        # Merge all partial declarations & reachable helper-class deps directly into each module entry
+        for bl in list(entries_by_lower.keys()):
+            if bl in resolved_class_deps:
+                entries_by_lower[bl][1].update(resolved_class_deps[bl])
+
+        # Propagate dependencies downward along ALL C# ModuleRules base classes (independent of interface order!)
+        for bl in list(entries_by_lower.keys()):
+            seen_anc: Set[str] = {bl}
+            q_anc: List[str] = list(all_class_bases.get(bl, ()))
+            qi_anc = 0
+            while qi_anc < len(q_anc):
+                cur_anc = q_anc[qi_anc]
+                qi_anc += 1
+                if not cur_anc or cur_anc == "modulerules" or cur_anc in seen_anc:
+                    continue
+                seen_anc.add(cur_anc)
+                if cur_anc in resolved_class_deps:
+                    entries_by_lower[bl][1].update(resolved_class_deps[cur_anc])
+                elif cur_anc in entries_by_lower:
+                    entries_by_lower[bl][1].update(entries_by_lower[cur_anc][1])
+                for nxt_anc in all_class_bases.get(cur_anc, ()):
+                    if nxt_anc not in seen_anc:
+                        q_anc.append(nxt_anc)
+
+        def _resolve_chain(sub_l: str, base_l: str) -> List[str]:
+            parent_of: Dict[str, Optional[str]] = {sub_l: None}
+            q_r: List[str] = [sub_l]
+            qi_r = 0
+            fallback_chain: List[str] = []
+            while qi_r < len(q_r):
+                cur = q_r[qi_r]
+                qi_r += 1
+                bases_c = all_class_bases.get(cur)
+                if not bases_c:
+                    if not fallback_chain and sub_l.startswith(base_l + "_"):
+                        ch: List[str] = []
+                        p: Optional[str] = cur
+                        while p is not None:
+                            ch.append(p)
+                            p = parent_of[p]
+                        ch.reverse()
+                        fallback_chain = ch
+                    continue
+                for nxt in bases_c:
+                    if nxt == base_l:
+                        ch = []
+                        p = cur
+                        while p is not None:
+                            ch.append(p)
+                            p = parent_of[p]
+                        ch.reverse()
+                        return ch
+                    if nxt == "modulerules" or nxt in parent_of:
+                        continue
+                    parent_of[nxt] = cur
+                    q_r.append(nxt)
+            return fallback_chain
+
+        selected_by_base: Dict[str, Set[str]] = {}
+        plat_l = target_plat.lower()
+        grp_lowers = [g.lower() for g in _PLATFORM_RULE_GROUPS.get(target_plat, ())]
+        for bl in list(entries_by_lower.keys()):
+            chosen_chain: List[str] = []
+            exact_key = f"{bl}_{plat_l}"
+            if exact_key in entries_by_lower or exact_key in resolved_class_deps:
+                chosen_chain = _resolve_chain(exact_key, bl)
+            if not chosen_chain:
+                for gl in grp_lowers:
+                    if gl == plat_l:
+                        continue
+                    grp_key = f"{bl}_{gl}"
+                    if grp_key in entries_by_lower or grp_key in resolved_class_deps:
+                        ch = _resolve_chain(grp_key, bl)
+                        if ch:
+                            chosen_chain.extend(ch)
+            for sub_k in chosen_chain:
+                if sub_k in resolved_class_deps:
+                    entries_by_lower[bl][1].update(resolved_class_deps[sub_k])
+                    selected_by_base.setdefault(bl, set()).add(sub_k)
+                elif sub_k in entries_by_lower:
+                    entries_by_lower[bl][1].update(entries_by_lower[sub_k][1])
+                    selected_by_base.setdefault(bl, set()).add(sub_k)
+        return selected_by_base
+
+    _plugin_bcs_dir_cache: Dict[Path, Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]]] = {}
+    _plugin_bcs_mod_dirs_cache: Dict[Path, Dict[str, List[Path]]] = {}
+
+    def _scan_plugin_bcs_dir(pdir: Path) -> Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]]:
+        cached = _plugin_bcs_dir_cache.get(pdir)
+        if cached is not None:
+            return cached
+        psrc = pdir / "Source"
+        res_map: Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]] = {}
+        mod_dirs: Dict[str, List[Path]] = {}
+        if psrc.is_dir():
+            for bcs_f in _discover_rules_files_recursively(psrc, ".build.cs"):
+                stem = bcs_f.name[:-len(".build.cs")]
+                sl = stem.lower()
+                mod_dirs.setdefault(sl, []).append(bcs_f.parent)
+                all_deps, cb, cd, ct, ce, cus, cdm, cuq = _parse_build_cs_info(bcs_f)
+                mod_deps = set(cd[sl]) if sl in cd else set(all_deps)
+                if sl in res_map:
+                    res_map[sl][1].update(mod_deps)
+                    for bk, bvs in cb.items():
+                        res_map[sl][2].setdefault(bk, set()).update(bvs)
+                    for ck, cdeps in cd.items():
+                        res_map[sl][3].setdefault(ck, set()).update(cdeps)
+                    for ck, ctoks in ct.items():
+                        res_map[sl][4].setdefault(ck, set()).update(ctoks)
+                    for ek, eowners in ce.items():
+                        res_map[sl][5].setdefault(ek, set()).update(eowners)
+                    for uk, uvals in cus.items():
+                        res_map[sl][6].setdefault(uk, set()).update(uvals)
+                    for dk, (dm_m, dm_f) in cdm.items():
+                        cur_d = res_map[sl][7].setdefault(dk, (set(), set()))
+                        cur_d[0].update(dm_m)
+                        cur_d[1].update(dm_f)
+                    for qk, (uq_c, uq_r) in cuq.items():
+                        cur_q = res_map[sl][8].setdefault(qk, (set(), set()))
+                        cur_q[0].update(uq_c)
+                        cur_q[1].update(uq_r)
+                else:
+                    res_map[sl] = (
+                        stem, mod_deps,
+                        {bk: set(bv) for bk, bv in cb.items()},
+                        {ck: set(cv) for ck, cv in cd.items()},
+                        {ck: set(cv) for ck, cv in ct.items()},
+                        {ek: set(ev) for ek, ev in ce.items()},
+                        {uk: set(uv) for uk, uv in cus.items()},
+                        {dk: (set(dv[0]), set(dv[1])) for dk, dv in cdm.items()},
+                        {qk: (set(qv[0]), set(qv[1])) for qk, qv in cuq.items()},
+                    )
+        _plugin_bcs_dir_cache[pdir] = res_map
+        _plugin_bcs_mod_dirs_cache[pdir] = mod_dirs
+        return res_map
+
+    _proj_shared_class_bases: Dict[str, Set[str]] = {}
+    _proj_shared_class_deps: Dict[str, Set[str]] = {}
+    _proj_shared_class_tokens: Dict[str, Set[str]] = {}
+    _proj_shared_ext_methods: Dict[str, Set[str]] = {}
+    _proj_shared_using_statics: Dict[str, Set[str]] = {}
+    _proj_shared_declared_members: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    _proj_shared_unqual_usage: Dict[str, Tuple[Set[str], Set[str]]] = {}
+
+    _plugin_selected_subclasses_cache: Dict[str, Dict[str, Set[str]]] = {}
+
+    def _plugin_cache_key(pinfo: dict) -> str:
+        if pinfo.get("dir"):
+            return str(Path(pinfo["dir"]).resolve())
+        if pinfo.get("path"):
+            return str(Path(pinfo["path"]).resolve())
+        return str(pinfo.get("name") or "")
+
+    def _collect_plugin_bcs_mod_dirs(pinfo: dict) -> Dict[str, List[Path]]:
+        """
+        Returns physical module directories for all *.Build.cs rules under plugin pinfo (parent + matching
+        platform/group dirs), including selected platform/group ModuleRules subclass directories merged
+        into their base module (matching UBT UEBuildModuleCPP.cs:3231 GetAllModuleDirectories()).
+        """
+        pdirs: List[Path] = []
+        if pinfo.get("dir"):
+            pdirs.append(Path(pinfo["dir"]))
+        for ed_entry in pinfo.get("extraDirs", []):
+            ed_path, ed_plat = ed_entry if isinstance(ed_entry, tuple) else (ed_entry, None)
+            if ed_plat is None or ed_plat.lower() in plat_ext_names_lower:
+                pdirs.append(Path(ed_path))
+        out_dirs: Dict[str, List[Path]] = {}
+        for pd in pdirs:
+            _scan_plugin_bcs_dir(pd)
+            for sl, dlist in _plugin_bcs_mod_dirs_cache.get(pd, {}).items():
+                dest = out_dirs.setdefault(sl, [])
+                for d in dlist:
+                    if d not in dest:
+                        dest.append(d)
+        pkey = _plugin_cache_key(pinfo)
+        if pkey and pkey not in _plugin_selected_subclasses_cache:
+            _collect_plugin_bcs_merged(pinfo)
+        sel_subs = _plugin_selected_subclasses_cache.get(pkey, {}) if pkey else {}
+        for bl, subs in sel_subs.items():
+            dest = out_dirs.setdefault(bl, [])
+            for sub_k in subs:
+                for d in out_dirs.get(sub_k, ()):
+                    if d not in dest:
+                        dest.append(d)
+        return out_dirs
+
+    def _collect_plugin_bcs_merged(pinfo: dict) -> Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]]:
+        """Scans ALL applicable dirs (parent + matching platform/group extensions) and merges platform/shared/helper ModuleRules."""
+        pdirs: List[Path] = []
+        if pinfo.get("dir"):
+            pdirs.append(Path(pinfo["dir"]))
+        for ed_entry in pinfo.get("extraDirs", []):
+            ed_path, ed_plat = ed_entry if isinstance(ed_entry, tuple) else (ed_entry, None)
+            if ed_plat is None or ed_plat.lower() in plat_ext_names_lower:
+                pdirs.append(Path(ed_path))
+        combined: Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]] = {}
+        for pd in pdirs:
+            for sl, (stem, deps, cb, cd, ct, ce, cus, cdm, cuq) in _scan_plugin_bcs_dir(pd).items():
+                if sl in combined:
+                    combined[sl][1].update(deps)
+                    for bk, bvs in cb.items():
+                        combined[sl][2].setdefault(bk, set()).update(bvs)
+                    for ck, cdeps in cd.items():
+                        combined[sl][3].setdefault(ck, set()).update(cdeps)
+                    for ck, ctoks in ct.items():
+                        combined[sl][4].setdefault(ck, set()).update(ctoks)
+                    for ek, eowners in ce.items():
+                        combined[sl][5].setdefault(ek, set()).update(eowners)
+                    for uk, uvals in cus.items():
+                        combined[sl][6].setdefault(uk, set()).update(uvals)
+                    for dk, (dm_m, dm_f) in cdm.items():
+                        cur_d = combined[sl][7].setdefault(dk, (set(), set()))
+                        cur_d[0].update(dm_m)
+                        cur_d[1].update(dm_f)
+                    for qk, (uq_c, uq_r) in cuq.items():
+                        cur_q = combined[sl][8].setdefault(qk, (set(), set()))
+                        cur_q[0].update(uq_c)
+                        cur_q[1].update(uq_r)
+                else:
+                    combined[sl] = (
+                        stem, set(deps),
+                        {bk: set(bv) for bk, bv in cb.items()},
+                        {ck: set(cv) for ck, cv in cd.items()},
+                        {ck: set(cv) for ck, cv in ct.items()},
+                        {ek: set(ev) for ek, ev in ce.items()},
+                        {uk: set(uv) for uk, uv in cus.items()},
+                        {dk: (set(dv[0]), set(dv[1])) for dk, dv in cdm.items()},
+                        {qk: (set(qv[0]), set(qv[1])) for qk, qv in cuq.items()},
+                    )
+        _sel_p_subs = _merge_platform_rule_subclasses(
+            combined, platform,
+            extra_class_bases=_proj_shared_class_bases,
+            extra_class_deps=_proj_shared_class_deps,
+            extra_class_tokens=_proj_shared_class_tokens,
+            extra_ext_methods=_proj_shared_ext_methods,
+            extra_using_statics=_proj_shared_using_statics,
+            extra_declared_members=_proj_shared_declared_members,
+            extra_unqual_usage=_proj_shared_unqual_usage,
+        )
+        pkey = _plugin_cache_key(pinfo)
+        if pkey:
+            _plugin_selected_subclasses_cache[pkey] = _sel_p_subs
+        return combined
+
+    _mod_to_plugin_early = pindex["module_to_plugin"]
+    _mod_to_plugin_early_lower = {m.lower(): pl for m, pl in _mod_to_plugin_early.items()}
+
+    _src_root_bcs_map: Dict[Path, Dict[Path, str]] = {}
+    _discovered_bcs_entries: List[Tuple[str, Path, Path, Set[str], Set[str], Dict[str, dict], bool, Set[str]]] = []
+    _discovered_bcs_by_mod_lower: Dict[str, List[Tuple[Path, Path, Set[str], Set[str], Dict[str, dict], bool]]] = {}
+    _bcs_deps_by_mod_lower: Dict[str, Set[str]] = {}
+    _bcs_entries_for_subclass_merge: Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]] = {}
+    _mod_canon_by_lower: Dict[str, str] = {}
+    _declared_mod_allowed_cfgs: Dict[str, Set[str]] = {}
+    _mod_eff_prov: Dict[str, Tuple[Set[str], Set[str]]] = {}
+
+    for sroot, r_mand, r_opt, r_mods, r_is_pl in source_roots:
+        bmap: Dict[Path, str] = {}
+        bmap_is_base: Dict[Path, bool] = {}
+        if sroot.exists():
+            for bcs in _discover_rules_files_recursively(sroot, ".build.cs"):
+                mod_canon = bcs.name[:-len(".build.cs")]
+                mod_l = mod_canon.lower()
+                _mod_canon_by_lower.setdefault(mod_l, mod_canon)
+                all_file_deps, class_bases, class_deps, class_tokens, ext_methods, class_using_statics, class_declared_members, class_unqual_usage = _parse_build_cs_info(bcs)
+                quoted = set(class_deps[mod_l]) if mod_l in class_deps else set(all_file_deps)
+                for _bk, _bvs in class_bases.items():
+                    _proj_shared_class_bases.setdefault(_bk, set()).update(_bvs)
+                for _ck, _cdeps in class_deps.items():
+                    _proj_shared_class_deps.setdefault(_ck, set()).update(_cdeps)
+                for _ck, _ctoks in class_tokens.items():
+                    _proj_shared_class_tokens.setdefault(_ck, set()).update(_ctoks)
+                for _ek, _eowners in ext_methods.items():
+                    _proj_shared_ext_methods.setdefault(_ek, set()).update(_eowners)
+                for _uk, _uvals in class_using_statics.items():
+                    _proj_shared_using_statics.setdefault(_uk, set()).update(_uvals)
+                for _dk, (_dm_m, _dm_f) in class_declared_members.items():
+                    _cd = _proj_shared_declared_members.setdefault(_dk, (set(), set()))
+                    _cd[0].update(_dm_m)
+                    _cd[1].update(_dm_f)
+                for _qk, (_uq_c, _uq_r) in class_unqual_usage.items():
+                    _cq = _proj_shared_unqual_usage.setdefault(_qk, (set(), set()))
+                    _cq[0].update(_uq_c)
+                    _cq[1].update(_uq_r)
+                _is_plat_override_rule = (
+                    "_" in mod_l
+                    and mod_l.rsplit("_", 1)[1] in _ALL_KNOWN_PLAT_SUFFIXES_LOWER
+                    and bool(class_bases.get(mod_l))
+                    and "modulerules" not in class_bases.get(mod_l, ())
+                    and mod_l not in r_mods
+                    and mod_l not in game_target_extra_modules_lower
+                )
+                if (
+                    bcs.parent not in bmap
+                    or (mod_l in r_mods and bmap[bcs.parent] not in r_mods)
+                    or (mod_l in game_target_extra_modules_lower and bmap[bcs.parent] not in r_mods and bmap[bcs.parent] not in game_target_extra_modules_lower)
+                    or (not _is_plat_override_rule and not bmap_is_base.get(bcs.parent, False))
+                ):
+                    bmap[bcs.parent] = mod_l
+                    bmap_is_base[bcs.parent] = (not _is_plat_override_rule)
+                _discovered_bcs_entries.append((mod_l, bcs, sroot, r_mand, r_opt, r_mods, r_is_pl, quoted))
+                _discovered_bcs_by_mod_lower.setdefault(mod_l, []).append((bcs, sroot, r_mand, r_opt, r_mods, r_is_pl))
+                _bcs_deps_by_mod_lower.setdefault(mod_l, set()).update(quoted)
+                if mod_l in _bcs_entries_for_subclass_merge:
+                    _bcs_entries_for_subclass_merge[mod_l][1].update(quoted)
+                    for _bk, _bvs in class_bases.items():
+                        _bcs_entries_for_subclass_merge[mod_l][2].setdefault(_bk, set()).update(_bvs)
+                    for _ck, _cdeps in class_deps.items():
+                        _bcs_entries_for_subclass_merge[mod_l][3].setdefault(_ck, set()).update(_cdeps)
+                    for _ck, _ctoks in class_tokens.items():
+                        _bcs_entries_for_subclass_merge[mod_l][4].setdefault(_ck, set()).update(_ctoks)
+                    for _ek, _eowners in ext_methods.items():
+                        _bcs_entries_for_subclass_merge[mod_l][5].setdefault(_ek, set()).update(_eowners)
+                    for _uk, _uvals in class_using_statics.items():
+                        _bcs_entries_for_subclass_merge[mod_l][6].setdefault(_uk, set()).update(_uvals)
+                    for _dk, (_dm_m, _dm_f) in class_declared_members.items():
+                        _cd = _bcs_entries_for_subclass_merge[mod_l][7].setdefault(_dk, (set(), set()))
+                        _cd[0].update(_dm_m)
+                        _cd[1].update(_dm_f)
+                    for _qk, (_uq_c, _uq_r) in class_unqual_usage.items():
+                        _cq = _bcs_entries_for_subclass_merge[mod_l][8].setdefault(_qk, (set(), set()))
+                        _cq[0].update(_uq_c)
+                        _cq[1].update(_uq_r)
+                else:
+                    _bcs_entries_for_subclass_merge[mod_l] = (
+                        mod_canon, set(quoted),
+                        {k: set(v) for k, v in class_bases.items()},
+                        {k: set(v) for k, v in class_deps.items()},
+                        {k: set(v) for k, v in class_tokens.items()},
+                        {k: set(v) for k, v in ext_methods.items()},
+                        {k: set(v) for k, v in class_using_statics.items()},
+                        {k: (set(v[0]), set(v[1])) for k, v in class_declared_members.items()},
+                        {k: (set(v[0]), set(v[1])) for k, v in class_unqual_usage.items()},
+                    )
+                mod_desc = r_mods.get(mod_l)
+                _is_explicit_game_extra = (not r_is_pl) and (mod_l in game_target_extra_modules_lower)
+                if mod_desc is not None or _is_explicit_game_extra:
+                    mod_cfgs: Set[str] = set()
+                    if mod_desc is not None:
+                        mod_cfgs |= set(module_allowed_configs(mod_desc, platform, target_type="Game", target_names=game_target_names))
+                    if _is_explicit_game_extra:
+                        mod_cfgs |= _all_cfgs_set
+                    _declared_mod_allowed_cfgs[mod_l] = _declared_mod_allowed_cfgs.get(mod_l, set()) | mod_cfgs
+                    eff_m = r_mand & mod_cfgs
+                    eff_o = (r_opt & mod_cfgs) - eff_m
+                elif (not r_is_pl) and (not r_mods and not game_target_extra_modules_lower) and (not _is_plat_override_rule) and (not is_editor_path(bcs)):
+                    eff_m = set(r_mand)
+                    eff_o = set(r_opt) - eff_m
+                else:
+                    eff_m = set()
+                    eff_o = set()
+                cur_m, cur_o = _mod_eff_prov.get(mod_l, (set(), set()))
+                new_m = cur_m | eff_m
+                new_o = (cur_o | eff_o) - new_m
+                _mod_eff_prov[mod_l] = (new_m, new_o)
+        _src_root_bcs_map[sroot] = bmap
+
+    # Merge applicable platform/group ModuleRules subclasses, partial declarations, helpers, and shared base rules across project + enabled project-plugin source roots
+    _selected_subclasses_by_base = _merge_platform_rule_subclasses(_bcs_entries_for_subclass_merge, platform)
+    for _bl, (_, _merged_deps, _, _, _, _, _, _, _) in _bcs_entries_for_subclass_merge.items():
+        _bcs_deps_by_mod_lower.setdefault(_bl, set()).update(_merged_deps)
+    # Also attach merged ancestor/subclass dependencies to each discovered entry so shared base-class deps emit Layer 2 evidence!
+    _discovered_bcs_entries = [
+        (_ml, _bcs, _sr, _rm, _ro, _rmods, _ripl, _bcs_deps_by_mod_lower.get(_ml, _q))
+        for (_ml, _bcs, _sr, _rm, _ro, _rmods, _ripl, _q) in _discovered_bcs_entries
+    ]
+
+    # Merge .uproject AdditionalDependencies into the helper propagation graph (UEBuildTarget.cs:7539)
+    # Merge ALL .uproject AdditionalDependencies into the helper propagation graph (UEBuildTarget.cs:7533)
+    # without seeding descriptor-excluded modules as roots; only eligible roots seed _mod_eff_prov!
+    for _ad_mod_l, _ad_deps_all in uproj_all_additional_deps_by_mod_lower.items():
+        _bcs_deps_by_mod_lower.setdefault(_ad_mod_l, set()).update(_ad_deps_all)
+        _mod_eff_prov.setdefault(_ad_mod_l, (set(), set()))
+    for _ad_mod_l, (_ad_cfgs, _ad_deps) in uproj_additional_deps_by_mod_lower.items():
+        _bcs_deps_by_mod_lower.setdefault(_ad_mod_l, set()).update(_ad_deps)
+        _cm, _co = _mod_eff_prov.get(_ad_mod_l, (set(), set()))
+        _nm = _cm | _ad_cfgs
+        _no = _co - _nm
+        _mod_eff_prov[_ad_mod_l] = (_nm, _no)
+
+    # Fixed-point propagation:
+    # - Referenced helper modules & selected platform/group ModuleRules subclasses inherit exact provenance!
+    # - Hard dependencies entering disabled PROJECT plugins recover their .Build.cs graph AND physical source
+    #   directories on demand (preserving exact config & optionality provenance into downstream project helpers,
+    #   capability rules, and Layer 4 C++ scanning WITHOUT activating the disabled plugin)!
+    _recovered_proj_plugins_layer2: Set[str] = set()
+    _recovered_proj_bcs_entries: Dict[str, Tuple[str, Set[str], List[Path]]] = {}
+
+    def _try_recover_disabled_project_plugin_for_mod(dep_raw: str, dep_l: str) -> bool:
+        _opl = _mod_to_plugin_early.get(dep_raw) or _mod_to_plugin_early_lower.get(dep_l)
+        if _opl and _opl in plugins_map:
+            _oinfo = plugins_map[_opl]
+            if not _oinfo.get("isProject"):
+                return False
+            if _opl not in _recovered_proj_plugins_layer2:
+                _recovered_proj_plugins_layer2.add(_opl)
+                _merged_pl = _collect_plugin_bcs_merged(_oinfo)
+                _mod_dirs_pl = _collect_plugin_bcs_mod_dirs(_oinfo)
+                for _sl, (_stem, _deps, _, _, _, _, _, _, _) in _merged_pl.items():
+                    _mod_canon_by_lower.setdefault(_sl, _stem)
+                    _bcs_deps_by_mod_lower.setdefault(_sl, set()).update(_deps)
+                    _mod_eff_prov.setdefault(_sl, (set(), set()))
+                    _mdirs = list(_mod_dirs_pl.get(_sl, ()))
+                    if _sl in _recovered_proj_bcs_entries:
+                        _recovered_proj_bcs_entries[_sl][1].update(_deps)
+                        for _md in _mdirs:
+                            if _md not in _recovered_proj_bcs_entries[_sl][2]:
+                                _recovered_proj_bcs_entries[_sl][2].append(_md)
+                    else:
+                        _recovered_proj_bcs_entries[_sl] = (f"Plugins/{_opl}/{_stem}.Build.cs", set(_deps), _mdirs)
+            return dep_l in _mod_eff_prov
+        # Undeclared helper inside a disabled project plugin (parent OR platform/group extension dir)
+        for _pp_name, _pp_info in plugins_map.items():
+            if not _pp_info.get("isProject") or _pp_name in _recovered_proj_plugins_layer2:
+                continue
+            _merged_pl = _collect_plugin_bcs_merged(_pp_info)
+            if dep_l in _merged_pl:
+                _recovered_proj_plugins_layer2.add(_pp_name)
+                _mod_dirs_pp = _collect_plugin_bcs_mod_dirs(_pp_info)
+                for _sl, (_stem, _deps, _, _, _, _, _, _, _) in _merged_pl.items():
+                    _mod_canon_by_lower.setdefault(_sl, _stem)
+                    _bcs_deps_by_mod_lower.setdefault(_sl, set()).update(_deps)
+                    _mod_eff_prov.setdefault(_sl, (set(), set()))
+                    _mdirs = list(_mod_dirs_pp.get(_sl, ()))
+                    if _sl in _recovered_proj_bcs_entries:
+                        _recovered_proj_bcs_entries[_sl][1].update(_deps)
+                        for _md in _mdirs:
+                            if _md not in _recovered_proj_bcs_entries[_sl][2]:
+                                _recovered_proj_bcs_entries[_sl][2].append(_md)
+                    else:
+                        _recovered_proj_bcs_entries[_sl] = (f"Plugins/{_pp_name}/{_stem}.Build.cs", set(_deps), _mdirs)
+                return True
+        return False
+
+    _prop_queue = [ml for ml, (pm, po) in _mod_eff_prov.items() if pm or po]
+    _qi = 0
+    while _qi < len(_prop_queue):
+        src_ml = _prop_queue[_qi]
+        _qi += 1
+        sm, so = _mod_eff_prov.get(src_ml, (set(), set()))
+        if not sm and not so:
+            continue
+        for _sub_l in _selected_subclasses_by_base.get(src_ml, ()):
+            if _sub_l in _mod_eff_prov:
+                _old_sm, _old_so = _mod_eff_prov[_sub_l]
+                _new_sm = _old_sm | sm
+                _new_so = (_old_so | so) - _new_sm
+                if _new_sm != _old_sm or _new_so != _old_so:
+                    _mod_eff_prov[_sub_l] = (_new_sm, _new_so)
+                    _prop_queue.append(_sub_l)
+        # Hard-dependency traversal (UEBuildTarget.cs:7533 & UEBuildModule.cs:1288): once UBT constructs a
+        # module via hard dependency, descriptor deny lists do NOT suppress its Build.cs or AdditionalDependencies!
+        for dep_raw in _bcs_deps_by_mod_lower.get(src_ml, ()):
+            dep_l = dep_raw.lower()
+            if dep_l not in _mod_eff_prov:
+                if not _try_recover_disabled_project_plugin_for_mod(dep_raw, dep_l):
+                    continue
+            add_m = sm
+            add_o = so - add_m
+            if not add_m and not add_o:
+                continue
+            old_m, old_o = _mod_eff_prov[dep_l]
+            new_m = old_m | add_m
+            new_o = (old_o | add_o) - new_m
+            if new_m != old_m or new_o != old_o:
+                _mod_eff_prov[dep_l] = (new_m, new_o)
+                _prop_queue.append(dep_l)
+
+    def _effective_source_file_cfgs(
+        fpath: Path,
+        sroot: Path,
+        root_mand: Set[str],
+        root_opt: Set[str],
+        root_mods: Dict[str, dict],
+        is_plugin_root: bool,
+    ) -> Tuple[Set[str], Set[str]]:
+        bmap = _src_root_bcs_map.get(sroot, {})
+        mod_lower: Optional[str] = None
+        if fpath.name.lower().endswith(".build.cs"):
+            mod_lower = fpath.name[:-len(".build.cs")].lower()
+        else:
+            cur = fpath.parent
+            while True:
+                if cur in bmap:
+                    mod_lower = bmap[cur]
+                    break
+                if cur == sroot or cur.parent == cur:
+                    break
+                cur = cur.parent
+            if mod_lower is None:
+                try:
+                    rel_pts = fpath.relative_to(sroot).parts
+                    if len(rel_pts) >= 2:
+                        mod_lower = rel_pts[0].lower()
+                except ValueError:
+                    pass
+        if mod_lower and mod_lower in _mod_eff_prov:
+            pm, po = _mod_eff_prov[mod_lower]
+            return set(pm), set(po)
+        if (not is_plugin_root) and mod_lower and mod_lower in game_target_extra_modules_lower:
+            return set(root_mand), set(root_opt) - set(root_mand)
+        mod_desc = root_mods.get(mod_lower) if mod_lower else None
+        if mod_desc is not None:
+            mod_cfgs = set(module_allowed_configs(mod_desc, platform, target_type="Game", target_names=game_target_names))
+            eff_m = root_mand & mod_cfgs
+            eff_o = (root_opt & mod_cfgs) - eff_m
+            return eff_m, eff_o
+        # Unlisted plugin directory with no reachable helper Build.cs stays excluded
+        if is_plugin_root and root_mods and mod_lower is not None:
+            return set(), set()
+        if is_editor_path(fpath):
+            return set(), set()
+        return set(root_mand), set(root_opt) - set(root_mand)
+
+    def _record_discovered_modules(mods: Set[str], eff_mand: Set[str], eff_opt: Set[str], *, is_script: bool = False):
+        if not mods:
+            return
+        if len(eff_mand) == len(_ALL_UBT_CONFIGS):
+            if is_script:
+                discovered_script_modules.update(mods)
+            else:
+                discovered_build_modules.update(mods)
+        else:
+            for _mc in eff_mand:
+                discovered_scoped_mandatory_modules[_mc].update(mods)
+        rem_opt = eff_opt - eff_mand
+        if len(rem_opt) == len(_ALL_UBT_CONFIGS):
+            discovered_optional_modules.update(mods)
+        else:
+            for _oc in rem_opt:
+                discovered_scoped_optional_modules[_oc].update(mods)
+
+    for mod_l, bcs, sroot, r_mand, r_opt, r_mods, r_is_pl, quoted in _discovered_bcs_entries:
+        eff_mand, eff_opt = _mod_eff_prov.get(mod_l, (set(), set()))
+        if not eff_mand and not eff_opt:
+            continue
+        quoted_eff = _bcs_deps_by_mod_lower.get(mod_l, quoted)
+        rel = str(bcs.relative_to(proj_dir))
+        _record_discovered_modules(quoted_eff, eff_mand, eff_opt, is_script=False)
+        if "UMG" in quoted_eff or "CommonUI" in quoted_eff:
+            uses_umg_widgets = True
+        for feat, rule in FEATURE_RULES.items():
+            for mod in rule.get("modules", []):
+                if mod in quoted_eff:
+                    add_ev_cfgs(feat, rel, f"Build.cs dependency: \"{mod}\"", eff_mand, eff_opt)
+    # Also emit AdditionalDependencies evidence for descriptor-denied .uproject modules reached via hard dependency
+    for _ad_ml, _ad_deps_all in uproj_all_additional_deps_by_mod_lower.items():
+        eff_mand, eff_opt = _mod_eff_prov.get(_ad_ml, (set(), set()))
+        if not eff_mand and not eff_opt:
+            continue
+        _record_discovered_modules(_ad_deps_all, eff_mand, eff_opt, is_script=False)
+        if "UMG" in _ad_deps_all or "CommonUI" in _ad_deps_all:
+            uses_umg_widgets = True
+        for feat, rule in FEATURE_RULES.items():
+            for dep in rule.get("modules", []):
+                if dep in _ad_deps_all:
+                    add_ev_cfgs(feat, uproject_path.name, f"AdditionalDependency (reached helper): {dep}", eff_mand, eff_opt)
+    # Also emit capability evidence for recovered disabled-project-plugin modules reached via hard dependencies
+    # (keeping the disabled owner plugin itself disabled while propagating downstream capability requirements!)
+    for _rec_ml, (_rec_rel, _rec_quoted, _rec_dirs) in _recovered_proj_bcs_entries.items():
+        eff_mand, eff_opt = _mod_eff_prov.get(_rec_ml, (set(), set()))
+        if not eff_mand and not eff_opt:
+            continue
+        _record_discovered_modules(_rec_quoted, eff_mand, eff_opt, is_script=False)
+        if "UMG" in _rec_quoted or "CommonUI" in _rec_quoted:
+            uses_umg_widgets = True
+        for feat, rule in FEATURE_RULES.items():
+            for mod in rule.get("modules", []):
+                if mod in _rec_quoted:
+                    add_ev_cfgs(feat, _rec_rel, f"Recovered Build.cs dependency: \"{mod}\"", eff_mand, eff_opt)
+
+    # Layer 3: Platform-Aware Config INI Hierarchy (Default*.ini -> Config/<IniPlatform>/*.ini -> Platforms/<IniPlatform>/Config/*.ini)
+    # Note: Win64 uses Config/Windows/*.ini and Platforms/Windows/Config/*.ini in UE!
+    ini_plat_names = ["Windows", "Win64"] if platform == "Win64" else [platform]
     ini_files: List[Path] = []
     cfg_dir = proj_dir / "Config"
     if cfg_dir.exists():
         ini_files += sorted(p for p in cfg_dir.glob("*.ini") if p.is_file())
-        plat_cfg = cfg_dir / platform
-        if plat_cfg.is_dir():
-            ini_files += sorted(plat_cfg.rglob("*.ini"))
-    plat_ext_cfg = proj_dir / "Platforms" / platform / "Config"
-    if plat_ext_cfg.is_dir():
-        ini_files += sorted(plat_ext_cfg.rglob("*.ini"))
+        for ini_plat in ini_plat_names:
+            plat_cfg = cfg_dir / ini_plat
+            if plat_cfg.is_dir():
+                ini_files += sorted(plat_cfg.rglob("*.ini"))
+    for ini_plat in ini_plat_names:
+        plat_ext_cfg = proj_dir / "Platforms" / ini_plat / "Config"
+        if plat_ext_cfg.is_dir():
+            ini_files += sorted(plat_ext_cfg.rglob("*.ini"))
 
     i18n_presets: List[str] = []
     staged_cultures: List[str] = []
     mobile_shading_path: Optional[int] = None
     supports_vulkan_sm5 = False
+    supports_metal_mobile_sm5 = False
+    supports_metal_mobile_sm6 = False
+    supports_wasm_desktop_tier = False
+    dynamic_gi_method: Optional[int] = None
+    dp_nonzero_dynamic_gi = False
+    ini_nanite: Optional[bool] = None
+    ini_vsm: Optional[bool] = None
+    ini_vt: Optional[bool] = None
+    ini_mobile_vt: Optional[bool] = None
+    ini_hair: Optional[bool] = None
+    ini_megalights: Optional[bool] = None
+    ini_substrate: Optional[bool] = None
+    ini_hetvol: Optional[bool] = None
+    ini_sky_atmo: Optional[bool] = None
+    ini_vol_cloud: Optional[bool] = None
+    ini_vol_fog: Optional[bool] = None
+    ini_dof: Optional[bool] = None
+    ini_motion_blur: Optional[bool] = None
+    ini_lens_flare: Optional[bool] = None
+    ini_ssr_quality: Optional[bool] = None
+    ini_reflection_method: Optional[int] = None
+    ini_water_ssr: Optional[bool] = None
+    ini_mobile_ssr: Optional[bool] = None
+    ini_planar_refl: Optional[bool] = None
+    ini_mobile_planar_refl: Optional[bool] = None
+    # Track CVar priority faithfully per IConsoleManager.h:160-170:
+    # ECVF_SetByScalability (0x02, scalability_on) < ECVF_SetByProjectSetting/SystemSettings (0x04/0x05, base) < ECVF_SetByDeviceProfile (0x07, dp_on)!
+    dp_on: Dict[str, bool] = {}
+    scalability_on: Dict[str, bool] = {}
     ini_build_as_library = False
     ini_build_as_library_src: Optional[str] = None
     has_state_tree = "GameplayStateTree" in enabled_plugins or "StateTree" in enabled_plugins
@@ -1068,6 +4951,115 @@ def analyze_uproject(
             mv = re.match(r'^bSupportsVulkanSM5\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
             if mv:
                 supports_vulkan_sm5 = mv.group(1).lower() in ("true", "1")
+            mm5 = re.match(r'^bSupportsMetalMobileSM5\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
+            if mm5:
+                supports_metal_mobile_sm5 = mm5.group(1).lower() in ("true", "1")
+            mm6 = re.match(r'^bSupportsMetalMobileSM6\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
+            if mm6:
+                supports_metal_mobile_sm6 = mm6.group(1).lower() in ("true", "1")
+            mw = re.match(r'^bTargetDesktopTier\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
+            if mw:
+                supports_wasm_desktop_tier = mw.group(1).lower() in ("true", "1")
+            mdgi = re.match(r'^r\.DynamicGlobalIlluminationMethod\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+            if mdgi:
+                dynamic_gi_method = int(mdgi.group(1))
+            mdgi_cv = re.match(r'^\+?CVars\s*=\s*r\.DynamicGlobalIlluminationMethod\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+            if mdgi_cv and int(mdgi_cv.group(1)) > 0:
+                is_plat_dp = (
+                    (platform == "Android" and "android" in cur_section)
+                    or (platform == "IOS" and any(tok in cur_section for tok in ("ios", "iphone", "ipad", "tvos", "visionos")))
+                    or (platform == "Wasm" and "wasm" in cur_section)
+                )
+                if is_plat_dp:
+                    dp_nonzero_dynamic_gi = True
+            # Track base INI settings (last-write-wins in platform hierarchy) separately from active
+            # DeviceProfile & Scalability level overrides (union: if ANY active tier enables a feature, keep it ON!).
+            is_dp_section = cur_section.endswith("deviceprofile")
+            is_scalability_section = "@" in cur_section
+            is_active_dp = (
+                not is_dp_section
+                or (platform == "Android" and "android" in cur_section)
+                or (platform == "IOS" and any(tok in cur_section for tok in ("ios", "iphone", "ipad", "tvos", "visionos")))
+                or (platform == "Wasm" and "wasm" in cur_section)
+                or (platform == "Mac" and "mac" in cur_section)
+                or (platform == "Win64" and "windows" in cur_section)
+                or (platform == "Linux" and "linux" in cur_section)
+            )
+            is_active_dp_override = (is_dp_section and is_active_dp)
+
+            def _match_bool_cvar(pattern: str) -> Optional[bool]:
+                if not is_active_dp:
+                    return None
+                mm = re.match(pattern, s, re.IGNORECASE)
+                if not mm:
+                    return None
+                return mm.group(1).lower() in ("true", "1")
+
+            def _record_cvar(key: str, cur_base: Optional[bool], bval: Optional[bool]) -> Optional[bool]:
+                if bval is None:
+                    return cur_base
+                if is_active_dp_override:
+                    if bval:
+                        dp_on[key] = True
+                    return cur_base
+                if is_scalability_section:
+                    if bval:
+                        scalability_on[key] = True
+                    return cur_base
+                return bval
+
+            ini_nanite = _record_cvar("NANITE", ini_nanite, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Nanite(?:\.ProjectEnabled)?\s*=\s*(True|False|1|0)\b'))
+            ini_vsm = _record_cvar("VIRTUAL_SHADOW_MAPS", ini_vsm, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Shadow\.Virtual\.Enable\s*=\s*(True|False|1|0)\b'))
+            ini_vt = _record_cvar("VIRTUAL_TEXTURING", ini_vt, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.VirtualTextures\s*=\s*(True|False|1|0)\b'))
+            ini_hair = _record_cvar("HAIR_STRANDS", ini_hair, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.HairStrands\.Enable\s*=\s*(True|False|1|0)\b'))
+            ini_megalights = _record_cvar("MEGALIGHTS", ini_megalights, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.MegaLights\.(?:ProjectEnabled|Supported|Enable|Allowed)\s*=\s*(True|False|1|0)\b'))
+            ini_substrate = _record_cvar("SUBSTRATE", ini_substrate, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Substrate\s*=\s*(True|False|1|0)\b'))
+            ini_hetvol = _record_cvar("HETEROGENEOUS_VOLUMES", ini_hetvol, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.HeterogeneousVolumes\s*=\s*(True|False|1|0)\b'))
+            ini_sky_atmo = _record_cvar("SKY_ATMOSPHERE", ini_sky_atmo, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.SupportSkyAtmosphere\s*=\s*(True|False|1|0)\b'))
+            ini_vol_cloud = _record_cvar("VOLUMETRIC_CLOUDS", ini_vol_cloud, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.VolumetricCloud(?:\.Support)?\s*=\s*(True|False|1|0)\b'))
+            ini_vol_fog = _record_cvar("VOLUMETRIC_FOG", ini_vol_fog, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.VolumetricFog\s*=\s*(True|False|1|0)\b'))
+            ini_planar_refl = _record_cvar("PLANAR_REFL", ini_planar_refl, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.SupportGlobalClipPlane\s*=\s*(True|False|1|0)\b'))
+            if platform in ("Android", "IOS", "Wasm"):
+                ini_mobile_planar_refl = _record_cvar("PLANAR_REFL", ini_mobile_planar_refl, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Mobile\.PlanarReflection\s*=\s*(True|False|1|0)\b'))
+            if is_active_dp:
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.DepthOfFieldQuality\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    ini_dof = _record_cvar("DEPTH_OF_FIELD", ini_dof, int(mq.group(1)) > 0)
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.MotionBlurQuality\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    ini_motion_blur = _record_cvar("MOTION_BLUR", ini_motion_blur, int(mq.group(1)) > 0)
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.LensFlareQuality\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    ini_lens_flare = _record_cvar("LENS_FLARE", ini_lens_flare, int(mq.group(1)) > 0)
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.SSR\.Quality\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    ini_ssr_quality = _record_cvar("SSR_QUALITY", ini_ssr_quality, int(mq.group(1)) > 0)
+                if platform in ("Android", "IOS", "Wasm"):
+                    mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.Mobile\.ScreenSpaceReflections\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
+                    if mq:
+                        ini_mobile_ssr = _record_cvar("SSR_MOBILE", ini_mobile_ssr, mq.group(1).lower() in ("true", "1"))
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.ReflectionMethod\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    rm_val = int(mq.group(1))
+                    if is_active_dp_override:
+                        if rm_val == 2:
+                            dp_on["SSR_RM2"] = True
+                    elif is_scalability_section:
+                        if rm_val == 2:
+                            scalability_on["SSR_RM2"] = True
+                    else:
+                        ini_reflection_method = rm_val
+                mq = re.match(r'^(?:\+?CVars\s*=\s*)?r\.Water\.SingleLayer\.Reflection\s*=\s*([0-9]+)\b', s, re.IGNORECASE)
+                if mq:
+                    w_val = int(mq.group(1))
+                    if is_active_dp_override:
+                        if w_val == 3:
+                            dp_on["SSR_WATER"] = True
+                    elif is_scalability_section:
+                        if w_val == 3:
+                            scalability_on["SSR_WATER"] = True
+                    else:
+                        ini_water_ssr = (w_val == 3)
             for sm in re.finditer(r'/Script/([A-Za-z0-9_]+)\b', s):
                 ini_mod = sm.group(1)
                 if f"/Script/{ini_mod}" in _EDITOR_ONLY_SCRIPTS:
@@ -1102,11 +5094,23 @@ def analyze_uproject(
         r'|TSoftObjectPtr\s*<|TSoftClassPtr\s*<|FSoftObjectPath)\b'
     )
     _UE_GAMEPLAY_CPP_RE = re.compile(r'\b(?:AGameModeBase|AGameMode|ACharacter|APawn|UAbilitySystemComponent|UEnhancedInputComponent)\b')
-    for sroot in source_roots:
-        if not sroot.exists():
-            continue
-        for cf in sorted(sroot.rglob("*")):
-            if cf.suffix.lower() not in _SRC_EXTS or is_editor_path(cf):
+    def _scan_cpp_source_root(
+        sroot: Path,
+        r_mand: Set[str],
+        r_opt: Set[str],
+        r_mods: Dict[str, dict],
+        r_is_pl: bool,
+        scan_dir: Optional[Path] = None,
+    ):
+        nonlocal has_state_tree, uses_umg_widgets
+        target_dir = scan_dir if scan_dir is not None else sroot
+        if not target_dir.exists():
+            return
+        for cf in sorted(target_dir.rglob("*")):
+            if cf.suffix.lower() not in _SRC_EXTS:
+                continue
+            eff_mand, eff_opt = _effective_source_file_cfgs(cf, sroot, r_mand, r_opt, r_mods, r_is_pl)
+            if not eff_mand and not eff_opt:
                 continue
             rel = str(cf.relative_to(proj_dir))
             clean = strip_comments(read_text_safe(cf))
@@ -1118,12 +5122,51 @@ def analyze_uproject(
             md = _DYN_LOAD_RE.search(clean)
             if md and len(dynamic_load_warnings) < 12:
                 dynamic_load_warnings.append({"source": rel, "detail": f"Dynamic/soft load: {md.group(0)}"})
+            if re.search(r'\b(?:UUserWidget|CreateWidget\s*<|UWidgetBlueprint|UCommonActivatableWidget|UWidgetComponent)\b', clean):
+                uses_umg_widgets = True
             for feat, rule in FEATURE_RULES.items():
                 for pat in rule.get("cpp_patterns", []):
                     m = re.search(pat, clean)
                     if m:
-                        add_ev(feat, rel, f"C++ symbol: {m.group(0).strip()[:64]}")
+                        add_ev_cfgs(feat, rel, f"C++ symbol: {m.group(0).strip()[:64]}", eff_mand, eff_opt)
                         break
+
+    def _scan_cpp_dir_with_provenance(mod_dir: Path, eff_mand: Set[str], eff_opt: Set[str]):
+        nonlocal has_state_tree, uses_umg_widgets
+        if not mod_dir.exists() or (not eff_mand and not eff_opt):
+            return
+        for cf in sorted(mod_dir.rglob("*")):
+            if cf.suffix.lower() not in _SRC_EXTS:
+                continue
+            try:
+                rel = str(cf.relative_to(proj_dir))
+            except ValueError:
+                rel = str(cf)
+            clean = strip_comments(read_text_safe(cf))
+            if "StateTree" in clean:
+                has_state_tree = True
+            mg = _UE_GAMEPLAY_CPP_RE.search(clean)
+            if mg:
+                add_blocker(f"UE gameplay C++ ({rel}: {mg.group(0)})")
+            md = _DYN_LOAD_RE.search(clean)
+            if md and len(dynamic_load_warnings) < 12:
+                dynamic_load_warnings.append({"source": rel, "detail": f"Dynamic/soft load: {md.group(0)}"})
+            if re.search(r'\b(?:UUserWidget|CreateWidget\s*<|UWidgetBlueprint|UCommonActivatableWidget|UWidgetComponent)\b', clean):
+                uses_umg_widgets = True
+            for feat, rule in FEATURE_RULES.items():
+                for pat in rule.get("cpp_patterns", []):
+                    m = re.search(pat, clean)
+                    if m:
+                        add_ev_cfgs(feat, rel, f"C++ symbol: {m.group(0).strip()[:64]}", eff_mand, eff_opt)
+                        break
+
+    for sroot, r_mand, r_opt, r_mods, r_is_pl in source_roots:
+        _scan_cpp_source_root(sroot, r_mand, r_opt, r_mods, r_is_pl)
+    for _rec_ml, (_rec_rel, _rec_quoted, _rec_dirs) in _recovered_proj_bcs_entries.items():
+        eff_mand, eff_opt = _mod_eff_prov.get(_rec_ml, (set(), set()))
+        if eff_mand or eff_opt:
+            for _rdir in _rec_dirs:
+                _scan_cpp_dir_with_provenance(_rdir, eff_mand, eff_opt)
 
     # Layer 5: Content/**/*.{uasset,umap} Fail-Closed Binary Runtime Class & /Script/<Module> Scanner
     scanned_assets = 0
@@ -1138,22 +5181,53 @@ def analyze_uproject(
         "/Script/HairStrandsCore": "Hair/Groom",
         "/Script/ChaosVehicles": "ChaosVehicles",
     }
-    for croot in content_roots:
-        if not croot.exists():
-            continue
+    # Map capability plugin names -> capability keys for asset /Script/<Module> owner evidence independent of inherited DisablePlugins,
+    # AND directly track EVERY mandatory asset-owner plugin per config (e.g. GameplayStateTree, OpenXR, Niagara, etc.)!
+    _cap_plugin_to_feats: Dict[str, List[str]] = {}
+    for _cf, _cr in FEATURE_RULES.items():
+        for _cp_name in _cr.get("plugins", []):
+            _cap_plugin_to_feats.setdefault(_canon_plugin(_cp_name), []).append(_cf)
+    mandatory_asset_owners_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+
+    def _scan_content_root(croot: Path, c_mand: Set[str], c_opt: Set[str]):
+        nonlocal scanned_assets, has_state_tree, uses_umg_widgets
+        if not croot.exists() or (not c_mand and not c_opt):
+            return
         for af in sorted(croot.rglob("*")):
             if af.suffix.lower() not in (".uasset", ".umap"):
                 continue
             scanned_assets += 1
             rel = str(af.relative_to(proj_dir))
             scripts, names, _ = inspect_uasset_runtime_symbols(af)
+            _asset_mods: Set[str] = set()
             for sc in scripts:
                 if sc.startswith("/Script/"):
                     mod_name = sc[len("/Script/"):].split(".")[0]
                     if mod_name:
-                        discovered_script_modules.add(mod_name)
+                        _asset_mods.add(mod_name)
+            _record_discovered_modules(_asset_mods, c_mand, c_opt, is_script=True)
+            # Reconcile /Script/<Module> plugin owners directly during asset scanning (independent of inherited base
+            # DisablePlugins!) so mandatory assets referencing GameplayStateTree, OpenXR, Niagara, etc. preserve their
+            # required owners with exact configuration provenance!
+            for _amod in _asset_mods:
+                _aowner = _mod_to_plugin_early.get(_amod) or _mod_to_plugin_early_lower.get(_amod.lower())
+                if not _aowner:
+                    continue
+                if _aowner == "GameplayStateTree":
+                    has_state_tree = True
+                if _aowner in force_stripped_plugins or (_aowner in uproject_excluded_plugins and _aowner not in force_include_plugins_canon):
+                    continue
+                if not plugin_descriptor_supports_platform(plugins_map.get(_aowner), platform):
+                    continue
+                if _aowner in plugins_map:
+                    for _mc in c_mand:
+                        mandatory_asset_owners_by_cfg[_mc].add(_aowner)
+                for _afeat in _cap_plugin_to_feats.get(_aowner, ()):
+                    add_ev_cfgs(_afeat, rel, f"Asset /Script/{_amod} owner plugin: {_aowner}", c_mand, c_opt)
             if any("/Script/StateTree" in sc or "/Script/GameplayStateTree" in sc for sc in scripts):
                 has_state_tree = True
+            if "/Script/UMG" in scripts or "/Script/CommonUI" in scripts or "/Script/UMG.UserWidget" in scripts or "/Script/UMG.WidgetBlueprint" in scripts:
+                uses_umg_widgets = True
             for u_sc, u_label in _TIER1_UNSUPPORTED_SCRIPTS.items():
                 if u_sc in scripts:
                     add_blocker(f"{u_label} ({rel})")
@@ -1161,30 +5235,630 @@ def analyze_uproject(
                 matched = False
                 for cls in rule.get("asset_classes", []):
                     if cls in scripts:
-                        add_ev(feat, rel, f"Asset runtime class: {cls}")
+                        add_ev_cfgs(feat, rel, f"Asset runtime class: {cls}", c_mand, c_opt)
                         matched = True
                         break
                 if not matched:
                     for pkg, nm in rule.get("asset_pairs", []):
                         if pkg in scripts and nm in names:
-                            add_ev(feat, rel, f"Asset package+symbol: {pkg}::{nm}")
+                            add_ev_cfgs(feat, rel, f"Asset package+symbol: {pkg}::{nm}", c_mand, c_opt)
                             break
 
-    # Map EVERY discovered /Script/<Module> & Build.cs module + ForceIncludePlugins to its owning Engine/Project plugin!
-    mod_to_plugin = pindex["module_to_plugin"]
-    force_stripped_plugins: Set[str] = set(cfg.get("ForceStripPlugins", []))
-    for cap in cfg.get("ForceStrip", []):
-        force_stripped_plugins |= set(FEATURE_RULES[cap].get("plugins", []))
-    effective_disabled_plugins = explicit_disabled_plugins | force_stripped_plugins
+    for croot, c_mand, c_opt in content_roots:
+        _scan_content_root(croot, c_mand, c_opt)
 
-    inferred_plugins: Set[str] = set(enabled_plugins) | set(cfg.get("ForceIncludePlugins", []))
-    plugins_map = pindex["plugins"]
+    def _scan_promoted_project_plugin(pname: str, p_mand_cfgs: Set[str], p_opt_cfgs: Set[str]):
+        nonlocal uses_umg_widgets
+        info = plugins_map.get(pname)
+        if not info or not info.get("isProject"):
+            return
+        p_mods_map = {m["Name"].lower(): m for m in info.get("modules", []) if isinstance(m.get("Name"), str)}
+        for _pm in info.get("modules", []):
+            if isinstance(_pm.get("Name"), str) and module_allowed_configs(_pm, platform, target_type="Game", target_names=game_target_names):
+                runtime_mod_names_lower.add(_pm["Name"].lower())
+        pdirs_for_scan = [Path(info["dir"])]
+        for ed_entry in info.get("extraDirs", []):
+            ed_path, ed_plat = ed_entry if isinstance(ed_entry, tuple) else (ed_entry, None)
+            if ed_plat is None or ed_plat.lower() in plat_ext_names_lower:
+                pdirs_for_scan.append(Path(ed_path))
+
+        # Layer 2 (Build.cs + helpers + FEATURE_RULES) across promoted project plugin's Source dirs
+        p_entries_merge: Dict[str, Tuple[str, Set[str], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Set[str]], Dict[str, Tuple[Set[str], Set[str]]], Dict[str, Tuple[Set[str], Set[str]]]]] = {}
+        p_disc_bcs: List[Tuple[str, Path]] = []
+        p_src_roots: List[Path] = []
+        for pdir in pdirs_for_scan:
+            psrc = pdir / "Source"
+            if not psrc.is_dir():
+                continue
+            p_src_roots.append(psrc)
+            bmap: Dict[Path, str] = _src_root_bcs_map.setdefault(psrc, {})
+            bmap_is_base: Dict[Path, bool] = {}
+            for bcs in _discover_rules_files_recursively(psrc, ".build.cs"):
+                mod_canon = bcs.name[:-len(".build.cs")]
+                mod_l = mod_canon.lower()
+                _mod_canon_by_lower.setdefault(mod_l, mod_canon)
+                all_file_deps, class_bases, class_deps, class_tokens, ext_methods, class_using_statics, class_declared_members, class_unqual_usage = _parse_build_cs_info(bcs)
+                quoted = set(class_deps[mod_l]) if mod_l in class_deps else set(all_file_deps)
+                for _bk, _bvs in class_bases.items():
+                    _proj_shared_class_bases.setdefault(_bk, set()).update(_bvs)
+                for _ck, _cdeps in class_deps.items():
+                    _proj_shared_class_deps.setdefault(_ck, set()).update(_cdeps)
+                for _ck, _ctoks in class_tokens.items():
+                    _proj_shared_class_tokens.setdefault(_ck, set()).update(_ctoks)
+                for _ek, _eowners in ext_methods.items():
+                    _proj_shared_ext_methods.setdefault(_ek, set()).update(_eowners)
+                for _uk, _uvals in class_using_statics.items():
+                    _proj_shared_using_statics.setdefault(_uk, set()).update(_uvals)
+                for _dk, (_dm_m, _dm_f) in class_declared_members.items():
+                    _cd = _proj_shared_declared_members.setdefault(_dk, (set(), set()))
+                    _cd[0].update(_dm_m)
+                    _cd[1].update(_dm_f)
+                for _qk, (_uq_c, _uq_r) in class_unqual_usage.items():
+                    _cq = _proj_shared_unqual_usage.setdefault(_qk, (set(), set()))
+                    _cq[0].update(_uq_c)
+                    _cq[1].update(_uq_r)
+                _is_plat_override_rule = (
+                    "_" in mod_l
+                    and mod_l.rsplit("_", 1)[1] in _ALL_KNOWN_PLAT_SUFFIXES_LOWER
+                    and bool(class_bases.get(mod_l))
+                    and "modulerules" not in class_bases.get(mod_l, ())
+                    and mod_l not in p_mods_map
+                )
+                if (
+                    bcs.parent not in bmap
+                    or (mod_l in p_mods_map and bmap[bcs.parent] not in p_mods_map)
+                    or (not _is_plat_override_rule and not bmap_is_base.get(bcs.parent, False))
+                ):
+                    bmap[bcs.parent] = mod_l
+                    bmap_is_base[bcs.parent] = (not _is_plat_override_rule)
+                p_disc_bcs.append((mod_l, bcs))
+                _discovered_bcs_by_mod_lower.setdefault(mod_l, []).append((bcs, psrc, p_mand_cfgs, p_opt_cfgs, p_mods_map, True))
+                _bcs_deps_by_mod_lower.setdefault(mod_l, set()).update(quoted)
+                if mod_l in p_entries_merge:
+                    p_entries_merge[mod_l][1].update(quoted)
+                    for _bk, _bvs in class_bases.items():
+                        p_entries_merge[mod_l][2].setdefault(_bk, set()).update(_bvs)
+                    for _ck, _cdeps in class_deps.items():
+                        p_entries_merge[mod_l][3].setdefault(_ck, set()).update(_cdeps)
+                    for _ck, _ctoks in class_tokens.items():
+                        p_entries_merge[mod_l][4].setdefault(_ck, set()).update(_ctoks)
+                    for _ek, _eowners in ext_methods.items():
+                        p_entries_merge[mod_l][5].setdefault(_ek, set()).update(_eowners)
+                    for _uk, _uvals in class_using_statics.items():
+                        p_entries_merge[mod_l][6].setdefault(_uk, set()).update(_uvals)
+                    for _dk, (_dm_m, _dm_f) in class_declared_members.items():
+                        _cd = p_entries_merge[mod_l][7].setdefault(_dk, (set(), set()))
+                        _cd[0].update(_dm_m)
+                        _cd[1].update(_dm_f)
+                    for _qk, (_uq_c, _uq_r) in class_unqual_usage.items():
+                        _cq = p_entries_merge[mod_l][8].setdefault(_qk, (set(), set()))
+                        _cq[0].update(_uq_c)
+                        _cq[1].update(_uq_r)
+                else:
+                    p_entries_merge[mod_l] = (
+                        mod_canon, set(quoted),
+                        {k: set(v) for k, v in class_bases.items()},
+                        {k: set(v) for k, v in class_deps.items()},
+                        {k: set(v) for k, v in class_tokens.items()},
+                        {k: set(v) for k, v in ext_methods.items()},
+                        {k: set(v) for k, v in class_using_statics.items()},
+                        {k: (set(v[0]), set(v[1])) for k, v in class_declared_members.items()},
+                        {k: (set(v[0]), set(v[1])) for k, v in class_unqual_usage.items()},
+                    )
+                mod_desc = p_mods_map.get(mod_l)
+                if mod_desc is not None:
+                    mod_cfgs = set(module_allowed_configs(mod_desc, platform, target_type="Game", target_names=game_target_names))
+                    _declared_mod_allowed_cfgs[mod_l] = _declared_mod_allowed_cfgs.get(mod_l, set()) | mod_cfgs
+                    eff_m = p_mand_cfgs & mod_cfgs
+                    eff_o = (p_opt_cfgs & mod_cfgs) - eff_m
+                else:
+                    eff_m = set()
+                    eff_o = set()
+                cur_m, cur_o = _mod_eff_prov.get(mod_l, (set(), set()))
+                new_m = cur_m | eff_m
+                new_o = (cur_o | eff_o) - new_m
+                _mod_eff_prov[mod_l] = (new_m, new_o)
+
+        if p_entries_merge:
+            _p_sel_subs = _merge_platform_rule_subclasses(
+                p_entries_merge, platform,
+                extra_class_bases=_proj_shared_class_bases,
+                extra_class_deps=_proj_shared_class_deps,
+                extra_class_tokens=_proj_shared_class_tokens,
+                extra_ext_methods=_proj_shared_ext_methods,
+                extra_using_statics=_proj_shared_using_statics,
+                extra_declared_members=_proj_shared_declared_members,
+                extra_unqual_usage=_proj_shared_unqual_usage,
+            )
+            for _bl, (_, _mdeps, _, _, _, _, _, _, _) in p_entries_merge.items():
+                _bcs_deps_by_mod_lower.setdefault(_bl, set()).update(_mdeps)
+            for _bk, _subs in _p_sel_subs.items():
+                _selected_subclasses_by_base.setdefault(_bk, set()).update(_subs)
+
+            # Propagate provenance from promoted plugin's eligible modules into helpers (existing project/plugin helpers + disabled project plugins)
+            _pq = [ml for ml in p_entries_merge.keys() if _mod_eff_prov.get(ml, (set(), set())) != (set(), set())]
+            _touched_mods: Set[str] = set(_pq)
+            _p_disc_mod_lowers: Set[str] = {ml for ml, _ in p_disc_bcs}
+            _pqi = 0
+            while _pqi < len(_pq):
+                src_ml = _pq[_pqi]
+                _pqi += 1
+                sm, so = _mod_eff_prov.get(src_ml, (set(), set()))
+                if not sm and not so:
+                    continue
+                for _sub_l in _selected_subclasses_by_base.get(src_ml, ()):
+                    if _sub_l in _mod_eff_prov:
+                        _osm, _oso = _mod_eff_prov[_sub_l]
+                        _nsm = _osm | sm
+                        _nso = (_oso | so) - _nsm
+                        if _nsm != _osm or _nso != _oso:
+                            _mod_eff_prov[_sub_l] = (_nsm, _nso)
+                            _pq.append(_sub_l)
+                            _touched_mods.add(_sub_l)
+                for dep_raw in _bcs_deps_by_mod_lower.get(src_ml, ()):
+                    dep_l = dep_raw.lower()
+                    if dep_l not in _mod_eff_prov:
+                        if not _try_recover_disabled_project_plugin_for_mod(dep_raw, dep_l):
+                            continue
+                    add_m = sm
+                    add_o = so - add_m
+                    if not add_m and not add_o:
+                        continue
+                    old_m, old_o = _mod_eff_prov[dep_l]
+                    new_m = old_m | add_m
+                    new_o = (old_o | add_o) - new_m
+                    if new_m != old_m or new_o != old_o:
+                        _mod_eff_prov[dep_l] = (new_m, new_o)
+                        _pq.append(dep_l)
+                        _touched_mods.add(dep_l)
+
+            for mod_l, bcs in p_disc_bcs:
+                eff_mand, eff_opt = _mod_eff_prov.get(mod_l, (set(), set()))
+                if not eff_mand and not eff_opt:
+                    continue
+                quoted_final = _bcs_deps_by_mod_lower.get(mod_l, set())
+                rel = str(bcs.relative_to(proj_dir))
+                _record_discovered_modules(quoted_final, eff_mand, eff_opt, is_script=False)
+                if "UMG" in quoted_final or "CommonUI" in quoted_final:
+                    uses_umg_widgets = True
+                for feat, rule in FEATURE_RULES.items():
+                    for mod in rule.get("modules", []):
+                        if mod in quoted_final:
+                            add_ev_cfgs(feat, rel, f"Promoted plugin Build.cs dependency: \"{mod}\"", eff_mand, eff_opt)
+            for _tm in _touched_mods:
+                if _tm in _discovered_bcs_by_mod_lower and _tm not in _p_disc_mod_lowers:
+                    eff_mand, eff_opt = _mod_eff_prov.get(_tm, (set(), set()))
+                    if eff_mand or eff_opt:
+                        quoted_final = _bcs_deps_by_mod_lower.get(_tm, set())
+                        _record_discovered_modules(quoted_final, eff_mand, eff_opt, is_script=False)
+                        if "UMG" in quoted_final or "CommonUI" in quoted_final:
+                            uses_umg_widgets = True
+                        for _ebcs, _esroot, _erm, _ero, _ermods, _eripl in _discovered_bcs_by_mod_lower[_tm]:
+                            _erel = str(_ebcs.relative_to(proj_dir))
+                            for feat, rule in FEATURE_RULES.items():
+                                for mod in rule.get("modules", []):
+                                    if mod in quoted_final:
+                                        add_ev_cfgs(feat, _erel, f"Promoted helper Build.cs dependency: \"{mod}\"", eff_mand, eff_opt)
+                            _scan_cpp_source_root(_esroot, eff_mand, eff_opt, _ermods, _eripl, scan_dir=_ebcs.parent)
+                if _tm in uproj_all_additional_deps_by_mod_lower:
+                    eff_mand, eff_opt = _mod_eff_prov.get(_tm, (set(), set()))
+                    if eff_mand or eff_opt:
+                        _ad_t = uproj_all_additional_deps_by_mod_lower[_tm]
+                        _record_discovered_modules(_ad_t, eff_mand, eff_opt, is_script=False)
+                        if "UMG" in _ad_t or "CommonUI" in _ad_t:
+                            uses_umg_widgets = True
+                        for feat, rule in FEATURE_RULES.items():
+                            for dep in rule.get("modules", []):
+                                if dep in _ad_t:
+                                    add_ev_cfgs(feat, uproject_path.name, f"AdditionalDependency (promoted helper): {dep}", eff_mand, eff_opt)
+                if _tm in _recovered_proj_bcs_entries:
+                    _rec_rel, _rec_quoted, _rec_dirs = _recovered_proj_bcs_entries[_tm]
+                    eff_mand, eff_opt = _mod_eff_prov.get(_tm, (set(), set()))
+                    if not eff_mand and not eff_opt:
+                        continue
+                    _record_discovered_modules(_rec_quoted, eff_mand, eff_opt, is_script=False)
+                    if "UMG" in _rec_quoted or "CommonUI" in _rec_quoted:
+                        uses_umg_widgets = True
+                    for feat, rule in FEATURE_RULES.items():
+                        for mod in rule.get("modules", []):
+                            if mod in _rec_quoted:
+                                add_ev_cfgs(feat, _rec_rel, f"Recovered Build.cs dependency: \"{mod}\"", eff_mand, eff_opt)
+                    for _rdir in _rec_dirs:
+                        _scan_cpp_dir_with_provenance(_rdir, eff_mand, eff_opt)
+
+        # Layer 4 (C++ symbols / gameplay / dynamic loads) across promoted project plugin's Source dirs
+        for psrc in p_src_roots:
+            _scan_cpp_source_root(psrc, p_mand_cfgs, p_opt_cfgs, p_mods_map, True)
+
+        # Layer 5 (Content assets) across promoted project plugin's Content dirs
+        for pdir in pdirs_for_scan:
+            pcnt = pdir / "Content"
+            if pcnt.is_dir():
+                _scan_content_root(pcnt, p_mand_cfgs, p_opt_cfgs)
+
+    # Recursive fixpoint: whenever Layer 5 asset scanning promotes any previously-unscanned PROJECT plugin
+    # (or expands its required configs), scan its Source/ (Layer 2 Build.cs + Layer 4 C++) and Content/ (Layer 5 assets)
+    # until no new mandatory owners or configuration requirements emerge!
+    while True:
+        _newly_promoted: List[Tuple[str, Set[str], Set[str]]] = []
+        _prom_mand_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+        _prom_opt_by_cfg: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+        for _c in _ALL_UBT_CONFIGS:
+            _mao_c = mandatory_asset_owners_by_cfg[_c]
+            if not _mao_c:
+                continue
+            _sd_c = seed_disabled_by_cfg[_c] - _mao_c
+            _db_c = dep_blocked_by_cfg[_c] - _mao_c
+            _pins_c = force_include_plugins_canon | _mao_c
+            _pm_exp = expand_transitive_plugins(
+                _mao_c, _sd_c, pindex, platform=platform,
+                include_optional=False, target_config=_c, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_c, pinned_plugins=_pins_c,
+            )
+            _po_exp = expand_transitive_plugins(
+                _mao_c, _sd_c, pindex, platform=platform,
+                include_optional=True, target_config=_c, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_c, pinned_plugins=_pins_c,
+            ) - _pm_exp
+            _prom_mand_by_cfg[_c] |= _pm_exp
+            _prom_opt_by_cfg[_c] |= _po_exp
+        for _pname, _pinfo in sorted(plugins_map.items()):
+            if not _pinfo.get("isProject"):
+                continue
+            _new_m = {c for c in _ALL_UBT_CONFIGS if _pname in _prom_mand_by_cfg[c]}
+            _new_o = {c for c in _ALL_UBT_CONFIGS if _pname in _prom_opt_by_cfg[c]} - _new_m
+            if not _new_m and not _new_o:
+                continue
+            _prev_m, _prev_o = _scanned_proj_plugin_cfgs.get(_pname, (set(), set()))
+            _delta_m = _new_m - _prev_m
+            _delta_o = _new_o - _prev_m - _prev_o
+            if _delta_m or _delta_o:
+                _comb_m = _prev_m | _new_m
+                _comb_o = (_prev_o | _new_o) - _comb_m
+                _scanned_proj_plugin_cfgs[_pname] = (_comb_m, _comb_o)
+                _newly_promoted.append((_pname, _delta_m, _delta_o))
+        if not _newly_promoted:
+            break
+        for _pname, _dm, _do in _newly_promoted:
+            _scan_promoted_project_plugin(_pname, _dm, _do)
+
+    # Map EVERY discovered /Script/<Module> & Build.cs module + ForceIncludePlugins + mandatory asset owners to its owning plugin!
+    mod_to_plugin = pindex["module_to_plugin"]
+    effective_disabled_plugins = effective_seed_disabled
+    _all5_mand_asset_owners: Set[str] = set.intersection(*(mandatory_asset_owners_by_cfg[_c] for _c in _ALL_UBT_CONFIGS))
+
+    inferred_plugins: Set[str] = (
+        set(mandatory_enabled_plugins)
+        | (force_include_plugins_canon - force_stripped_plugins)
+        | _all5_mand_asset_owners
+    )
     for mod in (discovered_script_modules | discovered_build_modules):
         owner = mod_to_plugin.get(mod)
-        if owner and owner not in effective_disabled_plugins:
-            if plugin_supports_platform(plugins_map.get(owner), platform):
+        if owner and owner not in any_cfg_seed_disabled:
+            if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
                 inferred_plugins.add(owner)
-    required_plugins = sorted(expand_transitive_plugins(inferred_plugins, effective_disabled_plugins, pindex, platform=platform))
+        elif owner and owner not in effective_disabled_plugins:
+            if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
+                for _c in _ALL_UBT_CONFIGS:
+                    if owner not in seed_disabled_by_cfg[_c]:
+                        config_scoped_mandatory[_c].add(owner)
+    for mod in discovered_optional_modules:
+        owner = mod_to_plugin.get(mod)
+        if owner and owner not in any_cfg_seed_disabled:
+            if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
+                optional_enabled_plugins.add(owner)
+        elif owner and owner not in effective_disabled_plugins:
+            if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
+                for _c in _ALL_UBT_CONFIGS:
+                    if owner not in seed_disabled_by_cfg[_c]:
+                        config_scoped_optional[_c].add(owner)
+    for _sc_name, _sc_mods in discovered_scoped_mandatory_modules.items():
+        _mao_sc = mandatory_asset_owners_by_cfg[_sc_name]
+        _sd_sc = seed_disabled_by_cfg[_sc_name] - _mao_sc
+        _db_sc = dep_blocked_by_cfg[_sc_name] - _mao_sc
+        _pins_sc = force_include_plugins_canon | _mao_sc
+        _extra_m_seeds: Set[str] = set(_mao_sc - _all5_mand_asset_owners)
+        for mod in _sc_mods:
+            owner = mod_to_plugin.get(mod)
+            if owner and owner not in _sd_sc:
+                if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
+                    _extra_m_seeds.add(owner)
+        if _extra_m_seeds:
+            _extra_m_exp = expand_transitive_plugins(
+                _extra_m_seeds, _sd_sc, pindex, platform=platform,
+                include_optional=False, target_config=_sc_name, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_sc, pinned_plugins=_pins_sc,
+            )
+            _extra_o_exp = expand_transitive_plugins(
+                _extra_m_seeds, _sd_sc, pindex, platform=platform,
+                include_optional=True, target_config=_sc_name, descriptor_only_eligibility=True,
+                blocked_dep_plugins=_db_sc, pinned_plugins=_pins_sc,
+            ) - _extra_m_exp
+            config_scoped_mandatory[_sc_name] |= _extra_m_exp
+            config_scoped_optional[_sc_name] |= _extra_o_exp
+            config_scoped_enabled_any |= (_extra_m_exp | _extra_o_exp)
+    for _sc_name, _sc_mods in discovered_scoped_optional_modules.items():
+        _sd_sc = seed_disabled_by_cfg[_sc_name]
+        _extra_o_seeds: Set[str] = set()
+        for mod in _sc_mods:
+            owner = mod_to_plugin.get(mod)
+            if owner and owner not in _sd_sc:
+                if plugin_descriptor_supports_platform(plugins_map.get(owner), platform):
+                    _extra_o_seeds.add(owner)
+        if _extra_o_seeds:
+            _extra_o_exp = expand_transitive_plugins(
+                _extra_o_seeds, _sd_sc, pindex, platform=platform,
+                include_optional=True, target_config=_sc_name, descriptor_only_eligibility=True,
+                blocked_dep_plugins=dep_blocked_by_cfg[_sc_name], pinned_plugins=force_include_plugins_canon,
+            )
+            config_scoped_optional[_sc_name] |= _extra_o_exp
+            config_scoped_enabled_any |= _extra_o_exp
+    required_plugins = sorted(expand_transitive_plugins(
+        inferred_plugins, any_cfg_seed_disabled - _all5_mand_asset_owners, pindex, platform=platform,
+        include_optional=False, unconditional_configs_only=True, descriptor_only_eligibility=True,
+        blocked_dep_plugins=any_cfg_dep_blocked - _all5_mand_asset_owners,
+        pinned_plugins=force_include_plugins_canon | _all5_mand_asset_owners,
+    ))
+    required_plugins_set = set(required_plugins)
+    # Include installed optional transitive deps of required_plugins as well (UEBuildTarget.cs:6549-6565)!
+    installed_optional_from_required = (
+        expand_transitive_plugins(
+            inferred_plugins | installed_optional_seeds, any_cfg_seed_disabled - _all5_mand_asset_owners, pindex, platform=platform,
+            include_optional=True, unconditional_configs_only=True, descriptor_only_eligibility=True,
+            blocked_dep_plugins=any_cfg_dep_blocked - _all5_mand_asset_owners,
+            pinned_plugins=force_include_plugins_canon | _all5_mand_asset_owners,
+        )
+        - required_plugins_set
+    )
+    # Do NOT strip plugins that are legitimately pulled via non-overridden dependencies (when override_deps_by_cfg is False)!
+    optional_enabled_plugins = (optional_enabled_plugins | installed_optional_from_required) - required_plugins_set - (any_cfg_dep_blocked - _all5_mand_asset_owners)
+    # Preserve optional-reference semantics: optional .uproject/.uplugin refs (installed or missing!) NEVER become mandatory EnablePlugins!
+    _uncond_missing_opt = {
+        p for p in (explicit_optional_plugins - set(plugins_map.keys()))
+        if p not in any_cfg_seed_disabled
+    }
+    optional_plugins_out = sorted(
+        (optional_enabled_plugins | _uncond_missing_opt)
+        - required_plugins_set
+        - (any_cfg_dep_blocked - _all5_mand_asset_owners)
+    )
+    config_scoped_plugins_out = {
+        _c: {
+            "EnablePlugins": sorted(config_scoped_mandatory[_c] - required_plugins_set - (dep_blocked_by_cfg[_c] - mandatory_asset_owners_by_cfg[_c])),
+            "OptionalPlugins": sorted(config_scoped_optional[_c] - config_scoped_mandatory[_c] - required_plugins_set - set(optional_plugins_out) - dep_blocked_by_cfg[_c]),
+        }
+        for _c in _ALL_UBT_CONFIGS
+        if (config_scoped_mandatory[_c] - required_plugins_set - (dep_blocked_by_cfg[_c] - mandatory_asset_owners_by_cfg[_c]))
+        or (config_scoped_optional[_c] - config_scoped_mandatory[_c] - required_plugins_set - set(optional_plugins_out) - dep_blocked_by_cfg[_c])
+    }
+
+    # Reconcile independently discovered asset/module-owner plugins (e.g. Shipping-only /Script/Niagara.NiagaraSystemReadinessSettings)
+    # with capability decisions so profile pruning never drops an independently required plugin!
+    for feat, rule in FEATURE_RULES.items():
+        for pl in rule.get("plugins", []):
+            _owner_m_cfgs = (
+                set(_ALL_UBT_CONFIGS) if pl in required_plugins_set
+                else {c for c in _ALL_UBT_CONFIGS if pl in (config_scoped_mandatory[c] - (dep_blocked_by_cfg[c] - mandatory_asset_owners_by_cfg[c]))}
+            )
+            _owner_o_cfgs = (
+                set(_ALL_UBT_CONFIGS) if pl in optional_enabled_plugins
+                else {c for c in _ALL_UBT_CONFIGS if pl in (config_scoped_optional[c] - (dep_blocked_by_cfg[c] - mandatory_asset_owners_by_cfg[c]))}
+            ) - _owner_m_cfgs
+            if _owner_m_cfgs or _owner_o_cfgs:
+                add_ev_cfgs(feat, "ModuleOwner", f"Discovered asset/module owner plugin: {pl}", _owner_m_cfgs, _owner_o_cfgs)
+    if (
+        "GameplayStateTree" in required_plugins_set
+        or "GameplayStateTree" in optional_enabled_plugins
+        or any("GameplayStateTree" in (config_scoped_mandatory[c] | config_scoped_optional[c]) - (dep_blocked_by_cfg[c] - mandatory_asset_owners_by_cfg[c]) for c in _ALL_UBT_CONFIGS)
+    ):
+        has_state_tree = True
+
+    # Case-insensitive *.Build.cs parser cached across Engine/Source/Runtime + enabled plugins
+    # so transitive module deps (e.g. AdvancedWidgets->UMG, WebBrowserWidget.build.cs->UMG,
+    # Niagara->MovieSceneTracks->AnimGraphRuntime, ModelViewViewModel->UMG, TextToSpeech->Flite) are NEVER missed!
+    def _parse_build_cs_deps(bcs_path: Path) -> Set[str]:
+        deps, _, _, _, _, _, _, _ = _parse_build_cs_info(bcs_path)
+        return deps
+
+    global _ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE
+    if "_ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE" not in globals():
+        _ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE = None
+    if _ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE is None:
+        _rt_cache: Dict[str, Set[str]] = {}
+        _rt_root = ENGINE_ROOT / "Engine" / "Source" / "Runtime"
+        if _rt_root.is_dir():
+            for _dirpath, _dirnames, _filenames in os.walk(_rt_root):
+                for _fn in _filenames:
+                    if _fn.lower().endswith(".build.cs"):
+                        _mod_name = _fn[:-len(".build.cs")]
+                        _rt_cache[_mod_name] = _parse_build_cs_deps(Path(_dirpath) / _fn)
+        _ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE = _rt_cache
+
+    def _get_plugin_module_graph(pname: str, target_config: Optional[str] = None) -> Tuple[Set[str], Dict[str, Set[str]]]:
+        """
+        Returns (seed_mods, dep_graph) for plugin pname in target_config matching RulesCompiler.cs:541,
+        RulesAssembly.cs:514-605, & UEBuildModule.cs:1288:
+        - seed_mods: ONLY eligible descriptor modules compiled in target_config.
+        - dep_graph: ALL discoverable *.Build.cs rules under pname (with platform/group ModuleRules subclasses
+          merged into their base module and undeclared helper modules preserved), excluding ONLY declared modules
+          that fail eligibility.
+        """
+        pinfo = plugins_map.get(pname)
+        if not pinfo:
+            return set(), {}
+        combined_bcs = _collect_plugin_bcs_merged(pinfo)
+        if not combined_bcs:
+            return set(), {}
+        eligible_declared_lower: Dict[str, str] = {}
+        excluded_declared_lower: Set[str] = set()
+        for m in pinfo.get("modules", []):
+            mname = m.get("Name")
+            if not isinstance(mname, str):
+                continue
+            if module_is_compiled_on_platform(m, platform, target_type="Game", target_config=target_config, target_names=game_target_names):
+                eligible_declared_lower[mname.lower()] = mname
+            else:
+                excluded_declared_lower.add(mname.lower())
+        seed_mods: Set[str] = set()
+        dep_graph: Dict[str, Set[str]] = {}
+        for sl, (stem, deps, _, _, _, _, _, _, _) in combined_bcs.items():
+            if sl in excluded_declared_lower:
+                continue
+            canon_name = eligible_declared_lower.get(sl, stem)
+            dep_graph.setdefault(canon_name, set()).update(deps)
+            if sl in eligible_declared_lower:
+                seed_mods.add(canon_name)
+        return seed_mods, dep_graph
+
+    mod_to_plugin_lower: Dict[str, str] = {m.lower(): pl for m, pl in mod_to_plugin.items()}
+
+    def _compute_transitive_module_closure(
+        seed_modules: Any,
+        seed_plugins: Any,
+        blocked_dep_by_cfg: Optional[Dict[str, Set[str]]] = None,
+        promoted_plugins_by_cfg: Optional[Dict[str, Set[str]]] = None,
+        include_optional_deps: bool = True,
+    ) -> Tuple[Set[str], Dict[str, str], Dict[str, Set[str]]]:
+        """
+        Returns (all_reachable_modules, first_source_label_per_module, reached_configs_per_module) via strictly isolated
+        per-configuration BFS over Engine Runtime + eligible plugin modules + recursively referenced helper modules
+        + hard module dependencies belonging to disabled plugins (UEBuildModule.cs:1288, UEBuildTarget.cs:5017,6518-6565,
+        ModuleDescriptor.cs:678-814, RulesCompiler.cs:541, TargetRules.Trim.cs:353-361).
+        """
+        base_graph: Dict[str, Set[str]] = {k: set(v) for k, v in _ENGINE_RUNTIME_BUILD_CS_DEPS_CACHE.items()}
+        # Engine itself dynamically loads optional subsystems gated by target rules; don't let "Engine" pull them unconditionally.
+        if "Engine" in base_graph:
+            base_graph["Engine"] -= {
+                "UMG", "AnimGraphRuntime", "MovieScene", "MovieSceneTracks", "LevelSequence",
+                "CinematicCamera", "Landscape", "Foliage", "AudioMixer", "IrisCore",
+                "TypedElementFramework", "TypedElementRuntime", "HeadMountedDisplay", "MediaAssets",
+            }
+        visited_all: Set[str] = set()
+        origin_all: Dict[str, str] = {}
+        reached_cfgs_all: Dict[str, Set[str]] = {}
+        blk_map = dep_blocked_by_cfg if blocked_dep_by_cfg is None else blocked_dep_by_cfg
+        for _cfg_c in _ALL_UBT_CONFIGS:
+            _mods_c = set(seed_modules.get(_cfg_c) or ()) if isinstance(seed_modules, dict) else set(seed_modules)
+            _seeds_c = set(seed_plugins.get(_cfg_c) or ()) if isinstance(seed_plugins, dict) else set(seed_plugins)
+            _prom_c = (promoted_plugins_by_cfg.get(_cfg_c) or set()) if isinstance(promoted_plugins_by_cfg, dict) else set()
+            _sd_c = seed_disabled_by_cfg[_cfg_c] - _prom_c
+            _dep_blk_c = blk_map.get(_cfg_c, set()) - _prom_c
+            _pins_c = force_include_plugins_canon | _prom_c
+            graph_c: Dict[str, Set[str]] = {k: set(v) for k, v in base_graph.items()}
+            # Include reachable project/project-plugin helper module edges for _cfg_c so helper chains traverse cleanly!
+            for _ml, (_pm_c, _po_c) in _mod_eff_prov.items():
+                if _cfg_c in _pm_c or (include_optional_deps and _cfg_c in _po_c):
+                    _mc_name = _mod_canon_by_lower.get(_ml, _ml)
+                    graph_c.setdefault(_mc_name, set()).update(_bcs_deps_by_mod_lower.get(_ml, ()))
+            visited_c: Set[str] = set()
+            origin_c: Dict[str, str] = {}
+            queue_c: List[Tuple[str, str]] = []
+            for m in sorted(_mods_c):
+                if m not in visited_c:
+                    visited_c.add(m)
+                    origin_c[m] = f"Module:{m}"
+                    queue_c.append((m, origin_c[m]))
+            if _seeds_c:
+                _exp_c = expand_transitive_plugins(
+                    _seeds_c, _sd_c, pindex, platform=platform,
+                    include_optional=include_optional_deps, target_config=_cfg_c, descriptor_only_eligibility=True,
+                    blocked_dep_plugins=_dep_blk_c, pinned_plugins=_pins_c,
+                )
+                for pl in sorted(_exp_c):
+                    p_seeds, p_graph = _get_plugin_module_graph(pl, target_config=_cfg_c)
+                    for pm, pdeps in p_graph.items():
+                        graph_c.setdefault(pm, set()).update(pdeps)
+                    for pm in sorted(p_seeds):
+                        if pm not in visited_c:
+                            visited_c.add(pm)
+                            origin_c[pm] = f"Plugin:{pl}"
+                            queue_c.append((pm, origin_c[pm]))
+            graph_c_lower = {k.lower(): k for k in graph_c}
+            _loaded_disabled_owner_plugins: Set[str] = set()
+            qi = 0
+            while qi < len(queue_c):
+                cur, src_lbl = queue_c[qi]
+                qi += 1
+                cur_key = cur if cur in graph_c else graph_c_lower.get(cur.lower())
+                if cur_key is None:
+                    cur_l = cur.lower()
+                    # 1. Discoverable project/plugin helper Build.cs edge referenced on demand (e.g. DisabledPlugin -> UndeclaredProjectHelper -> UMG)
+                    if cur_l in _bcs_deps_by_mod_lower:
+                        _mc_name = _mod_canon_by_lower.get(cur_l, cur)
+                        graph_c.setdefault(_mc_name, set()).update(_bcs_deps_by_mod_lower[cur_l])
+                        graph_c_lower.setdefault(cur_l, _mc_name)
+                        cur_key = _mc_name
+                    else:
+                        # 2. Hard module dependency referencing a module owned by a disabled/unexpanded plugin
+                        # (UEBuildModule.cs:1288, UEBuildTarget.cs:5017, RulesAssembly.cs:514-605): load ALL applicable
+                        # dirs (parent + platform/group extensions) AND merge platform ModuleRules subclasses before
+                        # marking it loaded, without activating the plugin!
+                        _owner_pl = mod_to_plugin.get(cur) or mod_to_plugin_lower.get(cur_l)
+                        if _owner_pl and _owner_pl in plugins_map and _owner_pl not in _loaded_disabled_owner_plugins:
+                            _loaded_disabled_owner_plugins.add(_owner_pl)
+                            for _sl, (_stem, _deps, _, _, _, _, _, _, _) in _collect_plugin_bcs_merged(plugins_map[_owner_pl]).items():
+                                graph_c.setdefault(_stem, set()).update(_deps)
+                                graph_c_lower.setdefault(_sl, _stem)
+                            cur_key = cur if cur in graph_c else graph_c_lower.get(cur_l, cur)
+                        else:
+                            # 3. Undeclared helper .Build.cs under disabled project plugins (parent OR platform/group extension dir):
+                            # once matched in ANY directory, load the complete merged plugin graph before marking it loaded!
+                            _proj_pl_loaded = False
+                            for _pp_name, _pp_info in plugins_map.items():
+                                if not _pp_info.get("isProject") or _pp_name in _loaded_disabled_owner_plugins:
+                                    continue
+                                _merged_pp = _collect_plugin_bcs_merged(_pp_info)
+                                if cur_l in _merged_pp:
+                                    for _sl, (_stem, _deps, _, _, _, _, _, _, _) in _merged_pp.items():
+                                        graph_c.setdefault(_stem, set()).update(_deps)
+                                        graph_c_lower.setdefault(_sl, _stem)
+                                    _loaded_disabled_owner_plugins.add(_pp_name)
+                                    _proj_pl_loaded = True
+                                    break
+                            cur_key = (cur if cur in graph_c else graph_c_lower.get(cur_l, cur)) if _proj_pl_loaded else cur
+                for dep in sorted(graph_c.get(cur_key, ())):
+                    dep_canon = dep if dep in graph_c else graph_c_lower.get(dep.lower(), dep)
+                    if dep_canon not in visited_c:
+                        visited_c.add(dep_canon)
+                        origin_c[dep_canon] = f"{src_lbl}->{dep_canon}"
+                        queue_c.append((dep_canon, src_lbl))
+            visited_all |= visited_c
+            for k, v in origin_c.items():
+                origin_all.setdefault(k, v)
+                reached_cfgs_all.setdefault(k, set()).add(_cfg_c)
+        return visited_all, origin_all, reached_cfgs_all
+
+    # Initial pass: discover plugin/module deps for project modules + required_plugins BEFORE capability decision resolution
+    _init_mods_by_cfg = {
+        _c: set(discovered_build_modules) | set(discovered_script_modules) | discovered_scoped_mandatory_modules[_c]
+        for _c in _ALL_UBT_CONFIGS
+    }
+    _init_plugins_by_cfg = {
+        _c: set(required_plugins) | (config_scoped_mandatory[_c] - (dep_blocked_by_cfg[_c] - mandatory_asset_owners_by_cfg[_c]))
+        for _c in _ALL_UBT_CONFIGS
+    }
+    _init_reachable, _init_origins, _init_reached_cfgs = _compute_transitive_module_closure(
+        _init_mods_by_cfg,
+        _init_plugins_by_cfg,
+        blocked_dep_by_cfg=dep_blocked_by_cfg,
+        promoted_plugins_by_cfg=mandatory_asset_owners_by_cfg,
+        include_optional_deps=False,
+    )
+    if "UMG" in _init_reachable or "LevelSequence" in _init_reachable:
+        uses_umg_widgets = True
+        _src = _init_origins.get("UMG") or _init_origins.get("LevelSequence") or "ModuleGraph"
+        _u_cfgs = _init_reached_cfgs.get("UMG", set()) | _init_reached_cfgs.get("LevelSequence", set())
+        add_ev_cfgs("UI_UMG", _src, "Transitive Build.cs dependency on UMG/LevelSequence (keeps UHT/C++ UE_WITH_UMG in sync)", _u_cfgs, set())
+    if "AnimGraphRuntime" in _init_reachable or "MovieSceneTracks" in _init_reachable:
+        _src = _init_origins.get("AnimGraphRuntime") or _init_origins.get("MovieSceneTracks") or "ModuleGraph"
+        _a_cfgs = _init_reached_cfgs.get("AnimGraphRuntime", set()) | _init_reached_cfgs.get("MovieSceneTracks", set())
+        add_ev_cfgs("ANIM_GRAPH_RUNTIME", _src, "Transitive Build.cs dependency on AnimGraphRuntime/MovieSceneTracks", _a_cfgs, set())
+
+    # Safe opt-in-ForceStrip-only defaults: never strip PNG hardware cursors or Chaos physics scene/collision queries automatically!
+    if not evidence["PNG_CODEC"]:
+        add_ev("PNG_CODEC", "Default safe keep", "Runtime PNG cursors/textures (ForceStrip=['PNG_CODEC'] to strip UElibPNG)")
+    if not evidence["PHYSICS_SIMULATION"]:
+        add_ev("PHYSICS_SIMULATION", "Default safe keep", "Physics scene & collision queries (ForceStrip=['PHYSICS_SIMULATION'] for showcase-only apps)")
 
     # Conservative I18N_ICU rule:
     # On NON-WASM platforms, LegacyRegex.cpp compiles dead no-op regex stubs when bCompileICU=false,
@@ -1207,6 +5881,139 @@ def analyze_uproject(
     if cfg.get("TrackABaseProfile") == "MetaQuest3" and not evidence["VR_XR"]:
         add_ev("VR_XR", "BaseProfile:MetaQuest3", "Standalone XR base profile requires OpenXR/VR")
 
+    # Apply effective base INI + DeviceProfile (higher) + Scalability (lower) renderer subsystem settings per IConsoleManager.h:160-170
+    def _eff(key: str, base_val: Optional[bool]) -> Optional[bool]:
+        if dp_on.get(key):
+            return True
+        if base_val is not None:
+            return base_val
+        if scalability_on.get(key):
+            return True
+        return None
+
+    eff_nanite = _eff("NANITE", ini_nanite)
+    eff_vsm = _eff("VIRTUAL_SHADOW_MAPS", ini_vsm)
+    # Deprecated r.Mobile.VirtualTextures=0 does NOT disable UE 5.9 r.VirtualTextures (default=1 at Texture.cpp:69)!
+    eff_vt: Optional[bool] = _eff("VIRTUAL_TEXTURING", ini_vt)
+    eff_hair = _eff("HAIR_STRANDS", ini_hair)
+    eff_megalights = _eff("MEGALIGHTS", ini_megalights)
+    eff_substrate = _eff("SUBSTRATE", ini_substrate)
+    eff_hetvol = _eff("HETEROGENEOUS_VOLUMES", ini_hetvol)
+    eff_sky_atmo = _eff("SKY_ATMOSPHERE", ini_sky_atmo)
+    eff_vol_cloud = _eff("VOLUMETRIC_CLOUDS", ini_vol_cloud)
+    eff_vol_fog = _eff("VOLUMETRIC_FOG", ini_vol_fog)
+    eff_dof = _eff("DEPTH_OF_FIELD", ini_dof)
+    eff_motion_blur = _eff("MOTION_BLUR", ini_motion_blur)
+    eff_lens_flare = _eff("LENS_FLARE", ini_lens_flare)
+    # Order-independent SSR resolution matching IConsoleManager.h:160-170, ScreenSpaceRayTracing.cpp:175-195,
+    # SingleLayerWaterRendering.cpp:347-365, IndirectLightRendering.cpp:650-656 & MobileSSR.cpp:18,45-50:
+    # - r.SSR.Quality=0 in Engine.ini (ECVF_SetByProjectSetting/SystemSettings) beats lower-priority Scalability sections,
+    #   and ALWAYS disables desktop, water, and mobile SSR unless a higher-priority DeviceProfile overrides r.SSR.Quality>0!
+    # - r.Mobile.ScreenSpaceReflections=0 affects ONLY Mobile Forward (MobileSSR.cpp:18), so it MUST NOT disable SSR
+    #   when Mobile Deferred (r.Mobile.ShadingPath=1) OR a desktop SM5/SM6 tier (Vulkan SM5, Metal SM5/SM6, Wasm desktop tier, Dynamic GI) is enabled!
+    desktop_tier_on_mobile = (
+        supports_vulkan_sm5
+        or supports_metal_mobile_sm5
+        or supports_metal_mobile_sm6
+        or supports_wasm_desktop_tier
+        or dp_nonzero_dynamic_gi
+        or (dynamic_gi_method is not None and dynamic_gi_method > 0)
+    )
+    if ini_ssr_quality is False and not dp_on.get("SSR_QUALITY"):
+        eff_ssr: Optional[bool] = False
+    elif (
+        dp_on.get("SSR_QUALITY")
+        or dp_on.get("SSR_RM2")
+        or dp_on.get("SSR_WATER")
+        or dp_on.get("SSR_MOBILE")
+        or ini_ssr_quality is True
+        or ini_reflection_method == 2
+        or ini_water_ssr is True
+        or ini_mobile_ssr is True
+    ):
+        eff_ssr = True
+    elif ini_reflection_method == 0:
+        eff_ssr = False
+    elif ini_mobile_ssr is False and mobile_shading_path != 1 and not desktop_tier_on_mobile:
+        eff_ssr = False
+    elif (
+        (ini_ssr_quality is None and scalability_on.get("SSR_QUALITY"))
+        or (ini_reflection_method is None and scalability_on.get("SSR_RM2"))
+        or (ini_water_ssr is None and scalability_on.get("SSR_WATER"))
+        or (ini_mobile_ssr is None and scalability_on.get("SSR_MOBILE"))
+    ):
+        eff_ssr = True
+    else:
+        eff_ssr = None
+    if dp_on.get("PLANAR_REFL") or ini_planar_refl is True or ini_mobile_planar_refl is True:
+        eff_planar_refl: Optional[bool] = True
+    elif ini_planar_refl is False or (ini_planar_refl is None and ini_mobile_planar_refl is False):
+        eff_planar_refl = False
+    elif scalability_on.get("PLANAR_REFL"):
+        eff_planar_refl = True
+    else:
+        eff_planar_refl = None
+
+    if eff_nanite is True:
+        add_ev("NANITE", "Config/*.ini", "r.Nanite.ProjectEnabled / r.Nanite enabled")
+    elif eff_nanite is None:
+        if platform in ("Mac", "Win64", "Linux"):
+            add_ev("NANITE", f"Platform:{platform}", "Desktop default (set r.Nanite.ProjectEnabled=0 or ForceStrip=['NANITE'] to strip)")
+        elif platform in ("Android", "IOS") and base_prof == "MobileHighEnd" and (supports_vulkan_sm5 or supports_metal_mobile_sm5 or supports_metal_mobile_sm6):
+            add_ev("NANITE", f"BaseProfile:{base_prof}", "MobileHighEnd SM5/SM6 default (set r.Nanite.ProjectEnabled=0 to strip)")
+    if eff_vsm is True:
+        add_ev("VIRTUAL_SHADOW_MAPS", "Config/*.ini", "r.Shadow.Virtual.Enable=1")
+    elif eff_vsm is None:
+        if platform in ("Mac", "Win64", "Linux") and eff_nanite is not False:
+            add_ev("VIRTUAL_SHADOW_MAPS", f"Platform:{platform}", "Desktop default (set r.Shadow.Virtual.Enable=0 or ForceStrip=['VIRTUAL_SHADOW_MAPS'] to strip)")
+        elif platform in ("Android", "IOS") and base_prof == "MobileHighEnd" and (supports_vulkan_sm5 or supports_metal_mobile_sm5 or supports_metal_mobile_sm6) and eff_nanite is not False:
+            add_ev("VIRTUAL_SHADOW_MAPS", f"BaseProfile:{base_prof}", "MobileHighEnd SM5/SM6 default (set r.Shadow.Virtual.Enable=0 to strip)")
+    if eff_vt is True:
+        add_ev("VIRTUAL_TEXTURING", "Config/*.ini", "r.VirtualTextures enabled")
+    elif eff_vt is None:
+        # UE 5.9 defaults r.VirtualTextures=1 (Texture.cpp:69), so keep VT ON unless explicitly disabled in INI or ForceStripped!
+        add_ev("VIRTUAL_TEXTURING", f"Platform:{platform}", "UE 5.9 default (r.VirtualTextures=1; set r.VirtualTextures=False or ForceStrip=['VIRTUAL_TEXTURING'] to strip)")
+    if eff_hair is True:
+        add_ev("HAIR_STRANDS", "Config/*.ini", "r.HairStrands.Enable=1")
+    if eff_megalights is True:
+        add_ev("MEGALIGHTS", "Config/*.ini", "r.MegaLights enabled")
+    if eff_substrate is True:
+        add_ev("SUBSTRATE", "Config/*.ini", "r.Substrate=1")
+    if eff_hetvol is True:
+        add_ev("HETEROGENEOUS_VOLUMES", "Config/*.ini", "r.HeterogeneousVolumes=1")
+    if eff_sky_atmo is True:
+        add_ev("SKY_ATMOSPHERE", "Config/*.ini", "r.SupportSkyAtmosphere=1")
+    if eff_vol_cloud is True:
+        add_ev("VOLUMETRIC_CLOUDS", "Config/*.ini", "r.VolumetricCloud=1")
+    if eff_vol_fog is True:
+        add_ev("VOLUMETRIC_FOG", "Config/*.ini", "r.VolumetricFog=1")
+    if eff_planar_refl is True:
+        add_ev("PLANAR_REFL", "Config/*.ini", "r.SupportGlobalClipPlane / r.Mobile.PlanarReflection enabled")
+    # Post-process passes that UE enables BY DEFAULT at runtime without explicit INI entries:
+    # Keep ON unless explicitly disabled (=0) in INI (and never re-enabled in any active DP/Scalability tier) or ForceStripped!
+    if eff_dof is True:
+        add_ev("DEPTH_OF_FIELD", "Config/*.ini", "r.DepthOfFieldQuality>0")
+    elif eff_dof is None:
+        add_ev("DEPTH_OF_FIELD", f"Platform:{platform}", "UE default (r.DepthOfFieldQuality>0; set r.DepthOfFieldQuality=0 or ForceStrip=['DEPTH_OF_FIELD'] to strip)")
+    if eff_motion_blur is True:
+        add_ev("MOTION_BLUR", "Config/*.ini", "r.MotionBlurQuality>0")
+    elif eff_motion_blur is None and platform in ("Mac", "Win64", "Linux"):
+        add_ev("MOTION_BLUR", f"Platform:{platform}", "Desktop default (r.MotionBlurQuality>0; set r.MotionBlurQuality=0 or ForceStrip=['MOTION_BLUR'] to strip)")
+    elif eff_motion_blur is None and desktop_tier_on_mobile:
+        add_ev("MOTION_BLUR", f"Platform:{platform}", "SM5/SM6/DynamicGI default (set r.MotionBlurQuality=0 or ForceStrip=['MOTION_BLUR'] to strip)")
+    if eff_lens_flare is True:
+        add_ev("LENS_FLARE", "Config/*.ini", "r.LensFlareQuality>0")
+    elif eff_lens_flare is None:
+        add_ev("LENS_FLARE", f"Platform:{platform}", "UE default (r.LensFlareQuality>0; set r.LensFlareQuality=0 or ForceStrip=['LENS_FLARE'] to strip)")
+    if eff_ssr is True:
+        add_ev("SSR", "Config/*.ini", "r.SSR.Quality>0 / r.ReflectionMethod=2 (ScreenSpace) / r.Water.SingleLayer.Reflection=3 / r.Mobile.ScreenSpaceReflections=1")
+    elif eff_ssr is None and (
+        platform in ("Mac", "Win64", "Linux")
+        or desktop_tier_on_mobile
+        or (platform in ("Android", "IOS", "Wasm") and mobile_shading_path == 1)
+    ):
+        add_ev("SSR", f"Platform:{platform}", "SM5/SM6/DynamicGI or Mobile Deferred default (set r.SSR.Quality=0 or ForceStrip=['SSR'] to strip)")
+
     # Compute RAW Tier-2 capability triggers BEFORE ForceStrip (so ForceStrip can never fake Tier-1 eligibility!)
     raw_tier2_caps = [
         feat for feat, rule in FEATURE_RULES.items()
@@ -1217,6 +6024,294 @@ def analyze_uproject(
 
     # Resolve final capability decisions
     mode = cfg["Mode"]
+
+    # Hard Build.cs transitive dependency closure BEFORE recording decisions:
+    # Include project modules, required_plugins, AND ALL capability-enabled plugins (e.g. NIAGARA_VFX -> Niagara -> MovieSceneTracks -> AnimGraphRuntime)
+    # so UHT (UE_WITH_UMG) and UBT (AnimGraphRuntime/UMG/MovieSceneTracks) are 100% consistent across ALL modules & plugins!
+    def _cap_will_be_on(cap: str) -> bool:
+        if mode == "off":
+            return True
+        if cap in cfg["ForceInclude"]:
+            return True
+        if cap in cfg["ForceStrip"]:
+            return False
+        if mode == "shared-core" and FEATURE_RULES[cap]["kind"] == "core_define":
+            return True
+        return len(evidence[cap]) > 0
+
+    sequencer_will_be_on = mode != "off" and _cap_will_be_on("SEQUENCER")
+    # Build per-configuration seed plugin sets so impossible cross-config edges (e.g. Development-only parent -> Shipping-only child)
+    # are never followed, while every valid per-config optional & mandatory dependency IS included!
+    _uncond_plugins: Set[str] = set(required_plugins) | (optional_enabled_plugins - force_stripped_plugins)
+    cap_enabled_plugins_by_cfg: Dict[str, Set[str]] = {
+        _c: (
+            set(_uncond_plugins)
+            | ((config_scoped_mandatory[_c] | {p for p in config_scoped_optional[_c] if p in plugins_map}) - force_stripped_plugins)
+        )
+        for _c in _ALL_UBT_CONFIGS
+    }
+    if mode != "off":
+        # Include surviving EnablePlugins AND installed OptionalPlugins inherited from ALL sections of the
+        # selected base TrimProfile scoped accurately to the configs each section applies to!
+        _bp_data = _bp_data_early
+        _bp_entries: List[Tuple[str, bool, Tuple[str, ...]]] = []
+        _bp_plat_block = _bp_data.get("Platforms", {}).get(platform)
+        _bp_section_scopes: List[Tuple[Any, Tuple[str, ...]]] = [(_bp_data, _ALL_UBT_CONFIGS)]
+        for _c in _ALL_UBT_CONFIGS:
+            _bp_section_scopes.append((_bp_data.get(_c), (_c,)))
+        if isinstance(_bp_plat_block, dict):
+            _bp_section_scopes.append((_bp_plat_block, _ALL_UBT_CONFIGS))
+            for _c in _ALL_UBT_CONFIGS:
+                _bp_section_scopes.append((_bp_plat_block.get(_c), (_c,)))
+        for _sec, _cfgs in _bp_section_scopes:
+            if not isinstance(_sec, dict):
+                continue
+            if isinstance(_sec.get("EnablePlugins"), list):
+                for _p in _sec["EnablePlugins"]:
+                    if isinstance(_p, str):
+                        _bp_entries.append((_p, False, _cfgs))
+            if isinstance(_sec.get("OptionalPlugins"), list):
+                for _p in _sec["OptionalPlugins"]:
+                    if isinstance(_p, str):
+                        _bp_entries.append((_p, True, _cfgs))
+        _removable_cap_plugins = {
+            "ACLPlugin": "SKINNING",
+            "Niagara": "NIAGARA_VFX",
+            "ChaosCloth": "SECONDARY_MOTION",
+            "OnlineSubsystem": "NETWORKING",
+            "OnlineSubsystemUtils": "NETWORKING",
+            "AndroidMedia": "MEDIA",
+            "AndroidMoviePlayer": "MEDIA",
+            "AvfMedia": "MEDIA",
+            "AppleMoviePlayer": "MEDIA",
+            "WmfMedia": "MEDIA",
+        }
+        _force_inc_pl_set = {_canon_plugin(p) for p in cfg.get("ForceIncludePlugins", [])}
+        _cfg_scoped_only_all = (config_scoped_enabled_any | _uproj_scoped_any) - required_plugins_set - optional_enabled_plugins - _force_inc_pl_set
+        _excluded_from_base_all = (
+            uproject_excluded_plugins
+            - _force_inc_pl_set
+            - required_plugins_set
+            - optional_enabled_plugins
+            - config_scoped_enabled_any
+        )
+        for _raw_bp, _is_opt_bp, _cfgs in _bp_entries:
+            _cp = _canon_plugin(_raw_bp)
+            if _cp in force_stripped_plugins or _cp in _excluded_from_base_all:
+                continue
+            if _is_opt_bp:
+                # UBT UEBuildTarget.cs:6206-6214 enables installed OptionalPlugins and ignores missing ones
+                if _cp not in plugins_map or not plugin_descriptor_supports_platform(plugins_map.get(_cp), platform):
+                    continue
+            if _cp == "GameplayStateTree" and not has_state_tree:
+                continue
+            _cap_gate = _removable_cap_plugins.get(_cp)
+            if _cap_gate and not _cap_will_be_on(_cap_gate):
+                continue
+            _cap_gate_is_scoped_only = bool(
+                _cap_gate
+                and _cap_gate not in mandatory_evidence_caps
+                and _cap_gate not in optional_evidence_caps
+                and _cap_gate not in cfg["ForceInclude"]
+            )
+            for _c in _cfgs:
+                if (_is_opt_bp or _cp in _uproj_opt_all_orig) and _cp in seed_disabled_by_cfg[_c]:
+                    continue
+                if _cp in _cfg_scoped_only_all and _cp not in config_scoped_mandatory[_c] and _cp not in config_scoped_optional[_c]:
+                    continue
+                if _cap_gate_is_scoped_only and _cap_gate not in scoped_mandatory_caps[_c] and _cap_gate not in scoped_optional_caps[_c]:
+                    continue
+                cap_enabled_plugins_by_cfg[_c].add(_cp)
+        # Match generate_ubt_auto_trim_profile's ensure_plugin() per-config routing accurately!
+        # Any capability plugin that generate_ubt_auto_trim_profile() will actually emit into EnablePlugins in config _c
+        # overrides an inherited base DisablePlugins entry in BOTH closure AND profile generation!
+        # Include all mandatory asset-owner plugins (e.g. GameplayStateTree, OpenXR, Niagara, etc.) directly in
+        # cap_promoted_plugins_by_cfg so final closure and profile generation agree across all 4 inherited DisablePlugins layers!
+        cap_promoted_plugins_by_cfg: Dict[str, Set[str]] = {_c: set(mandatory_asset_owners_by_cfg[_c]) for _c in _ALL_UBT_CONFIGS}
+        for _c in _ALL_UBT_CONFIGS:
+            cap_enabled_plugins_by_cfg[_c] |= mandatory_asset_owners_by_cfg[_c]
+        def _add_cap_plugin_to_closure(pl_name: str, cap_key: str):
+            if pl_name in force_stripped_plugins:
+                return
+            if pl_name in uproject_excluded_plugins and pl_name not in force_include_plugins_canon:
+                return
+            if not _cap_will_be_on(cap_key):
+                return
+            if cap_key in mandatory_evidence_caps or cap_key in cfg["ForceInclude"]:
+                for _c in _ALL_UBT_CONFIGS:
+                    cap_enabled_plugins_by_cfg[_c].add(pl_name)
+                    if pl_name in plugins_map:
+                        cap_promoted_plugins_by_cfg[_c].add(pl_name)
+            elif cap_key in optional_evidence_caps:
+                for _c in _ALL_UBT_CONFIGS:
+                    cap_enabled_plugins_by_cfg[_c].add(pl_name)
+                    if cap_key in scoped_mandatory_caps[_c] and pl_name in plugins_map:
+                        cap_promoted_plugins_by_cfg[_c].add(pl_name)
+            else:
+                for _c in _ALL_UBT_CONFIGS:
+                    if cap_key in scoped_mandatory_caps[_c]:
+                        cap_enabled_plugins_by_cfg[_c].add(pl_name)
+                        if pl_name in plugins_map:
+                            cap_promoted_plugins_by_cfg[_c].add(pl_name)
+                    elif cap_key in scoped_optional_caps[_c]:
+                        cap_enabled_plugins_by_cfg[_c].add(pl_name)
+
+        _add_cap_plugin_to_closure("ACLPlugin", "SKINNING")
+        _add_cap_plugin_to_closure("Niagara", "NIAGARA_VFX")
+        _add_cap_plugin_to_closure("ChaosCloth", "SECONDARY_MOTION")
+        _add_cap_plugin_to_closure("OnlineSubsystem", "NETWORKING")
+        _add_cap_plugin_to_closure("OnlineSubsystemUtils", "NETWORKING")
+        _plat_media = {
+            "Android": ("AndroidMedia", "AndroidMoviePlayer"),
+            "IOS": ("AvfMedia", "AppleMoviePlayer"),
+            "Mac": ("AvfMedia", "AppleMoviePlayer"),
+            "Win64": ("WmfMedia",),
+        }.get(platform, ())
+        for _mp in _plat_media:
+            _add_cap_plugin_to_closure(_mp, "MEDIA")
+        if _cap_will_be_on("VR_XR") and ("VR_XR" in cfg["ForceInclude"] or base_prof == "MetaQuest3") and "OpenXR" in plugins_map and "OpenXR" not in force_stripped_plugins:
+            for _c in _ALL_UBT_CONFIGS:
+                cap_enabled_plugins_by_cfg[_c].add("OpenXR")
+                cap_promoted_plugins_by_cfg[_c].add("OpenXR")
+    else:
+        cap_promoted_plugins_by_cfg = {_c: set() for _c in _ALL_UBT_CONFIGS}
+
+    closure_seed_modules_by_cfg: Dict[str, Set[str]] = {
+        _c: (
+            set(discovered_build_modules)
+            | set(discovered_script_modules)
+            | set(discovered_optional_modules)
+            | discovered_scoped_mandatory_modules[_c]
+            | discovered_scoped_optional_modules[_c]
+        )
+        for _c in _ALL_UBT_CONFIGS
+    }
+    if sequencer_will_be_on:
+        for _c in _ALL_UBT_CONFIGS:
+            closure_seed_modules_by_cfg[_c] |= {"MovieScene", "MovieSceneTracks", "LevelSequence"}
+
+    # Pass 1: check UMG requirement from all project modules, required plugins, capability plugins, and Sequencer
+    # Consistently applies per-config bDisabledPluginsOverrideDependencies (dep_blocked_by_cfg), ForceIncludePlugins pins,
+    # and mandatory promoted capability plugins, while keeping exact mandatory vs optional/scoped provenance!
+    _mand_seed_mods_by_cfg: Dict[str, Set[str]] = {
+        _c: (
+            set(discovered_build_modules)
+            | set(discovered_script_modules)
+            | discovered_scoped_mandatory_modules[_c]
+        )
+        for _c in _ALL_UBT_CONFIGS
+    }
+    if sequencer_will_be_on:
+        _seq_mand_all = ("SEQUENCER" in mandatory_evidence_caps or "SEQUENCER" in cfg["ForceInclude"])
+        for _c in _ALL_UBT_CONFIGS:
+            if _seq_mand_all or "SEQUENCER" in scoped_mandatory_caps[_c]:
+                _mand_seed_mods_by_cfg[_c] |= {"MovieScene", "MovieSceneTracks", "LevelSequence"}
+    _mand_seed_plugins_by_cfg: Dict[str, Set[str]] = {
+        _c: (
+            set(required_plugins)
+            | config_scoped_mandatory[_c]
+            | _base_mand_by_cfg[_c]
+            | cap_promoted_plugins_by_cfg[_c]
+        ) - force_stripped_plugins
+        for _c in _ALL_UBT_CONFIGS
+    }
+    full_reachable, full_origins, full_reached_cfgs = _compute_transitive_module_closure(
+        closure_seed_modules_by_cfg, cap_enabled_plugins_by_cfg,
+        blocked_dep_by_cfg=dep_blocked_by_cfg, promoted_plugins_by_cfg=cap_promoted_plugins_by_cfg,
+    )
+    _, _, _mand_reached_cfgs_1 = _compute_transitive_module_closure(
+        _mand_seed_mods_by_cfg, _mand_seed_plugins_by_cfg,
+        blocked_dep_by_cfg=dep_blocked_by_cfg, promoted_plugins_by_cfg=cap_promoted_plugins_by_cfg,
+        include_optional_deps=False,
+    )
+    if mode != "off" and "UMG" in full_reachable:
+        umg_owner = full_origins["UMG"]
+        if "UI_UMG" in cfg["ForceStrip"]:
+            fail_config(
+                f"Cannot ForceStrip 'UI_UMG' while {umg_owner} is enabled: "
+                "it transitively depends on UMG (would create a UHT/C++ UE_WITH_UMG mismatch). "
+                "Disable/ForceStrip the dependent subsystem/plugin too or remove 'UI_UMG' from ForceStrip."
+            )
+        uses_umg_widgets = True
+        _umg_mand_cfgs = _mand_reached_cfgs_1.get("UMG", set())
+        _umg_all_cfgs = full_reached_cfgs.get("UMG", set())
+        _umg_opt_cfgs = _umg_all_cfgs - _umg_mand_cfgs
+        add_ev_cfgs("UI_UMG", umg_owner, "Transitive Build.cs dependency on UMG (keeps UHT/C++ UE_WITH_UMG in sync)", _umg_mand_cfgs, _umg_opt_cfgs)
+
+    umg_module_will_compile = (
+        mode != "off"
+        and (
+            "UMG" in full_reachable
+            or (_cap_will_be_on("UI_UMG") and (uses_umg_widgets or "UI_UMG" in cfg["ForceInclude"]))
+        )
+    )
+    cinematic_camera_will_be_on = (
+        mode != "off"
+        and (
+            "CINEMATIC_CAMERA" in cfg["ForceInclude"]
+            or (
+                "CINEMATIC_CAMERA" not in cfg["ForceStrip"]
+                and (len(evidence["CINEMATIC_CAMERA"]) > 0 or sequencer_will_be_on)
+            )
+        )
+    )
+    if umg_module_will_compile:
+        _umg_seed_cfgs = set(full_reached_cfgs.get("UMG", set()))
+        _umg_mand_seed_cfgs = set(_mand_reached_cfgs_1.get("UMG", set()))
+        if "UI_UMG" in mandatory_evidence_caps or "UI_UMG" in cfg["ForceInclude"]:
+            _umg_seed_cfgs = set(_ALL_UBT_CONFIGS)
+            _umg_mand_seed_cfgs = set(_ALL_UBT_CONFIGS)
+        elif "UI_UMG" in optional_evidence_caps:
+            _umg_seed_cfgs = set(_ALL_UBT_CONFIGS)
+        for _c in _ALL_UBT_CONFIGS:
+            if "UI_UMG" in scoped_mandatory_caps[_c]:
+                _umg_seed_cfgs.add(_c)
+                _umg_mand_seed_cfgs.add(_c)
+            elif "UI_UMG" in scoped_optional_caps[_c]:
+                _umg_seed_cfgs.add(_c)
+        if not _umg_seed_cfgs:
+            _umg_seed_cfgs = set(_ALL_UBT_CONFIGS)
+        for _c in _umg_seed_cfgs:
+            closure_seed_modules_by_cfg[_c].add("UMG")
+        for _c in _umg_mand_seed_cfgs:
+            _mand_seed_mods_by_cfg[_c].add("UMG")
+    if cinematic_camera_will_be_on:
+        _cc_mand_all = ("CINEMATIC_CAMERA" in mandatory_evidence_caps or "CINEMATIC_CAMERA" in cfg["ForceInclude"] or (sequencer_will_be_on and ("SEQUENCER" in mandatory_evidence_caps or "SEQUENCER" in cfg["ForceInclude"])))
+        for _c in _ALL_UBT_CONFIGS:
+            closure_seed_modules_by_cfg[_c].add("CinematicCamera")
+            if _cc_mand_all or "CINEMATIC_CAMERA" in scoped_mandatory_caps[_c] or (sequencer_will_be_on and "SEQUENCER" in scoped_mandatory_caps[_c]):
+                _mand_seed_mods_by_cfg[_c].add("CinematicCamera")
+
+    # Pass 2: check AnimGraphRuntime requirement after adding UMG and CinematicCamera to the closure!
+    full_reachable, full_origins, full_reached_cfgs = _compute_transitive_module_closure(
+        closure_seed_modules_by_cfg, cap_enabled_plugins_by_cfg,
+        blocked_dep_by_cfg=dep_blocked_by_cfg, promoted_plugins_by_cfg=cap_promoted_plugins_by_cfg,
+    )
+    _, _, _mand_reached_cfgs_2 = _compute_transitive_module_closure(
+        _mand_seed_mods_by_cfg, _mand_seed_plugins_by_cfg,
+        blocked_dep_by_cfg=dep_blocked_by_cfg, promoted_plugins_by_cfg=cap_promoted_plugins_by_cfg,
+        include_optional_deps=False,
+    )
+    if mode != "off" and ("AnimGraphRuntime" in full_reachable or "MovieSceneTracks" in full_reachable):
+        ag_owner = full_origins.get("AnimGraphRuntime") or full_origins.get("MovieSceneTracks") or "MovieSceneTracks"
+        if "ANIM_GRAPH_RUNTIME" in cfg["ForceStrip"]:
+            fail_config(
+                f"Cannot ForceStrip 'ANIM_GRAPH_RUNTIME' while {ag_owner} is enabled: "
+                "it transitively depends on MovieSceneTracks/AnimGraphRuntime. "
+                "ForceStrip the dependent subsystem(s)/plugin(s) too or remove 'ANIM_GRAPH_RUNTIME' from ForceStrip."
+            )
+        _ag_mand_cfgs = _mand_reached_cfgs_2.get("AnimGraphRuntime", set()) | _mand_reached_cfgs_2.get("MovieSceneTracks", set())
+        _ag_all_cfgs = full_reached_cfgs.get("AnimGraphRuntime", set()) | full_reached_cfgs.get("MovieSceneTracks", set())
+        _ag_opt_cfgs = _ag_all_cfgs - _ag_mand_cfgs
+        add_ev_cfgs("ANIM_GRAPH_RUNTIME", ag_owner, "Transitive Build.cs dependency on MovieSceneTracks/AnimGraphRuntime", _ag_mand_cfgs, _ag_opt_cfgs)
+
+    # Reconcile RAW Tier-2 capability triggers AFTER full closure (including optional plugin dependencies such as
+    # Optional ModelViewViewModel -> UMG -> AnimGraphRuntime) and BEFORE ForceInclude/ForceStrip so optional deps
+    # can never bypass the fail-closed Tier 1 eligibility gate!
+    for feat, rule in FEATURE_RULES.items():
+        if rule["kind"] == "ubt_only" and rule.get("escalates_tier2", True) and len(evidence[feat]) > 0:
+            add_blocker(f"Full-UE subsystem: {feat}")
+
     decisions = {}
     enabled = {}
     for feat, rule in FEATURE_RULES.items():
@@ -1296,6 +6391,22 @@ def analyze_uproject(
         "evidence": evidence,
         "dynamicLoadWarnings": dynamic_load_warnings,
         "requiredPlugins": required_plugins,
+        "optionalPlugins": optional_plugins_out,
+        "uprojectOptionalPlugins": sorted((_uproj_opt_all_orig | set().union(*_demoted_opt_by_cfg.values())) - force_include_plugins_canon - required_plugins_set),
+        "configScopedPlugins": config_scoped_plugins_out,
+        "excludedProjectPlugins": sorted(uproject_excluded_plugins),
+        "uprojectDisabledScopedPlugins": sorted(
+            _uproj_scoped_any
+            - required_plugins_set
+            - optional_enabled_plugins
+            - config_scoped_enabled_any
+            - {p for _c in _ALL_UBT_CONFIGS for p in (config_scoped_mandatory[_c] | config_scoped_optional[_c])}
+            - force_include_plugins_canon
+        ),
+        "mandatoryEvidenceCaps": sorted(mandatory_evidence_caps),
+        "optionalEvidenceCaps": sorted(optional_evidence_caps),
+        "scopedMandatoryCaps": {c: sorted(scoped_mandatory_caps[c]) for c in _ALL_UBT_CONFIGS if scoped_mandatory_caps[c]},
+        "scopedOptionalCaps": {c: sorted(scoped_optional_caps[c]) for c in _ALL_UBT_CONFIGS if scoped_optional_caps[c]},
         "forceStrippedPlugins": sorted(force_stripped_plugins),
         "explicitEnabledPlugins": sorted(explicit_enabled_plugins),
         "discoveredScriptModules": sorted(discovered_script_modules),
@@ -1307,6 +6418,19 @@ def analyze_uproject(
             "mobileShadingPath": mobile_shading_path,
             "mobileShadingPathZero": mobile_shading_path == 0,
             "supportsVulkanSM5": supports_vulkan_sm5,
+            "supportsMetalMobileSM5": supports_metal_mobile_sm5,
+            "supportsMetalMobileSM6": supports_metal_mobile_sm6,
+            "supportsWasmDesktopTier": supports_wasm_desktop_tier,
+            "dynamicGlobalIlluminationMethod": dynamic_gi_method,
+            "dynamicGlobalIlluminationEnabled": bool((dynamic_gi_method is not None and dynamic_gi_method > 0) or dp_nonzero_dynamic_gi),
+            "iniNanite": eff_nanite,
+            "iniVirtualShadowMaps": eff_vsm,
+            "iniVirtualTexturing": eff_vt,
+            "iniHairStrands": eff_hair,
+            "iniMegaLights": eff_megalights,
+            "iniSubstrate": eff_substrate,
+            "iniHeterogeneousVolumes": eff_hetvol,
+            "usesUmgWidgets": uses_umg_widgets,
             "hasStateTree": has_state_tree,
         },
     }
@@ -1315,7 +6439,14 @@ def analyze_uproject(
 def compute_project_fingerprint(proj_dir: Path) -> str:
     """Computes a stable content/source/config/plugins fingerprint (excluding build intermediates & Auto*.json outputs)."""
     h = hashlib.sha256()
-    roots = [proj_dir / "Config", proj_dir / "Source", proj_dir / "Plugins", proj_dir / "Content", proj_dir / "Platforms"]
+    roots = [
+        proj_dir / "Config",
+        proj_dir / "Source",
+        proj_dir / "Intermediate" / "Source",
+        proj_dir / "Plugins",
+        proj_dir / "Content",
+        proj_dir / "Platforms",
+    ]
     _SKIP_DIRS = {"__pycache__", "Intermediate", "Binaries", "Saved", "DerivedDataCache", ".git"}
     for up in sorted(proj_dir.glob("*.uproject")):
         st = up.stat()
@@ -1323,6 +6454,8 @@ def compute_project_fingerprint(proj_dir: Path) -> str:
     for root in roots:
         if not root.exists():
             continue
+        if root.name == "Source" and root.parent.name == "Intermediate" and root.is_dir():
+            h.update(b"root:Intermediate/Source:exists\n")
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
             dp = Path(dirpath)
@@ -1392,121 +6525,577 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         return profile
 
     build_as_library = bool(analysis.get("buildAsLibrary", False))
-    force_stripped_plugins: Set[str] = set(analysis.get("forceStrippedPlugins", []))
-    blocked_auto_plugins = get_blocked_auto_plugins(en, plat, profile, build_as_library=build_as_library)
+    canon_plugin_map = {k.lower(): k for k in pindex["plugins"]}
+    def _canon_pl(name: str) -> str:
+        return canon_plugin_map.get(name.lower(), name)
+
+    force_stripped_plugins: Set[str] = {_canon_pl(p) for p in analysis.get("forceStrippedPlugins", [])}
+    force_include_plugins_canon: Set[str] = {_canon_pl(p) for p in cfg.get("ForceIncludePlugins", [])}
+    required_plugins_canon: Set[str] = {_canon_pl(p) for p in analysis.get("requiredPlugins", [])}
+    optional_only_plugins_canon: Set[str] = {_canon_pl(p) for p in analysis.get("optionalPlugins", [])} - required_plugins_canon - force_include_plugins_canon
+    uproject_opt_demoted_canon: Set[str] = {_canon_pl(p) for p in analysis.get("uprojectOptionalPlugins", [])} - required_plugins_canon - force_include_plugins_canon
+    uproject_disabled_scoped_canon: Set[str] = {_canon_pl(p) for p in analysis.get("uprojectDisabledScopedPlugins", [])} - required_plugins_canon - force_include_plugins_canon
+    cfg_scoped_map = analysis.get("configScopedPlugins", {})
+    scoped_mandatory_caps_map: Dict[str, Set[str]] = {
+        c: set(analysis.get("scopedMandatoryCaps", {}).get(c, [])) for c in _ALL_UBT_CONFIGS
+    }
+    scoped_optional_caps_map: Dict[str, Set[str]] = {
+        c: set(analysis.get("scopedOptionalCaps", {}).get(c, [])) for c in _ALL_UBT_CONFIGS
+    }
+    cfg_scoped_allowed_plugins: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    cfg_scoped_mand_plugins: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    cfg_scoped_opt_only_plugins: Dict[str, Set[str]] = {c: set() for c in _ALL_UBT_CONFIGS}
+    config_scoped_only_plugins_canon: Set[str] = set()
+    for _c in _ALL_UBT_CONFIGS:
+        _cs_entry = cfg_scoped_map.get(_c)
+        if isinstance(_cs_entry, dict):
+            _en_c = {_canon_pl(p) for p in _cs_entry.get("EnablePlugins", [])}
+            _opt_c = {_canon_pl(p) for p in _cs_entry.get("OptionalPlugins", [])}
+            cfg_scoped_allowed_plugins[_c] |= (_en_c | _opt_c)
+            cfg_scoped_mand_plugins[_c] |= _en_c
+            cfg_scoped_opt_only_plugins[_c] |= (_opt_c - _en_c - required_plugins_canon - force_include_plugins_canon)
+            config_scoped_only_plugins_canon |= (_en_c | _opt_c)
+    config_scoped_only_plugins_canon -= (required_plugins_canon | optional_only_plugins_canon | force_include_plugins_canon)
+    excluded_project_plugins_canon: Set[str] = (
+        {_canon_pl(p) for p in analysis.get("excludedProjectPlugins", [])}
+        - force_include_plugins_canon
+        - required_plugins_canon
+        - optional_only_plugins_canon
+        - config_scoped_only_plugins_canon
+    )
+    mandatory_evidence_caps_set: Set[str] = set(analysis.get("mandatoryEvidenceCaps", [])) | set(cfg.get("ForceInclude", []))
+    optional_evidence_caps_set: Set[str] = set(analysis.get("optionalEvidenceCaps", []))
+    cap_routed_optional_plugins: List[str] = []
+    cap_routed_scoped_only_plugins: Set[str] = set()
+    cap_promoted_root_plugins: Set[str] = set()
+    scoped_cap_emit: Dict[str, Dict[str, List[str]]] = {
+        c: {"EnablePlugins": [], "OptionalPlugins": []} for c in _ALL_UBT_CONFIGS
+    }
+    blocked_auto_plugins = {_canon_pl(p) for p in get_blocked_auto_plugins(en, plat, profile, build_as_library=build_as_library)}
     skipped_plugins: List[str] = []
 
-    def mutate_plugin_list(plist: List[str]):
-        def ensure_plugin(name: str, want: bool, add_if_missing: bool = True):
-            if name in force_stripped_plugins:
-                if name in plist:
-                    plist.remove(name)
-                return
-            if want and add_if_missing and name not in plist:
-                plist.append(name)
-            elif not want and name in plist:
-                plist.remove(name)
+    def _canonicalize_list(raw_list: List[str]) -> List[str]:
+        out_l: List[str] = []
+        seen_l: Set[str] = set()
+        for item in raw_list:
+            if not isinstance(item, str):
+                continue
+            cn = _canon_pl(item)
+            if cn.lower() not in seen_l:
+                seen_l.add(cn.lower())
+                out_l.append(cn)
+        return out_l
 
-        ensure_plugin("ACLPlugin", en["SKINNING"])
-        ensure_plugin("Niagara", en["NIAGARA_VFX"])
-        ensure_plugin("ChaosCloth", en["SECONDARY_MOTION"])
+    def _remove_ci(plist: List[str], name: str):
+        nl = name.lower()
+        plist[:] = [x for x in plist if x.lower() != nl]
+
+    def _contains_ci(plist: List[str], name: str) -> bool:
+        nl = name.lower()
+        return any(x.lower() == nl for x in plist)
+
+    def mutate_plugin_list(plist: List[str]):
+        plist[:] = _canonicalize_list(plist)
+
+        def ensure_plugin(name: str, want: bool, add_if_missing: bool = True, cap_key: Optional[str] = None):
+            cname = _canon_pl(name)
+            if cname in force_stripped_plugins or cname in excluded_project_plugins_canon:
+                _remove_ci(plist, cname)
+                return
+            if want and add_if_missing:
+                # 1. Config-scoped-only plugins (e.g. Shipping-denied Niagara / OnlineSubsystem, or scoped C++/class evidence):
+                # NEVER emit into root EnablePlugins OR root OptionalPlugins — route strictly into their allowed config sections!
+                # Exception: if a capability has global mandatory evidence (e.g. mandatory C++ UNiagaraComponent across all configs)
+                # while a base DisablePlugins entry knocked an Optional=true .uproject plugin out of a subset of configs,
+                # promote that plugin into EnablePlugins in the disabled configs so mandatory C++ never links against a disabled plugin!
+                is_cap_mand_all = (cap_key is not None and cap_key in mandatory_evidence_caps_set and cname in pindex["plugins"])
+                is_scoped_only = (
+                    (cname in config_scoped_only_plugins_canon and not is_cap_mand_all)
+                    or (
+                        cap_key is not None
+                        and cap_key not in mandatory_evidence_caps_set
+                        and cap_key not in optional_evidence_caps_set
+                        and cname not in required_plugins_canon
+                        and cname not in optional_only_plugins_canon
+                    )
+                )
+                if is_scoped_only:
+                    _remove_ci(plist, cname)
+                    cap_routed_scoped_only_plugins.add(cname)
+                    if cap_key is not None:
+                        for _c in _ALL_UBT_CONFIGS:
+                            _has_sm = cap_key in scoped_mandatory_caps_map[_c]
+                            _has_so = cap_key in scoped_optional_caps_map[_c]
+                            if not (_has_sm or _has_so):
+                                continue
+                            cfg_scoped_allowed_plugins[_c].add(cname)
+                            # Keep optional if scoped-optional-only, explicitly optional in _c, or missing from disk
+                            if _has_sm and cname in pindex["plugins"] and cname not in cfg_scoped_opt_only_plugins[_c]:
+                                cfg_scoped_mand_plugins[_c].add(cname)
+                                if not _contains_ci(scoped_cap_emit[_c]["EnablePlugins"], cname):
+                                    scoped_cap_emit[_c]["EnablePlugins"].append(cname)
+                            else:
+                                cfg_scoped_opt_only_plugins[_c].add(cname)
+                                if not _contains_ci(scoped_cap_emit[_c]["OptionalPlugins"], cname):
+                                    scoped_cap_emit[_c]["OptionalPlugins"].append(cname)
+                    return
+                if is_cap_mand_all and cname in config_scoped_only_plugins_canon:
+                    _remove_ci(plist, cname)
+                    for _c in _ALL_UBT_CONFIGS:
+                        cfg_scoped_allowed_plugins[_c].add(cname)
+                        if cname not in cfg_scoped_opt_only_plugins[_c]:
+                            cfg_scoped_mand_plugins[_c].add(cname)
+                            if not _contains_ci(scoped_cap_emit[_c]["EnablePlugins"], cname):
+                                scoped_cap_emit[_c]["EnablePlugins"].append(cname)
+                    return
+                # 2. Optional-only or missing plugins: preserve optionality in root OptionalPlugins, never root EnablePlugins!
+                # If any specific config ALSO has mandatory evidence for this capability, promote it strictly in that config!
+                keep_optional = (
+                    cname in optional_only_plugins_canon
+                    or cname not in pindex["plugins"]
+                    or (cap_key is not None and cap_key not in mandatory_evidence_caps_set and cname not in required_plugins_canon)
+                )
+                if keep_optional:
+                    _remove_ci(plist, cname)
+                    if not _contains_ci(cap_routed_optional_plugins, cname):
+                        cap_routed_optional_plugins.append(cname)
+                    if cap_key is not None and cname in pindex["plugins"]:
+                        for _c in _ALL_UBT_CONFIGS:
+                            if cap_key in scoped_mandatory_caps_map[_c] and cname not in cfg_scoped_opt_only_plugins[_c]:
+                                cfg_scoped_allowed_plugins[_c].add(cname)
+                                cfg_scoped_mand_plugins[_c].add(cname)
+                                if not _contains_ci(scoped_cap_emit[_c]["EnablePlugins"], cname):
+                                    scoped_cap_emit[_c]["EnablePlugins"].append(cname)
+                    return
+                if cap_key is not None and cap_key in mandatory_evidence_caps_set and cname in pindex["plugins"]:
+                    cap_promoted_root_plugins.add(cname)
+                if not _contains_ci(plist, cname):
+                    plist.append(cname)
+            elif not want:
+                _remove_ci(plist, cname)
+
+        ensure_plugin("ACLPlugin", en["SKINNING"], cap_key="SKINNING")
+        ensure_plugin("Niagara", en["NIAGARA_VFX"], cap_key="NIAGARA_VFX")
+        ensure_plugin("ChaosCloth", en["SECONDARY_MOTION"], cap_key="SECONDARY_MOTION")
         # Note: UnrealEmbed is a core Engine Runtime module (Engine/Source/Runtime/UnrealEmbed),
         # NOT a .uplugin — never add it to EnablePlugins or UBT will fail with "Unable to find plugin 'UnrealEmbed'".
-        ensure_plugin("OnlineSubsystem", en["NETWORKING"])
-        ensure_plugin("OnlineSubsystemUtils", en["NETWORKING"])
-        ensure_plugin("AndroidMedia", en["MEDIA"], add_if_missing=(plat == "Android"))
-        ensure_plugin("AndroidMoviePlayer", en["MEDIA"], add_if_missing=(plat == "Android"))
-        ensure_plugin("AvfMedia", en["MEDIA"], add_if_missing=(plat in ("IOS", "Mac")))
-        ensure_plugin("AppleMoviePlayer", en["MEDIA"], add_if_missing=(plat in ("IOS", "Mac")))
-        ensure_plugin("WmfMedia", en["MEDIA"], add_if_missing=(plat == "Win64"))
+        ensure_plugin("OnlineSubsystem", en["NETWORKING"], cap_key="NETWORKING")
+        ensure_plugin("OnlineSubsystemUtils", en["NETWORKING"], cap_key="NETWORKING")
+        ensure_plugin("AndroidMedia", en["MEDIA"], add_if_missing=(plat == "Android"), cap_key="MEDIA")
+        ensure_plugin("AndroidMoviePlayer", en["MEDIA"], add_if_missing=(plat == "Android"), cap_key="MEDIA")
+        ensure_plugin("AvfMedia", en["MEDIA"], add_if_missing=(plat in ("IOS", "Mac")), cap_key="MEDIA")
+        ensure_plugin("AppleMoviePlayer", en["MEDIA"], add_if_missing=(plat in ("IOS", "Mac")), cap_key="MEDIA")
+        ensure_plugin("WmfMedia", en["MEDIA"], add_if_missing=(plat == "Win64"), cap_key="MEDIA")
         if en["VR_XR"] and ("VR_XR" in cfg.get("ForceInclude", []) or base_name == "MetaQuest3") and "OpenXR" in pindex["plugins"]:
-            ensure_plugin("OpenXR", True)
-        if not hints.get("hasStateTree", True) and "GameplayStateTree" in plist:
-            plist.remove("GameplayStateTree")
+            ensure_plugin("OpenXR", True, cap_key="VR_XR")
+        if not hints.get("hasStateTree", True):
+            _remove_ci(plist, "GameplayStateTree")
         # Preserve EVERY Engine/Project plugin proven required by /Script/<Mod>, Build.cs, INI, ForceIncludePlugins,
         # or transitive .uplugin deps — while strictly honoring ForceStrip & blocked_auto_plugins!
-        for req_pl in analysis.get("requiredPlugins", []):
+        for raw_req in analysis.get("requiredPlugins", []):
+            req_pl = _canon_pl(raw_req)
             if req_pl in force_stripped_plugins:
                 continue
-            if req_pl in blocked_auto_plugins and req_pl not in cfg.get("ForceIncludePlugins", []):
+            if req_pl in blocked_auto_plugins and req_pl not in force_include_plugins_canon:
                 if req_pl not in skipped_plugins:
                     skipped_plugins.append(req_pl)
                 continue
-            if req_pl not in plist:
+            if not _contains_ci(plist, req_pl):
                 plist.append(req_pl)
         for fp in force_stripped_plugins:
-            if fp in plist:
-                plist.remove(fp)
+            _remove_ci(plist, fp)
         for bp in blocked_auto_plugins:
-            if bp not in cfg.get("ForceIncludePlugins", []) and bp in plist:
-                plist.remove(bp)
+            if bp not in force_include_plugins_canon:
+                _remove_ci(plist, bp)
+        # Never leave explicitly Optional, config-scoped, or .uproject-excluded plugins inherited in root mandatory EnablePlugins
+        # (while preserving mandatory capability promotions emitted above, e.g. Niagara/ACLPlugin/ChaosCloth/OnlineSubsystem)!
+        for op in (optional_only_plugins_canon | uproject_opt_demoted_canon) - cap_promoted_root_plugins:
+            _remove_ci(plist, op)
+        for sp in (config_scoped_only_plugins_canon | cap_routed_scoped_only_plugins | excluded_project_plugins_canon | uproject_disabled_scoped_canon) - cap_promoted_root_plugins:
+            _remove_ci(plist, sp)
 
-    # Merge root EnablePlugins & per-platform EnablePlugins cleanly without clobbering platform selectors!
+    def _prune_plugin_array(sec: dict, field_name: str, *, is_root_section: bool = False, cfg_name: Optional[str] = None):
+        if not isinstance(sec, dict) or not isinstance(sec.get(field_name), list):
+            return
+        p_plugins = _canonicalize_list(sec[field_name])
+        _indep_required_here = (
+            required_plugins_canon
+            | optional_only_plugins_canon
+            | (cfg_scoped_allowed_plugins.get(cfg_name, set()) if cfg_name is not None else set())
+        )
+        for mp in ("AndroidMedia", "AndroidMoviePlayer", "AvfMedia", "AppleMoviePlayer", "WmfMedia"):
+            if not en["MEDIA"] and mp not in _indep_required_here:
+                _remove_ci(p_plugins, mp)
+        if not en["NIAGARA_VFX"] and "Niagara" not in _indep_required_here:
+            _remove_ci(p_plugins, "Niagara")
+        if not en["SKINNING"] and "ACLPlugin" not in _indep_required_here:
+            _remove_ci(p_plugins, "ACLPlugin")
+        if not en["SECONDARY_MOTION"] and "ChaosCloth" not in _indep_required_here:
+            _remove_ci(p_plugins, "ChaosCloth")
+        if not en["NETWORKING"]:
+            if "OnlineSubsystem" not in _indep_required_here:
+                _remove_ci(p_plugins, "OnlineSubsystem")
+            if "OnlineSubsystemUtils" not in _indep_required_here:
+                _remove_ci(p_plugins, "OnlineSubsystemUtils")
+        if not hints.get("hasStateTree", True) and "GameplayStateTree" not in _indep_required_here:
+            _remove_ci(p_plugins, "GameplayStateTree")
+        _mand_here_all = (cfg_scoped_mand_plugins.get(cfg_name, set()) if cfg_name is not None else set()) | cap_promoted_root_plugins
+        for fp in force_stripped_plugins | excluded_project_plugins_canon:
+            _remove_ci(p_plugins, fp)
+        for dp_sc in uproject_disabled_scoped_canon:
+            if dp_sc not in _mand_here_all:
+                _remove_ci(p_plugins, dp_sc)
+        for bp in blocked_auto_plugins:
+            if bp not in force_include_plugins_canon:
+                _remove_ci(p_plugins, bp)
+        if field_name == "EnablePlugins":
+            _mand_here = _mand_here_all
+            for op in optional_only_plugins_canon | uproject_opt_demoted_canon:
+                if op not in _mand_here:
+                    _remove_ci(p_plugins, op)
+            for op in cap_routed_optional_plugins:
+                if op not in _mand_here:
+                    _remove_ci(p_plugins, op)
+            if cfg_name is not None:
+                for op in cfg_scoped_opt_only_plugins.get(cfg_name, ()):
+                    if op not in _mand_here:
+                        _remove_ci(p_plugins, op)
+        if is_root_section:
+            for sp in config_scoped_only_plugins_canon | cap_routed_scoped_only_plugins:
+                _remove_ci(p_plugins, sp)
+        elif cfg_name is not None:
+            _allowed_here = cfg_scoped_allowed_plugins.get(cfg_name, set())
+            for sp in config_scoped_only_plugins_canon | cap_routed_scoped_only_plugins:
+                if sp not in _allowed_here:
+                    _remove_ci(p_plugins, sp)
+        sec[field_name] = p_plugins
+
+    def _prune_secondary_plugin_list(sec: dict, *, is_root_section: bool = False, cfg_name: Optional[str] = None):
+        _prune_plugin_array(sec, "EnablePlugins", is_root_section=is_root_section, cfg_name=cfg_name)
+        _prune_plugin_array(sec, "OptionalPlugins", is_root_section=is_root_section, cfg_name=cfg_name)
+
+    # Merge root EnablePlugins, OptionalPlugins & per-platform/per-config plugin lists across ALL 5 UBT configurations cleanly!
+    _all_cfg_secs = ("Debug", "DebugGame", "Development", "Test", "Shipping")
     root_plugins = list(profile.get("EnablePlugins", ["EnhancedInput"]))
     mutate_plugin_list(root_plugins)
     profile["EnablePlugins"] = root_plugins
+    _prune_plugin_array(profile, "OptionalPlugins", is_root_section=True)
+    # Preserve optional .uproject/.uplugin refs strictly in OptionalPlugins (never promoting to EnablePlugins or leaking scoped plugins!)
+    opt_from_analysis = list(analysis.get("optionalPlugins", [])) + cap_routed_optional_plugins
+    if opt_from_analysis:
+        opt_list = _canonicalize_list(list(profile.get("OptionalPlugins", [])))
+        for raw_opt in opt_from_analysis:
+            opt_pl = _canon_pl(raw_opt)
+            if opt_pl in force_stripped_plugins or opt_pl in config_scoped_only_plugins_canon or opt_pl in cap_routed_scoped_only_plugins:
+                continue
+            if opt_pl in blocked_auto_plugins and opt_pl not in force_include_plugins_canon:
+                continue
+            if not _contains_ci(root_plugins, opt_pl) and not _contains_ci(opt_list, opt_pl):
+                opt_list.append(opt_pl)
+        profile["OptionalPlugins"] = opt_list
+    # Emit config-scoped plugin references AND scoped capability companion plugins ONLY into their allowed configs!
+    for _cfg_sec in _all_cfg_secs:
+        _scoped_entry = cfg_scoped_map.get(_cfg_sec)
+        _cap_emit_entry = scoped_cap_emit.get(_cfg_sec)
+        _has_any_emit = (
+            (isinstance(_scoped_entry, dict) and any(_scoped_entry.get(f) for f in ("EnablePlugins", "OptionalPlugins")))
+            or (isinstance(_cap_emit_entry, dict) and any(_cap_emit_entry.get(f) for f in ("EnablePlugins", "OptionalPlugins")))
+        )
+        if _has_any_emit:
+            _sec_dict = profile.setdefault(_cfg_sec, {})
+            if isinstance(_sec_dict, dict):
+                for _field in ("EnablePlugins", "OptionalPlugins"):
+                    _items = list((_scoped_entry or {}).get(_field, [])) + list((_cap_emit_entry or {}).get(_field, []))
+                    if _items:
+                        _arr = _canonicalize_list(list(_sec_dict.get(_field, [])))
+                        for _raw_sp in _items:
+                            _sp = _canon_pl(_raw_sp)
+                            if _sp in force_stripped_plugins:
+                                continue
+                            if _sp in blocked_auto_plugins and _sp not in force_include_plugins_canon:
+                                continue
+                            if not _contains_ci(root_plugins, _sp) and not _contains_ci(_arr, _sp):
+                                _arr.append(_sp)
+                        _sec_dict[_field] = _arr
+        _prune_secondary_plugin_list(profile.get(_cfg_sec), cfg_name=_cfg_sec)
 
     if force_stripped_plugins:
-        dis = list(profile.get("DisablePlugins", []))
+        dis = _canonicalize_list(list(profile.get("DisablePlugins", [])))
         for fp in sorted(force_stripped_plugins):
-            if fp not in dis:
+            if not _contains_ci(dis, fp):
                 dis.append(fp)
         profile["DisablePlugins"] = dis
+
+    # Prune platform-section EnablePlugins/OptionalPlugins BEFORE reconciling DisablePlugins so pruned entries
+    # never falsely strip DisablePlugins!
+    plat_block = profile.get("Platforms", {}).get(plat)
+    if isinstance(plat_block, dict):
+        _prune_secondary_plugin_list(plat_block, is_root_section=True)
+        for _cfg_sec in _all_cfg_secs:
+            _prune_secondary_plugin_list(plat_block.get(_cfg_sec), cfg_name=_cfg_sec)
+
+    # Reconcile inherited DisablePlugins with surviving mandatory EnablePlugins & ForceIncludePlugins across root,
+    # config, platform, and platform-config layers so generated profiles never emit conflicting EnablePlugins + DisablePlugins!
+    def _strip_from_disable(sec: Any, names_to_remove: Set[str]):
+        if not isinstance(sec, dict) or not isinstance(sec.get("DisablePlugins"), list):
+            return
+        dl = _canonicalize_list(sec["DisablePlugins"])
+        for nm in names_to_remove:
+            _remove_ci(dl, nm)
+        sec["DisablePlugins"] = dl
+
+    def _narrow_parent_disable(parent_sec: dict, parent_mand_en: Set[str], cfg_mand_en_map: Dict[str, Set[str]]):
+        if not isinstance(parent_sec.get("DisablePlugins"), list):
+            return
+        _p_dis = _canonicalize_list(parent_sec["DisablePlugins"])
+        _kept_dis: List[str] = []
+        for _dp in _p_dis:
+            if _dp in parent_mand_en:
+                continue
+            _en_in_cfgs = [c for c in _all_cfg_secs if _dp in cfg_mand_en_map[c]]
+            if _en_in_cfgs:
+                for _oc in _all_cfg_secs:
+                    if _oc not in _en_in_cfgs:
+                        _oc_sec = parent_sec.setdefault(_oc, {})
+                        if isinstance(_oc_sec, dict):
+                            _oc_dis = _canonicalize_list(list(_oc_sec.get("DisablePlugins", [])))
+                            if not _contains_ci(_oc_dis, _dp):
+                                _oc_dis.append(_dp)
+                            _oc_sec["DisablePlugins"] = _oc_dis
+                continue
+            _kept_dis.append(_dp)
+        parent_sec["DisablePlugins"] = _kept_dis
+
+    _root_mand_en = set(_canonicalize_list(list(profile.get("EnablePlugins", [])))) | force_include_plugins_canon
+    _plat_root_mand_en = set(_canonicalize_list(list(plat_block.get("EnablePlugins", [])))) if isinstance(plat_block, dict) else set()
+    _cfg_mand_en: Dict[str, Set[str]] = {}
+    for _cfg_sec in _all_cfg_secs:
+        _c_en = set(_root_mand_en) | set(_plat_root_mand_en)
+        _cs_d = profile.get(_cfg_sec)
+        if isinstance(_cs_d, dict):
+            _c_en |= set(_canonicalize_list(list(_cs_d.get("EnablePlugins", []))))
+        if isinstance(plat_block, dict) and isinstance(plat_block.get(_cfg_sec), dict):
+            _c_en |= set(_canonicalize_list(list(plat_block[_cfg_sec].get("EnablePlugins", []))))
+        _cfg_mand_en[_cfg_sec] = _c_en
+
+    _narrow_parent_disable(profile, _root_mand_en, _cfg_mand_en)
+    for _cfg_sec in _all_cfg_secs:
+        _strip_from_disable(profile.get(_cfg_sec), _cfg_mand_en[_cfg_sec])
+    if isinstance(plat_block, dict):
+        _narrow_parent_disable(plat_block, _root_mand_en | _plat_root_mand_en, _cfg_mand_en)
+        for _cfg_sec in _all_cfg_secs:
+            _strip_from_disable(plat_block.get(_cfg_sec), _cfg_mand_en[_cfg_sec])
+
+    # Remove redundant OptionalPlugins entries wherever the same plugin is already mandatorily enabled
+    def _strip_from_optional(sec: Any, names_to_remove: Set[str]):
+        if not isinstance(sec, dict) or not isinstance(sec.get("OptionalPlugins"), list):
+            return
+        ol = _canonicalize_list(sec["OptionalPlugins"])
+        for nm in names_to_remove:
+            _remove_ci(ol, nm)
+        sec["OptionalPlugins"] = ol
+
+    _strip_from_optional(profile, _root_mand_en)
+    for _cfg_sec in _all_cfg_secs:
+        _strip_from_optional(profile.get(_cfg_sec), _cfg_mand_en[_cfg_sec])
+    if isinstance(plat_block, dict):
+        _strip_from_optional(plat_block, _root_mand_en | _plat_root_mand_en)
+        for _cfg_sec in _all_cfg_secs:
+            _strip_from_optional(plat_block.get(_cfg_sec), _cfg_mand_en[_cfg_sec])
 
     if skipped_plugins:
         analysis["skippedPlugins"] = sorted(skipped_plugins)
 
-    plat_block = profile.get("Platforms", {}).get(plat)
-    if isinstance(plat_block, dict) and isinstance(plat_block.get("EnablePlugins"), list):
-        p_plugins = list(plat_block["EnablePlugins"])
-        for mp in ("AndroidMedia", "AndroidMoviePlayer", "AvfMedia", "AppleMoviePlayer", "WmfMedia"):
-            if not en["MEDIA"] and mp in p_plugins:
-                p_plugins.remove(mp)
-        if not en["NIAGARA_VFX"] and "Niagara" in p_plugins:
-            p_plugins.remove("Niagara")
-        for fp in force_stripped_plugins:
-            if fp in p_plugins:
-                p_plugins.remove(fp)
-        plat_block["EnablePlugins"] = p_plugins
-
     active_list = [k for k, v in en.items() if v]
     lib_tag = ", library=true" if build_as_library else ""
+    try:
+        base_src_tag = "project" if base_path.resolve().is_relative_to(proj_dir.resolve()) else "engine"
+    except ValueError:
+        base_src_tag = "engine"
+    active_cfg_path = resolve_active_config_path(proj_dir)
+    cfg_tag = active_cfg_path.name if active_cfg_path is not None else "none"
+    root_flags = "".join(
+        tok for tok, dpath in (
+            ("S", proj_dir / "Source"),
+            ("C", proj_dir / "Content"),
+            ("P", proj_dir / "Plugins"),
+            ("L", proj_dir / "Platforms"),
+            ("I", proj_dir / "Intermediate" / "Source"),
+        )
+        if dpath.is_dir()
+    ) or "none"
     profile["Description"] = (
         f"AUTO-GENERATED by ue59_auto_trim.py for {analysis['project']} "
-        f"(platform={plat}, mode={analysis['mode']}, tier={analysis['recommendedTier']}, base={base_name}{lib_tag}). "
+        f"(platform={plat}, mode={analysis['mode']}, tier={analysis['recommendedTier']}, "
+        f"base={base_name}, baseSrc={base_src_tag}, cfg={cfg_tag}, roots={root_flags}{lib_tag}). "
         f"Active capabilities: {', '.join(active_list) if active_list else 'MinimalStatic'}"
     )
+    forced_in = set(cfg.get("ForceInclude", []))
+    forced_out = set(cfg.get("ForceStrip", []))
+    def _has_plugin_anywhere(plugin_name: str) -> bool:
+        _is_installed = _canon_pl(plugin_name) in pindex["plugins"]
+        _sections_to_chk: List[Any] = [profile] + [profile.get(_cs) for _cs in _all_cfg_secs]
+        if isinstance(plat_block, dict):
+            _sections_to_chk.append(plat_block)
+            _sections_to_chk.extend(plat_block.get(_cs) for _cs in _all_cfg_secs)
+        for _sd in _sections_to_chk:
+            if not isinstance(_sd, dict):
+                continue
+            if _contains_ci(_sd.get("EnablePlugins", []), plugin_name):
+                return True
+            if _is_installed and _contains_ci(_sd.get("OptionalPlugins", []), plugin_name):
+                return True
+        return False
+
+    commonui_enabled = _has_plugin_anywhere("CommonUI")
     profile["bCompileNetworking"] = bool(en["NETWORKING"])
+    profile["bCompileIris"] = bool(en["NETWORKING"])
     profile["bCompileAudio"] = bool(en["AUDIO"])
+    profile["bCompileAudioMixer"] = bool(en["AUDIO"])
     profile["bCompileSequencer"] = bool(en["SEQUENCER"])
+    profile["bCompileCinematicCamera"] = False if "CINEMATIC_CAMERA" in forced_out else bool(en["CINEMATIC_CAMERA"] or en["SEQUENCER"])
+    profile["bCompileAnimGraphRuntime"] = bool(en["ANIM_GRAPH_RUNTIME"])
+    profile["bCompileLandscape"] = bool(en["LANDSCAPE"])
+    profile["bCompileTypedElements"] = bool(en["TYPED_ELEMENTS"])
     profile["bCompileVR"] = bool(en["VR_XR"])
     profile["bCompileMedia"] = bool(en["MEDIA"])
     profile["bCompileRecast"] = bool(en["NAVMESH"])
-    profile["bCompileFreeType"] = bool(en["UI_UMG"])
-    profile["bCompileHarfBuzz"] = bool(en["UI_UMG"] and en["I18N_ICU"])
+    profile["bCompileUMG"] = bool(commonui_enabled or en["SEQUENCER"] or (en["UI_UMG"] and (hints.get("usesUmgWidgets") or "UI_UMG" in forced_in)))
+    profile["bCompileFreeType"] = bool(commonui_enabled or en["SEQUENCER"] or en["UI_UMG"])
+    profile["bCompileHarfBuzz"] = bool((commonui_enabled or en["SEQUENCER"] or en["UI_UMG"]) and en["I18N_ICU"])
     profile["bCompileICU"] = bool(en["I18N_ICU"])
+    # Opt-in ForceStrip ONLY for PNG_CODEC (runtime PNG cursors/textures) and PHYSICS_SIMULATION (physics scene & collision queries)
+    profile["bCompilePNG"] = False if "PNG_CODEC" in forced_out else True
+    profile["bCompilePhysicsSimulation"] = False if "PHYSICS_SIMULATION" in forced_out else True
 
-    # Wasm: UEBuildWasm.cs derives bCompileICU strictly from WasmPlatform.bICU — keep it in sync!
+    # Wasm: UEBuildWasm.cs derives bCompileICU strictly from WasmPlatform.bICU — strip any nested bICU overrides
+    # across root, all 5 config sections, and Platforms.Wasm.<Config> before setting canonical Platforms.Wasm.WasmPlatform.bICU!
     if plat == "Wasm":
+        _wasm_icu_owners: List[Any] = [profile] + [profile.get(_cs) for _cs in _all_cfg_secs]
+        if isinstance(plat_block, dict):
+            _wasm_icu_owners.extend(plat_block.get(_cs) for _cs in _all_cfg_secs)
+        for _owner in _wasm_icu_owners:
+            if isinstance(_owner, dict) and isinstance(_owner.get("WasmPlatform"), dict):
+                _owner["WasmPlatform"].pop("bICU", None)
         wasm_plat = profile.setdefault("Platforms", {}).setdefault("Wasm", {}).setdefault("WasmPlatform", {})
         if isinstance(wasm_plat, dict):
             wasm_plat["bICU"] = bool(en["I18N_ICU"])
 
-    # Mobile forward-only renderer: NEVER force on when Vulkan SM5 or deferred r.Mobile.ShadingPath=1 is configured!
+    # Mobile ES3.1 renderer: FMobileSceneRenderer handles BOTH r.Mobile.ShadingPath=0 (Forward) and =1 (Mobile Deferred).
+    # Only desktop SM5/SM6 paths (Vulkan SM5, Metal Mobile SM5/SM6, Wasm desktop tier, or non-zero Dynamic GI like Lumen/SSGI)
+    # require desktop FDeferredShadingSceneRenderer (bCompileMobileForwardOnlyRenderer=False).
     if plat in ("Wasm", "Android", "IOS"):
-        shading_path = hints.get("mobileShadingPath")
-        explicit_deferred = (shading_path is not None and shading_path != 0) or bool(hints.get("supportsVulkanSM5"))
-        is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3")
-        is_forward_ini = (shading_path == 0)
-        if not explicit_deferred and (is_forward_base or (is_forward_ini and base_name != "MobileHighEnd")):
-            profile["bCompileMobileForwardOnlyRenderer"] = True
-        else:
-            profile["bCompileMobileForwardOnlyRenderer"] = False
+        dgi_method = hints.get("dynamicGlobalIlluminationMethod")
+        dynamic_gi_enabled = bool(hints.get("dynamicGlobalIlluminationEnabled")) or (dgi_method is not None and dgi_method > 0)
+        if plat == "IOS":
+            requires_desktop_deferred = (
+                bool(hints.get("supportsMetalMobileSM5"))
+                or bool(hints.get("supportsMetalMobileSM6"))
+                or dynamic_gi_enabled
+            )
+            # On IOS, pure METAL_ES3_1_IOS (neither Metal Mobile SM5 nor SM6, and no Dynamic GI) runs exclusively
+            # through FMobileSceneRenderer, so drop FDeferredShadingSceneRenderer even when base_name == "MobileHighEnd".
+            profile["bCompileMobileForwardOnlyRenderer"] = not requires_desktop_deferred
+        elif plat == "Android":
+            requires_desktop_deferred = bool(hints.get("supportsVulkanSM5")) or dynamic_gi_enabled
+            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3")
+            is_mobile_es31_ini = (hints.get("mobileShadingPath") in (0, 1))
+            profile["bCompileMobileForwardOnlyRenderer"] = (
+                not requires_desktop_deferred
+                and (is_forward_base or (is_mobile_es31_ini and base_name != "MobileHighEnd"))
+            )
+        else:  # Wasm
+            requires_desktop_deferred = bool(hints.get("supportsWasmDesktopTier")) or dynamic_gi_enabled
+            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3")
+            is_mobile_es31_ini = (hints.get("mobileShadingPath") in (0, 1))
+            profile["bCompileMobileForwardOnlyRenderer"] = (
+                not requires_desktop_deferred
+                and (is_forward_base or (is_mobile_es31_ini and base_name != "MobileHighEnd"))
+            )
 
-    # Desktop (Mac / Linux / Win64) size-trim parity: preserve hot -O3 speed while shrinking cold code & LTO/ICF!
+    # Opt-in desktop & post-process renderer subsystem dead-stripping across ALL 6 platforms (Wasm, Android, IOS, Mac, Win64, Linux)
+    is_mobile_es31_only = bool(profile.get("bCompileMobileForwardOnlyRenderer", False))
+    compile_nanite = bool(en["NANITE"]) and (not is_mobile_es31_only or "NANITE" in forced_in)
+    # VSM requires Nanite (RenderUtils.cpp: DoesRuntimeSupportNanite)
+    compile_vsm = bool(en["VIRTUAL_SHADOW_MAPS"]) and (compile_nanite or "VIRTUAL_SHADOW_MAPS" in forced_in) and (not is_mobile_es31_only or "VIRTUAL_SHADOW_MAPS" in forced_in)
+    compile_vt = bool(en["VIRTUAL_TEXTURING"]) and (hints.get("iniVirtualTexturing") is not False or "VIRTUAL_TEXTURING" in forced_in)
+    compile_hair = bool(en["HAIR_STRANDS"]) and (not is_mobile_es31_only or "HAIR_STRANDS" in forced_in)
+    compile_megalights = bool(en["MEGALIGHTS"]) and (not is_mobile_es31_only or "MEGALIGHTS" in forced_in)
+    compile_substrate = bool(en["SUBSTRATE"])
+    compile_hetvol = bool(en["HETEROGENEOUS_VOLUMES"]) and (not is_mobile_es31_only or "HETEROGENEOUS_VOLUMES" in forced_in)
+    compile_lens_flare = bool(en["LENS_FLARE"])
+    compile_motion_blur = bool(en["MOTION_BLUR"]) and (not is_mobile_es31_only or "MOTION_BLUR" in forced_in)
+    compile_dof = bool(en["DEPTH_OF_FIELD"])
+    compile_vol_clouds = bool(en["VOLUMETRIC_CLOUDS"]) and (not is_mobile_es31_only or "VOLUMETRIC_CLOUDS" in forced_in)
+    compile_vol_fog = bool(en["VOLUMETRIC_FOG"])
+    compile_sky_atmo = bool(en["SKY_ATMOSPHERE"])
+    compile_planar_refl = bool(en["PLANAR_REFL"])
+    compile_ssr = bool(en["SSR"])
+    if "NANITE" in forced_out: compile_nanite = False
+    if "VIRTUAL_SHADOW_MAPS" in forced_out: compile_vsm = False
+    if "VIRTUAL_TEXTURING" in forced_out: compile_vt = False
+    if "HAIR_STRANDS" in forced_out: compile_hair = False
+    if "MEGALIGHTS" in forced_out: compile_megalights = False
+    if "SUBSTRATE" in forced_out: compile_substrate = False
+    if "HETEROGENEOUS_VOLUMES" in forced_out: compile_hetvol = False
+    if "LENS_FLARE" in forced_out: compile_lens_flare = False
+    if "MOTION_BLUR" in forced_out: compile_motion_blur = False
+    if "DEPTH_OF_FIELD" in forced_out: compile_dof = False
+    if "VOLUMETRIC_CLOUDS" in forced_out: compile_vol_clouds = False
+    if "VOLUMETRIC_FOG" in forced_out: compile_vol_fog = False
+    if "SKY_ATMOSPHERE" in forced_out: compile_sky_atmo = False
+    if "PLANAR_REFL" in forced_out: compile_planar_refl = False
+    if "SSR" in forced_out: compile_ssr = False
+    profile["bCompileNanite"] = compile_nanite
+    profile["bCompileVirtualShadowMaps"] = compile_vsm
+    profile["bCompileVirtualTexturing"] = compile_vt
+    profile["bCompileHairStrands"] = compile_hair
+    profile["bCompileMegaLights"] = compile_megalights
+    profile["bCompileSubstrate"] = compile_substrate
+    profile["bCompileHeterogeneousVolumes"] = compile_hetvol
+    profile["bCompileLensFlare"] = compile_lens_flare
+    profile["bCompileMotionBlur"] = compile_motion_blur
+    profile["bCompileDepthOfField"] = compile_dof
+    profile["bCompileVolumetricClouds"] = compile_vol_clouds
+    profile["bCompileVolumetricFog"] = compile_vol_fog
+    profile["bCompileSkyAtmosphere"] = compile_sky_atmo
+    profile["bCompilePlanarReflections"] = compile_planar_refl
+    profile["bCompileSSR"] = compile_ssr
+
+    # Strip any inherited nested overrides of AutoTrim-managed compile switches across ALL platform/config sections
+    # so TargetRules.Trim.cs (root -> Platforms.<plat> -> <Config> -> Platforms.<plat>.<Config>) can never silently
+    # re-disable a required subsystem (e.g. Shipping.bCompileUMG=false overriding root bCompileUMG=true)!
+    _managed_compile_keys = {
+        "bCompileNetworking", "bCompileIris", "bCompileAudio", "bCompileAudioMixer",
+        "bCompileSequencer", "bCompileCinematicCamera", "bCompileAnimGraphRuntime",
+        "bCompileLandscape", "bCompileTypedElements", "bCompileVR", "bCompileMedia",
+        "bCompileRecast", "bCompileUMG", "bCompileFreeType", "bCompileHarfBuzz",
+        "bCompileICU", "bCompilePNG", "bCompilePhysicsSimulation",
+        "bCompileMobileForwardOnlyRenderer", "bCompileNanite", "bCompileVirtualShadowMaps",
+        "bCompileVirtualTexturing", "bCompileHairStrands", "bCompileMegaLights",
+        "bCompileSubstrate", "bCompileHeterogeneousVolumes", "bCompileLensFlare",
+        "bCompileMotionBlur", "bCompileDepthOfField", "bCompileVolumetricClouds",
+        "bCompileVolumetricFog", "bCompileSkyAtmosphere", "bCompilePlanarReflections",
+        "bCompileSSR",
+    }
+    _nested_sections: List[Any] = [profile.get(c) for c in _all_cfg_secs]
+    if isinstance(plat_block, dict):
+        _nested_sections.append(plat_block)
+        _nested_sections.extend(plat_block.get(c) for c in _all_cfg_secs)
+    for _nsec in _nested_sections:
+        if isinstance(_nsec, dict):
+            for _mk in _managed_compile_keys:
+                _nsec.pop(_mk, None)
+
+    # Desktop (Mac / Linux / Win64) size-trim parity: preserve hot -O3 speed while shrinking cold code, lean runtime & LTO/ICF!
     if plat in ("Mac", "Linux", "Win64"):
         profile.setdefault("OptimizationLevel", "Speed")
         profile.setdefault("bIdenticalCodeFolding", True)
+        gdefs = list(profile.get("GlobalDefinitions", []))
+        for gd in ("UE_LEAN_RUNTIME=1", "UE_LEAN_AUDIO_DECODERS=1", "LIBSAMPLERATE_WITHOUT_SINC=1"):
+            if gd not in gdefs:
+                gdefs.append(gd)
+        profile["GlobalDefinitions"] = gdefs
         ship = profile.setdefault("Shipping", {})
         if isinstance(ship, dict):
             ship.setdefault("UnityOptimizeForSizeListFile", "Config/TrimProfiles/MobileColdFiles.txt")
@@ -1529,6 +7118,7 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
     # If AUDIO is active, remove lean-audio decoder stripping defines so full audio works cleanly!
     if en["AUDIO"]:
         audio_strip_prefixes = (
+            "UE_LEAN_AUDIO_DECODERS=",
             "UE_MOBILE_LEAN_AUDIO_DECODERS=",
             "UE_ANDROID_LEAN_AUDIO_DECODERS=",
             "LIBSAMPLERATE_WITHOUT_SINC=",
@@ -1546,12 +7136,19 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
 
 _COMPILE_FLAG_TO_MODULES = {
     "AutoTrim.bCompileAudio": ("AUDIO", {"AudioMixer", "MetasoundEngine", "AudioModulation"}),
+    "AutoTrim.bCompileAudioMixer": ("AUDIO", {"AudioMixer"}),
     "AutoTrim.bCompileNetworking": ("NETWORKING", {"OnlineSubsystem", "OnlineSubsystemUtils", "IrisCore", "ReplicationGraph"}),
+    "AutoTrim.bCompileIris": ("NETWORKING", {"IrisCore"}),
     "AutoTrim.bCompileSequencer": ("SEQUENCER", {"LevelSequence", "MovieScene", "MovieSceneTracks"}),
+    "AutoTrim.bCompileCinematicCamera": ("CINEMATIC_CAMERA", {"CinematicCamera"}),
+    "AutoTrim.bCompileAnimGraphRuntime": ("ANIM_GRAPH_RUNTIME", {"AnimGraphRuntime"}),
+    "AutoTrim.bCompileLandscape": ("LANDSCAPE", {"Landscape"}),
     "AutoTrim.bCompileVR": ("VR_XR", {"HeadMountedDisplay", "XRBase", "OpenXR", "OpenXRHMD"}),
     "AutoTrim.bCompileMedia": ("MEDIA", {"MediaAssets", "Media", "MoviePlayer"}),
     "AutoTrim.bCompileRecast": ("NAVMESH", {"NavigationSystem", "AIModule"}),
+    "AutoTrim.bCompileUMG": ("UI_UMG", {"UMG", "CommonUI"}),
     "AutoTrim.bCompileFreeType": ("UI_UMG", {"UMG", "CommonUI"}),
+    "AutoTrim.bCompileHairStrands": ("HAIR_STRANDS", {"HairStrandsCore"}),
 }
 
 
@@ -2935,37 +8532,195 @@ def _atomic_write_text(path: Path, text: str):
         raise
 
 
-def _update_jsonc_array_in_place(raw_text: str, key: str, values: List[str]) -> str:
-    """Updates a JSON array property in-place while preserving surrounding JSONC comments & formatting."""
-    formatted = json.dumps(values)
-    # Match `"key": [ ... ]` outside single-line comments (line-anchored or after whitespace/brace/comma)
-    pat = re.compile(rf'(^|[{{,\s])("{re.escape(key)}"\s*:\s*)\[[^\]]*\]', re.MULTILINE | re.DOTALL)
-    if pat.search(raw_text):
-        return pat.sub(lambda m: f"{m.group(1)}{m.group(2)}{formatted}", raw_text, count=1)
-    # Key not present yet: insert cleanly before the final closing '}'
-    idx = raw_text.rfind("}")
-    if idx < 0:
-        return raw_text
-    before = raw_text[:idx].rstrip()
-    after = raw_text[idx:]
-    # Add trailing comma to preceding non-comment content if needed
-    stripped_before = strip_comments(before).rstrip()
-    need_comma = bool(stripped_before) and not stripped_before.endswith("{") and not stripped_before.endswith(",")
-    if need_comma:
-        # Insert comma right after the last non-whitespace char before any trailing line comment
-        lines = before.splitlines()
-        for li in range(len(lines) - 1, -1, -1):
-            code_part = strip_comments(lines[li]).rstrip()
-            if code_part:
-                # Find where code ends on this line
-                cmt_idx = lines[li].find("//")
-                if cmt_idx >= 0:
-                    lines[li] = lines[li][:cmt_idx].rstrip() + ", " + lines[li][cmt_idx:]
-                else:
-                    lines[li] = lines[li].rstrip() + ","
+def _find_jsonc_top_level_array_span(raw_text: str, key: str) -> Optional[Tuple[int, int]]:
+    """
+    Finds the (start, end) character span of the value `[...]` for an UNCOMMENTED top-level `"<key>": [...]`
+    property in a JSONC document, properly skipping // comments, /* */ comments, and string literals!
+    """
+    n = len(raw_text)
+    i = 0
+    depth = 0
+
+    def _skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            ch = raw_text[pos]
+            if ch in " \t\r\n":
+                pos += 1
+            elif ch == "/" and pos + 1 < n and raw_text[pos + 1] == "/":
+                nl = raw_text.find("\n", pos + 2)
+                pos = n if nl < 0 else nl + 1
+            elif ch == "/" and pos + 1 < n and raw_text[pos + 1] == "*":
+                end = raw_text.find("*/", pos + 2)
+                pos = n if end < 0 else end + 2
+            else:
                 break
-        before = "\n".join(lines)
+        return pos
+
+    def _read_string(pos: int) -> Tuple[Optional[str], int]:
+        if pos >= n or raw_text[pos] != '"':
+            return None, pos
+        j = pos + 1
+        while j < n:
+            ch = raw_text[j]
+            if ch == "\\":
+                j += 2
+            elif ch == '"':
+                try:
+                    val = json.loads(raw_text[pos:j + 1])
+                except Exception:
+                    val = raw_text[pos + 1:j]
+                return val, j + 1
+            else:
+                j += 1
+        return None, n
+
+    while i < n:
+        i = _skip_ws_and_comments(i)
+        if i >= n:
+            break
+        ch = raw_text[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+        elif ch == "}":
+            depth -= 1
+            i += 1
+        elif ch == '"':
+            sval, next_i = _read_string(i)
+            i = next_i
+            if depth == 1 and sval == key:
+                colon_i = _skip_ws_and_comments(i)
+                if colon_i < n and raw_text[colon_i] == ":":
+                    val_i = _skip_ws_and_comments(colon_i + 1)
+                    if val_i < n and raw_text[val_i] == "[":
+                        # Scan matching ']' ignoring strings and comments
+                        arr_start = val_i
+                        arr_depth = 0
+                        k = val_i
+                        while k < n:
+                            k = _skip_ws_and_comments(k)
+                            if k >= n:
+                                break
+                            c2 = raw_text[k]
+                            if c2 == '"':
+                                _, k = _read_string(k)
+                            elif c2 == "[":
+                                arr_depth += 1
+                                k += 1
+                            elif c2 == "]":
+                                arr_depth -= 1
+                                k += 1
+                                if arr_depth == 0:
+                                    return (arr_start, k)
+                            else:
+                                k += 1
+        else:
+            i += 1
+    return None
+
+
+def _find_jsonc_top_level_close_and_last_token(raw_text: str) -> Optional[Tuple[int, int, str]]:
+    """
+    Tokenizes a JSONC object skipping // comments, /* */ comments, and string literals to return:
+    (close_brace_idx, last_token_end, last_token_char) for the top-level object's closing '}'.
+    Immune to '//' inside string values (e.g. URLs) and '}' inside comments!
+    """
+    n = len(raw_text)
+    i = 0
+    depth = 0
+    last_tok_end = -1
+    last_tok_ch = ""
+
+    def _skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            ch = raw_text[pos]
+            if ch in " \t\r\n":
+                pos += 1
+            elif ch == "/" and pos + 1 < n and raw_text[pos + 1] == "/":
+                nl = raw_text.find("\n", pos + 2)
+                pos = n if nl < 0 else nl + 1
+            elif ch == "/" and pos + 1 < n and raw_text[pos + 1] == "*":
+                end = raw_text.find("*/", pos + 2)
+                pos = n if end < 0 else end + 2
+            else:
+                break
+        return pos
+
+    def _skip_string(pos: int) -> int:
+        j = pos + 1
+        while j < n:
+            ch = raw_text[j]
+            if ch == "\\":
+                j += 2
+            elif ch == '"':
+                return j + 1
+            else:
+                j += 1
+        return n
+
+    while i < n:
+        i = _skip_ws_and_comments(i)
+        if i >= n:
+            break
+        ch = raw_text[i]
+        if ch == '"':
+            end_i = _skip_string(i)
+            last_tok_end = end_i
+            last_tok_ch = '"'
+            i = end_i
+        elif ch == "{":
+            depth += 1
+            last_tok_end = i + 1
+            last_tok_ch = "{"
+            i += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (i, last_tok_end, last_tok_ch)
+            last_tok_end = i + 1
+            last_tok_ch = "}"
+            i += 1
+        else:
+            last_tok_end = i + 1
+            last_tok_ch = ch
+            i += 1
+    return None
+
+
+def _update_jsonc_array_in_place(raw_text: str, key: str, values: List[str]) -> str:
+    """Updates a top-level JSON array property in-place while preserving surrounding JSONC comments & formatting."""
+    formatted = json.dumps(values)
+    span = _find_jsonc_top_level_array_span(raw_text, key)
+    if span is not None:
+        return raw_text[:span[0]] + formatted + raw_text[span[1]:]
+    # Key not present yet: insert cleanly before the true top-level closing '}' (ignoring strings & comments!)
+    loc = _find_jsonc_top_level_close_and_last_token(raw_text)
+    if loc is None:
+        return raw_text
+    close_idx, last_tok_end, last_tok_ch = loc
+    need_comma = last_tok_end >= 0 and last_tok_ch not in ("{", ",")
+    if need_comma:
+        before = raw_text[:last_tok_end] + "," + raw_text[last_tok_end:close_idx].rstrip()
+    else:
+        before = raw_text[:close_idx].rstrip()
+    after = raw_text[close_idx:]
     return f'{before}\n  "{key}": {formatted}\n{after}'
+
+
+def _dedup_ci_list(raw_items: Any, upper: bool = False) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for x in (raw_items or []):
+        if not isinstance(x, str):
+            continue
+        s = x.strip().upper() if upper else x.strip()
+        if not s:
+            continue
+        sl = s.lower()
+        if sl not in seen:
+            seen.add(sl)
+            out.append(s)
+    return out
 
 
 def persist_config_pins(
@@ -2993,10 +8748,10 @@ def persist_config_pins(
             "ForceStrip": [],
         }
 
-    fi = [x.strip().upper() for x in (data.get("ForceInclude") or []) if isinstance(x, str) and x.strip()]
-    fs = [x.strip().upper() for x in (data.get("ForceStrip") or []) if isinstance(x, str) and x.strip()]
-    fip = [x.strip() for x in (data.get("ForceIncludePlugins") or []) if isinstance(x, str) and x.strip()]
-    fsp = [x.strip() for x in (data.get("ForceStripPlugins") or []) if isinstance(x, str) and x.strip()]
+    fi = _dedup_ci_list(data.get("ForceInclude"), upper=True)
+    fs = _dedup_ci_list(data.get("ForceStrip"), upper=True)
+    fip = _dedup_ci_list(data.get("ForceIncludePlugins"), upper=False)
+    fsp = _dedup_ci_list(data.get("ForceStripPlugins"), upper=False)
 
     for c in (pin_caps or []):
         cu = c.strip().upper()
@@ -3013,12 +8768,14 @@ def persist_config_pins(
         fi = [x for x in fi if x != cu]
 
     for pl in (pin_plugins or []):
-        if pl not in fip:
+        pl_low = pl.lower()
+        if not any(x.lower() == pl_low for x in fip):
             fip.append(pl)
-        fsp = [x for x in fsp if x != pl]
+        fsp = [x for x in fsp if x.lower() != pl_low]
 
     for pl in (unpin_plugins or []):
-        fip = [x for x in fip if x != pl]
+        pl_low = pl.lower()
+        fip = [x for x in fip if x.lower() != pl_low]
 
     if existing_cfg is not None:
         updated_text = raw_text

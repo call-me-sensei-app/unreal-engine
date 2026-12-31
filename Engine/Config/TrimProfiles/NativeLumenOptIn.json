@@ -1,0 +1,137 @@
+{
+	"Description": "UE 5.9 reusable cross-platform opt-in trim profile for Native Deferred + Software Lumen GI across Android (Vulkan SM5), iOS (Metal SM5/SM6), macOS, Linux, and Win64. Strips 90+ unused plugins and opt-in desktop renderer subsystems (Nanite/VSM/VT/Hair/MegaLights/Substrate/HeterogeneousVolumes) plus unused Audio/Networking/Sequencer/VR/Media/UMG/Recast while keeping 100% real UE 5.9 Software Lumen GI. Opt in from Target.cs: ApplyTrimProfile(\"NativeLumenOptIn\"); re-enable any subsystem on the next line.",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"EnablePlugins": [
+		"EnhancedInput",
+		"ACLPlugin"
+	],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileCEF3": false,
+	"bWithServerCode": false,
+	"bCompileRecast": false,
+	"bCompileNavmeshSegmentLinks": false,
+	"bCompileNavmeshClusterLinks": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileAsioSSLSupport": false,
+	"bCompileIoStoreOnDemand": false,
+	"bEnableTraceSecureConnection": false,
+	"bCompileWithAccessibilitySupport": false,
+	"bCompileFreeType": false,
+	"bCompileHarfBuzz": false,
+	"bCompileSequencer": false,
+	"bCompileVR": false,
+	"bCompileMedia": false,
+	"bCompileAudio": false,
+	"bCompileNetworking": false,
+	"bCompileUMG": false,
+	"bCompileCinematicCamera": false,
+	"bCompileMobileForwardOnlyRenderer": false,
+	"bCompileNanite": false,
+	"bCompileVirtualShadowMaps": false,
+	"bCompileVirtualTexturing": false,
+	"bCompileHairStrands": false,
+	"bCompileMegaLights": false,
+	"bCompileSubstrate": false,
+	"bCompileHeterogeneousVolumes": false,
+	"bCompileIris": false,
+	"bCompileAudioMixer": false,
+	"bCompileLandscape": false,
+	"bCompileTypedElements": false,
+	"bCompileLensFlare": false,
+	"bCompileMotionBlur": false,
+	"bCompileDepthOfField": false,
+	"bCompileVolumetricClouds": false,
+	"bCompileVolumetricFog": false,
+	"bCompileSkyAtmosphere": false,
+	"bCompilePlanarReflections": false,
+	"bCompileSSR": false,
+	"bUseLoggingInShipping": false,
+	"bNoStaticDestructors": true,
+	"bWithGCBarrier": false,
+	"OptimizationLevel": "Size",
+	"bIdenticalCodeFolding": true,
+	"GlobalDefinitions": [
+		"AGGRESSIVE_MEMORY_SAVING=1",
+		"UE_PACK_FUOBJECT_ITEM=1",
+		"UE_LEAN_RUNTIME=1",
+		"UE_LEAN_AUDIO_DECODERS=1",
+		"LIBSAMPLERATE_WITHOUT_SINC=1"
+	],
+	"Platforms": {
+		"Android": {
+			"EnablePlugins": [
+				"AndroidDeviceProfileSelector"
+			],
+			"GlobalDefinitions": [
+				"UE_ANDROID_LEAN_RUNTIME=1",
+				"UE_MOBILE_LEAN_RUNTIME=1",
+				"UE_ANDROID_LEAN_AUDIO_DECODERS=1",
+				"UE_MOBILE_LEAN_AUDIO_DECODERS=1",
+				"UE_ANDROID_NO_UNWIND_TABLES=1"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"IOS": {
+			"EnablePlugins": [
+				"IOSDeviceProfileSelector"
+			],
+			"GlobalDefinitions": [
+				"UE_MOBILE_LEAN_RUNTIME=1",
+				"UE_MOBILE_LEAN_AUDIO_DECODERS=1"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Mac": {
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Linux": {
+			"ISPCTargetsX64": [
+				"avx2",
+				"sse4"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Win64": {
+			"bNoStaticDestructors": false,
+			"ISPCTargetsX64": [
+				"avx2",
+				"sse4"
+			]
+		}
+	},
+	"Development": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Test": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Shipping": {
+		"bUseAdaptiveUnityBuild": false,
+		"bUseGameplayDebugger": false,
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full",
+		"GlobalDefinitions": [
+			"UE_WITH_CVAR_HELP_TEXT=0"
+		]
+	}
+}

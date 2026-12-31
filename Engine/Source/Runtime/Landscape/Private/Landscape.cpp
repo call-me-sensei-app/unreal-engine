@@ -72,6 +72,8 @@ Landscape.cpp: Terrain rendering
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/TextureRenderTarget2DArray.h"
 #include "EngineUtils.h"
+#include "RenderUtils.h"
+#include "SceneInterface.h"
 #include "ComponentRecreateRenderStateContext.h"
 #include "LandscapeWeightmapUsage.h"
 #include "LandscapeSubsystem.h"
@@ -2253,6 +2255,13 @@ void ULandscapeComponent::BeginDestroy()
 
 FPrimitiveSceneProxy* ULandscapeComponent::CreateSceneProxy()
 {
+#if defined(UE_COMPILE_LANDSCAPE) && !UE_COMPILE_LANDSCAPE
+	return nullptr;
+#else
+	if (const UWorld* World = GetWorld(); World && World->Scene && IsShaderFeatureDisabledForTarget(World->Scene->GetShaderPlatform(), UE::ShaderFeatureMask::Landscape))
+	{
+		return nullptr;
+	}
 	if (CheckPSOPrecachingAndBoostPriority(EPSOPrecachePriority::Highest) && UE::Landscape::GetLandscapePSOPrecacheProxyCreationStrategy() == EPSOPrecacheProxyCreationStrategy::DelayUntilPSOPrecached)
 	{
 		UE_LOGF(LogLandscape, Verbose, "Skipping CreateSceneProxy for ULandscapeComponent %ls (Its PSOs are still compiling)", *GetFullName());
@@ -2273,6 +2282,7 @@ FPrimitiveSceneProxy* ULandscapeComponent::CreateSceneProxy()
 		LocalSceneProxy = new FLandscapeComponentSceneProxy(this);
 	}
 	return LocalSceneProxy;
+#endif
 }
 
 bool ULandscapeComponent::IsShown(const FEngineShowFlags& ShowFlags) const

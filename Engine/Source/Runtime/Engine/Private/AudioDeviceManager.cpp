@@ -119,7 +119,10 @@ static FAutoConsoleCommand GReportAudioDevicesCommand(
 	FConsoleCommandDelegate::CreateStatic(
 		[]()
 	{
-		FAudioDeviceManager::Get()->LogListOfAudioDevices();
+		if (FAudioDeviceManager* Manager = FAudioDeviceManager::Get())
+		{
+			Manager->LogListOfAudioDevices();
+		}
 	})
 );
 
@@ -575,7 +578,7 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 			*FString::JoinBy(AudioInfoModules, TEXT(", "), [](const FString& i) { return i; }));
 	}
 
-#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+#if (defined(UE_LEAN_AUDIO_DECODERS) && UE_LEAN_AUDIO_DECODERS) || (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
 	auto IsLeanStrippedAudioModule = [](const FString& ModuleName) -> bool
 	{
 		return ModuleName.Equals(TEXT("OpusAudioDecoder"), ESearchCase::IgnoreCase)
@@ -603,7 +606,7 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 	// Load any necessary audio modules.
 	for (const FString& i : AudioInfoModules)
 	{
-#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+#if (defined(UE_LEAN_AUDIO_DECODERS) && UE_LEAN_AUDIO_DECODERS) || (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
 		if (IsLeanStrippedAudioModule(i) && !FModuleManager::Get().ModuleExists(*i))
 		{
 			continue;
@@ -622,7 +625,7 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 	{
 		if (!IAudioInfoFactoryRegistry::Get().Find(i))
 		{
-#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+#if (defined(UE_LEAN_AUDIO_DECODERS) && UE_LEAN_AUDIO_DECODERS) || (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
 			if (IsLeanStrippedOptionalFormat(i))
 			{
 				continue;
@@ -650,6 +653,9 @@ bool FAudioDeviceManager::PreInitializeManager()
 
 bool FAudioDeviceManager::InitializeManager()
 {
+#if defined(UE_COMPILE_AUDIO_MIXER) && !UE_COMPILE_AUDIO_MIXER
+	return false;
+#else
 	// Do we also need to pre-init?
 	if (InitPhase < EInitPhase::PreInitialized)
 	{
@@ -686,6 +692,7 @@ bool FAudioDeviceManager::InitializeManager()
 	}
 
 	return IsInitialized();
+#endif
 }
 
 bool FAudioDeviceManager::CreateMainAudioDevice()
@@ -1941,7 +1948,9 @@ FAudioDeviceManager::FAudioDeviceContainer::FAudioDeviceContainer(const FAudioDe
 
 		if (!Device)
 		{
+#if !defined(UE_COMPILE_AUDIO_MIXER) || UE_COMPILE_AUDIO_MIXER
 			Device = new Audio::FMixerDevice(DeviceManager->AudioDeviceModule->CreateAudioMixerPlatformInterface());
+#endif
 		}
 	}
 

@@ -73,14 +73,22 @@ public:
 		Desc.bSharedShading = bSharedShading;
 		Desc.TagLayout = TagLayout;
 
-		IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator();
-		Allocation = Allocator->Allocate(RHICmdList, Scene, Desc);
+		if (IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator())
+		{
+			Allocation = Allocator->Allocate(RHICmdList, Scene, Desc);
+		}
 	}
 
 	virtual void ReleaseRHI() override
 	{
-		IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator();
-		Allocator->Deallocate(Allocation);
+		if (Allocation)
+		{
+			if (IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator())
+			{
+				Allocator->Deallocate(Allocation);
+			}
+			Allocation = nullptr;
+		}
 	}
 	
 	FMaterialCacheVirtualTextureAllocation* GetAllocationChecked()
@@ -222,8 +230,10 @@ void UMaterialCacheVirtualTexture::Unregister()
 			return;
 		}
 			
-		IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider();
-		TagProvider->Unregister(Allocation);
+		if (IMaterialCacheTagProvider* TagProvider = GetRendererModule().GetMaterialCacheTagProvider())
+		{
+			TagProvider->Unregister(Allocation);
+		}
 	});
 }
 
@@ -244,8 +254,10 @@ void UMaterialCacheVirtualTexture::RecreateAllocation()
 			return;
 		}
 
-		IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator();
-		Allocator->Reallocate(RHICmdList, Allocation);
+		if (IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator())
+		{
+			Allocator->Reallocate(RHICmdList, Allocation);
+		}
 	});
 }
 
@@ -354,6 +366,11 @@ FSceneInterface* UMaterialCacheVirtualTexture::GetScene()
 
 void FMaterialCacheVirtualTextureRenderProxy::Flush(FSceneInterface* Scene)
 {
-	IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator();
-	Allocator->Flush(Allocation, FVector2f::Zero(), FVector2f::One());
+	if (Allocation)
+	{
+		if (IMaterialCacheVirtualTextureAllocator* Allocator = GetRendererModule().GetMaterialCacheVirtualTextureAllocator())
+		{
+			Allocator->Flush(Allocation, FVector2f::Zero(), FVector2f::One());
+		}
+	}
 }

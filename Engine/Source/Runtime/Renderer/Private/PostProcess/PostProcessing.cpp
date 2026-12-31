@@ -2941,7 +2941,11 @@ void AddMobilePostProcessingPasses(FRDGBuilder& GraphBuilder, FScene* Scene, con
 	// HQ gaussian 
 	// The mobile tier of the reduced web shader set has no depth of field or light shafts (r.Shaders.WebReducedGlobalShaders)
 	const bool bWebMobileReduced = IsWebMobileReducedGlobalShaderPlatform(View.GetShaderPlatform());
-	bool bUseDof = !bWebMobileReduced && GetMobileDepthOfFieldScale(View) > 0.0f && View.Family->EngineShowFlags.DepthOfField && !View.Family->EngineShowFlags.VisualizeDOF && View.FinalPostProcessSettings.DepthOfFieldEnabled;
+#if defined(UE_COMPILE_DEPTH_OF_FIELD) && !UE_COMPILE_DEPTH_OF_FIELD
+	const bool bUseDof = false;
+#else
+	bool bUseDof = !bWebMobileReduced && !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DepthOfField) && GetMobileDepthOfFieldScale(View) > 0.0f && View.Family->EngineShowFlags.DepthOfField && !View.Family->EngineShowFlags.VisualizeDOF && View.FinalPostProcessSettings.DepthOfFieldEnabled;
+#endif
 	bool bUseMobileDof = bUseDof && !View.FinalPostProcessSettings.bMobileHQGaussian;
 
 	// Do not use the tonemapper if output texture is sRGB cause the conversion will be performed by HW.

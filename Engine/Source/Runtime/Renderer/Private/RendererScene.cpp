@@ -425,7 +425,9 @@ FSceneViewState::~FSceneViewState()
 	CachedVisibilityChunk = NULL;
 	ShadowOcclusionQueryMaps.Reset();
 
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS
 	HairStrandsViewStateData.Release();
+#endif
 	ShaderPrintStateData.Release();
 
 	if (Scene)
@@ -1205,11 +1207,13 @@ FScene::FScene(UWorld* InWorld, bool bInRequiresHitProxies, bool bInIsEditorScen
 	checkf((uint32)FeatureLevel < (uint32)ERHIFeatureLevel::Num, TEXT("World provided an invalid feature level (%d) to FScene."), FeatureLevel);
 	checkf(ShaderPlatform != SP_NumPlatforms, TEXT("Invalid feature level %s for platform (max feature level %s)"), *LexToString(FeatureLevel), *LexToString(GMaxRHIFeatureLevel));
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE
 	for (int32 NanitePass = 0; NanitePass < ENaniteMeshPass::Num; ++NanitePass)
 	{
 		const bool bBasePass = (ENaniteMeshPass::Type)NanitePass == ENaniteMeshPass::BasePass;	// Only basepass for now
 		NaniteShadingPipelines[NanitePass].Init(UseNaniteBindlessShading(ShaderPlatform) && bBasePass);
 	}
+#endif
 
 	InstanceCullingOcclusionQueryRenderer = new FInstanceCullingOcclusionQueryRenderer;
 
@@ -2715,15 +2719,18 @@ void FScene::BatchUpdateDecals(TArray<FDeferredDecalUpdateParams>&& UpdateParams
 
 void FScene::AddHairStrands(FHairStrandsInstance* Proxy)
 {
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS
 	if (Proxy)
 	{
 		const int32 PackedIndex = HairStrandsSceneData.RegisteredProxies.Add(TRefCountPtr<FHairStrandsInstance>(Proxy));
 		Proxy->RegisteredIndex = PackedIndex;
 	}
+#endif
 }
 
 void FScene::RemoveHairStrands(FHairStrandsInstance* Proxy)
 {
+#if !defined(UE_COMPILE_HAIR_STRANDS) || UE_COMPILE_HAIR_STRANDS
 	if (Proxy)
 	{
 		int32 ProxyIndex = Proxy->RegisteredIndex;
@@ -2737,6 +2744,7 @@ void FScene::RemoveHairStrands(FHairStrandsInstance* Proxy)
 			HairStrandsSceneData.RegisteredProxies[ProxyIndex]->RegisteredIndex = ProxyIndex;
 		}
 	}
+#endif
 }
 
 IAnimBankTransformProvider* FScene::GetAnimBankTransformProvider()
@@ -3193,6 +3201,7 @@ void FScene::RemovePrecomputedVolumetricLightmap(const FPrecomputedVolumetricLig
 	});
 }
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 static void UpdateRuntimeVirtualTextureHidePrimitiveMasks(TSparseArray<FRuntimeVirtualTextureSceneProxy*> const& InProxies, bool& bOutEditor, bool& bOutGame)
 {
 	// Set the global flag to hide when any one volume sets it.
@@ -3207,9 +3216,11 @@ static void UpdateRuntimeVirtualTextureHidePrimitiveMasks(TSparseArray<FRuntimeV
 		}
 	}
 }
+#endif
 
 void FScene::AddRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Component)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (Component->SceneProxy == nullptr)
 	{
 		Component->SceneProxy = new FRuntimeVirtualTextureSceneProxy(Component);
@@ -3248,10 +3259,12 @@ void FScene::AddRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Component
 			UpdateRuntimeVirtualTextureHidePrimitiveMasks(Scene->RuntimeVirtualTextures, Scene->bRuntimeVirtualTexturePrimitiveHideEditor, Scene->bRuntimeVirtualTexturePrimitiveHideGame);
 		});
 	}
+#endif
 }
 
 void FScene::RemoveRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Component)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FRuntimeVirtualTextureSceneProxy* SceneProxy = Component->SceneProxy;
 	if (SceneProxy != nullptr)
 	{
@@ -3269,6 +3282,7 @@ void FScene::RemoveRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Compon
 			UpdateRuntimeVirtualTextureHidePrimitiveMasks(Scene->RuntimeVirtualTextures, Scene->bRuntimeVirtualTexturePrimitiveHideEditor, Scene->bRuntimeVirtualTexturePrimitiveHideGame);
 		});
 	}
+#endif
 }
 
 void FScene::GetRuntimeVirtualTextureHidePrimitiveMask(uint8& bHideMaskEditor, uint8& bHideMaskGame) const
@@ -3279,6 +3293,7 @@ void FScene::GetRuntimeVirtualTextureHidePrimitiveMask(uint8& bHideMaskEditor, u
 
 void FScene::InvalidateRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Component, FBoxSphereBounds const& WorldBounds, EVTInvalidatePriority InvalidatePriority)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (Component->SceneProxy != nullptr)
 	{
 		FRuntimeVirtualTextureSceneProxy* SceneProxy = Component->SceneProxy;
@@ -3288,19 +3303,23 @@ void FScene::InvalidateRuntimeVirtualTexture(URuntimeVirtualTextureComponent* Co
 			SceneProxy->Dirty(WorldBounds, InvalidatePriority);
 		});
 	}
+#endif
 }
 
 void FScene::FlushDirtyRuntimeVirtualTextures()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	checkSlow(IsInRenderingThread());
 	for (TSparseArray<FRuntimeVirtualTextureSceneProxy*>::TIterator It(RuntimeVirtualTextures); It; ++It)
 	{
 		(*It)->FlushDirtyPages();
 	}
+#endif
 }
 
 void FScene::RequestPreloadRuntimeVirtualTexture(class URuntimeVirtualTextureComponent* Component, FBoxSphereBounds const& WorldBounds, int32 Level)
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (Component->SceneProxy != nullptr)
 	{
 		FRuntimeVirtualTextureSceneProxy* SceneProxy = Component->SceneProxy;
@@ -3310,6 +3329,7 @@ void FScene::RequestPreloadRuntimeVirtualTexture(class URuntimeVirtualTextureCom
 			SceneProxy->RequestPreload(WorldBounds, Level);
 		});
 	}
+#endif
 }
 
 void FScene::InvalidatePathTracedOutput(PathTracing::EInvalidateReason InvalidateReason)

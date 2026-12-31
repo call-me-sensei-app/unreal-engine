@@ -3,6 +3,7 @@
 
 #include "SlateShaders.h"
 #include "DataDrivenShaderPlatformInfo.h"
+#include "GlobalRenderResources.h"
 #include "PipelineStateCache.h"
 #include "Rendering/RenderingCommon.h"
 #include "VT/VirtualTextureFeedbackResource.h"
@@ -165,16 +166,20 @@ void FSlateElementPS::SetVirtualTextureParameters(FMeshDrawSingleShaderBindings&
 	const uint32 LayerIndex = 0;
 
 	IAllocatedVirtualTexture* AllocatedVT = InVirtualTexture->AcquireAllocatedVT();
-	FRHIShaderResourceView* PhysicalView = AllocatedVT->GetPhysicalTextureSRV(LayerIndex, InVirtualTexture->bSRGB);
+	FRHIShaderResourceView* PhysicalView = AllocatedVT
+		? AllocatedVT->GetPhysicalTextureSRV(LayerIndex, InVirtualTexture->bSRGB)
+		: static_cast<FRHIShaderResourceView*>(GBlackTextureWithSRV->ShaderResourceViewRHI);
 
 	ShaderBindings.Add(TextureParameter, PhysicalView);
 	ShaderBindings.Add(TextureParameterSampler, InVirtualTexture->SamplerStateRHI);
 
-	FUintVector4 PackedPageTableUniform[2];
-	AllocatedVT->GetPackedPageTableUniform(PackedPageTableUniform);
-
-	FUintVector4 PackedUniform;
-	AllocatedVT->GetPackedUniform(&PackedUniform, LayerIndex);
+	FUintVector4 PackedPageTableUniform[2] = { FUintVector4(0, 0, 0, 0), FUintVector4(0, 0, 0, 0) };
+	FUintVector4 PackedUniform(0, 0, 0, 0);
+	if (AllocatedVT != nullptr)
+	{
+		AllocatedVT->GetPackedPageTableUniform(PackedPageTableUniform);
+		AllocatedVT->GetPackedUniform(&PackedUniform, LayerIndex);
+	}
 
 	VirtualTexture::FFeedbackShaderParams VirtualTextureFeedbackShaderParams;
 	VirtualTexture::GetFeedbackShaderParams(VirtualTextureFeedbackShaderParams);
@@ -186,8 +191,12 @@ void FSlateElementPS::SetVirtualTextureParameters(FMeshDrawSingleShaderBindings&
 		VirtualTextureFeedbackShaderParams.BufferSize };
 
 	FSlateElementVirtualTextureParams VTParams;
-	VTParams.PageTableTexture = AllocatedVT->GetPageTableTexture(LayerIndex);
-	VTParams.FeedbackBuffer = VirtualTextureFeedbackShaderParams.BufferUAV;
+	VTParams.PageTableTexture = AllocatedVT
+		? AllocatedVT->GetPageTableTexture(LayerIndex)
+		: static_cast<FRHITexture*>(GBlackUintTexture->TextureRHI);
+	VTParams.FeedbackBuffer = VirtualTextureFeedbackShaderParams.BufferUAV
+		? VirtualTextureFeedbackShaderParams.BufferUAV
+		: static_cast<FRHIUnorderedAccessView*>(GEmptyStructuredBufferWithUAV->UnorderedAccessViewRHI);
 	VTParams.PackedPageTableUniform0 = PackedPageTableUniform[0];
 	VTParams.PackedPageTableUniform1 = PackedPageTableUniform[1];
 	VTParams.PackedUniform = PackedUniform;

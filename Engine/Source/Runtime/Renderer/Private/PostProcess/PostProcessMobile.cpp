@@ -250,6 +250,10 @@ public:
 		{
 			return false;
 		}
+		if (bUseDofDim && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DepthOfField))
+		{
+			return false;
+		}
 
 		return IsMobilePlatform(Parameters.Platform) && 
 			// Exclude rare cases if CVarMobileSupportBloomSetupRareCases is 0
@@ -776,6 +780,11 @@ public:
 		auto bUseDofDim = PermutationVector.Get<FUseDofDim>();
 
 		auto bUseMetalMSAAHDRDecodeDim = PermutationVector.Get<FUseMetalMSAAHDRDecodeDim>();
+
+		if (bUseDofDim && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DepthOfField))
+		{
+			return false;
+		}
 
 		return IsMobilePlatform(Parameters.Platform) && 
 				// Only generate shaders with SunShaft and/or Dof

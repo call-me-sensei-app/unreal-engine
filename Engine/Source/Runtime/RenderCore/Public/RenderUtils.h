@@ -326,6 +326,51 @@ RENDERCORE_API bool IsMobileHZBLeftOutOfWebReducedSet(const FStaticShaderPlatfor
 RENDERCORE_API bool AreLocalFogVolumesLeftOutOfWebReducedSet(const FStaticShaderPlatform Platform);
 
 /**
+ * Cross-platform opt-in disabled shader feature bitmask (controlled by r.Shaders.DisabledFeatureMask, default 0).
+ * Nonzero bits prune feature-exclusive shaders across all shader platforms (Desktop SM5/SM6, Mobile, Web) during
+ * cooking and runtime without altering stock/Editor defaults or DDC keys when zero.
+ */
+namespace UE::ShaderFeatureMask
+{
+	inline constexpr uint32 None                 = 0u;
+	inline constexpr uint32 LensFlare            = 1u << 0;
+	inline constexpr uint32 MotionBlur           = 1u << 1;
+	inline constexpr uint32 DepthOfField         = 1u << 2;
+	inline constexpr uint32 VolumetricClouds     = 1u << 3;
+	inline constexpr uint32 VolumetricFog        = 1u << 4;
+	inline constexpr uint32 SkyAtmosphere        = 1u << 5;
+	inline constexpr uint32 PlanarReflections    = 1u << 6;
+	inline constexpr uint32 SSR                  = 1u << 7;
+	inline constexpr uint32 Landscape            = 1u << 8;
+
+	/** Mask of all implemented shader feature bits (bits 0-8). Unimplemented bits are ignored so they never pollute DDC keys. */
+	inline constexpr uint32 AllSupported         = LensFlare | MotionBlur | DepthOfField | VolumetricClouds | VolumetricFog | SkyAtmosphere | PlanarReflections | SSR | Landscape;
+
+	/** Subset of bits that affect material or vertex-factory shader permutation compilation. */
+	inline constexpr uint32 MaterialAffectingMask = VolumetricClouds | VolumetricFog | Landscape;
+
+	/** Scopes the active cook target's IniPlatformName on the current thread so cross-platform cooks (e.g. Linux Vulkan) resolve r.Shaders.DisabledFeatureMask against the true target INI instead of ShaderPlatformToPlatformName(). */
+	struct RENDERCORE_API FScopedTargetIniPlatformName
+	{
+		explicit FScopedTargetIniPlatformName(FName InIniPlatformName);
+		~FScopedTargetIniPlatformName();
+		FScopedTargetIniPlatformName(const FScopedTargetIniPlatformName&) = delete;
+		FScopedTargetIniPlatformName& operator=(const FScopedTargetIniPlatformName&) = delete;
+	private:
+		FName PreviousIniPlatformName;
+	};
+}
+
+/** Returns the per-platform r.Shaders.DisabledFeatureMask bitmask (0 when unset, masked to UE::ShaderFeatureMask::AllSupported). */
+RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(const FStaticShaderPlatform Platform);
+
+/** Returns r.Shaders.DisabledFeatureMask resolved directly against IniPlatformName (e.g. TargetPlatform->IniPlatformName()). */
+RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(FName IniPlatformName);
+
+/** Returns true if any bit in FeatureMaskBit is disabled for Platform via r.Shaders.DisabledFeatureMask. */
+RENDERCORE_API bool IsShaderFeatureDisabledForTarget(const FStaticShaderPlatform Platform, uint32 FeatureMaskBit);
+
+/**
  * Whether the distance-field material nodes (DistanceToNearestSurface, DistanceFieldGradient, DistanceFieldApproxAO) take the
  * web fallback on Platform instead of failing the material: a web shader platform without distance fields (the web's mobile
  * forward and mobile deferred tiers; the desktop web tier has them and compiles the real lookups), and the editor's previews of

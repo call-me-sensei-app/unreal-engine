@@ -4621,7 +4621,9 @@ void FEngineLoop::LoadPreInitModules()
 
 	FModuleManager::Get().LoadModule(TEXT("Renderer"));
 
+#if !defined(UE_COMPILE_ANIM_GRAPH_RUNTIME) || UE_COMPILE_ANIM_GRAPH_RUNTIME
 	FModuleManager::Get().LoadModule(TEXT("AnimGraphRuntime"));
+#endif
 
 	FPlatformApplicationMisc::LoadPreInitModules();
 
@@ -4636,7 +4638,9 @@ void FEngineLoop::LoadPreInitModules()
 	}
 #endif
 
+#if !defined(UE_COMPILE_LANDSCAPE) || UE_COMPILE_LANDSCAPE
 	FModuleManager::Get().LoadModule(TEXT("Landscape"));
+#endif
 
 	FModuleManager::Get().LoadModule(TEXT("RHICore"));
 
@@ -4722,7 +4726,7 @@ bool FEngineLoop::LoadStartupCoreModules()
 		FModuleManager::Get().LoadModule("SlateCore");
 		FModuleManager::Get().LoadModule("Slate");
 
-#if !UE_BUILD_SHIPPING && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
+#if !UE_BUILD_SHIPPING && !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 		// Need to load up the SlateReflector module to initialize the WidgetSnapshotService
 		FModuleManager::Get().LoadModule("SlateReflector");
 #endif // !UE_BUILD_SHIPPING
@@ -4737,11 +4741,13 @@ bool FEngineLoop::LoadStartupCoreModules()
 	// projets that are not listing it in their uproject or uplugin:
 	FModuleManager::Get().LoadModule("ScriptableEditorWidgets");
 #else
+#if !defined(UE_WITH_UMG) || UE_WITH_UMG
 	if ( !IsRunningDedicatedServer() )
 	{
 		// UMG must be loaded for runtime and cooking.
 		FModuleManager::Get().LoadModule("UMG");
 	}
+#endif
 #endif //WITH_EDITOR
 
 	// Load all Development modules

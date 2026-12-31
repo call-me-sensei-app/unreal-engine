@@ -350,7 +350,13 @@ bool FPhysicsInterface::ExecPhysCommands(const TCHAR* Cmd, FOutputDevice* Output
 	uint32 NumFrames = 0;
 	if(FParse::Value(Cmd,TEXT("ChaosRewind"), NumFrames))
 	{
-		InWorld->GetPhysicsScene()->ResimNFrames(NumFrames);
+		if (InWorld)
+		{
+			if (FPhysScene* PhysScene = InWorld->GetPhysicsScene())
+			{
+				PhysScene->ResimNFrames(NumFrames);
+			}
+		}
 		return true;
 	}
 #if CHAOS_MEMORY_TRACKING
@@ -381,9 +387,13 @@ bool FPhysicsInterface::ExecPhysCommands(const TCHAR* Cmd, FOutputDevice* Output
 		BaseAr.SetIsSaving(true);
 		TSharedRef<Chaos::FChaosArchiveContext> ArchiveContext = MakeShared<Chaos::FChaosArchiveContext>();
 		FChaosArchiveExternalContext Ar(BaseAr, ArchiveContext);
-		FPhysScene* PhysScene = InWorld->GetPhysicsScene();
-		Chaos::FPhysicsSolver* Solver = PhysScene->GetSolver();
-		Chaos::FPBDRigidsEvolution* Evolution = Solver->GetEvolution();
+		FPhysScene* PhysScene = InWorld ? InWorld->GetPhysicsScene() : nullptr;
+		Chaos::FPhysicsSolver* Solver = PhysScene ? PhysScene->GetSolver() : nullptr;
+		Chaos::FPBDRigidsEvolution* Evolution = Solver ? Solver->GetEvolution() : nullptr;
+		if (!Evolution)
+		{
+			return true;
+		}
 		Evolution->Serialize(Ar);
 
 		// Grab the memory tracking map from the archive context

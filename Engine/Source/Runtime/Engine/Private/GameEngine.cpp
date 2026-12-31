@@ -41,7 +41,7 @@
 
 #include "Slate/SceneViewport.h"
 
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 #include "IMovieSceneCapture.h"
 #include "MovieSceneCaptureModule.h"
 #endif
@@ -215,7 +215,7 @@ UGameEngine::UGameEngine(const FObjectInitializer& ObjectInitializer)
 
 TSharedRef<SViewport> UGameEngine::CreateGameViewportWidget()
 {
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	bool bRenderDirectlyToWindow = (!StartupMovieCaptureHandle.IsValid() || IMovieSceneCaptureModule::Get().IsStereoAllowed()) && GIsDumpingMovie == 0;
 #else
 	bool bRenderDirectlyToWindow = (GIsDumpingMovie == 0);
@@ -1280,7 +1280,7 @@ void UGameEngine::Init(IEngineLoop* InEngineLoop)
 //  	// Creates the initial world context. For GameEngine, this should be the only WorldContext that ever gets created.
 //  	FWorldContext& InitialWorldContext = CreateNewWorldContext(EWorldType::Game);
 
-#if WITH_EDITOR && !UE_WITHOUT_MOVIESCENE_CAPTURE
+#if WITH_EDITOR && !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	IMovieSceneCaptureInterface* MovieSceneCaptureImpl = nullptr;
 	if (!IsRunningDedicatedServer() && !IsRunningCommandlet())
 	{
@@ -1630,7 +1630,7 @@ bool UGameEngine::Exec( UWorld* InWorld, const TCHAR* Cmd, FOutputDevice& Ar )
 		return HandleApplyUserSettingsCommand( Cmd, Ar );
 	}
 #endif // !UE_BUILD_SHIPPING
-#if WITH_EDITOR && !UE_WITHOUT_MOVIESCENE_CAPTURE
+#if WITH_EDITOR && !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	else if( FParse::Command(&Cmd,TEXT("STARTMOVIECAPTURE")) && GIsEditor )
 	{
 		IMovieSceneCaptureInterface* CaptureInterface = IMovieSceneCaptureModule::Get().GetFirstActiveMovieSceneCapture();

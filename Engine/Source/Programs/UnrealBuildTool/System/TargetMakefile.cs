@@ -225,7 +225,7 @@ namespace UnrealBuildTool
 		/// <summary>
 		/// The version number to write
 		/// </summary>
-		public const int CurrentVersion = 42;
+		public const int CurrentVersion = 43;
 
 		/// <summary>
 		/// The time at which the makefile was created
@@ -246,6 +246,11 @@ namespace UnrealBuildTool
 		/// Any additional information about the build environment which the platform can use to invalidate the makefile
 		/// </summary>
 		public string ExternalMetadata;
+
+		/// <summary>
+		/// Effective AutoTrim enablement state captured when this makefile was built (empty for stock targets).
+		/// </summary>
+		public string AutoTrimEffectiveState = String.Empty;
 
 		/// <summary>
 		/// The main executable output by this target
@@ -587,6 +592,7 @@ namespace UnrealBuildTool
 			UbaPathHashes = Reader.ReadDictionary(() => Reader.ReadDirectoryItem()!, () => Reader.ReadString())!;
 			MemoryPerActionGB = Reader.ReadDouble();
 			WatchedFolders = Reader.ReadList(() => new WatchedFolder(Reader))!;
+			AutoTrimEffectiveState = Reader.ReadString() ?? String.Empty;
 
 			EpicGames.UBA.Utils.RegisterDisallowedPaths([.. UbaDisallowedPaths.Where(x => x.Exists).Select(x => x.Location)]);
 			foreach (KeyValuePair<DirectoryItem, DirectoryItem> item in UbaCrossArchitecturePaths.Where(x => x.Key.Exists && x.Value.Exists))
@@ -684,6 +690,7 @@ namespace UnrealBuildTool
 			Writer.WriteDictionary(UbaPathHashes, Writer.WriteDirectoryItem, Writer.WriteString);
 			Writer.WriteDouble(MemoryPerActionGB);
 			Writer.WriteList(WatchedFolders, x => x.Write(Writer));
+			Writer.WriteString(AutoTrimEffectiveState ?? String.Empty);
 		}
 
 		/// <summary>

@@ -63,7 +63,15 @@ class FVolumetricFogLightFunctionPS : public FMaterialShader
 
 	static bool ShouldCompilePermutation(const FMaterialShaderPermutationParameters& Parameters)
 	{
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+		return false;
+#else
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::VolumetricFog))
+		{
+			return false;
+		}
 		return Parameters.MaterialParameters.MaterialDomain == MD_LightFunction;
+#endif
 	}
 
 	void SetParameters(FRHIBatchedShaderParameters& BatchedParameters, const FSceneView& View, const FMaterialRenderProxy* MaterialProxy)
@@ -106,7 +114,15 @@ class FVolumetricFogLightFunctionPS : public FMaterialShader
 	}
 };
 
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_MATERIAL_SHADER_TYPE(, FVolumetricFogLightFunctionPS, TEXT("/Engine/Private/VolumetricFogLightFunction.usf"), TEXT("Main"), SF_Pixel);
+#if defined(UE_COMPILE_VOLUMETRIC_FOG) && !UE_COMPILE_VOLUMETRIC_FOG
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 BEGIN_SHADER_PARAMETER_STRUCT(FVolumetricFogLightFunctionParameters, )
 	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)

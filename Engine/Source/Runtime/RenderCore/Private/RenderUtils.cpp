@@ -622,6 +622,59 @@ static TAutoConsoleVariable<int32> CVarMobileReducedGlobalShaders(
 	TEXT("Set in the platform's engine ini (e.g. AndroidEngine.ini) so cooker and runtime agree. Default 0."),
 	ECVF_ReadOnly | ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarDisabledShaderFeatureMask(
+	TEXT("r.Shaders.DisabledFeatureMask"),
+	0,
+	TEXT("Cross-platform opt-in bitmask (UE::ShaderFeatureMask) of disabled renderer/landscape shader features.\n")
+	TEXT("Set in the target platform's engine ini so cooker and runtime agree. Default 0 (all features compiled, stock DDC keys unchanged)."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe);
+
+static thread_local FName GScopedShaderTargetIniPlatformName = NAME_None;
+
+UE::ShaderFeatureMask::FScopedTargetIniPlatformName::FScopedTargetIniPlatformName(FName InIniPlatformName)
+	: PreviousIniPlatformName(GScopedShaderTargetIniPlatformName)
+{
+	if (!InIniPlatformName.IsNone())
+	{
+		GScopedShaderTargetIniPlatformName = InIniPlatformName;
+	}
+}
+
+UE::ShaderFeatureMask::FScopedTargetIniPlatformName::~FScopedTargetIniPlatformName()
+{
+	GScopedShaderTargetIniPlatformName = PreviousIniPlatformName;
+}
+
+RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(FName IniPlatformName)
+{
+#if ALLOW_OTHER_PLATFORM_CONFIG
+	static FTargetPlatformCachedIniValue<int32> DisabledFeatureMaskIniValue(CVarDisabledShaderFeatureMask.AsVariable());
+	const FName ResolvedIniPlatformName = !IniPlatformName.IsNone() ? IniPlatformName : FName(FPlatformProperties::IniPlatformName());
+	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(ResolvedIniPlatformName)) & UE::ShaderFeatureMask::AllSupported;
+#else
+	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupported;
+#endif
+}
+
+RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(const FStaticShaderPlatform Platform)
+{
+#if ALLOW_OTHER_PLATFORM_CONFIG
+	static FTargetPlatformCachedIniValue<int32> DisabledFeatureMaskIniValue(CVarDisabledShaderFeatureMask.AsVariable());
+	if (!GScopedShaderTargetIniPlatformName.IsNone())
+	{
+		return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(GScopedShaderTargetIniPlatformName)) & UE::ShaderFeatureMask::AllSupported;
+	}
+	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(Platform)) & UE::ShaderFeatureMask::AllSupported;
+#else
+	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupported;
+#endif
+}
+
+RENDERCORE_API bool IsShaderFeatureDisabledForTarget(const FStaticShaderPlatform Platform, uint32 FeatureMaskBit)
+{
+	return (GetTargetDisabledShaderFeatureMask(Platform) & FeatureMaskBit) != 0u;
+}
+
 RENDERCORE_API bool IsWebReducedGlobalShaderPlatform(const FStaticShaderPlatform Platform)
 {
 	if (IsWebGPUShaderPlatform(Platform))

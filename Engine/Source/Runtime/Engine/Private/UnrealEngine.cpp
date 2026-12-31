@@ -210,7 +210,7 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "IPortalServiceLocator.h"
 #include "Misc/TypeContainer.h"
 
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 #include "IMovieSceneCapture.h"
 #include "MovieSceneCaptureModule.h"
 #endif
@@ -2604,7 +2604,9 @@ void UEngine::Init(IEngineLoop* InEngineLoop)
 	EngineLoop = InEngineLoop;
 
 	// Elements.
+#if !defined(UE_COMPILE_TYPED_ELEMENTS) || UE_COMPILE_TYPED_ELEMENTS
 	RegisterEngineElements();
+#endif
 
 	// Subsystems.
 	FURL::StaticInit();
@@ -2922,7 +2924,7 @@ void UEngine::PreExit()
 	FNetTrace::SetTraceVerbosity(0);
 #endif
 
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	if (IMovieSceneCaptureModule* Module = FModuleManager::GetModulePtr<IMovieSceneCaptureModule>( "MovieSceneCapture" ))
 	{
 		Module->DestroyAllActiveCaptures();
@@ -4499,6 +4501,9 @@ FAudioDeviceHandle UEngine::GetActiveAudioDevice()
 
 void UEngine::InitializeAudioDeviceManager()
 {
+#if defined(UE_COMPILE_AUDIO_MIXER) && !UE_COMPILE_AUDIO_MIXER
+	return;
+#else
 	FAudioDeviceManager::Initialize();
 	AudioDeviceManager = FAudioDeviceManager::Get();
 	if (AudioDeviceManager)
@@ -4506,6 +4511,7 @@ void UEngine::InitializeAudioDeviceManager()
 		AudioDeviceManager->CreateMainAudioDevice();
 		MainAudioDeviceHandle = AudioDeviceManager->GetMainAudioDeviceHandle();
 	}
+#endif
 }
 
 bool UEngine::UseSound() const
@@ -6220,7 +6226,7 @@ bool UEngine::HandleStatCommand( UWorld* World, FCommonViewportClient* ViewportC
 
 bool UEngine::HandleStopMovieCaptureCommand( const TCHAR* Cmd, FOutputDevice& Ar )
 {
-#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
+#if !(defined(UE_LEAN_RUNTIME) && UE_LEAN_RUNTIME) && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME) && !(defined(UE_WITHOUT_MOVIESCENE_CAPTURE) && UE_WITHOUT_MOVIESCENE_CAPTURE)
 	if (IMovieSceneCaptureInterface* CaptureInterface = IMovieSceneCaptureModule::Get().GetFirstActiveMovieSceneCapture())
 	{
 		CaptureInterface->Close();
@@ -14522,10 +14528,14 @@ bool UEngine::WillNetDriverUseIris(const FWorldContext& Context, FName InNetDriv
 	// Only use Iris if the module is loaded (this happens automatically if the Iris plugin is enabled)
 	if (bUseIrisRepSystem)
 	{
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+		return false;
+#else
 		if (!ensureMsgf(FModuleManager::Get().IsModuleLoaded("IrisCore"), TEXT("%s is not using Iris because the IrisCore module isn't loaded. Check whether the Iris plugin is enabled."), *InNetDriverName.ToString()))
 		{
 			return false;
 		}
+#endif
 	}
 
 	return bUseIrisRepSystem;
@@ -14542,6 +14552,9 @@ namespace UE::Private
 {
 	UNetDriver* CreateNetDriver_Local(UEngine* Engine, FWorldContext& Context, FName NetDriverDefinition, FName InNetDriverName)
 	{
+#if (defined(UE_WITH_NETWORKING) && !UE_WITH_NETWORKING) && (defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS)
+		return nullptr;
+#else
 		UNetDriver* ReturnVal = nullptr;
 		FNetDriverDefinition* Definition = nullptr;
 		auto FindNetDriverDefPred =
@@ -14700,6 +14713,7 @@ namespace UE::Private
 		}
 
 		return ReturnVal;
+#endif
 	}
 
 	bool CreateNamedNetDriver_Local(UEngine* Engine, FWorldContext& Context, FName NetDriverName, FName NetDriverDefinition)

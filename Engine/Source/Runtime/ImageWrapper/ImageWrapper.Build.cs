@@ -23,7 +23,7 @@ public class ImageWrapper : ModuleRules
 			"Engine",
 		});
 
-		PublicDefinitions.Add("WITH_UNREALPNG=1");
+		PublicDefinitions.Add(Target.bCompilePNG ? "WITH_UNREALPNG=1" : "WITH_UNREALPNG=0");
 		PublicDefinitions.Add("WITH_UNREALJPEG=1");
 
 		PrivateDependencyModuleNames.AddRange(
@@ -35,9 +35,12 @@ public class ImageWrapper : ModuleRules
 		PublicDependencyModuleNames.Add("LibTiff");
 		PublicDependencyModuleNames.Add("ImageCore");
 
+		AddEngineThirdPartyPrivateStaticDependencies(Target, "zlib");
+		if (Target.bCompilePNG)
+		{
+			AddEngineThirdPartyPrivateStaticDependencies(Target, "UElibPNG");
+		}
 		AddEngineThirdPartyPrivateStaticDependencies(Target,
-			"zlib",
-			"UElibPNG",
 			"LibTiff",
 			"OodleDataCompression",
 			"UEJpegComp"

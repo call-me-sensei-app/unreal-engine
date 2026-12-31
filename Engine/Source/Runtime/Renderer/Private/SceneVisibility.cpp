@@ -5642,7 +5642,9 @@ void FVisibilityTaskData::FinishGatherDynamicMeshElements(FExclusiveDepthStencil
 	check(IsInRenderingThread());
 	SCOPED_NAMED_EVENT(FinishDynamicMeshElements, FColor::Magenta);
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Get().WaitForTasks(VirtualTextureUpdater);
+#endif
 	Tasks.DynamicMeshElements.Wait();
 	DynamicMeshElements.ContextContainer.Submit(RHICmdList);
 

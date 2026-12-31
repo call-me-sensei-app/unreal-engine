@@ -148,9 +148,11 @@ void FRendererModule::StartupModule()
 	GScreenSpaceDenoiser = IScreenSpaceDenoiser::GetDefaultDenoiser();
 
 	FRendererOnScreenNotification::Get();
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Initialize();
 	FMaterialCacheTagProvider::Initialize();
 	FMaterialCacheVirtualTextureAllocator::Initialize();
+#endif
 
 #if RHI_RAYTRACING
 	GRayTracingGeometryManager = new FRayTracingGeometryManager();
@@ -276,9 +278,11 @@ void FRendererModule::ShutdownModule()
 	GRayTracingGeometryManager = nullptr;
 #endif
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	FVirtualTextureSystem::Shutdown();
 	FMaterialCacheTagProvider::Shutdown();
 	FMaterialCacheVirtualTextureAllocator::Shutdown();
+#endif
 	FRendererOnScreenNotification::TearDown();
 
 	// Free up the memory of the default denoiser. Responsibility of the plugin to free up theirs.
@@ -574,9 +578,10 @@ void FRendererModule::DrawTileMesh(FCanvasRenderContext& RenderContext, FMeshPas
 			FRDGSystemTextures::Create(GraphBuilder);
 		}
 
+		const FMaterial& MeshMaterial = Mesh.MaterialRenderProxy->GetIncompleteMaterialWithFallback(FeatureLevel);
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 		// Materials sampling VTs need FVirtualTextureSystem to be updated before being rendered.
 		// Note that we any VTs dependent on having a SceneRenderer (eg RVT) cannot be warmed up here.
-		const FMaterial& MeshMaterial = Mesh.MaterialRenderProxy->GetIncompleteMaterialWithFallback(FeatureLevel);
 		const bool bUseVirtualTexturing = UseVirtualTexturing(View.GetShaderPlatform()) && !MeshMaterial.GetUniformVirtualTextureExpressions().IsEmpty();
 		if (bUseVirtualTexturing)
 		{
@@ -587,6 +592,7 @@ void FRendererModule::DrawTileMesh(FCanvasRenderContext& RenderContext, FMeshPas
 
 			VirtualTextureFeedbackBegin(GraphBuilder, TArrayView<const FViewInfo>(&View, 1), RenderContext.GetViewportRect().Size());
 		}
+#endif
 
 		View.InitRHIResources();
 		View.ForwardLightingResources.SetUniformBuffer(CreateDummyForwardLightUniformBuffer(GraphBuilder, View.GetShaderPlatform()));
@@ -802,10 +808,12 @@ void FRendererModule::DrawTileMesh(FCanvasRenderContext& RenderContext, FMeshPas
 			}
 		}
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 		if (bUseVirtualTexturing)
 		{
 			VirtualTexture::EndFeedback(GraphBuilder);
 		}
+#endif
 	}
 }
 

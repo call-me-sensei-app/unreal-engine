@@ -833,10 +833,15 @@ void FPrimitiveSceneInfo::RemoveCachedMeshDrawCommands()
 	StaticMeshCommandInfos.Empty();
 }
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE
 static void BuildNaniteMaterialBins(FScene* Scene, FPrimitiveSceneInfo* PrimitiveSceneInfo, bool bLumenEnabled, FNaniteMaterialListContext& MaterialListContext);
+#endif
 
 void FPrimitiveSceneInfo::CacheNaniteMaterialBins(FScene* Scene, const TArrayView<FPrimitiveSceneInfo*>& SceneInfos)
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	SCOPED_NAMED_EVENT(FPrimitiveSceneInfo_CacheNaniteMaterialBins, FColor::Emerald);
 	CSV_SCOPED_TIMING_STAT_EXCLUSIVE(FPrimitiveSceneInfo_CacheNaniteMaterialBins);
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_CacheNaniteMaterialBins);
@@ -888,8 +893,10 @@ void FPrimitiveSceneInfo::CacheNaniteMaterialBins(FScene* Scene, const TArrayVie
 		Scene->NaniteShadingPipelines[ENaniteMeshPass::LumenCardCapture].bBuildCommands = true;
 		Scene->NaniteShadingPipelines[ENaniteMeshPass::MaterialCache].bBuildCommands = true;
 	}
+#endif
 }
 
+#if !defined(UE_COMPILE_NANITE) || UE_COMPILE_NANITE
 void BuildNaniteMaterialBins(FScene* Scene, FPrimitiveSceneInfo* PrimitiveSceneInfo, bool bLumenEnabled, FNaniteMaterialListContext& MaterialListContext)
 {
 	FPrimitiveSceneProxy* Proxy = PrimitiveSceneInfo->Proxy;
@@ -1037,9 +1044,13 @@ void BuildNaniteMaterialBins(FScene* Scene, FPrimitiveSceneInfo* PrimitiveSceneI
 		}
 	}
 }
+#endif
 
 void FPrimitiveSceneInfo::RemoveCachedNaniteMaterialBins()
 {
+#if defined(UE_COMPILE_NANITE) && !UE_COMPILE_NANITE
+	return;
+#else
 	checkSlow(IsInRenderingThread());
 
 	if (!Proxy->IsNaniteMesh())
@@ -1091,6 +1102,7 @@ void FPrimitiveSceneInfo::RemoveCachedNaniteMaterialBins()
 	}
 
 	bNaniteRasterBinsRenderCustomDepth = false;
+#endif
 }
 
 #if RHI_RAYTRACING
@@ -1614,6 +1626,7 @@ void FPrimitiveSceneInfo::AddStaticMeshes(FRHICommandListBase& RHICmdList, FScen
 	}
 }
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 static void OnLightmapVirtualTextureDestroyed(const FVirtualTextureProducerHandle& InHandle, void* Baton)
 {
 	FPrimitiveSceneInfo* PrimitiveSceneInfo = static_cast<FPrimitiveSceneInfo*>(Baton);
@@ -1624,17 +1637,20 @@ static void OnLightmapVirtualTextureDestroyed(const FVirtualTextureProducerHandl
 	// Also need to update lightmap data inside GPUScene, if that's enabled
 	PrimitiveSceneInfo->Scene->GPUScene.AddPrimitiveToUpdate(PrimitiveSceneInfo->GetPersistentIndex(), EPrimitiveDirtyState::ChangedStaticLighting);
 }
+#endif
 
 int32 FPrimitiveSceneInfo::UpdateStaticLightingBuffer()
 {
 	checkSlow(IsInRenderingThread());
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (bRegisteredLightmapVirtualTextureProducerCallback)
 	{
 		// Remove any previous VT callbacks
 		FVirtualTextureSystem::Get().RemoveAllProducerDestroyedCallbacks(this);
 		bRegisteredLightmapVirtualTextureProducerCallback = false;
 	}
+#endif
 
 	FPrimitiveSceneProxy::FLCIArray LCIs;
 	Proxy->GetLCIs(LCIs);
@@ -1646,6 +1662,7 @@ int32 FPrimitiveSceneInfo::UpdateStaticLightingBuffer()
 		{
 			LCI->CreatePrecomputedLightingUniformBuffer_RenderingThread(Scene->GetFeatureLevel());
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 			// If lightmap is using virtual texture, need to set a callback to update our uniform buffers if VT is destroyed,
 			// since we cache VT parameters inside these uniform buffers
 			FVirtualTextureProducerHandle VTProducerHandle;
@@ -1654,6 +1671,7 @@ int32 FPrimitiveSceneInfo::UpdateStaticLightingBuffer()
 				FVirtualTextureSystem::Get().AddProducerDestroyedCallback(VTProducerHandle, &OnLightmapVirtualTextureDestroyed, this);
 				bRegisteredLightmapVirtualTextureProducerCallback = true;
 			}
+#endif
 		}
 	}
 
@@ -2036,11 +2054,13 @@ void FPrimitiveSceneInfo::RemoveFromScene(bool bUpdateStaticDrawLists)
 		RemoveStaticMeshes();
 	}
 
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (bRegisteredLightmapVirtualTextureProducerCallback)
 	{
 		FVirtualTextureSystem::Get().RemoveAllProducerDestroyedCallbacks(this);
 		bRegisteredLightmapVirtualTextureProducerCallback = false;
 	}
+#endif
 
 	if (Proxy->ShouldNotifyOnWorldAddRemove())
 	{
@@ -2152,6 +2172,7 @@ FInstanceDataBufferHeader FPrimitiveSceneInfo::GetInstanceDataHeader() const
 
 void FPrimitiveSceneInfo::FlushRuntimeVirtualTexture()
 {
+#if !defined(UE_COMPILE_VIRTUAL_TEXTURING) || UE_COMPILE_VIRTUAL_TEXTURING
 	if (!Proxy)
 	{
 		return;
@@ -2175,6 +2196,7 @@ void FPrimitiveSceneInfo::FlushRuntimeVirtualTexture()
 			MaterialCacheProxy->Flush(Scene);
 		}
 	}
+#endif
 }
 
 void FPrimitiveSceneInfo::LinkLODParentComponent()

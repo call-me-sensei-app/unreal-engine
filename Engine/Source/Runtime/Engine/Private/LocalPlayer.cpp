@@ -1352,13 +1352,25 @@ bool ULocalPlayer::HandleListMoveBodyCommand( const TCHAR* Cmd, FOutputDevice& A
 
 bool ULocalPlayer::HandleListAwakeBodiesCommand( const TCHAR* Cmd, FOutputDevice& Ar )
 {
-	GetWorld()->GetPhysicsScene()->ListAwakeRigidBodies(true);
+	if (UWorld* World = GetWorld())
+	{
+		if (FPhysScene* PhysScene = World->GetPhysicsScene())
+		{
+			PhysScene->ListAwakeRigidBodies(true);
+		}
+	}
 	return true;
 }
 
 bool ULocalPlayer::HandleListSimBodiesCommand( const TCHAR* Cmd, FOutputDevice& Ar )
 {
-	GetWorld()->GetPhysicsScene()->ListAwakeRigidBodies(false);
+	if (UWorld* World = GetWorld())
+	{
+		if (FPhysScene* PhysScene = World->GetPhysicsScene())
+		{
+			PhysScene->ListAwakeRigidBodies(false);
+		}
+	}
 	return true;
 }
 

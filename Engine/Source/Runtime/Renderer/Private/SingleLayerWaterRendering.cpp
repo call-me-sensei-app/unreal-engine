@@ -337,6 +337,13 @@ namespace ScreenSpaceRayTracing
 {
 bool ShouldRenderScreenSpaceReflectionsWater(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::SSR))
+	{
+		return false;
+	}
 	const int32 ReflectionsMethod = GetSingleLayerWaterReflectionTechnique();
 	const bool bSSROverride = ReflectionsMethod == ESingleLayerWaterReflections::SSR;
 	// Note: intentionally allow falling back to SSR from other reflection methods, which may be disabled by scalability (see ShouldRenderScreenSpaceReflections())
@@ -362,6 +369,7 @@ bool ShouldRenderScreenSpaceReflectionsWater(const FViewInfo& View)
 	}
 
 	return true;
+#endif
 }
 }
 

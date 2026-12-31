@@ -626,6 +626,12 @@ namespace UnrealBuildTool
 
 		public IReadOnlyList<string> ExternalDependencies => Inner.ExternalDependencies; // UE 5.9
 
+		internal bool bAutoTrimProfileUpdated => Inner.bAutoTrimProfileUpdated;
+
+		internal FileReference? AutoTrimProfileFile => Inner.AutoTrimProfileFile;
+
+		internal string AutoTrimEffectiveState => Inner.AutoTrimEffectiveState;
+
 		public IReadOnlyList<string> PostBuildSteps => Inner.PostBuildSteps;
 
 		public IReadOnlyList<string> AdditionalBuildProducts => Inner.AdditionalBuildProducts;

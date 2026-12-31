@@ -165,6 +165,13 @@ bool ShouldKeepBleedFreeSceneColor(const FViewInfo& View)
 
 bool ShouldRenderScreenSpaceReflections(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::SSR))
+	{
+		return false;
+	}
 	if(!View.Family->EngineShowFlags.ScreenSpaceReflections 
 		// Note: intentionally allow falling back to SSR from other reflection methods, which may be disabled by scalability
 		|| View.FinalPostProcessSettings.ReflectionMethod == EReflectionMethod::None 
@@ -199,6 +206,7 @@ bool ShouldRenderScreenSpaceReflections(const FViewInfo& View)
 	}
 
 	return true;
+#endif
 }
 
 bool IsScreenSpaceDiffuseIndirectSupported(const FViewInfo& View)
@@ -649,14 +657,23 @@ class FScreenSpaceCastStandaloneRayCS : public FGlobalShader
 	}
 };
 
+// Note: FSSRTPrevFrameReductionCS, FSSRTDiffuseTileClassificationCS, and FScreenSpaceCastStandaloneRayCS are shared with SSGI and preserved.
 IMPLEMENT_GLOBAL_SHADER(FSSRTPrevFrameReductionCS, "/Engine/Private/SSRT/SSRTPrevFrameReduction.usf", "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FSSRTDiffuseTileClassificationCS, "/Engine/Private/SSRT/SSRTTileClassification.usf", "MainCS", SF_Compute);
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FScreenSpaceReflectionsPS,        "/Engine/Private/SSRT/SSRTReflections.usf", "ScreenSpaceReflectionsPS", SF_Pixel);
 IMPLEMENT_GLOBAL_SHADER(FScreenSpaceReflectionsCS, "/Engine/Private/SSRT/SSRTReflections.usf", "ScreenSpaceReflectionsCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FScreenSpaceReflectionsTileVS,    "/Engine/Private/SingleLayerWaterComposite.usf", "WaterTileVS", SF_Vertex);
 IMPLEMENT_GLOBAL_SHADER(FVisualizeTiledScreenSpaceReflectionsPS, "/Engine/Private/SSRT/SSRTReflections.usf", "VisualizeTiledScreenSpaceReflectionsPS", SF_Pixel)
 IMPLEMENT_GLOBAL_SHADER(FVisualizeTiledScreenSpaceReflectionsVS, "/Engine/Private/SingleLayerWaterComposite.usf", "WaterTileVS", SF_Vertex)
 IMPLEMENT_GLOBAL_SHADER(FScreenSpaceReflectionsStencilPS, "/Engine/Private/SSRT/SSRTReflections.usf", "ScreenSpaceReflectionsStencilPS", SF_Pixel);
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 IMPLEMENT_GLOBAL_SHADER(FScreenSpaceCastStandaloneRayCS,  "/Engine/Private/SSRT/SSRTDiffuseIndirect.usf", "MainCS", SF_Compute);
 
 void GetSSRShaderOptionsForQuality(ESSRQuality Quality, IScreenSpaceDenoiser::FReflectionsRayTracingConfig* OutRayTracingConfigs)
@@ -1027,6 +1044,9 @@ void RenderScreenSpaceReflections(
 	bool bSingleLayerWater,
 	FTiledReflection* TiledScreenSpaceReflection)
 {
+#if defined(UE_COMPILE_SSR) && !UE_COMPILE_SSR
+	return;
+#else
 	FRDGTextureSRVRef InputColor = GraphBuilder.CreateSRV(FRDGTextureSRVDesc(CurrentSceneColor));
 	if (SSRQuality != ESSRQuality::VisualizeSSR)
 	{
@@ -1373,6 +1393,7 @@ void RenderScreenSpaceReflections(
 				RHICmdList.DrawPrimitiveIndirect(VisualizePassParameters->CommonParameters.IndirectDrawParameter->GetIndirectRHICallBuffer(), 0);
 			});
 	}
+#endif
 } // RenderScreenSpaceReflections()
 
 

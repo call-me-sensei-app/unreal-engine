@@ -83,6 +83,7 @@ struct FRecordedMaterialResourceForCooking
 	FMaterialShaderMapId ShaderMapId;
 	FConservativeShaderParameters ShaderParameters;
 	EShaderPlatform ShaderPlatform;
+	FName TargetIniPlatformName = NAME_None;
 	/**
 	 * We have to handle ExpressionIncludes separately rather than using ShaderMapId.ExpressionIncludesHash,
 	 * because we need to record the filename of each expression include to recalculate it.

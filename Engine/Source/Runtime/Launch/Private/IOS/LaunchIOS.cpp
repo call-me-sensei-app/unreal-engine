@@ -15,8 +15,10 @@
 #include "GameLaunchDaemonMessageHandler.h"
 #include "AudioDevice.h"
 #include "GenericPlatform/GenericPlatformChunkInstall.h"
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
 #include "IOSAudioDevice.h"
 #include "AudioMixerPlatformAudioUnitUtils.h"
+#endif
 #include "LocalNotification.h"
 #include "Modules/ModuleManager.h"
 #include "RenderingThread.h"
@@ -288,6 +290,7 @@ void FAppEntry::RestartAudio()
 
 void FAppEntry::IncrementAudioSuspendCounters()
 {
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
     // old backend
     if(FModuleManager::Get().IsModuleLoaded("IOSAudio"))
     {
@@ -299,10 +302,12 @@ void FAppEntry::IncrementAudioSuspendCounters()
     {
         Audio::IncrementIOSAudioMixerPlatformSuspendCounter();
     }
+#endif
 }
 
 void FAppEntry::DecrementAudioSuspendCounters()
 {
+#if !defined(UE_WITH_AUDIO) || UE_WITH_AUDIO
     // old backend
     if(FModuleManager::Get().IsModuleLoaded("IOSAudio"))
     {
@@ -314,6 +319,7 @@ void FAppEntry::DecrementAudioSuspendCounters()
     {
         Audio::DecrementIOSAudioMixerPlatformSuspendCounter();
     }
+#endif
 }
 
 void FAppEntry::PreInit(IOSAppDelegate* AppDelegate, UIApplication* Application)

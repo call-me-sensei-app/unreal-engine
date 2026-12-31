@@ -25,6 +25,7 @@
 #include "Materials/MaterialExpressionBreakMaterialAttributes.h"
 #include "Materials/MaterialExpressionRerouteBase.h"
 #include "ShaderCompiler.h"
+#include "RenderUtils.h"
 #include "ShaderSerialization.h"
 #include "MeshMaterialShader.h"
 #include "MeshMaterialShaderType.h"
@@ -871,6 +872,7 @@ void FMaterial::BuildShaderMapIdOverride(const FBuildShaderMapIdArgs& Args) cons
 	else
 	{
 #if WITH_EDITOR
+		UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(Args.TargetPlatform ? FName(Args.TargetPlatform->IniPlatformName()) : NAME_None);
 		OutId.LayoutParams.InitializeForPlatform(Args.TargetPlatform);
 
 		TArray<FShaderType*> ShaderTypes;
@@ -3219,6 +3221,7 @@ bool FMaterial::CacheShaders(const FMaterialShaderMapId& ShaderMapId, EMaterialS
 #if WITH_EDITOR
 	CacheShadersCompletion = [this, ShaderMapId, DDCKeyHash, bBeginFoundCompiling, PrecompileMode, TargetPlatform, CompletionCallback = MoveTemp(CompletionCallback)]() {
 
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None);
 	ON_SCOPE_EXIT{ CacheShadersCompletion.Reset(); };
 	
 	bool bFoundCompiling = bBeginFoundCompiling;
@@ -3735,8 +3738,10 @@ bool FMaterial::BeginCompileShaderMap(
 
 	STAT(double MaterialCompileTime = 0);
 
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None);
 	TRefCountPtr<FMaterialShaderMap> NewShaderMap = new FMaterialShaderMap();
 	NewShaderMap->SetIsFromMaterialStats(IsUsedForMaterialStats());
+	NewShaderMap->SetTargetIniPlatformName(TargetPlatform ? FName(TargetPlatform->IniPlatformName()) : NAME_None);
 
 	SCOPE_SECONDS_COUNTER(MaterialCompileTime);
 

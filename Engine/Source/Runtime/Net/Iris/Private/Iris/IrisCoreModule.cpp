@@ -43,6 +43,9 @@ private:
 
 	virtual void StartupModule() override
 	{
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+		return;
+#else
 		// Iris requires NetCore
 		FModuleManager::LoadModuleChecked<IModuleInterface>("NetCore");
 
@@ -73,10 +76,14 @@ private:
 		{
 			RepSystemCount += (RepSystem != nullptr ? 1 : 0);
 		}
+#endif
 	}
 
 	virtual void ShutdownModule() override
 	{
+#if defined(UE_COMPILE_IRIS) && !UE_COMPILE_IRIS
+		return;
+#else
 		if (ModulesChangedHandle.IsValid())
 		{
 			FModuleManager::Get().OnModulesChanged().Remove(ModulesChangedHandle);
@@ -94,6 +101,7 @@ private:
 #endif // UE_NET_ENABLE_IRISCREATIONFLOWLOG
 
 		UE_NET_IRIS_SHUTDOWN_LEGACY_PUSH_MODEL();
+#endif
 	}
 
 	virtual bool SupportsDynamicReloading() override

@@ -19,10 +19,9 @@ public class PreLoadScreen : ModuleRules
 				}
 		);
 
-		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
-				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
-			|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS || Target.Platform == UnrealTargetPlatform.Wasm)
-				&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+		bool bUseLeanMobileRuntime = Target.GlobalDefinitions.Contains("UE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1")
+			|| Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
 		PublicDefinitions.Add("UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES=" + (bUseLeanMobileRuntime ? "0" : "1"));
 
 		PrivateDependencyModuleNames.AddRange(

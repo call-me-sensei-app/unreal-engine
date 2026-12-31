@@ -13,6 +13,7 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreMisc.h"
 #include "Misc/Paths.h"
+#include "RenderUtils.h"
 #include "Serialization/MemoryWriter.h"
 #include "ShaderCodeLibrary.h"
 #include "ShaderSerialization.h"
@@ -609,6 +610,7 @@ FGlobalShaderMapId::FGlobalShaderMapId(EShaderPlatform Platform, const ITargetPl
 
 	ShaderPlatform = Platform;
 	IniPlatformName = FName(TargetPlatform->IniPlatformName());
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(IniPlatformName);
 
 	LayoutParams.InitializeForPlatform(TargetPlatform);
 	const EShaderPermutationFlags PermutationFlags = GetShaderPermutationFlags();
@@ -718,6 +720,14 @@ void FGlobalShaderMapId::AppendKeyString(FString& KeyString, const TArray<FShade
 		const FShaderType* ShaderType = FindShaderTypeByName(ShaderTypeDependency.ShaderTypeName);
 		// Add the config define hash, if any defines exist in config
 		FGlobalShaderConfigDefines::AppendKeyString(KeyString, ShaderType->GetFName(), ShaderTypeDependency.PermutationId, IniPlatformName, ShaderPlatform);
+	}
+
+	const uint32 DisabledFeatureMask = !IniPlatformName.IsNone()
+		? GetTargetDisabledShaderFeatureMask(IniPlatformName)
+		: GetTargetDisabledShaderFeatureMask(ShaderPlatform);
+	if (DisabledFeatureMask != 0u)
+	{
+		KeyString.Appendf(TEXT("_DFM%08X_"), DisabledFeatureMask);
 	}
 
 #endif // WITH_EDITOR
@@ -973,6 +983,7 @@ bool FGlobalShaderMap::IsEmpty() const
 bool FGlobalShaderMap::IsComplete(const ITargetPlatform* TargetPlatform) const
 {
 	FGlobalShaderMapId ShaderMapId(Platform, TargetPlatform);
+	UE::ShaderFeatureMask::FScopedTargetIniPlatformName ScopedIniPlatformName(ShaderMapId.GetIniPlatformName());
 	
 	// IsODSCOnly shaders aren't in shader map so don't include when gathering for IsComplete().
 	const EShaderPermutationFlags PermutationFlags = ShaderMapId.GetShaderPermutationFlags() & ~EShaderPermutationFlags::IsODSCOnly;

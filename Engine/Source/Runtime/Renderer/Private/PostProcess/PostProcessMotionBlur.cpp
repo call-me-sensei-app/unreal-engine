@@ -91,6 +91,7 @@ namespace
 		TEXT("Currently causes shimmering on distance planes if disabled"),
 		ECVF_RenderThreadSafe);
 
+#if !defined(UE_COMPILE_MOTION_BLUR) || UE_COMPILE_MOTION_BLUR
 	FMatrix GetPreviousWorldToClipMatrix(const FViewInfo& View)
 	{
 		if (View.Family->EngineShowFlags.CameraInterpolation)
@@ -106,6 +107,7 @@ namespace
 			return View.ViewMatrices.ComputeViewRotationProjectionMatrix();
 		}
 	}
+#endif // !defined(UE_COMPILE_MOTION_BLUR) || UE_COMPILE_MOTION_BLUR
 
 	int32 GetMotionBlurQualityFromCVar()
 	{
@@ -128,6 +130,13 @@ const int32 kMotionBlurComputeTileSizeY = 8;
 
 bool IsMotionBlurEnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::MotionBlur))
+	{
+		return false;
+	}
 	if (View.GetFeatureLevel() < ERHIFeatureLevel::SM5)
 	{
 		return false;
@@ -144,11 +153,20 @@ bool IsMotionBlurEnabled(const FViewInfo& View)
 		&& ViewFamily.bRealtimeUpdate
 		&& MotionBlurQuality > 0
 		&& (CVarAllowMotionBlurInVR->GetInt() != 0 || !GEngine->StereoRenderingDevice.IsValid() || !GEngine->StereoRenderingDevice->IsStereoEnabled());
+#endif
 }
 
 bool IsVisualizeMotionBlurEnabled(const FViewInfo& View)
 {
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+	return false;
+#else
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::MotionBlur))
+	{
+		return false;
+	}
 	return View.Family->EngineShowFlags.VisualizeMotionBlur && View.GetFeatureLevel() >= ERHIFeatureLevel::SM5;
+#endif
 }
 
 bool IsMotionBlurScatterRequired(const FViewInfo& View, const FScreenPassTextureViewport& SceneViewport)
@@ -562,7 +580,13 @@ class FMotionBlurVisualizePS : public FMotionBlurShader
 	END_SHADER_PARAMETER_STRUCT()
 };
 
+// Note: FMotionBlurVelocityFlattenCS is preserved even when UE_COMPILE_MOTION_BLUR=0 because TSR shares it.
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurVelocityFlattenCS,       "/Engine/Private/MotionBlur/MotionBlurVelocityFlatten.usf",    "MainCS", SF_Compute);
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+#pragma push_macro("UE_DISABLE_SHADER_REGISTRATION")
+#undef UE_DISABLE_SHADER_REGISTRATION
+#define UE_DISABLE_SHADER_REGISTRATION 1
+#endif
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurVelocityDilateGatherCS,  "/Engine/Private/MotionBlur/MotionBlurTileGather.usf",         "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurVelocityDilateScatterVS, "/Engine/Private/MotionBlur/MotionBlurTileScatter.usf",        "MainVS", SF_Vertex);
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurVelocityDilateScatterPS, "/Engine/Private/MotionBlur/MotionBlurTileScatter.usf",        "MainPS", SF_Pixel);
@@ -570,6 +594,9 @@ IMPLEMENT_GLOBAL_SHADER(FMotionBlurFilterTileClassifyCS,    "/Engine/Private/Mot
 IMPLEMENT_GLOBAL_SHADER(FSetupMotionBlurFilterCS,           "/Engine/Private/MotionBlur/MotionBlurFilterTileClassify.usf", "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurFilterCS,                "/Engine/Private/MotionBlur/MotionBlurApply.usf",              "MainCS", SF_Compute);
 IMPLEMENT_GLOBAL_SHADER(FMotionBlurVisualizePS,             "/Engine/Private/MotionBlur/MotionBlurVisualize.usf",          "MainPS", SF_Pixel);
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+#pragma pop_macro("UE_DISABLE_SHADER_REGISTRATION")
+#endif
 
 TGlobalResource<FSpriteIndexBuffer<8>> GScatterQuadIndexBuffer;
 
@@ -1176,6 +1203,9 @@ FMotionBlurOutputs AddMotionBlurFilterPass(
 
 FScreenPassTextureSlice AddVisualizeMotionBlurPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FMotionBlurInputs& Inputs)
 {
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+	return Inputs.SceneColor;
+#else
 	check(Inputs.SceneColor.IsValid());
 	check(Inputs.SceneDepth.IsValid());
 	check(Inputs.SceneVelocity.IsValid());
@@ -1330,10 +1360,16 @@ FScreenPassTextureSlice AddVisualizeMotionBlurPass(FRDGBuilder& GraphBuilder, co
 	}
 
 	return FScreenPassTextureSlice::CreateFromScreenPassTexture(GraphBuilder, Output);
+#endif
 }
 
 FMotionBlurOutputs AddMotionBlurPass(FRDGBuilder& GraphBuilder, const FViewInfo& View, const FMotionBlurInputs& Inputs)
 {
+#if defined(UE_COMPILE_MOTION_BLUR) && !UE_COMPILE_MOTION_BLUR
+	FMotionBlurOutputs Outputs;
+	Outputs.FullRes = Inputs.SceneColor;
+	return Outputs;
+#else
 	check(Inputs.SceneColor.IsValid());
 	check(Inputs.SceneDepth.IsValid());
 	check(Inputs.SceneVelocity.IsValid());
@@ -1401,5 +1437,6 @@ FMotionBlurOutputs AddMotionBlurPass(FRDGBuilder& GraphBuilder, const FViewInfo&
 	}
 
 	return Output;
+#endif
 }
 

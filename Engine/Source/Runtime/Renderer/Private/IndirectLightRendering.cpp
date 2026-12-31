@@ -1247,6 +1247,7 @@ void FDeferredShadingSceneRenderer::RenderDiffuseIndirectAndAmbientOcclusion(
 				View.ViewState->LumenPT.SafeRelease();
 			}
 
+#if !defined(UE_COMPILE_MEGALIGHTS) || UE_COMPILE_MEGALIGHTS
 			if (!bMegaLights)
 			{
 				View.ViewState->MegaLights.SafeRelease();
@@ -1265,6 +1266,7 @@ void FDeferredShadingSceneRenderer::RenderDiffuseIndirectAndAmbientOcclusion(
 					View.ViewState->MegaLights.HairStrands.SafeRelease();
 				}
 			}
+#endif
 
 			if (!bLumen && !bMegaLights)
 			{

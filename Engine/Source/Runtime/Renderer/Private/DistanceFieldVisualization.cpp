@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "DistanceFieldAmbientOcclusion.h"
+#include "ShaderFeatureMask.h"
 #include "DeferredShadingRenderer.h"
 #include "PostProcess/PostProcessing.h"
 #include "PostProcess/SceneFilterRendering.h"
@@ -112,7 +113,8 @@ void FSceneRenderer::RenderMeshDistanceFieldVisualization(FRDGBuilder& GraphBuil
 
 	// Same condition as the shaders of this pass (object culling, visualization, upsample): a mobile platform with distance
 	// fields but without mobile DFAO does not compile them.
-	if (!ShouldCompileDistanceFieldAOShaders(ShaderPlatform)
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DebugVisualize)
+		|| !ShouldCompileDistanceFieldAOShaders(ShaderPlatform)
 		|| !(bVisualizeGlobalDistanceField || bVisualizeMeshDistanceFields))
 	{
 		return;
@@ -173,7 +175,7 @@ void FSceneRenderer::RenderMeshDistanceFieldVisualization(FRDGBuilder& GraphBuil
 		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FUseGlobalDistanceFieldDim>(bVisualizeGlobalDistanceField);
 		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FMonochromeVisualizationDim>(GDistanceFieldsVisualizeMonochrome != 0);
 		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FCoverageBasedExpand>(IsLumenEnabled(View));
-		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FSimpleCoverageBasedExpand>(IsLumenEnabled(View) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand());
+		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FSimpleCoverageBasedExpand>(IsLumenEnabled(View) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(View.GetShaderPlatform()));
 		extern int32 GDistanceFieldOffsetDataStructure;
 		PermutationVector.Set<FVisualizeMeshDistanceFieldCS::FOffsetDataStructure>(GDistanceFieldOffsetDataStructure);
 

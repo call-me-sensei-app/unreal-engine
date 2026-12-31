@@ -493,7 +493,7 @@ void FilterScreenProbes(
 		FScreenProbeCompositeTracesWithScatterCS::FPermutationDomain PermutationVector;
 		PermutationVector.Set< FScreenProbeCompositeTracesWithScatterCS::FThreadGroupSize >(CompositeScatterThreadGroupSize);
 		PermutationVector.Set< FScreenProbeCompositeTracesWithScatterCS::FStructuredImportanceSampling >(LumenScreenProbeGather::UseImportanceSampling(View));
-		PermutationVector.Set< FScreenProbeCompositeTracesWithScatterCS::FScreenProbeExtraAO >(LumenScreenProbeGather::UseScreenProbeExtraAO());
+		PermutationVector.Set< FScreenProbeCompositeTracesWithScatterCS::FScreenProbeExtraAO >(LumenScreenProbeGather::UseScreenProbeExtraAO(View.GetShaderPlatform()));
 		auto ComputeShader = View.ShaderMap->GetShader<FScreenProbeCompositeTracesWithScatterCS>(PermutationVector);
 
 		FComputeShaderUtils::AddPass(
@@ -619,7 +619,7 @@ void FilterScreenProbes(
 			PassParameters->SpatialFilterPassIndex = PassIndex;
 
 			FScreenProbeFilterGatherTracesCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FScreenProbeFilterGatherTracesCS::FScreenProbeExtraAO>(LumenScreenProbeGather::UseScreenProbeExtraAO());
+			PermutationVector.Set<FScreenProbeFilterGatherTracesCS::FScreenProbeExtraAO>(LumenScreenProbeGather::UseScreenProbeExtraAO(View.GetShaderPlatform()));
 			PermutationVector.Set<FScreenProbeFilterGatherTracesCS::FScreenProbeDisocclusion>(LumenScreenProbeGather::UseDisocclusionSpatialFilter());
 			auto ComputeShader = View.ShaderMap->GetShader<FScreenProbeFilterGatherTracesCS>(PermutationVector);
 
@@ -653,7 +653,7 @@ void FilterScreenProbes(
 	FRDGTextureRef ScreenProbeRadianceSHDirectional = nullptr;
 	FRDGTextureRef ScreenProbeIrradianceWithBorder = nullptr;
 
-	const EScreenProbeIrradianceFormat ScreenProbeIrradianceFormat = LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity);
+	const EScreenProbeIrradianceFormat ScreenProbeIrradianceFormat = LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, View.GetShaderPlatform());
 	if (ScreenProbeIrradianceFormat == EScreenProbeIrradianceFormat::SH3)
 	{
 		FRDGTextureDesc ScreenProbeRadianceSHAmbientDesc(FRDGTextureDesc::Create2D(ScreenProbeParameters.ScreenProbeAtlasBufferSize, LightingDataFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV));
@@ -672,7 +672,7 @@ void FilterScreenProbes(
 
 	FRDGTextureRef ScreenProbeExtraAOWithBorder = nullptr;
 
-	if (LumenScreenProbeGather::UseScreenProbeExtraAO())
+	if (LumenScreenProbeGather::UseScreenProbeExtraAO(View.GetShaderPlatform()))
 	{
 		const FIntPoint ScreenProbeExtraAOWithBorderBufferSize(ScreenProbeParameters.ScreenProbeAtlasBufferSize.X * LumenScreenProbeGather::IrradianceProbeWithBorderRes, ScreenProbeParameters.ScreenProbeAtlasBufferSize.Y * LumenScreenProbeGather::IrradianceProbeWithBorderRes);
 		FRDGTextureDesc ScreenProbeExtraAOWithBorderDesc(FRDGTextureDesc::Create2D(ScreenProbeExtraAOWithBorderBufferSize, PF_R8, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV));

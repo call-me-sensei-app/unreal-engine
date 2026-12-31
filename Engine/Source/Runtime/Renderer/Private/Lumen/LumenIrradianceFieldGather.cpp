@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "SceneUtils.h"
+#include "ShaderFeatureMask.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
 #include "PixelShaderUtils.h"
@@ -519,7 +520,9 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 				ComputePassFlags);
 		});
 
-	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread() && bTranslucencyVolumeShareRadianceCacheWithOpaque)
+	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread()
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::TranslucencyVolume)
+		&& bTranslucencyVolumeShareRadianceCacheWithOpaque)
 	{
 		const FLumenTranslucencyLightingVolumeParameters VolumeParameters = GetTranslucencyLightingVolumeParameters(GraphBuilder, View);
 
@@ -622,11 +625,11 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		View.GetOwnLumenTranslucencyGIVolume().RadianceCacheInterpolationParameters.RadianceCacheInputs.InvClipmapFadeSize = 1.0f / FMath::Clamp(GLumenTranslucencyVolumeRadianceCacheClipmapFadeSize, .001f, 16.0f);
 	}
 
-	if (LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity))
+	if (LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, View.GetShaderPlatform()))
 	{
 		FVector2f MaxScreenTraceFraction = FVector2f(GLumenIrradianceFieldShortRangeAORadius * 2.0f) / FVector2f(View.ViewRect.Size());
 		FBlueNoise BlueNoise = GetBlueNoiseGlobalParameters();
-		const uint32 DownsampleFactor = LumenShortRangeAO::GetRequestedDownsampleFactor();
+		const uint32 DownsampleFactor = LumenShortRangeAO::GetRequestedDownsampleFactor(View.GetShaderPlatform());
 		ScreenSpaceBentNormalParameters = ComputeScreenSpaceShortRangeAO(GraphBuilder, Scene, View, FrameTemporaries, SceneTextures, LightingChannelsTexture, BlueNoise, MaxScreenTraceFraction, DownsampleFactor, 1.0f, ComputePassFlags);
 	}
 

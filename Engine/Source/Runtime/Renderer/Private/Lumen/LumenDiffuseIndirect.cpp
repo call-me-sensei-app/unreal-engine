@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "SceneUtils.h"
+#include "ShaderFeatureMask.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
 #include "PixelShaderUtils.h"
@@ -215,9 +216,18 @@ bool Lumen::UseGlobalSDFTracing(const FEngineShowFlags& EngineShowFlags)
 	return EngineShowFlags.LumenGlobalTraces;
 }
 
+bool Lumen::UseGlobalSDFSimpleCoverageBasedExpand(EShaderPlatform ShaderPlatform)
+{
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+	{
+		return false;
+	}
+	return GLumenSceneGlobalSDFSimpleCoverageBasedExpand != 0;
+}
+
 bool Lumen::UseGlobalSDFSimpleCoverageBasedExpand()
 {
-	return GLumenSceneGlobalSDFSimpleCoverageBasedExpand != 0;
+	return UseGlobalSDFSimpleCoverageBasedExpand(GMaxRHIShaderPlatform);
 }
 
 bool Lumen::IsUsingGlobalSDF(const FSceneViewFamily& ViewFamily)
@@ -304,7 +314,7 @@ bool ShouldRenderLumenDirectLighting(const FScene* Scene, const FSceneView& View
 {
 	return ShouldRenderLumenDiffuseGI(Scene, View)
 		&& GLumenGatherCvars.DirectLighting
-		&& !Lumen::UseIrradianceFieldGather();
+		&& !Lumen::UseIrradianceFieldGather(View.GetShaderPlatform());
 }
 
 bool ShouldRenderAOWithLumenGI()

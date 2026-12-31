@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "IndirectLightRendering.h"
+#include "ShaderFeatureMask.h"
 #include "CoreMinimal.h"
 #include "AmbientLightingVolumeRendering.h"
 #include "AmbientCubemapParameters.h"
@@ -214,7 +215,32 @@ class FDiffuseIndirectCompositePS : public FGlobalShader
 		// Build Substrate tile permutation only for Lumen
 		if (PermutationVector.Get<Substrate::FSubstrateTileType>() != ESubstrateTileType::EComplex)
 		{
-			return Substrate::IsSubstrateEnabled() && PermutationVector.Get<FApplyDiffuseIndirectDim>() == 2;
+			if (!Substrate::IsSubstrateEnabled() || PermutationVector.Get<FApplyDiffuseIndirectDim>() != 2)
+			{
+				return false;
+			}
+		}
+
+		if (PermutationVector.Get<FScreenSpaceReflectionTiledComposition>() && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::SSR))
+		{
+			return false;
+		}
+
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			if (PermutationVector.Get<FUpscaleLumenGIDim>() || PermutationVector.Get<FShortRangeGI>())
+			{
+				return false;
+			}
+			const int32 BentNormalMode = PermutationVector.Get<FScreenBentNormalMode>();
+			if (BentNormalMode != 0 && BentNormalMode != 2)
+			{
+				return false;
+			}
+			if (PermutationVector.Get<FHairComplexTransmittance>() && !IsHairStrandsSupported(EHairStrandsShaderType::All, Parameters.Platform) && !IsHairComplexTransmittanceEnabled(Parameters.Platform))
+			{
+				return false;
+			}
 		}
 
 		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
@@ -225,13 +251,16 @@ class FDiffuseIndirectCompositePS : public FGlobalShader
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
 		// Other final gathers should upscale in their temporal filter
-		if (PermutationVector.Get<FUpscaleLumenGIDim>() && !Lumen::UseIrradianceFieldGather())
+		if (PermutationVector.Get<FUpscaleLumenGIDim>() && !Lumen::UseIrradianceFieldGather(Parameters.Platform))
 		{
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
 
 		extern int32 GLumenShortRangeGlobalIllumination;
-		if (PermutationVector.Get<FShortRangeGI>() != (GLumenShortRangeGlobalIllumination != 0))
+		const bool bDisableShortRangeGI = IsShaderFeatureDisabledForTarget(
+			Parameters.Platform,
+			UE::ShaderFeatureMask::LumenLeanPermutations | UE::ShaderFeatureMask::LumenShortRangeAO);
+		if (PermutationVector.Get<FShortRangeGI>() != (!bDisableShortRangeGI && GLumenShortRangeGlobalIllumination != 0))
 		{
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
@@ -482,6 +511,30 @@ class FReflectionEnvironmentSkyLightingPS : public FGlobalShader
 
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		if (!Substrate::ShouldCompileSubstrateTileTypePermutations(PermutationVector.Get<Substrate::FSubstrateTileType>(), Parameters.Platform))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FReflectionSourceType>() == EReflectionSourceType::TiledScreenSpaceReflection
+			&& IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::SSR))
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FReflectionSourceType>() == EReflectionSourceType::LumenStandalone
+			&& IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenReflections))
+		{
+			return false;
+		}
+		if ((PermutationVector.Get<FDFAOIndirectOcclusion>() || PermutationVector.Get<FSkyShadowing>())
+			&& IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DistanceFieldShadows))
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FHairComplexTransmittance>()
+			&& (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DeferredLightLeanPermutations)
+				|| (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations)
+					&& !IsHairStrandsSupported(EHairStrandsShaderType::All, Parameters.Platform)
+					&& !IsHairComplexTransmittanceEnabled(Parameters.Platform))))
 		{
 			return false;
 		}
@@ -1579,7 +1632,10 @@ void FDeferredShadingSceneRenderer::RenderDiffuseIndirectAndAmbientOcclusion(
 			PermutationVector.Set<FDiffuseIndirectCompositePS::FEnableDualSrcBlending>(!bEnableCopyPass);
 			PermutationVector.Set<FDiffuseIndirectCompositePS::FScreenSpaceReflectionTiledComposition>(bRunSSRTiledComposite);
 			
-			const bool bNeedHairComplexTransmittance = View.HairCardsMeshElements.Num() > 0 || IsHairComplexTransmittanceEnabled(View.GetShaderPlatform());
+			const bool bDisableLeanHair = IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations)
+				&& !IsHairStrandsSupported(EHairStrandsShaderType::All, View.GetShaderPlatform())
+				&& !IsHairComplexTransmittanceEnabled(View.GetShaderPlatform());
+			const bool bNeedHairComplexTransmittance = !bDisableLeanHair && (View.HairCardsMeshElements.Num() > 0 || IsHairComplexTransmittanceEnabled(View.GetShaderPlatform()));
 			PermutationVector.Set<FDiffuseIndirectCompositePS::FHairComplexTransmittance>(bNeedHairComplexTransmittance);
 
 			TShaderMapRef<FDiffuseIndirectCompositePS> PixelShader(View.ShaderMap, PermutationVector);
@@ -2036,11 +2092,16 @@ static void AddSkyReflectionPass(
 
 	// Bind hair data
 	const bool bCheckerboardSubsurfaceRendering = IsSubsurfaceCheckerboardFormat(SceneColorTexture.Target->Desc.Format, View);
-	const bool bNeedHairComplexTransmittance = View.HairCardsMeshElements.Num() > 0	|| IsHairComplexTransmittanceEnabled(View.GetShaderPlatform());
+	const bool bDisableSkyHair = IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DeferredLightLeanPermutations)
+		|| (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations)
+			&& !IsHairStrandsSupported(EHairStrandsShaderType::All, View.GetShaderPlatform())
+			&& !IsHairComplexTransmittanceEnabled(View.GetShaderPlatform()));
+	const bool bNeedHairComplexTransmittance = !bDisableSkyHair && (View.HairCardsMeshElements.Num() > 0 || IsHairComplexTransmittanceEnabled(View.GetShaderPlatform()));
+	const bool bDisableDFAO = IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DistanceFieldShadows);
 
 	auto PermutationVector = FReflectionEnvironmentSkyLightingPS::BuildPermutationVector(
-		View, bHasBoxCaptures, bHasSphereCaptures, DynamicBentNormalAO != 0.0f,
-		bSkyLight, bDynamicSkyLight, bApplySkyShadowing,
+		View, bHasBoxCaptures, bHasSphereCaptures, !bDisableDFAO && DynamicBentNormalAO != 0.0f,
+		bSkyLight, bDynamicSkyLight, !bDisableDFAO && bApplySkyShadowing,
 		bLumenStandaloneReflections, bIsTiledSSR, bNeedHairComplexTransmittance,
 		SubstrateTileMaterialType);
 

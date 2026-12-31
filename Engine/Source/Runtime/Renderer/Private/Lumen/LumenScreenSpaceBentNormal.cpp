@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenScreenProbeGather.h"
+#include "ShaderFeatureMask.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
@@ -183,46 +184,84 @@ FAutoConsoleVariableRef CVarLumenShortRangeAOAllowAsyncCompute(
 
 namespace LumenShortRangeAO
 {
+	bool ShouldApplyDuringIntegration(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return false;
+		}
+		return CVarLumenShortRangeAOApplyDuringIntegration.GetValueOnAnyThread() != 0;
+	}
+
 	bool ShouldApplyDuringIntegration()
 	{
-		return CVarLumenShortRangeAOApplyDuringIntegration.GetValueOnAnyThread() != 0;
+		return ShouldApplyDuringIntegration(GMaxRHIShaderPlatform);
+	}
+
+	bool UseBentNormal(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return true;
+		}
+		return CVarLumenShortRangeAOBentNormal.GetValueOnAnyThread() != 0;
 	}
 
 	bool UseBentNormal()
 	{
-		return CVarLumenShortRangeAOBentNormal.GetValueOnAnyThread() != 0;
+		return UseBentNormal(GMaxRHIShaderPlatform);
+	}
+
+	bool UseHZB(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return true;
+		}
+		return CVarLumenShortRangeAOScreenSpaceHorizonSearchHZB.GetValueOnAnyThread() != 0;
 	}
 
 	bool UseHZB()
 	{
-		return CVarLumenShortRangeAOScreenSpaceHorizonSearchHZB.GetValueOnAnyThread() != 0;
+		return UseHZB(GMaxRHIShaderPlatform);
+	}
+
+	EPixelFormat GetTextureFormat(EShaderPlatform ShaderPlatform)
+	{
+		return LumenShortRangeAO::UseBentNormal(ShaderPlatform) ? PF_R32_UINT : PF_R8;
 	}
 
 	EPixelFormat GetTextureFormat()
 	{
-		return LumenShortRangeAO::UseBentNormal() ? PF_R32_UINT : PF_R8;
+		return GetTextureFormat(GMaxRHIShaderPlatform);
 	}
 
-	uint32 GetRequestedDownsampleFactor()
+	uint32 GetRequestedDownsampleFactor(EShaderPlatform ShaderPlatform)
 	{
 		// Full resolution in the reduced web shader set (FScreenSpaceShortRangeAOCS::ShouldCompilePermutation)
-		if (IsWebReducedGlobalShaderPlatform(GMaxRHIShaderPlatform))
+		if (IsWebReducedGlobalShaderPlatform(ShaderPlatform)
+			|| IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
 		{
 			return 1;
 		}
 		return FMath::Clamp(CVarLumenShortRangeAODownsampleFactor.GetValueOnAnyThread(), 1, 2);
 	}
 
-	uint32 GetDownsampleFactor()
+	uint32 GetRequestedDownsampleFactor()
 	{
-		uint32 DownsampleFactor = GetRequestedDownsampleFactor();
+		return GetRequestedDownsampleFactor(GMaxRHIShaderPlatform);
+	}
 
-		if (ShouldApplyDuringIntegration() && LumenScreenProbeGather::GetRequestedIntegrateDownsampleFactor() != DownsampleFactor)
+	uint32 GetDownsampleFactor(EShaderPlatform ShaderPlatform)
+	{
+		uint32 DownsampleFactor = GetRequestedDownsampleFactor(ShaderPlatform);
+
+		if (ShouldApplyDuringIntegration(ShaderPlatform) && LumenScreenProbeGather::GetRequestedIntegrateDownsampleFactor(ShaderPlatform) != DownsampleFactor)
 		{
 			return 1;
 		}
 		
-		if (!ShouldApplyDuringIntegration() && !UseTemporal())
+		if (!ShouldApplyDuringIntegration(ShaderPlatform) && !UseTemporal(ShaderPlatform))
 		{
 			return 1;
 		}
@@ -230,14 +269,38 @@ namespace LumenShortRangeAO
 		return DownsampleFactor;
 	}
 
+	uint32 GetDownsampleFactor()
+	{
+		return GetDownsampleFactor(GMaxRHIShaderPlatform);
+	}
+
+	int32 GetSliceCount(EShaderPlatform ShaderPlatform)
+	{
+		const int32 SliceCount = CVarLumenShortRangeAOSliceCount.GetValueOnAnyThread();
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return FMath::Max(SliceCount, 2);
+		}
+		return SliceCount;
+	}
+
 	int32 GetSliceCount()
 	{
-		return CVarLumenShortRangeAOSliceCount.GetValueOnAnyThread();
+		return GetSliceCount(GMaxRHIShaderPlatform);
+	}
+
+	bool UseTemporal(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return true;
+		}
+		return CVarLumenShortRangeAOTemporal.GetValueOnAnyThread() != 0;
 	}
 
 	bool UseTemporal()
 	{
-		return CVarLumenShortRangeAOTemporal.GetValueOnAnyThread() != 0;
+		return UseTemporal(GMaxRHIShaderPlatform);
 	}
 
 	float GetTemporalNeighborhoodClampScale()
@@ -343,6 +406,22 @@ class FScreenSpaceShortRangeAOCS : public FGlobalShader
 			return false;
 		}
 
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			if (!PermutationVector.Get<FHorizonSearch>()
+				|| PermutationVector.Get<FHorizonSearchVisibilityBitmask>()
+				|| !PermutationVector.Get<FHorizonSearchHZB>()
+				|| PermutationVector.Get<FHorizonSearchSingleSlice>()
+				|| PermutationVector.Get<FShortRangeGI>()
+				|| PermutationVector.Get<FHairStrandsScreen>()
+				|| PermutationVector.Get<FHairStrandsVoxel>()
+				|| !PermutationVector.Get<FOutputBentNormal>()
+				|| PermutationVector.Get<FDownsampleFactor>() != 1)
+			{
+				return false;
+			}
+		}
+
 		return DoesPlatformSupportLumenGI(Parameters.Platform);
 	}
 	
@@ -350,16 +429,17 @@ class FScreenSpaceShortRangeAOCS : public FGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 				
-		const bool bHorizonSearchHZB = LumenShortRangeAO::UseHZB();
-		const bool bVisibilityBitmask = GLumenShortRangeAOScreenSpaceHorizonSearchVisibilityBitmask != 0;
-		const bool bShortRangeGI = GLumenShortRangeGlobalIllumination != 0;
-		const bool bHorizonSearch = GLumenShortRangeAOScreenSpaceHorizonSearch == 1 || bShortRangeGI;
-		const bool bSingleSlice = bHorizonSearch && LumenShortRangeAO::GetSliceCount() == 1;
-		const bool bUseBentNormal = LumenShortRangeAO::UseBentNormal() ? 1 : 0;
-		const int32 DownsampleFactor = LumenShortRangeAO::GetDownsampleFactor();
+		const bool bLeanLumenPrecache = IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations);
+		const bool bHorizonSearchHZB = LumenShortRangeAO::UseHZB(Parameters.Platform);
+		const bool bVisibilityBitmask = !bLeanLumenPrecache && GLumenShortRangeAOScreenSpaceHorizonSearchVisibilityBitmask != 0;
+		const bool bShortRangeGI = !bLeanLumenPrecache && GLumenShortRangeGlobalIllumination != 0;
+		const bool bHorizonSearch = bLeanLumenPrecache || GLumenShortRangeAOScreenSpaceHorizonSearch == 1 || bShortRangeGI;
+		const bool bSingleSlice = !bLeanLumenPrecache && bHorizonSearch && LumenShortRangeAO::GetSliceCount(Parameters.Platform) == 1;
+		const bool bUseBentNormal = LumenShortRangeAO::UseBentNormal(Parameters.Platform) ? 1 : 0;
+		const int32 DownsampleFactor = LumenShortRangeAO::GetDownsampleFactor(Parameters.Platform);
 
-		const bool bCanUseTraceHairVoxel = GLumenShortRangeAOHairStrandsVoxelTrace > 0;
-		const bool bCanUseTraceHairScreen = GLumenShortRangeAOHairStrandsScreenTrace > 0;
+		const bool bCanUseTraceHairVoxel = !bLeanLumenPrecache && GLumenShortRangeAOHairStrandsVoxelTrace > 0;
+		const bool bCanUseTraceHairScreen = !bLeanLumenPrecache && GLumenShortRangeAOHairStrandsScreenTrace > 0;
 		
 		if (PermutationVector.Get<FHorizonSearch>() != bHorizonSearch)
 		{
@@ -468,11 +548,13 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 	OutParameters.ShortRangeAOViewMin = ShortRangeAOViewMin;
 	OutParameters.ShortRangeAOViewSize = ShortRangeAOViewSize;
 
+	const EShaderPlatform ViewShaderPlatform = View.GetShaderPlatform();
 	FRDGTextureRef ShortRangeAO = GraphBuilder.CreateTexture(
-		FRDGTextureDesc::Create2DArray(ShortRangeAOBufferSize, LumenShortRangeAO::GetTextureFormat(), FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount),
+		FRDGTextureDesc::Create2DArray(ShortRangeAOBufferSize, LumenShortRangeAO::GetTextureFormat(ViewShaderPlatform), FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount),
 		TEXT("Lumen.ScreenProbeGather.ShortRangeAO"));
 
-	const bool bShortRangeGI = GLumenShortRangeGlobalIllumination != 0;
+	const bool bLeanLumen = IsShaderFeatureDisabledForTarget(ViewShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations);
+	const bool bShortRangeGI = !bLeanLumen && GLumenShortRangeGlobalIllumination != 0;
 	FRDGTextureRef ShortRangeGI = bShortRangeGI
 		? GraphBuilder.CreateTexture(
 			FRDGTextureDesc::Create2DArray(ShortRangeAOBufferSize, PF_FloatRGB, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount),
@@ -507,8 +589,8 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 	}
 	else
 	{
-		const bool bNeedTraceHairVoxel = HairStrands::HasViewHairStrandsVoxelData(View) && GLumenShortRangeAOHairStrandsVoxelTrace > 0;
-		const bool bNeedTraceHairScreen = HairStrands::HasViewHairStrandsData(View) && GLumenShortRangeAOHairStrandsScreenTrace > 0;
+		const bool bNeedTraceHairVoxel = !bLeanLumen && HairStrands::HasViewHairStrandsVoxelData(View) && GLumenShortRangeAOHairStrandsVoxelTrace > 0;
+		const bool bNeedTraceHairScreen = !bLeanLumen && HairStrands::HasViewHairStrandsData(View) && GLumenShortRangeAOHairStrandsScreenTrace > 0;
 		const bool bUseHardwareRayTracing = Lumen::UseHardwareRayTracing(*View.Family);
 		
 		auto ScreenSpaceShortRangeAO = [&](bool bOverflow)
@@ -553,16 +635,16 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 				PassParameters->HairStrandsVoxel = HairStrands::BindHairStrandsVoxelUniformParameters(View);
 			}
 
-			PassParameters->SliceCount = LumenShortRangeAO::GetSliceCount();
+			PassParameters->SliceCount = LumenShortRangeAO::GetSliceCount(ViewShaderPlatform);
 			PassParameters->StepsPerSliceForAO = GLumenShortRangeAOStepsPerSlice;
 			PassParameters->StepsPerSliceForGI = FMath::CeilToFloat(PassParameters->StepsPerSliceForAO * sqrt(PassParameters->MaxScreenFractionForGI / PassParameters->MaxScreenFractionForAO.X));
 			PassParameters->ForegroundSampleRejectDistanceFraction = GLumenShortRangeAOForegroundSampleRejectDistanceFraction;
 			PassParameters->ForegroundSampleRejectPower = FMath::Clamp<float>(GLumenShortRangeAOForegroundSampleRejectPower, .1f, 10.0f);
 
-			const bool bHorizonSearch = GLumenShortRangeAOScreenSpaceHorizonSearch == 1 || bShortRangeGI;
-			const bool bVisibilityBitmask = GLumenShortRangeAOScreenSpaceHorizonSearchVisibilityBitmask != 0;
-			const bool bHorizonSearchHZB = LumenShortRangeAO::UseHZB();
-			const bool bSingleSlice = PassParameters->SliceCount == 1;
+			const bool bHorizonSearch = bLeanLumen || GLumenShortRangeAOScreenSpaceHorizonSearch == 1 || bShortRangeGI;
+			const bool bVisibilityBitmask = !bLeanLumen && GLumenShortRangeAOScreenSpaceHorizonSearchVisibilityBitmask != 0;
+			const bool bHorizonSearchHZB = LumenShortRangeAO::UseHZB(ViewShaderPlatform);
+			const bool bSingleSlice = !bLeanLumen && PassParameters->SliceCount == 1;
 
 			FVector4f ScreenPosToDepthUVScaleBias = View.CachedViewUniformShaderParameters->ScreenPositionScaleBias;
 			FVector4f DepthUVToViewSpaceScaleBias = View.CachedViewUniformShaderParameters->ScreenToViewSpace;
@@ -597,7 +679,7 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FOverflow>(bOverflow);
 			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FHairStrandsScreen>(bNeedTraceHairScreen);
 			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FHairStrandsVoxel>(bNeedTraceHairVoxel);
-			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FOutputBentNormal>(LumenShortRangeAO::UseBentNormal() ? 1 : 0);
+			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FOutputBentNormal>(LumenShortRangeAO::UseBentNormal(ViewShaderPlatform) ? 1 : 0);
 			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FDownsampleFactor>(DownsampleFactor);
 			PermutationVector.Set<FScreenSpaceShortRangeAOCS::FUseDistanceFieldRepresentationBit>(Lumen::IsUsingDistanceFieldRepresentationBit(View));
 			PermutationVector = FScreenSpaceShortRangeAOCS::RemapPermutation(PermutationVector, View.GetShaderPlatform());
@@ -621,7 +703,7 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 
 				FComputeShaderUtils::AddPass(
 					GraphBuilder,
-					RDG_EVENT_NAME("ShortRange%s_ScreenSpace%s(Rays=%u, Steps=%u, DownsampleFactor:%d, BentNormal:%d)", bShortRangeGI ? TEXT("GI") : TEXT("AO"), (bHorizonSearch ? (bVisibilityBitmask ? TEXT("_VisibilityBitmask") : TEXT("_HorizonSearch")) : TEXT("_StochasticHemisphere")), bHorizonSearch ? (uint32)PassParameters->SliceCount : NumPixelRays, bHorizonSearch ? (bShortRangeGI ? (uint32)PassParameters->StepsPerSliceForGI : (uint32)PassParameters->StepsPerSliceForAO) : 4, DownsampleFactor, LumenShortRangeAO::UseBentNormal()),
+					RDG_EVENT_NAME("ShortRange%s_ScreenSpace%s(Rays=%u, Steps=%u, DownsampleFactor:%d, BentNormal:%d)", bShortRangeGI ? TEXT("GI") : TEXT("AO"), (bHorizonSearch ? (bVisibilityBitmask ? TEXT("_VisibilityBitmask") : TEXT("_HorizonSearch")) : TEXT("_StochasticHemisphere")), bHorizonSearch ? (uint32)PassParameters->SliceCount : NumPixelRays, bHorizonSearch ? (bShortRangeGI ? (uint32)PassParameters->StepsPerSliceForGI : (uint32)PassParameters->StepsPerSliceForAO) : 4, DownsampleFactor, LumenShortRangeAO::UseBentNormal(ViewShaderPlatform)),
 					ComputePassFlags,
 					ComputeShader,
 					PassParameters,
@@ -638,7 +720,7 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 
 	OutParameters.ShortRangeAOTexture = ShortRangeAO;
 	OutParameters.ShortRangeGITexture = bShortRangeGI ? ShortRangeGI : nullptr;
-	OutParameters.ShortRangeAOMode = LumenShortRangeAO::UseBentNormal() ? 2 : 1;
+	OutParameters.ShortRangeAOMode = LumenShortRangeAO::UseBentNormal(ViewShaderPlatform) ? 2 : 1;
 	OutParameters.ShortRangeAODownsampleFactor = DownsampleFactor;
 	return OutParameters;
 }

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenHeightfields.h"
+#include "ShaderFeatureMask.h"
 #include "Lumen/Lumen.h"
 #include "HAL/IConsoleManager.h"
 #include "ComponentRecreateRenderStateContext.h"
@@ -30,16 +31,25 @@ static TAutoConsoleVariable<float> CVarLumenSceneHeightfieldReceiverBias(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
-bool Lumen::UseHeightfieldTracingForVoxelLighting(const FLumenSceneData& LumenSceneData)
+bool Lumen::UseHeightfieldTracingForVoxelLighting(const FLumenSceneData& LumenSceneData, EShaderPlatform ShaderPlatform)
 {
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::Landscape | UE::ShaderFeatureMask::LumenLeanPermutations))
+	{
+		return false;
+	}
 	bool bHeightfieldEnabled = CVarLumenSceneHeightfieldTracing.GetValueOnRenderThread() != 0;
 	bool bHasHeightfields = LumenSceneData.Heightfields.Num() > 0;
 	return bHeightfieldEnabled && bHasHeightfields;
 }
 
+bool Lumen::UseHeightfieldTracingForVoxelLighting(const FLumenSceneData& LumenSceneData)
+{
+	return UseHeightfieldTracingForVoxelLighting(LumenSceneData, GMaxRHIShaderPlatform);
+}
+
 bool Lumen::UseHeightfieldTracing(const FSceneViewFamily& ViewFamily, const FLumenSceneData& LumenSceneData)
 {
-	return UseHeightfieldTracingForVoxelLighting(LumenSceneData)
+	return UseHeightfieldTracingForVoxelLighting(LumenSceneData, ViewFamily.GetShaderPlatform())
 		&& Lumen::UseMeshSDFTracing(ViewFamily.EngineShowFlags)
 		&& ViewFamily.EngineShowFlags.LumenDetailTraces;
 }

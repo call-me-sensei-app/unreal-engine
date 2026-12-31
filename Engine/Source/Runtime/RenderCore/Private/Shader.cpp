@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "Shader.h"
+#include "ShaderFeatureMask.h"
 #include "Misc/CoreMisc.h"
 #include "Misc/StringBuilder.h"
 #include "VertexFactory.h"
@@ -684,6 +685,7 @@ static bool IsGlobalShaderDisabledByFeatureMask(FName TypeName, uint32 DisabledM
 		static const TSet<FName> VolumetricCloudShaders =
 		{
 			TEXT("FDrawDebugCloudShadowCS"), TEXT("FCloudShadowFilterCS"), TEXT("FCloudShadowTemporalProcessCS"),
+			TEXT("FReconstructVolumetricRenderTargetPS"), TEXT("FComposeVolumetricRTOverScenePS"),
 		};
 		if (VolumetricCloudShaders.Contains(TypeName))
 		{
@@ -747,6 +749,213 @@ static bool IsGlobalShaderDisabledByFeatureMask(FName TypeName, uint32 DisabledM
 			TEXT("FScreenSpaceReflectionsStencilPS"),
 		};
 		if (SSRShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::InlineLocalShadows) != 0u)
+	{
+		static const FName DeferredLightInlineShadowName(TEXT("FDeferredLightInlineShadowPS"));
+		if (TypeName == DeferredLightInlineShadowName)
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::LumenReflections) != 0u)
+	{
+		static const TSet<FName> LumenReflectionShaders =
+		{
+			TEXT("FInitReflectionIndirectArgsCS"), TEXT("FReflectionTileClassificationBuildListsCS"),
+			TEXT("FReflectionClearNeighborTileCS"), TEXT("FReflectionGenerateRaysCS"),
+			TEXT("FReflectionClearUnusedTraceTileDataCS"), TEXT("FLumenReflectionResolveCS"),
+			TEXT("FLumenReflectionDenoiserTemporalCS"), TEXT("FLumenReflectionDenoiserClearCS"),
+			TEXT("FLumenFinalizeBackgroundVisibilityCS"), TEXT("FLumenCopyFinalizedBackgroundVisibilityPS"),
+			TEXT("FLumenReflectionDenoiserSpatialCS"),
+			TEXT("FReflectionClearTracesCS"), TEXT("FReflectionTraceScreenTexturesCS"),
+			TEXT("FSetupCompactionIndirectArgsCS"), TEXT("FReflectionCompactTracesCS"),
+			TEXT("FReflectionSortTracesByMaterialCS"), TEXT("FSetupReflectionCompactedTracesIndirectArgsCS"),
+			TEXT("FReflectionTraceMeshSDFsCS"), TEXT("FReflectionTraceVoxelsCS"),
+			TEXT("FVisualizeReflectionTracesCS"),
+			TEXT("FLumenReflectionHardwareRayTracingCS"), TEXT("FLumenReflectionHardwareRayTracingRGS"),
+			TEXT("FLumenReflectionHardwareRayTracingIndirectArgsCS"),
+		};
+		if (LumenReflectionShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::LumenShortRangeAO) != 0u)
+	{
+		static const FName ScreenSpaceShortRangeAOName(TEXT("FScreenSpaceShortRangeAOCS"));
+		if (TypeName == ScreenSpaceShortRangeAOName)
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::LumenLeanPermutations) != 0u)
+	{
+		// ScreenProbeGather is forced active; IrradianceFieldGather and ReSTIRGather shaders are unused.
+		static const TSet<FName> UnusedLumenFinalGatherShaders =
+		{
+			TEXT("FMarkProbesUsedByGBufferCS"), TEXT("FInterpolateIrradianceProbesToPixelsCS"),
+			TEXT("FLumenValidateReservoirsCS"), TEXT("FLumenValidateReservoirsRGS"),
+			TEXT("FLumenInitialSamplingCS"), TEXT("FLumenInitialSamplingRGS"),
+			TEXT("FTemporalResamplingCS"), TEXT("FClearTemporalHistoryCS"),
+			TEXT("FSpatialResamplingCS"), TEXT("FUpsampleAndIntegrateCS"),
+			TEXT("FTemporalAccumulationCS"), TEXT("FBilateralFilterCS"),
+		};
+		if (UnusedLumenFinalGatherShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::GpuAnimSequenceProvider) != 0u)
+	{
+		static const TSet<FName> GpuAnimSequenceShaders =
+		{
+			TEXT("FEvaluateConcatenateScatterCS"), TEXT("FApplyPerSequenceBoundsCS"),
+			TEXT("FApplyPerPoseBoundsCS"), TEXT("FEvaluateBoundsCS"),
+		};
+		if (GpuAnimSequenceShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::DebugVisualize) != 0u)
+	{
+		static const TSet<FName> DebugVisualizeShaders =
+		{
+			TEXT("FVisualizeLumenSceneCS"), TEXT("FVisualizeLumenSceneCursorDataCS"),
+			TEXT("FVisualizeBitFieldFloatTexturePS"), TEXT("FVisualizeTracesVS"),
+			TEXT("FVisualizeTracesPS"), TEXT("FVisualizeTracesCS"),
+			TEXT("FScreenProbeSetupVisualizeTracesCS"), TEXT("FScreenProbeGatherDebugCS"),
+			TEXT("FVisualizeMeshDistanceFieldCS"), TEXT("FVisualizeDistanceFieldUpsamplePS"),
+		};
+		if (DebugVisualizeShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::DistanceFieldShadows) != 0u)
+	{
+		// Prunes RTDF light shadows, capsule shadows, and DFAO while keeping Mesh/Global Distance Fields and
+		// shared shadow-culling shaders (FCullObjectsForShadowCS, FShadowObjectCullVS/PS) intact for Software Lumen GI.
+		static const TSet<FName> DistanceFieldShadowAndAOShaders =
+		{
+			TEXT("FDistanceFieldShadowingCS"), TEXT("FDistanceFieldShadowingUpsamplePS"), TEXT("FShadowTileVS"),
+			TEXT("FComputeLightDirectionFromVolumetricLightmapCS"), TEXT("FCapsuleShadowingCS"),
+			TEXT("FCapsuleShadowingUpsampleVS"), TEXT("FCapsuleShadowingUpsamplePS"),
+			TEXT("FConeTraceScreenGridObjectOcclusionCS"), TEXT("FConeTraceScreenGridGlobalOcclusionCS"),
+			TEXT("FCombineConeVisibilityCS"), TEXT("FComputeDistanceFieldNormalPS"), TEXT("FComputeDistanceFieldNormalCS"),
+		};
+		if (DistanceFieldShadowAndAOShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::FFTBloom) != 0u)
+	{
+		static const TSet<FName> FFTBloomShaders =
+		{
+			TEXT("FPackTwoForOneFFTPassCS"), TEXT("FCopyWindowCS"), TEXT("FComplexMultiplyImagesCS"),
+			TEXT("FGSComplexTransformCS"), TEXT("FGSTwoForOneTransformCS"), TEXT("FGSConvolutionWithTextureCS"),
+			TEXT("FBloomFindKernelCenterCS"), TEXT("FBloomSurveyMaxScatterDispersionCS"),
+			TEXT("FBloomSurveyKernelCenterEnergyCS"), TEXT("FBloomReduceKernelSurveyCS"),
+			TEXT("FBloomSumScatterDispersionEnergyCS"), TEXT("FBloomPackKernelConstantsCS"),
+			TEXT("FBloomClampKernelCS"), TEXT("FBloomDownsampleKernelCS"),
+			TEXT("FBloomResizeKernelCS"), TEXT("FBloomFinalizeApplyConstantsCS"),
+		};
+		if (FFTBloomShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::HeterogeneousVolumes) != 0u)
+	{
+		static const TSet<FName> HeterogeneousVolumeGlobalShaders =
+		{
+			TEXT("FAllocateBottomLevelGrid"), TEXT("FAllocateSparseVoxels"), TEXT("FAllocateSparseVoxelsToRefine"),
+			TEXT("FBuildMajorantVoxelGridCS"), TEXT("FClearAllocator"), TEXT("FClearVolumetricShadowMapCS"),
+			TEXT("FCombineVolumetricShadowMapsCS"), TEXT("FCompressVolumetricShadowMapCS"),
+			TEXT("FConvertTexture3DFixedPointToFloatCS"), TEXT("FConvertVolumetricShadowMapToBeerLawShadowMapCS"),
+			TEXT("FCopyMaxIntoMajorantVoxelGridCS"), TEXT("FCopyTexture3D"), TEXT("FCreateSparseVoxelBLAS"),
+			TEXT("FDilateExistenceMaskCS"), TEXT("FDownsampleMajorantVoxelGridCS"), TEXT("FGenerateMin3D"),
+			TEXT("FGenerateMips3D"), TEXT("FGenerateRasterTiles"), TEXT("FHeterogeneousVolumesCompositeCS"),
+			TEXT("FHeterogeneousVolumesFilterCS"), TEXT("FHeterogeneousVolumesSparseVoxelMS"),
+			TEXT("FHeterogeneousVolumesSparseVoxelsHitGroup"), TEXT("FHeterogeneousVolumesUpsampleCS"),
+			TEXT("FMarkTopLevelGridVoxelsForFrustumGrid"), TEXT("FMaxTexture3D"), TEXT("FRefineSparseVoxels"),
+			TEXT("FRenderLightingCacheWithPreshadingCS"), TEXT("FRenderLightingCacheWithPreshadingRGS"),
+			TEXT("FRenderSingleScatteringWithPreshadingCS"), TEXT("FRenderSingleScatteringWithPreshadingRGS"),
+			TEXT("FRenderTransmittanceWithVoxelGridCS"), TEXT("FRenderVolumetricShadowMapForLightWithVoxelGridCS"),
+			TEXT("FRenderVolumetricShadowMaskCS"), TEXT("FScreenTileClassificationCS"),
+			TEXT("FSetRasterizeBottomLevelGridIndirectArgs"), TEXT("FTopLevelCreateBitmaskCS"),
+			TEXT("FTopLevelGridCalculateVoxelSize"), TEXT("FVisualizeCascadesCS"),
+		};
+		if (HeterogeneousVolumeGlobalShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::SingleLayerWater) != 0u)
+	{
+		static const TSet<FName> SingleLayerWaterShaders =
+		{
+			TEXT("FSingleLayerWaterCompositePS"), TEXT("FSingleLayerWaterRefractionMaskPS"),
+			TEXT("FSingleLayerWaterRefractionCullingPS"), TEXT("FWaterTileCategorisationMarkCS"),
+			TEXT("FWaterTileClassificationBuildListsCS"), TEXT("FWaterTileVS"), TEXT("FWaterRefractionCopyPS"),
+		};
+		if (SingleLayerWaterShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::TranslucencyVolume) != 0u)
+	{
+		static const TSet<FName> TranslucencyVolumeShaders =
+		{
+			TEXT("FMarkRadianceProbesUsedByTranslucencyVolumeCS"), TEXT("FTranslucencyVolumeTraceVoxelsCS"),
+			TEXT("FTranslucencyVolumeSpatialSeparableFilterCS"), TEXT("FTranslucencyVolumeIntegrateCS"),
+		};
+		if (TranslucencyVolumeShaders.Contains(TypeName))
+		{
+			return true;
+		}
+	}
+
+	if ((DisabledMask & UE::ShaderFeatureMask::DesktopMiscExtras) != 0u)
+	{
+		static const TSet<FName> DesktopMiscExtraShaders =
+		{
+			// SMAA
+			TEXT("FSMAAEdgeDetectionPS"), TEXT("FSMAAEdgeDetectionVS"),
+			TEXT("FSMAABlendingWeightCalculationPS"), TEXT("FSMAABlendingWeightCalculationVS"),
+			TEXT("FSMAANeighborhoodBlendingPS"), TEXT("FSMAANeighborhoodBlendingVS"),
+			TEXT("FSMAADebugVisualizationPS"), TEXT("FSMAADebugVisualizationVS"),
+			// LocalFogVolumes
+			TEXT("FLocalFogVolumeTiledCullingCS"), TEXT("FLocalFogVolumeTiledRenderVS"), TEXT("FLocalFogVolumeTiledRenderPS"),
+			TEXT("FMobileLocalFogVolumeTiledRenderVS"), TEXT("FMobileLocalFogVolumeTiledRenderPS"), TEXT("FMobileLocalFogVolumeTiledRenderHalfResPS"),
+			// OIT / AVBOIT
+			TEXT("FOITPixelDebugCS"), TEXT("FOITPixelCombineCS"),
+			TEXT("FOITSortTriangleIndex_ScanCS"), TEXT("FOITSortTriangleIndex_AllocateCS"),
+			TEXT("FOITSortTriangleIndex_WriteOutCS"), TEXT("FOITSortTriangleIndex_Debug"),
+			TEXT("FAVBOITVisualizePS"), TEXT("FAVBOITOccupancyMarkCS"), TEXT("FAVBOITWarpBuildCS"),
+			TEXT("FAVBOITIntegrateCS"), TEXT("FAVBOITEarlyOutSpawnCS"), TEXT("FAVBOITEarlyOutDepthVS"), TEXT("FAVBOITResolvePS"),
+			// FirstPersonSelfShadow
+			TEXT("FFirstPersonSelfShadowInputsDownsamplePS"), TEXT("FFirstPersonSelfShadowTracingPS"),
+			TEXT("FFirstPersonSelfShadowBlurPS"), TEXT("FFirstPersonSelfShadowUpsamplePS"),
+		};
+		if (DesktopMiscExtraShaders.Contains(TypeName))
 		{
 			return true;
 		}

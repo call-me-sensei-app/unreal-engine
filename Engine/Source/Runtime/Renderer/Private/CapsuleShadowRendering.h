@@ -8,6 +8,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "ShaderFeatureMask.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "RenderUtils.h"
 
@@ -17,6 +18,10 @@ extern int32 GCapsuleIndirectShadows;
 
 inline bool IsCapsuleShadowsEnabled(FStaticShaderPlatform ShaderPlatform)
 {
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DistanceFieldShadows))
+	{
+		return false;
+	}
 	return GCapsuleShadows && (!IsMobilePlatform(ShaderPlatform) || IsMobileCapsuleShadowsEnabled(ShaderPlatform));
 }
 

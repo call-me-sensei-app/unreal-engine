@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "DistanceFieldAmbientOcclusion.h"
+#include "ShaderFeatureMask.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "DeferredShadingRenderer.h"
 #include "PostProcess/PostProcessing.h"
@@ -987,6 +988,10 @@ void FSceneRenderer::RenderDistanceFieldLighting(
 
 bool ShouldRenderDistanceFieldAO(TConstArrayView<FViewInfo> Views, const FEngineShowFlags& EngineShowFlags, bool bAnyViewHasGIMethodSupportingDFAO)
 {
+	if (Views.Num() > 0 && IsShaderFeatureDisabledForTarget(Views[0].GetShaderPlatform(), UE::ShaderFeatureMask::DistanceFieldShadows))
+	{
+		return false;
+	}
 	bool bShouldRenderRTAO = false;
 	for (int ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
 	{

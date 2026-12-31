@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LocalFogVolumeRendering.h"
+#include "ShaderFeatureMask.h"
 #include "ScenePrivate.h"
 #include "RendererUtils.h"
 #include "ScreenPass.h"
@@ -117,9 +118,10 @@ bool ProjectSupportsLocalFogVolumes()
 bool ShouldRenderLocalFogVolume(const FScene* Scene, const FSceneViewFamily& SceneViewFamily)
 {
 	const FEngineShowFlags& EngineShowFlags = SceneViewFamily.EngineShowFlags;
-	if (Scene && AreLocalFogVolumesLeftOutOfWebReducedSet(Scene->GetShaderPlatform()))
+	if (Scene && (AreLocalFogVolumesLeftOutOfWebReducedSet(Scene->GetShaderPlatform())
+		|| IsShaderFeatureDisabledForTarget(Scene->GetShaderPlatform(), UE::ShaderFeatureMask::DesktopMiscExtras)))
 	{
-		return false; // The reduced web shader set has no local fog volumes on this platform (r.Shaders.WebReducedGlobalShaders)
+		return false; // The reduced web shader set or DisabledFeatureMask has no local fog volumes on this platform
 	}
 	if (Scene && Scene->HasAnyLocalFogVolume() && EngineShowFlags.Fog && !SceneViewFamily.UseDebugViewPS())
 	{

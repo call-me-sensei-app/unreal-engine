@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "LightRendering.h"
+#include "ShaderFeatureMask.h"
 #include "ShadowRendering.h"
 #include "LogRenderer.h"
 #include "GlobalShaderRequestRecord.h"
@@ -1051,12 +1052,16 @@ class FDeferredLightPS : public FGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-		// Strip FVisualizeCullingDim on cooked mobile platforms only (preserves desktop lightcomplexity diagnostic in cooked Dev/Test)
+		// Strip FVisualizeCullingDim on cooked mobile platforms or when DebugVisualize/DeferredLightLeanPermutations is disabled
+		const bool bDisableDebugVisualize = IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DebugVisualize);
+		const bool bLeanDeferredLight = IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::DeferredLightLeanPermutations);
 		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
 			|| IsMetalMobilePlatform(Parameters.Platform)
 			|| IsMetalMobileSM5Platform(Parameters.Platform)
 			|| IsMetalMobileSM6Platform(Parameters.Platform);
 		if (PermutationVector.Get< FVisualizeCullingDim >() && (
+			bDisableDebugVisualize ||
+			bLeanDeferredLight ||
 			(bIsMobileTarget && !EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)) ||
 			PermutationVector.Get< FSourceTextureDim >() ||
 			PermutationVector.Get< FIESProfileDim >() ||
@@ -1069,6 +1074,19 @@ class FDeferredLightPS : public FGlobalShader
 			PermutationVector.Get< FAnistropicMaterials >() ||
 			PermutationVector.Get< FVirtualShadowMapMask >() || 
 			PermutationVector.Get< FUbershader >()))
+		{
+			return false;
+		}
+
+		if (bLeanDeferredLight && (
+			PermutationVector.Get<FUbershader>() ||
+			PermutationVector.Get<FSourceTextureDim>() ||
+			PermutationVector.Get<FIESProfileDim>() ||
+			PermutationVector.Get<FLightFunctionAtlasDim>() ||
+			PermutationVector.Get<FLightingChannelsDim>() ||
+			PermutationVector.Get<FTransmissionDim>() ||
+			PermutationVector.Get<FAnistropicMaterials>() ||
+			(!Substrate::IsSubstrateEnabled() && PermutationVector.Get<FHairLighting>() == 0 && PermutationVector.Get<FHairComplexTransmittance>())))
 		{
 			return false;
 		}
@@ -1095,6 +1113,16 @@ class FDeferredLightPS : public FGlobalShader
 			{
 				return false;
 			}
+		}
+
+		if (PermutationVector.Get<FAtmosphereTransmittance>() && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::SkyAtmosphere))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FCloudTransmittance>() && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::VolumetricClouds))
+		{
+			return false;
 		}
 
 		if (PermutationVector.Get< FSourceShapeDim >() == ELightSourceShape::Directional && PermutationVector.Get< FIESProfileDim >())
@@ -1204,6 +1232,37 @@ class FDeferredLightPS : public FGlobalShader
 
 	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector, EShaderPlatform Platform)
 	{
+		if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::DeferredLightLeanPermutations))
+		{
+			PermutationVector.Set<FVisualizeCullingDim>(false);
+			PermutationVector.Set<FUbershader>(false);
+			PermutationVector.Set<FSourceTextureDim>(false);
+			PermutationVector.Set<FIESProfileDim>(false);
+			PermutationVector.Set<FLightFunctionAtlasDim>(false);
+			PermutationVector.Set<FLightingChannelsDim>(false);
+			PermutationVector.Set<FTransmissionDim>(false);
+			PermutationVector.Set<FAnistropicMaterials>(false);
+			if (!Substrate::IsSubstrateEnabled() && PermutationVector.Get<FHairLighting>() == 0)
+			{
+				PermutationVector.Set<FHairComplexTransmittance>(false);
+			}
+		}
+		if (!PermutationVector.Get<FUbershader>())
+		{
+			if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::DebugVisualize))
+			{
+				PermutationVector.Set<FVisualizeCullingDim>(false);
+			}
+			if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::SkyAtmosphere))
+			{
+				PermutationVector.Set<FAtmosphereTransmittance>(false);
+			}
+			if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::VolumetricClouds))
+			{
+				PermutationVector.Set<FCloudTransmittance>(false);
+			}
+		}
+
 		// Build FVisualizeCullingDim permutation only for a restricted number of case, as they don't impact the 'estimated cost' of lighting
 		if (PermutationVector.Get< FVisualizeCullingDim >())
 		{
@@ -2162,6 +2221,7 @@ void FDeferredShadingSceneRenderer::RenderLights(
 			const bool bUsePCSSFilter = CVarShadowFilterMethod && CVarShadowFilterMethod->GetValueOnRenderThread() != 0;
 			const bool bCanUseInlineClassicLocalShadows =
 				CVarInlineClassicLocalShadows.GetValueOnRenderThread() != 0 &&
+				!IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::InlineLocalShadows) &&
 				!bUsePCSSFilter &&
 				!bIsHairPass &&
 				!bUseHairLighting &&
@@ -3669,7 +3729,10 @@ uint32 SetupLightGraphicsPSOState(
 TShaderMapRef<FDeferredLightPS> GetUberDeferredLightPS(FGlobalShaderMap* GlobalShaderMap, EShaderPlatform ShaderPlatform, const FDeferredLightPS::FPermutationDomain& PermutationVector)
 {
 	FDeferredLightPS::FPermutationDomain UberPermutationVector = PermutationVector;
-	UberPermutationVector.Set < FDeferredLightPS::FUbershader > (true);
+	if (!IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DeferredLightLeanPermutations))
+	{
+		UberPermutationVector.Set < FDeferredLightPS::FUbershader > (true);
+	}
 	UberPermutationVector = FDeferredLightPS::RemapPermutation(UberPermutationVector, ShaderPlatform);
 	TShaderMapRef<FDeferredLightPS> UberPixelShader(GlobalShaderMap, UberPermutationVector);
 	check(UberPixelShader.IsValid());

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "RenderUtils.h"
+#include "ShaderFeatureMask.h"
 
 #include "Containers/DynamicRHIResourceArray.h"
 #include "Containers/StaticBitArray.h"
@@ -650,9 +651,9 @@ RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(FName IniPlatformName)
 #if ALLOW_OTHER_PLATFORM_CONFIG
 	static FTargetPlatformCachedIniValue<int32> DisabledFeatureMaskIniValue(CVarDisabledShaderFeatureMask.AsVariable());
 	const FName ResolvedIniPlatformName = !IniPlatformName.IsNone() ? IniPlatformName : FName(FPlatformProperties::IniPlatformName());
-	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(ResolvedIniPlatformName)) & UE::ShaderFeatureMask::AllSupported;
+	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(ResolvedIniPlatformName)) & UE::ShaderFeatureMask::AllSupportedExtended;
 #else
-	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupported;
+	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupportedExtended;
 #endif
 }
 
@@ -662,17 +663,32 @@ RENDERCORE_API uint32 GetTargetDisabledShaderFeatureMask(const FStaticShaderPlat
 	static FTargetPlatformCachedIniValue<int32> DisabledFeatureMaskIniValue(CVarDisabledShaderFeatureMask.AsVariable());
 	if (!GScopedShaderTargetIniPlatformName.IsNone())
 	{
-		return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(GScopedShaderTargetIniPlatformName)) & UE::ShaderFeatureMask::AllSupported;
+		return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(GScopedShaderTargetIniPlatformName)) & UE::ShaderFeatureMask::AllSupportedExtended;
 	}
-	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(Platform)) & UE::ShaderFeatureMask::AllSupported;
+	return static_cast<uint32>(DisabledFeatureMaskIniValue.Get(Platform)) & UE::ShaderFeatureMask::AllSupportedExtended;
 #else
-	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupported;
+	return static_cast<uint32>(CVarDisabledShaderFeatureMask.GetValueOnAnyThread()) & UE::ShaderFeatureMask::AllSupportedExtended;
 #endif
 }
 
 RENDERCORE_API bool IsShaderFeatureDisabledForTarget(const FStaticShaderPlatform Platform, uint32 FeatureMaskBit)
 {
 	return (GetTargetDisabledShaderFeatureMask(Platform) & FeatureMaskBit) != 0u;
+}
+
+RENDERCORE_API int32 UE::ShaderFeatureMask::GetTargetDistanceFieldOffsetDataStructure(const FStaticShaderPlatform Platform)
+{
+#if ALLOW_OTHER_PLATFORM_CONFIG
+	static FTargetPlatformCachedIniValue<int32> OffsetDataStructureIniValue(TEXT("r.DistanceFields.OffsetDataStructure"));
+	if (!GScopedShaderTargetIniPlatformName.IsNone())
+	{
+		return OffsetDataStructureIniValue.Get(GScopedShaderTargetIniPlatformName);
+	}
+	return OffsetDataStructureIniValue.Get(Platform);
+#else
+	static IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DistanceFields.OffsetDataStructure"));
+	return CVar ? CVar->GetInt() : 0;
+#endif
 }
 
 RENDERCORE_API bool IsWebReducedGlobalShaderPlatform(const FStaticShaderPlatform Platform)
@@ -912,6 +928,10 @@ RENDERCORE_API bool SupportsGen4TAA(const FStaticShaderPlatform Platform)
 
 RENDERCORE_API bool SupportsTSR(const FStaticShaderPlatform Platform)
 {
+	if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::TSR))
+	{
+		return false;
+	}
 	return FDataDrivenShaderPlatformInfo::GetSupportsGen5TemporalAA(Platform);
 }
 

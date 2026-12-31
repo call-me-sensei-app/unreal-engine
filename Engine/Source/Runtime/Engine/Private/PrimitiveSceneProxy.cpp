@@ -21,6 +21,7 @@
 #include "MaterialDomain.h"
 #include "MaterialShared.h"
 #include "RenderUtils.h"
+#include "ShaderFeatureMask.h"
 #include "VT/RuntimeVirtualTexture.h"
 #include "NaniteSceneProxy.h" // TODO: PROG_RASTER
 #include "ComponentRecreateRenderStateContext.h"
@@ -1707,6 +1708,7 @@ void FPrimitiveSceneProxy::UpdateVisibleInLumenScene()
 	bLumenUsesHardwareRayTracing = IsRayTracingEnabled(ShaderPlatform)
 		&& CanUseInlineRayTracing(ShaderPlatform)
 		&& LumenHWRTAllowCompileIni.Get(ShaderPlatform) != 0
+		&& !IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations)
 		&& LumenUseHardwareRayTracingCVar->GetValueOnAnyThread() != 0;
 #endif
 

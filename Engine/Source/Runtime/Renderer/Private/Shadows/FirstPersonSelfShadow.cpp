@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "FirstPersonSelfShadow.h"
+#include "ShaderFeatureMask.h"
 #include "LightSceneProxy.h"
 #include "SceneTextures.h"
 #include "../LightRendering.h"
@@ -203,6 +204,10 @@ IMPLEMENT_GLOBAL_SHADER(FFirstPersonSelfShadowUpsamplePS, "/Engine/Private/First
 
 bool ShouldRenderFirstPersonSelfShadow(const FSceneViewFamily& ViewFamily)
 {
+	if (IsShaderFeatureDisabledForTarget(ViewFamily.GetShaderPlatform(), UE::ShaderFeatureMask::DesktopMiscExtras))
+	{
+		return false;
+	}
 	return ViewFamily.EngineShowFlags.DirectLighting
 		&& CVarFirstPersonSelfShadow.GetValueOnRenderThread() != 0 
 		&& HasFirstPersonGBufferBit(ViewFamily.GetShaderPlatform());

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenScreenProbeGather.h"
+#include "ShaderFeatureMask.h"
 #include "BasePassRendering.h"
 #include "Lumen/LumenRadianceCache.h"
 #include "SceneUtils.h"
@@ -420,19 +421,38 @@ namespace LumenScreenProbeGather
 		return StateFrameIndex;
 	}
 
+	bool UseShortRangeAmbientOcclusion(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity, EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenShortRangeAO))
+		{
+			return false;
+		}
+		return GLumenShortRangeAmbientOcclusion != 0 && ShowFlags.LumenShortRangeAmbientOcclusion && GLumenScreenProbeGatherReferenceMode == 0 && LumenAmbientOcclusionIntensity > 0.0f;
+	}
+
 	bool UseShortRangeAmbientOcclusion(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity)
 	{
-		return GLumenShortRangeAmbientOcclusion != 0 && ShowFlags.LumenShortRangeAmbientOcclusion && GLumenScreenProbeGatherReferenceMode == 0 && LumenAmbientOcclusionIntensity > 0.0f;
+		return UseShortRangeAmbientOcclusion(ShowFlags, LumenAmbientOcclusionIntensity, GMaxRHIShaderPlatform);
+	}
+
+	uint32 GetRequestedIntegrateDownsampleFactor(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return 1;
+		}
+		return FMath::Clamp(CVarLumenScreenProbeIntegrateDownsampleFactor.GetValueOnAnyThread(), 1, 2);
 	}
 
 	uint32 GetRequestedIntegrateDownsampleFactor()
 	{
-		return FMath::Clamp(CVarLumenScreenProbeIntegrateDownsampleFactor.GetValueOnAnyThread(), 1, 2);
+		return GetRequestedIntegrateDownsampleFactor(GMaxRHIShaderPlatform);
 	}
 
 	uint32 GetIntegrateDownsampleFactor(const FViewInfo& View)
 	{
-		uint32 IntegrateDownsampleFactor = GetRequestedIntegrateDownsampleFactor();
+		const EShaderPlatform ViewShaderPlatform = View.GetShaderPlatform();
+		uint32 IntegrateDownsampleFactor = GetRequestedIntegrateDownsampleFactor(ViewShaderPlatform);
 
 		if (GLumenScreenProbeIntegrationTileClassification == 0
 			// For now, we don't support ScreenProbeGather integrate downsample factor !=1.
@@ -440,15 +460,15 @@ namespace LumenScreenProbeGather
 			// * Classification: this can be handled by loading 4 8x8-subtile to mark correctly the type of integration. 
 			// * BuildTileList: the BuildTileList output a single 8x8 tile, which makes difficult to use the 4 8x8-subtile approch. The 8x8 tile is mapped onto a 16x16 pixel region during the Integrate step.
 			// * Integrate: 8x8 pixels out of the 16x16 area are selected with a jitter for the actual shading.
-			|| (Substrate::IsSubstrateEnabled() && !Substrate::IsSubstrateBlendableGBufferEnabled(View.GetShaderPlatform()))) 
+			|| (Substrate::IsSubstrateEnabled() && !Substrate::IsSubstrateBlendableGBufferEnabled(ViewShaderPlatform)))
 		{
 			return 1;
 		}
 
 		// For now downsampling is only supported on a specific rendering path
-		if (UseShortRangeAmbientOcclusion(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity)
-			&& LumenShortRangeAO::ShouldApplyDuringIntegration()
-			&& LumenShortRangeAO::GetRequestedDownsampleFactor() != IntegrateDownsampleFactor)
+		if (UseShortRangeAmbientOcclusion(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, ViewShaderPlatform)
+			&& LumenShortRangeAO::ShouldApplyDuringIntegration(ViewShaderPlatform)
+			&& LumenShortRangeAO::GetRequestedDownsampleFactor(ViewShaderPlatform) != IntegrateDownsampleFactor)
 		{
 			return 1;
 		}
@@ -458,7 +478,7 @@ namespace LumenScreenProbeGather
 
 	bool IsUsingDownsampledDepthAndNormal(const FViewInfo& View)
 	{
-		return GetIntegrateDownsampleFactor(View) != 1 || LumenShortRangeAO::GetDownsampleFactor() != 1;
+		return GetIntegrateDownsampleFactor(View) != 1 || LumenShortRangeAO::GetDownsampleFactor(View.GetShaderPlatform()) != 1;
 	}
 
 	int32 GetTracingOctahedronResolution(const FViewInfo& View)
@@ -466,7 +486,8 @@ namespace LumenScreenProbeGather
 		const float SqrtQuality = FMath::Sqrt(FMath::Max(View.FinalPostProcessSettings.LumenFinalGatherQuality, 0.0f));
 		const int32 TracingOctahedronResolution = FMath::Clamp(FMath::RoundUpToPowerOfTwo(SqrtQuality * GLumenScreenProbeTracingOctahedronResolution), 4, 16);
 		ensureMsgf(IsProbeTracingResolutionSupportedForImportanceSampling(TracingOctahedronResolution), TEXT("Tracing resolution %u requested that is not supported by importance sampling"), TracingOctahedronResolution);
-		return GLumenScreenProbeGatherReferenceMode ? 32 : TracingOctahedronResolution;
+		const bool bLeanLumen = IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations);
+		return (!bLeanLumen && GLumenScreenProbeGatherReferenceMode) ? 32 : TracingOctahedronResolution;
 	}
 
 	int32 GetGatherOctahedronResolution(int32 TracingOctahedronResolution)
@@ -536,9 +557,13 @@ namespace LumenScreenProbeGather
 		return GLumenScreenProbeGatherReferenceMode ? 2 : GLumenScreenProbeDiffuseIntegralMethod;
 	}
 
-	EScreenProbeIrradianceFormat GetScreenProbeIrradianceFormat(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity)
+	EScreenProbeIrradianceFormat GetScreenProbeIrradianceFormat(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity, EShaderPlatform ShaderPlatform)
 	{
-		const bool bApplyShortRangeAOBentNormal = UseShortRangeAmbientOcclusion(ShowFlags, LumenAmbientOcclusionIntensity) && LumenShortRangeAO::ShouldApplyDuringIntegration() && LumenShortRangeAO::UseBentNormal();
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return EScreenProbeIrradianceFormat::Octahedral;
+		}
+		const bool bApplyShortRangeAOBentNormal = UseShortRangeAmbientOcclusion(ShowFlags, LumenAmbientOcclusionIntensity, ShaderPlatform) && LumenShortRangeAO::ShouldApplyDuringIntegration(ShaderPlatform) && LumenShortRangeAO::UseBentNormal(ShaderPlatform);
 		if (bApplyShortRangeAOBentNormal)
 		{
 			// At the moment only SH3 support bent normal path
@@ -548,9 +573,23 @@ namespace LumenScreenProbeGather
 		return (EScreenProbeIrradianceFormat)FMath::Clamp(GLumenScreenProbeIrradianceFormat, 0, 1);
 	}
 
+	EScreenProbeIrradianceFormat GetScreenProbeIrradianceFormat(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity)
+	{
+		return GetScreenProbeIrradianceFormat(ShowFlags, LumenAmbientOcclusionIntensity, GMaxRHIShaderPlatform);
+	}
+
+	bool UseScreenProbeExtraAO(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return false;
+		}
+		return GLumenScreenProbeExtraAmbientOcclusion != 0;
+	}
+
 	bool UseScreenProbeExtraAO()
 	{
-		return GLumenScreenProbeExtraAmbientOcclusion != 0;
+		return UseScreenProbeExtraAO(GMaxRHIShaderPlatform);
 	}
 
 	float GetScreenProbeFullResolutionJitterWidth(const FViewInfo& View)
@@ -695,9 +734,18 @@ FAutoConsoleVariableRef CVarRadianceCacheStats(
 	ECVF_RenderThreadSafe
 );
 
+bool LumenScreenProbeGather::UseRadianceCache(EShaderPlatform ShaderPlatform)
+{
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+	{
+		return true;
+	}
+	return GLumenScreenProbeGatherReferenceMode ? false : GLumenRadianceCache != 0;
+}
+
 bool LumenScreenProbeGather::UseRadianceCache()
 {
-	return GLumenScreenProbeGatherReferenceMode ? false : GLumenRadianceCache != 0;
+	return UseRadianceCache(GMaxRHIShaderPlatform);
 }
 
 bool LumenScreenProbeGather::UseRadianceCacheSkyVisibility()
@@ -1144,6 +1192,21 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 		{
 			return false;
 		}
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			if (PermutationVector.Get<FTileClassificationMode>() != (uint32)EScreenProbeIntegrateTileClassification::Num
+				|| PermutationVector.Get<FShortRangeAO>()
+				|| PermutationVector.Get<FShortRangeAOBentNormal>()
+				|| PermutationVector.Get<FProbeIrradianceFormat>() != EScreenProbeIrradianceFormat::Octahedral
+				|| !PermutationVector.Get<FStochasticProbeInterpolation>()
+				|| PermutationVector.Get<FSupportBackfaceDiffuse>()
+				|| PermutationVector.Get<FIntegrateDownsampleFactor>() != 1
+				|| PermutationVector.Get<FScreenProbeExtraAO>())
+			{
+				return false;
+			}
+			return DoesPlatformSupportLumenGI(Parameters.Platform);
+		}
 		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
 			|| IsMetalMobilePlatform(Parameters.Platform)
 			|| IsMetalMobileSM5Platform(Parameters.Platform)
@@ -1167,12 +1230,13 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
 
-		if (PermutationVector.Get<FStochasticProbeInterpolation>() != (GLumenScreenProbeStochasticInterpolation != 0))
+		const bool bLeanLumen = IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations);
+		if (PermutationVector.Get<FStochasticProbeInterpolation>() != (bLeanLumen || (GLumenScreenProbeStochasticInterpolation != 0)))
 		{
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
 
-		const bool bUseTileClassification = GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2;
+		const bool bUseTileClassification = !bLeanLumen && GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2;
 		int TileClassificationMode = PermutationVector.Get<FTileClassificationMode>();
 		if (bUseTileClassification)
 		{
@@ -1186,7 +1250,7 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
 
-		const bool bApplyShortRangeAO = LumenShortRangeAO::ShouldApplyDuringIntegration();
+		const bool bApplyShortRangeAO = LumenShortRangeAO::ShouldApplyDuringIntegration(Parameters.Platform);
 		if (PermutationVector.Get<FShortRangeAO>() && !bApplyShortRangeAO)
 		{
 			return EShaderPermutationPrecacheRequest::NotUsed;
@@ -1194,7 +1258,7 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 
 		// If derived from engine show flags then precache request is optional if not set because debug modes may allow those permutations to be used
 		FEngineShowFlags DefaultShowEngineFlags(ESFIM_Game);
-		if (PermutationVector.Get<FProbeIrradianceFormat>() != LumenScreenProbeGather::GetScreenProbeIrradianceFormat(DefaultShowEngineFlags, 1.0f))
+		if (PermutationVector.Get<FProbeIrradianceFormat>() != LumenScreenProbeGather::GetScreenProbeIrradianceFormat(DefaultShowEngineFlags, 1.0f, Parameters.Platform))
 		{
 			return EShaderPermutationPrecacheRequest::NotPrecached;
 		}
@@ -1307,6 +1371,20 @@ class FScreenProbeTemporalReprojectionCS : public FGlobalShader
 		if (RemapPermutation(PermutationVector, Parameters.Platform) != PermutationVector)
 		{
 			return false;
+		}
+
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			const int32 ShortRangeAOMode = PermutationVector.Get<FShortRangeAOMode>();
+			if (PermutationVector.Get<FFastUpdateModeNeighborhoodClamp>()
+				|| PermutationVector.Get<FSupportBackfaceDiffuse>()
+				|| PermutationVector.Get<FIntegrateDownsampleFactor>() != 1
+				|| (ShortRangeAOMode != 0 && ShortRangeAOMode != 2)
+				|| PermutationVector.Get<FShortRangeAODownsampleFactor>() != 1
+				|| PermutationVector.Get<FShortRangeGI>())
+			{
+				return false;
+			}
 		}
 
 		const bool bCompile = DoesPlatformSupportLumenGI(Parameters.Platform);
@@ -1483,9 +1561,10 @@ void InterpolateAndIntegrate(
 	ERDGPassFlags ComputePassFlags)
 {
 	const FRDGSystemTextures& SystemTextures = FRDGSystemTextures::Get(GraphBuilder);
-	const bool bApplyShortRangeAO = LumenScreenProbeGather::UseShortRangeAmbientOcclusion(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity)
+	const EShaderPlatform ViewShaderPlatform = View.GetShaderPlatform();
+	const bool bApplyShortRangeAO = LumenScreenProbeGather::UseShortRangeAmbientOcclusion(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, ViewShaderPlatform)
 		&& ScreenSpaceBentNormalParameters.ShortRangeAOTexture != SystemTextures.Black 
-		&& LumenShortRangeAO::ShouldApplyDuringIntegration();
+		&& LumenShortRangeAO::ShouldApplyDuringIntegration(ViewShaderPlatform);
 	const bool bForceCookedMobileIntegrate =
 #if !WITH_EDITORONLY_DATA
 		(IsAndroidPlatform(View.GetShaderPlatform())
@@ -1495,8 +1574,9 @@ void InterpolateAndIntegrate(
 #else
 		false;
 #endif
-	const bool bUseTileClassification = bForceCookedMobileIntegrate || (GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2);
-	const bool bStochasticProbeInterpolation = bForceCookedMobileIntegrate || (GLumenScreenProbeStochasticInterpolation != 0);
+	const bool bLeanLumen = IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations);
+	const bool bUseTileClassification = !bLeanLumen && (bForceCookedMobileIntegrate || (GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2));
+	const bool bStochasticProbeInterpolation = bLeanLumen || bForceCookedMobileIntegrate || (GLumenScreenProbeStochasticInterpolation != 0);
 	const bool bSupportBackfaceDiffuse = BackfaceDiffuseIndirect != nullptr;
 	const int32 IntegrateDownsampleFactor = LumenScreenProbeGather::GetIntegrateDownsampleFactor(View);
 	const FIntPoint IntegrateBufferSize = FIntPoint::DivideAndRoundUp(SceneTextures.Config.Extent, IntegrateDownsampleFactor);
@@ -1689,8 +1769,8 @@ void InterpolateAndIntegrate(
 				PermutationVector.Set< FScreenProbeIntegrateCS::FOverflowTile >(bOverflow);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FTileClassificationMode >(ClassificationMode);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAO >(bApplyShortRangeAO);
-				PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO && LumenShortRangeAO::UseBentNormal());
-				PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity));
+				PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO && LumenShortRangeAO::UseBentNormal(ViewShaderPlatform));
+				PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, ViewShaderPlatform));
 				PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(bStochasticProbeInterpolation);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FSupportBackfaceDiffuse >(bSupportBackfaceDiffuse);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FIntegrateDownsampleFactor >(IntegrateDownsampleFactor);
@@ -1718,7 +1798,8 @@ void InterpolateAndIntegrate(
 		}
 
 		// Debug pass
-		if (GLumenScreenProbeTileDebugMode > 0)
+		if (GLumenScreenProbeTileDebugMode > 0
+			&& !IsShaderFeatureDisabledForTarget(ViewShaderPlatform, UE::ShaderFeatureMask::DebugVisualize))
 		{
 			AddLumenScreenProbeDebugPass(GraphBuilder, View, ViewportIntegrateTileDimensions, TileClassificationBufferDimensions, IntegrateTileData, IntegrateIndirectArgs);
 		}
@@ -1761,8 +1842,8 @@ void InterpolateAndIntegrate(
 			PermutationVector.Set< FScreenProbeIntegrateCS::FOverflowTile >(bOverflow);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FTileClassificationMode >((uint32)EScreenProbeIntegrateTileClassification::Num);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAO >(bApplyShortRangeAO);
-			PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO&& LumenShortRangeAO::UseBentNormal());
-			PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity));
+			PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO&& LumenShortRangeAO::UseBentNormal(ViewShaderPlatform));
+			PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, ViewShaderPlatform));
 			PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(bStochasticProbeInterpolation);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FSupportBackfaceDiffuse >(bSupportBackfaceDiffuse);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FIntegrateDownsampleFactor >(IntegrateDownsampleFactor);
@@ -1809,12 +1890,14 @@ void UpdateHistoryScreenProbeGather(
 {
 	LLM_SCOPE_BYTAG(Lumen);
 	
-	const bool bSupportBackfaceDiffuse = BackfaceDiffuseIndirect != nullptr;
-	const bool bSupportShortRangeAO = ScreenSpaceBentNormalParameters.ShortRangeAOMode != 0 && LumenShortRangeAO::UseTemporal();
-	const bool bSupportShortRangeGI = ScreenSpaceBentNormalParameters.ShortRangeGITexture != nullptr && LumenShortRangeAO::UseTemporal();
+	const EShaderPlatform ViewShaderPlatform = View.GetShaderPlatform();
+	const bool bLeanLumen = IsShaderFeatureDisabledForTarget(ViewShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations);
+	const bool bSupportBackfaceDiffuse = !bLeanLumen && BackfaceDiffuseIndirect != nullptr;
+	const bool bSupportShortRangeAO = ScreenSpaceBentNormalParameters.ShortRangeAOMode != 0 && LumenShortRangeAO::UseTemporal(ViewShaderPlatform);
+	const bool bSupportShortRangeGI = !bLeanLumen && ScreenSpaceBentNormalParameters.ShortRangeGITexture != nullptr && LumenShortRangeAO::UseTemporal(ViewShaderPlatform);
 	const uint32 ClosureCount = Substrate::GetSubstrateMaxClosureCount(View);
 	const EPixelFormat LightingDataFormat = Lumen::GetLightingDataFormat();
-	const EPixelFormat ShortRangeAOFormat = LumenShortRangeAO::GetTextureFormat();
+	const EPixelFormat ShortRangeAOFormat = LumenShortRangeAO::GetTextureFormat(ViewShaderPlatform);
 
 	bool bOverflowTileHistoryValid = false;
 	FIntPoint HistoryEffectiveResolution(0, 0);
@@ -1911,18 +1994,18 @@ void UpdateHistoryScreenProbeGather(
 	FRDGTextureUAVRef RWNewShortRangeAO = NewShortRangeAO ? GraphBuilder.CreateUAV(FRDGTextureUAVDesc(NewShortRangeAO), ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
 	FRDGTextureUAVRef RWNewShortRangeGI = NewShortRangeGI ? GraphBuilder.CreateUAV(FRDGTextureUAVDesc(NewShortRangeGI), ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
 	
-	const bool bSupportShortRangeAOBentNormalInTemporal = LumenShortRangeAO::UseBentNormal() && !LumenShortRangeAO::ShouldApplyDuringIntegration();
+	const bool bSupportShortRangeAOBentNormalInTemporal = LumenShortRangeAO::UseBentNormal(ViewShaderPlatform) && !LumenShortRangeAO::ShouldApplyDuringIntegration(ViewShaderPlatform);
 
 	auto ScreenProbeTemporalReprojection = [&](bool bOverflow)
 	{
 		FScreenProbeTemporalReprojectionCS::FPermutationDomain PermutationVector;
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FValidHistory >(OldDiffuseIndirectHistory != nullptr && OldDepthHistory != nullptr);
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FOverflowTile>(bOverflow);
-		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FFastUpdateModeNeighborhoodClamp>(GLumenScreenProbeTemporalFastUpdateModeUseNeighborhoodClamp != 0);
+		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FFastUpdateModeNeighborhoodClamp>(!bLeanLumen && GLumenScreenProbeTemporalFastUpdateModeUseNeighborhoodClamp != 0);
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FSupportBackfaceDiffuse >(bSupportBackfaceDiffuse);
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FIntegrateDownsampleFactor >(LumenScreenProbeGather::GetIntegrateDownsampleFactor(View));
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FShortRangeAOMode >(bSupportShortRangeAO ? (bSupportShortRangeAOBentNormalInTemporal ? 2 : 1) : 0);
-		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FShortRangeAODownsampleFactor >(LumenShortRangeAO::GetDownsampleFactor());
+		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FShortRangeAODownsampleFactor >(LumenShortRangeAO::GetDownsampleFactor(ViewShaderPlatform));
 		PermutationVector.Set< FScreenProbeTemporalReprojectionCS::FShortRangeGI >(bSupportShortRangeGI);
 		PermutationVector = FScreenProbeTemporalReprojectionCS::RemapPermutation(PermutationVector, View.GetShaderPlatform());
 		auto ComputeShader = View.ShaderMap->GetShader<FScreenProbeTemporalReprojectionCS>(PermutationVector);
@@ -2250,7 +2333,8 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 
 	FScreenProbeGatherCommonParameters ScreenProbeGatherCommonParameters;
 	ScreenProbeGatherCommonParameters.View = View.ViewUniformBuffer;
-	if (GVarLumenScreenProbeGatherDebug.GetValueOnRenderThread() != 0)
+	if (GVarLumenScreenProbeGatherDebug.GetValueOnRenderThread() != 0
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 	{
 		ShaderPrint::SetEnabled(true);
 		ShaderPrint::RequestSpaceForLines(256 * 1024u);
@@ -2507,7 +2591,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 	FRadianceCacheConfiguration RadianceCacheConfiguration;
 	RadianceCacheConfiguration.bSkyVisibility = CVarScreenProbeGatherRadianceCacheSkyVisibility.GetValueOnRenderThread() != 0;
 
-	if (LumenScreenProbeGather::UseRadianceCache())
+	if (LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform()))
 	{
 		// Using !View.IsInstancedSceneView() to skip actual secondary stereo views only, View.ShouldRenderView() returns false for empty views as well
 		if (!ShouldUseStereoLumenOptimizations() || !View.IsInstancedSceneView())
@@ -2546,7 +2630,9 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 						ComputePassFlags);
 				});
 
-			if (CVarLumenTranslucencyVolume.GetValueOnRenderThread() && bTranslucencyVolumeShareRadianceCacheWithOpaque)
+			if (CVarLumenTranslucencyVolume.GetValueOnRenderThread()
+				&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::TranslucencyVolume)
+				&& bTranslucencyVolumeShareRadianceCacheWithOpaque)
 			{
 				const FLumenTranslucencyLightingVolumeParameters VolumeParameters = GetTranslucencyLightingVolumeParameters(GraphBuilder, View);
 
@@ -2711,10 +2797,10 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 	FScreenProbeGatherParameters GatherParameters;
 	FilterScreenProbes(GraphBuilder, View, SceneTextures, ScreenProbeParameters, GatherParameters, ComputePassFlags);
 
-	if (LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity))
+	if (LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, View.GetShaderPlatform()))
 	{
 		const FVector2f MaxScreenTraceFraction = FVector2f(ScreenProbeParameters.ScreenProbeDownsampleFactor * 2.0f) / FVector2f(View.ViewRect.Size());
-		const uint32 DownsampleFactor = LumenShortRangeAO::GetDownsampleFactor();
+		const uint32 DownsampleFactor = LumenShortRangeAO::GetDownsampleFactor(View.GetShaderPlatform());
 		ScreenSpaceBentNormalParameters = ComputeScreenSpaceShortRangeAO(GraphBuilder, Scene, View, FrameTemporaries, SceneTextures, LightingChannelsTexture, BlueNoise, MaxScreenTraceFraction, DownsampleFactor, ScreenProbeParameters.ScreenTraceNoFallbackThicknessScale, ComputePassFlags);
 	}
 
@@ -2734,7 +2820,8 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 		EffectiveViewExtent,
 		TEXT("Lumen.ScreenProbeGather.LightIsMoving"));
 
-	const bool bSupportBackfaceDiffuse = GLumenScreenProbeSupportTwoSidedFoliageBackfaceDiffuse != 0;
+	const bool bSupportBackfaceDiffuse = !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations)
+		&& GLumenScreenProbeSupportTwoSidedFoliageBackfaceDiffuse != 0;
 	FRDGTextureRef BackfaceDiffuseIndirect = nullptr;
 
 	if (bSupportBackfaceDiffuse)
@@ -2749,7 +2836,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 	FLumenUpsampleParameters UpsampleParameters;
 	{
 		const int32 IntegrateDownsampleFactor = LumenScreenProbeGather::GetIntegrateDownsampleFactor(View);
-		const int32 ShortRangeAODownsampleFactor = LumenShortRangeAO::GetDownsampleFactor();
+		const int32 ShortRangeAODownsampleFactor = LumenShortRangeAO::GetDownsampleFactor(View.GetShaderPlatform());
 
 		UpsampleParameters.DownsampledSceneDepth = FrameTemporaries.StochasticLighting.DownsampledSceneDepth2x2.GetRenderTarget();
 		UpsampleParameters.DownsampledSceneWorldNormal = FrameTemporaries.StochasticLighting.DownsampledWorldNormal2x2.GetRenderTarget();
@@ -2776,7 +2863,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 		ComputePassFlags);
 
 	// Set for DiffuseIndirectComposite
-	if (LumenShortRangeAO::ShouldApplyDuringIntegration())
+	if (LumenShortRangeAO::ShouldApplyDuringIntegration(View.GetShaderPlatform()))
 	{
 		ScreenSpaceBentNormalParameters.ShortRangeAOMode = 0;
 		ScreenSpaceBentNormalParameters.ShortRangeAOTexture = nullptr;
@@ -2803,7 +2890,8 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 	DenoiserOutputs.Textures[1] = bSupportBackfaceDiffuse ? BackfaceDiffuseIndirect : SystemTextures.Black;
 	DenoiserOutputs.Textures[2] = RoughSpecularIndirect;
 
-	if (GVarLumenScreenProbeGatherDebug.GetValueOnRenderThread() != 0)
+	if (GVarLumenScreenProbeGatherDebug.GetValueOnRenderThread() != 0
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 	{
 		FScreenProbeGatherDebugCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FScreenProbeGatherDebugCS::FParameters>();
 		PassParameters->RWSceneColor = GraphBuilder.CreateUAV(SceneTextures.Color.Target);
@@ -2826,7 +2914,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 	}
 
 	// Sample radiance caches for hair strands lighting. Only used wht radiance cache is enabled
-	if (LumenScreenProbeGather::UseRadianceCache() && HairStrands::HasViewHairStrandsData(View))
+	if (LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform()) && HairStrands::HasViewHairStrandsData(View))
 	{
 		RenderHairStrandsLumenLighting(GraphBuilder, Scene, View);
 	}
@@ -2844,7 +2932,7 @@ void FDeferredShadingSceneRenderer::MarkLumenRadianceCacheForTranslucencyReflect
 	if (ViewFamily.EngineShowFlags.VisualizeLightCulling
 		|| Lumen::GetFinalGatherMethod(ViewFamily, ShaderPlatform) != ELumenFinalGatherMethod::ScreenProbeGather
 		|| !GLumenScreenProbeGather
-		|| !LumenScreenProbeGather::UseRadianceCache()
+		|| !LumenScreenProbeGather::UseRadianceCache(ShaderPlatform)
 		|| !Lumen::UseLumenTranslucencyRadianceCacheReflections(ViewFamily)
 		|| !GRadianceCacheUpdate)
 	{

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenReSTIRGather.h"
+#include "ShaderFeatureMask.h"
 #include "LumenScreenProbeGather.h"
 #include "BasePassRendering.h"
 #include "Lumen/LumenRadianceCache.h"
@@ -1342,7 +1343,9 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenReSTIRGather(
 	DenoiserOutputs.Textures[1] = SystemTextures.Black;
 	DenoiserOutputs.Textures[2] = RoughSpecularIndirect;
 
-	if (GLumenReSTIRGatherShortRangeAmbientOcclusion != 0 && ViewFamily.EngineShowFlags.LumenShortRangeAmbientOcclusion)
+	if (GLumenReSTIRGatherShortRangeAmbientOcclusion != 0
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenShortRangeAO)
+		&& ViewFamily.EngineShowFlags.LumenShortRangeAmbientOcclusion)
 	{
 		float MaxScreenTraceFraction = GLumenReSTIRGatherShortRangeAOMaxScreenTraceFraction;
 		const uint32 DownsampleFactor = LumenShortRangeAO::GetRequestedDownsampleFactor();

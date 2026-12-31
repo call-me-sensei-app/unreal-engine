@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "Lumen.h"
+#include "ShaderFeatureMask.h"
 #include "HAL/IConsoleManager.h"
 #include "RHI.h"
 #include "SceneRendering.h"
@@ -105,9 +106,18 @@ bool Lumen::UseWaveOps(EShaderPlatform ShaderPlatform)
 		&& RHISupportsWaveOperations(ShaderPlatform);
 }
 
+bool Lumen::UseThreadGroupSize32(EShaderPlatform ShaderPlatform)
+{
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+	{
+		return false;
+	}
+	return GRHISupportsWaveOperations && GRHIMinimumWaveSize <= 32 && CVarLumenThreadGroupSize32.GetValueOnAnyThread() != 0;
+}
+
 bool Lumen::UseThreadGroupSize32()
 {
-	return GRHISupportsWaveOperations && GRHIMinimumWaveSize <= 32 && CVarLumenThreadGroupSize32.GetValueOnAnyThread() != 0;
+	return UseThreadGroupSize32(GMaxRHIShaderPlatform);
 }
 
 EPixelFormat Lumen::GetLightingDataFormat()
@@ -188,7 +198,11 @@ namespace Lumen
 
 	ELumenFinalGatherMethod GetFinalGatherMethod(const FSceneViewFamily& ViewFamily, EShaderPlatform ShaderPlatform)
 	{
-		if (UseIrradianceFieldGather())
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return ELumenFinalGatherMethod::ScreenProbeGather;
+		}
+		if (UseIrradianceFieldGather(ShaderPlatform))
 		{
 			return ELumenFinalGatherMethod::IrradianceFieldGather;
 		}
@@ -202,9 +216,18 @@ namespace Lumen
 		}
 	}
 
+	bool UseIrradianceFieldGather(EShaderPlatform ShaderPlatform)
+	{
+		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			return false;
+		}
+		return CVarLumenFinalGatherMethod.GetValueOnRenderThread() == 0;
+	}
+
 	bool UseIrradianceFieldGather()
 	{
-		return CVarLumenFinalGatherMethod.GetValueOnRenderThread() == 0;
+		return UseIrradianceFieldGather(GMaxRHIShaderPlatform);
 	}
 }
 

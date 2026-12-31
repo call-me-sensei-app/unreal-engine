@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "LumenTranslucencyVolumeLighting.h"
+#include "ShaderFeatureMask.h"
 #include "ScenePrivate.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
@@ -687,7 +688,7 @@ void TraceVoxelsTranslucencyVolume(
 	PermutationVector.Set<FTranslucencyVolumeTraceVoxelsCS::FDynamicSkyLight>(bDynamicSkyLight);
 	PermutationVector.Set<FTranslucencyVolumeTraceVoxelsCS::FProbeSourceMode>(RadianceCacheParameters.RadianceProbeIndirectionTexture != nullptr ? 1 : 0);
 	PermutationVector.Set<FTranslucencyVolumeTraceVoxelsCS::FTraceFromVolume>(bTraceFromVolume);
-	PermutationVector.Set<FTranslucencyVolumeTraceVoxelsCS::FSimpleCoverageBasedExpand>(bTraceFromVolume && Lumen::UseGlobalSDFSimpleCoverageBasedExpand());
+	PermutationVector.Set<FTranslucencyVolumeTraceVoxelsCS::FSimpleCoverageBasedExpand>(bTraceFromVolume && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(View.GetShaderPlatform()));
 	auto ComputeShader = View.ShaderMap->GetShader<FTranslucencyVolumeTraceVoxelsCS>(PermutationVector);
 
 	const FIntVector GroupSize = FComputeShaderUtils::GetGroupCount(VolumeTraceRadiance->Desc.GetSize(), FTranslucencyVolumeTraceVoxelsCS::GetGroupSize());
@@ -735,7 +736,8 @@ LumenRadianceCache::FUpdateInputs FDeferredShadingSceneRenderer::GetLumenTranslu
 
 	FMarkUsedRadianceCacheProbes MarkUsedRadianceCacheProbesCallbacks;
 
-	const bool bNeedsVolume = DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog());
+	const bool bNeedsVolume = !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::TranslucencyVolume)
+		&& DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog());
 	if (bNeedsVolume && CVarLumenTranslucencyVolume.GetValueOnRenderThread() && CVarLumenTranslucencyVolumeRadianceCache.GetValueOnRenderThread())
 	{
 		MarkUsedRadianceCacheProbesCallbacks.AddLambda([VolumeParameters, ComputePassFlags](
@@ -775,7 +777,9 @@ void FDeferredShadingSceneRenderer::ComputeLumenTranslucencyGIVolume(
 	LumenRadianceCache::FRadianceCacheInterpolationParameters& RadianceCacheParameters,
 	ERDGPassFlags ComputePassFlags)
 {
-	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread() && DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog()))
+	if (!IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::TranslucencyVolume)
+		&& CVarLumenTranslucencyVolume.GetValueOnRenderThread()
+		&& DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog()))
 	{
 		RDG_EVENT_SCOPE(GraphBuilder, "TranslucencyVolumeLighting");
 

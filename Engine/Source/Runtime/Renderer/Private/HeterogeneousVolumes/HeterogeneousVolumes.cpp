@@ -9,6 +9,7 @@
 #define UE_DISABLE_SCENE_EXTENSION_REGISTRATION 1
 #endif
 #include "HeterogeneousVolumes.h"
+#include "ShaderFeatureMask.h"
 #include "HeterogeneousVolumeInterface.h"
 
 #include "PixelShaderUtils.h"
@@ -429,6 +430,7 @@ bool ShouldRenderHeterogeneousVolumes(
 #endif
 	return IsHeterogeneousVolumesEnabled()
 		&& Scene != nullptr
+		&& !IsShaderFeatureDisabledForTarget(Scene->GetShaderPlatform(), UE::ShaderFeatureMask::HeterogeneousVolumes)
 		&& DoesPlatformSupportHeterogeneousVolumes(Scene->GetShaderPlatform());
 }
 #endif
@@ -462,6 +464,7 @@ bool ShouldRenderHeterogeneousVolumesForView(
 	return false;
 #endif
 	return IsHeterogeneousVolumesEnabled()
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::HeterogeneousVolumes)
 		&& IStereoRendering::IsAPrimaryView(View)
 		&& !View.HeterogeneousVolumesMeshBatches.IsEmpty()
 		&& View.Family

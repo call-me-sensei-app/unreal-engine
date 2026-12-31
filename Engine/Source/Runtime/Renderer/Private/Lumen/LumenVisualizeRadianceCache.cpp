@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenRadianceCache.h"
+#include "ShaderFeatureMask.h"
 #include "DeferredShadingRenderer.h"
 #include "LumenScreenProbeGather.h"
 #include "LumenTranslucencyVolumeLighting.h"
@@ -205,7 +206,7 @@ LumenRadianceCache::FRadianceCacheInputs GetFinalGatherRadianceCacheInputs(const
 	}
 	else
 	{
-		if (Lumen::UseIrradianceFieldGather())
+		if (Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather)
 		{
 			return LumenIrradianceFieldGather::SetupRadianceCacheInputs(View);
 		}
@@ -227,9 +228,10 @@ void FDeferredShadingSceneRenderer::RenderLumenRadianceCacheVisualization(FRDGBu
 
 		if (View.ViewState
 			&& bAnyLumenActive
-			&& (LumenScreenProbeGather::UseRadianceCache()
+			&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize)
+			&& (LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform())
 				|| (GLumenVisualizeTranslucencyVolumeRadianceCache && CVarLumenTranslucencyVolume.GetValueOnRenderThread())
-				|| Lumen::UseIrradianceFieldGather())
+				|| Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather)
 			&& CVarLumenRadianceCacheVisualize.GetValueOnRenderThread() != 0)
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "VisualizeLumenRadianceCache");

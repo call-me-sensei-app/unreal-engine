@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "CoreMinimal.h"
+#include "ShaderFeatureMask.h"
 #include "Containers/ArrayView.h"
 #include "Containers/StaticArray.h"
 #include "ConvexVolume.h"
@@ -775,6 +776,21 @@ class FLumenDirectLightingShadowMaskFromLightAttenuationCS : public FGlobalShade
 			return false;
 		}
 
+		if (PermutationVector.Get<FCloudTransmittance>() && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::VolumetricClouds))
+		{
+			return false;
+		}
+
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			if (PermutationVector.Get<FThreadGroupSize32>()
+				|| PermutationVector.Get<FCloudTransmittance>()
+				|| PermutationVector.Get<FLightFunctionAtlas>())
+			{
+				return false;
+			}
+		}
+
 		if (PermutationVector.Get<FWaveOps>() && !RHISupportsWaveOperations(Parameters.Platform))
 		{
 			return false;
@@ -958,6 +974,31 @@ class FLumenSceneDirectLightingTraceDistanceFieldShadowsCS : public FGlobalShade
 		if (RemapPermutation(PermutationVector) != PermutationVector)
 		{
 			return false;
+		}
+
+		if (PermutationVector.Get<FTraceHeightfields>() && IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::Landscape))
+		{
+			return false;
+		}
+
+		if (IsShaderFeatureDisabledForTarget(Parameters.Platform, UE::ShaderFeatureMask::LumenLeanPermutations))
+		{
+			const bool bPruneOffsetDataStructure =
+#if WITH_EDITOR
+				!GIsEditor || IsRunningCookCommandlet();
+#else
+				true;
+#endif
+			const int32 ExpectedOffsetDataStructure = PermutationVector.Get<FTraceMeshSDFs>()
+				? UE::ShaderFeatureMask::GetTargetDistanceFieldOffsetDataStructure(Parameters.Platform)
+				: 0;
+			if (PermutationVector.Get<FThreadGroupSize32>()
+				|| PermutationVector.Get<FSimpleCoverageBasedExpand>()
+				|| PermutationVector.Get<FTraceHeightfields>()
+				|| (bPruneOffsetDataStructure && PermutationVector.Get<FOffsetDataStructure>() != ExpectedOffsetDataStructure))
+			{
+				return false;
+			}
 		}
 
 		return DoesPlatformSupportLumenGI(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
@@ -1295,7 +1336,7 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			SetupLightFunctionParameters(View, Light.LightSceneInfo, 1.0f, PassParameters->LightFunctionParameters);
 
 			FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32());
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()));
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FCompactShadowTraces>(ShadowTraceAllocatorUAV != nullptr);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FLightType>(Light.Type);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FCloudTransmittance>(bUseCloudTransmittance);
@@ -1332,7 +1373,8 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			FLumenDirectLightingShadowMaskFromLightAttenuationCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FParameters>();
 			SetCommonParameters(PassParameters->Common, true);
 			SetPerLightParameters(PassParameters->Common.LightParameters, Light, ViewIndex);
-			const bool bUseCloudTransmittance = SetupLightCloudTransmittanceParameters(
+			const bool bUseCloudTransmittance = !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::VolumetricClouds | UE::ShaderFeatureMask::LumenLeanPermutations)
+				&& SetupLightCloudTransmittanceParameters(
 				GraphBuilder,
 				Scene,
 				View,
@@ -1340,7 +1382,7 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 				PassParameters->Common.LightCloudTransmittanceParameters);
 
 			FLumenDirectLightingShadowMaskFromLightAttenuationCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32());
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()));
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCompactShadowTraces>(ShadowTraceAllocatorUAV != nullptr);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightType>(Light.Type);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCloudTransmittance>(bUseCloudTransmittance);
@@ -1362,7 +1404,9 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 		}
 	}
 
-	const bool bUseLightFunctionAtlas = bHasLightFunctions && LightFunctionAtlas::IsEnabled(View, ELightFunctionAtlasSystem::Lumen);
+	const bool bUseLightFunctionAtlas = bHasLightFunctions
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations)
+		&& LightFunctionAtlas::IsEnabled(View, ELightFunctionAtlasSystem::Lumen);
 	for (int32 LightTypeIndex = 0; LightTypeIndex < (int32)ELumenLightType::MAX; ++LightTypeIndex)
 	{
 		TConstArrayView<FPerLightParameters> BatchedLightParameters = ViewBatchedLightParameters.PerLightTypeParameters[LightTypeIndex];
@@ -1379,7 +1423,7 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			}
 
 			FLumenDirectLightingShadowMaskFromLightAttenuationCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32());
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FThreadGroupSize32>(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()));
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCompactShadowTraces>(ShadowTraceAllocatorUAV != nullptr);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightType>((ELumenLightType)LightTypeIndex);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCloudTransmittance>(false);
@@ -1498,9 +1542,9 @@ void TraceDistanceFieldShadows(
 		}
 	};
 
-	const bool bThreadGroupSize32 = Lumen::UseThreadGroupSize32();
+	const bool bThreadGroupSize32 = Lumen::UseThreadGroupSize32(View.GetShaderPlatform());
 	const bool bTraceGlobalSDF = Lumen::UseGlobalSDFTracing(View.Family->EngineShowFlags);
-	const bool bSimpleCoverageBasedExpand = bTraceGlobalSDF && Lumen::UseGlobalSDFSimpleCoverageBasedExpand();
+	const bool bSimpleCoverageBasedExpand = bTraceGlobalSDF && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(View.GetShaderPlatform());
 
 	for (const int32 StandaloneLightIndex : StandaloneLightIndices)
 	{
@@ -1899,7 +1943,7 @@ static void CullDirectLightingTiles(
 		PassParameters->LightTileAllocator = GraphBuilder.CreateSRV(LightTileAllocator);
 		PassParameters->LightTileAllocatorPerLight = GraphBuilder.CreateSRV(LightTileAllocatorPerLight);
 		PassParameters->VertexCountPerInstanceIndirect = GRHISupportsRectTopology ? 3 : 6;
-		PassParameters->PerLightDispatchFactor = Lumen::UseThreadGroupSize32() ? 2 : 1;
+		PassParameters->PerLightDispatchFactor = Lumen::UseThreadGroupSize32(Views[0].GetShaderPlatform()) ? 2 : 1;
 		PassParameters->NumLights = NumLightSlots;
 		PassParameters->NumViews = NumViewOrigins;
 

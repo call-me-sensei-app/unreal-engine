@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "AnimSequenceTransformProvider.h"
+#include "ShaderFeatureMask.h"
 #include "AnimSequenceTransformProviderBoundsDispatch.h"
 #include "Animation/AnimBoneCompressionCodec.h"
 #include "Animation/AnimSequence.h"
@@ -30,6 +31,7 @@
 #include "SceneView.h"
 #include "SkeletalRenderPublic.h"
 #include "SkinningDefinitions.h"
+#include "SkinningSceneExtension.h"
 #include "GPUSceneWriter.h"
 #include "GPUScene.h"
 #include "RenderCaptureInterface.h"
@@ -497,9 +499,12 @@ void FAnimSequenceTransformProvider::InitExtension(FScene& InScene)
 {
 	if (auto TransformProvider = InScene.GetExtensionPtr<FSkinningTransformProvider>())
 	{
+		const bool bProviderDisabled = IsShaderFeatureDisabledForTarget(InScene.GetShaderPlatform(), UE::ShaderFeatureMask::GpuAnimSequenceProvider);
 		TransformProvider->RegisterProvider(
 			AnimSequenceProviderId,
-			FSkinningTransformProvider::FOnProvideTransforms::CreateRaw(this, &FAnimSequenceTransformProvider::ProvideTransforms),
+			bProviderDisabled
+				? FSkinningTransformProvider::FOnProvideTransforms::CreateStatic(&FSkinningSceneExtension::ProvideRefPoseTransforms)
+				: FSkinningTransformProvider::FOnProvideTransforms::CreateRaw(this, &FAnimSequenceTransformProvider::ProvideTransforms),
 			false /* Use skeleton batching */,
 			ESkinningProviderPhase::SceneUpdate
 		);
@@ -2911,7 +2916,7 @@ void FAnimSequenceTransformProvider::ProvideTransforms(FSkinningTransformProvide
 		Context.ScatterUploadBuilder.Execute(Context.GraphBuilder);
 	}
 
-	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(GMaxRHIShaderPlatform);
+	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(Scene.GetShaderPlatform());
 
 	RDG_EVENT_SCOPE_STAT(GraphBuilder, AnimSequenceTransformProvider, "AnimSequenceTransformProvider");
 
@@ -3379,7 +3384,7 @@ void FAnimSequenceTransformProvider::AddBoundsDispatch(
 		FEvaluateBoundsCS::FPermutationDomain Permutation;
 		Permutation.Set<FEvaluateBoundsCS::FBonesPerGroupDim>(Info.GroupSize);
 		Permutation.Set<FEvaluateBoundsCS::FHalfPrecisionDim>(bHalfPrecisionSequences);
-		TShaderMapRef<FEvaluateBoundsCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform), Permutation);
+		TShaderMapRef<FEvaluateBoundsCS> ComputeShader(GetGlobalShaderMap(Scene.GetShaderPlatform()), Permutation);
 		FRDGBufferUAVRef SequenceBoundsUAV = GraphBuilder.CreateUAV(BoundsSequenceBuffer);
 
 		using namespace UE::AnimSequenceTransformProvider;

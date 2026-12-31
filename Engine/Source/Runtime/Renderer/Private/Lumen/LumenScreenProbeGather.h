@@ -4,6 +4,7 @@
 #pragma once
 
 #include "CoreTypes.h"
+#include "RHIDefinitions.h"
 #include "BlueNoise.h"
 #include "LumenTracingUtils.h"
 #include "ShaderParameterMacros.h"
@@ -53,14 +54,19 @@ namespace LumenScreenProbeGather
 	extern bool UseProbeSpatialFilter();
 	extern bool UseProbeTemporalFilter();
 	extern bool UseRadianceCache();
+	extern bool UseRadianceCache(EShaderPlatform ShaderPlatform);
 	bool UseShortRangeAmbientOcclusion(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity);
+	bool UseShortRangeAmbientOcclusion(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity, EShaderPlatform ShaderPlatform);
 	bool UseRadianceCacheSkyVisibility();
 	bool UseRejectBasedOnNormal();
 	EScreenProbeIrradianceFormat GetScreenProbeIrradianceFormat(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity);
+	EScreenProbeIrradianceFormat GetScreenProbeIrradianceFormat(const FEngineShowFlags& ShowFlags, float LumenAmbientOcclusionIntensity, EShaderPlatform ShaderPlatform);
 	bool UseScreenProbeExtraAO();
+	bool UseScreenProbeExtraAO(EShaderPlatform ShaderPlatform);
 	bool UseHitLighting(const FViewInfo& View, EDiffuseIndirectMethod DiffuseIndirectMethod);
 	uint32 GetStateFrameIndex(const FSceneViewState* ViewState);
 	uint32 GetRequestedIntegrateDownsampleFactor();
+	uint32 GetRequestedIntegrateDownsampleFactor(EShaderPlatform ShaderPlatform);
 	void SetupTileClassifyParameters(const FViewInfo& View, LumenScreenProbeGather::FTileClassifyParameters& OutParameters);
 	bool IsUsingDownsampledDepthAndNormal(const FViewInfo& View);
 	bool SupportsHairScreenTraces();

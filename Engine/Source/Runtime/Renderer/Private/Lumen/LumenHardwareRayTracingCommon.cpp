@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenHardwareRayTracingCommon.h"
+#include "ShaderFeatureMask.h"
 #include "BasePassRendering.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
@@ -185,6 +186,10 @@ bool LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(EShade
 bool Lumen::UseHardwareRayTracing(const FSceneViewFamily& ViewFamily)
 {
 #if RHI_RAYTRACING
+	if (IsShaderFeatureDisabledForTarget(ViewFamily.GetShaderPlatform(), UE::ShaderFeatureMask::LumenLeanPermutations))
+	{
+		return false;
+	}
 	return IsRayTracingEnabled(ViewFamily.GetShaderPlatform())
 		&& LumenHardwareRayTracing::IsInlineSupported(ViewFamily.GetShaderPlatform())
 		&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(ViewFamily.GetShaderPlatform())
@@ -429,7 +434,7 @@ bool FLumenHardwareRayTracingShaderBase::ShouldPrecacheBasePermutation(const FBa
 
 bool FLumenHardwareRayTracingShaderBase::UseThreadGroupSize64(EShaderPlatform ShaderPlatform)
 {
-	return !Lumen::UseThreadGroupSize32() && RHISupportsWaveSize64(ShaderPlatform);
+	return !Lumen::UseThreadGroupSize32(ShaderPlatform) && RHISupportsWaveSize64(ShaderPlatform);
 }
 
 namespace Lumen

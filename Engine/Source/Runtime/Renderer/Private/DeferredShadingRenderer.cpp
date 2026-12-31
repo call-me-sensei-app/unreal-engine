@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "DeferredShadingRenderer.h"
+#include "ShaderFeatureMask.h"
 #include "CoreMinimal.h"
 #include "DeferredShadingRendererTypes.h"
 #include "BasePassRendering.h"
@@ -4250,7 +4251,9 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			RenderPhysicsField(GraphBuilder, Views, Scene->PhysicsField, SceneTextures.Color.Target);
 		}
 
-		if (ViewFamily.EngineShowFlags.VisualizeDistanceFieldAO && ShouldRenderDistanceFieldLighting(Scene->DistanceFieldSceneData, Views))
+		if (ViewFamily.EngineShowFlags.VisualizeDistanceFieldAO
+			&& !IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DistanceFieldShadows | UE::ShaderFeatureMask::DebugVisualize)
+			&& ShouldRenderDistanceFieldLighting(Scene->DistanceFieldSceneData, Views))
 		{
 			// Use the skylight's max distance if there is one, to be consistent with DFAO shadowing on the skylight
 			const float OcclusionMaxDistance = Scene->SkyLight && !Scene->SkyLight->bWantsStaticShadowing ? Scene->SkyLight->OcclusionMaxDistance : Scene->DefaultMaxDistanceFieldOcclusionDistance;

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "OIT.h"
+#include "ShaderFeatureMask.h"
 #include "ComponentRecreateRenderStateContext.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "LocalVertexFactory.h"
@@ -896,6 +897,10 @@ namespace OIT
 {
 	bool IsSortedTrianglesEnabled(EShaderPlatform InPlatform)
 	{
+		if (IsShaderFeatureDisabledForTarget(InPlatform, UE::ShaderFeatureMask::DesktopMiscExtras))
+		{
+			return false;
+		}
 		return CVarOIT_SortedTriangles_Enable_Project.GetValueOnAnyThread() > 0 && !IsOpenGLPlatform(InPlatform);
 	}
 
@@ -914,6 +919,10 @@ namespace OIT
 
 	bool InternalIsSortedPixelsEnabled(EShaderPlatform InPlatform, bool bMSAA)
 	{
+		if (IsShaderFeatureDisabledForTarget(InPlatform, UE::ShaderFeatureMask::DesktopMiscExtras))
+		{
+			return false;
+		}
 		return IsSortedPixelsEnabledForProject(InPlatform) && GRHISupportsRasterOrderViews && GetMethod() == EOITMethod::SortedPixels && !bMSAA;
 	}
 	bool IsSortedPixelsEnabled(const FViewInfo& InView) 	{ return InternalIsSortedPixelsEnabled(InView.GetShaderPlatform(), InView.AntiAliasingMethod == EAntiAliasingMethod::AAM_MSAA); }

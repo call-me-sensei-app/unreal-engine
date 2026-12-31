@@ -190,7 +190,7 @@ class FLumenScreenProbeGatherHardwareRayTracing : public FLumenHardwareRayTracin
 			return EShaderPermutationPrecacheRequest::NotPrecached;
 		}
 		
-		if (PermutationVector.Get<FRadianceCache>() && !LumenScreenProbeGather::UseRadianceCache())
+		if (PermutationVector.Get<FRadianceCache>() && !LumenScreenProbeGather::UseRadianceCache(Parameters.Platform))
 		{
 			return EShaderPermutationPrecacheRequest::NotPrecached;
 		}
@@ -267,7 +267,7 @@ void FDeferredShadingSceneRenderer::PrepareLumenHardwareRayTracingScreenProbeGat
 		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FRayTracingPass>(LumenScreenProbeGather::ERayTracingPass::HitLighting);
 		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FUseShaderExecutionReordering>(LumenHardwareRayTracing::UseShaderExecutionReordering(View.GetShaderPlatform()));
 		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FAvoidSelfIntersectionsMode>(LumenHardwareRayTracing::GetAvoidSelfIntersectionsMode());
-		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FRadianceCache>(LumenScreenProbeGather::UseRadianceCache());
+		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FRadianceCache>(LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform()));
 		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FStructuredImportanceSamplingDim>(LumenScreenProbeGather::UseImportanceSampling(View));
 		PermutationVector.Set<FLumenScreenProbeGatherHardwareRayTracingRGS::FFarFieldOcclusionOnly>(false);
 		PermutationVector = FLumenScreenProbeGatherHardwareRayTracingRGS::RemapPermutation(PermutationVector);
@@ -398,7 +398,7 @@ void RenderHardwareRayTracingScreenProbe(
 
 	const EDiffuseIndirectMethod DiffuseIndirectMethod = EDiffuseIndirectMethod::Lumen;
 	const bool bFarField = LumenScreenProbeGather::UseFarField(*View.Family);
-	const bool bUseRadianceCache = LumenScreenProbeGather::UseRadianceCache();
+	const bool bUseRadianceCache = LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform());
 	const bool bUseImportanceSampling = LumenScreenProbeGather::UseImportanceSampling(View);
 	const bool bUseHitLighting = LumenScreenProbeGather::UseHitLighting(View, DiffuseIndirectMethod);
 

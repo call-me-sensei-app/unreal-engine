@@ -11,6 +11,7 @@
 */
 
 #include "AVBOIT.h"
+#include "ShaderFeatureMask.h"
 #include "AVBOITExtinctionPass.h"
 #include "OIT.h"
 #include "BasePassRendering.h"
@@ -244,6 +245,10 @@ bool IsNonNaniteTranslucencyEnabled()
 
 bool IsEnabledForView(const FSceneViewFamily& ViewFamily, EShaderPlatform Platform)
 {
+	if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::DesktopMiscExtras))
+	{
+		return false;
+	}
 	// AnyThread: called from parallel relevance tasks as well as the render thread.
 	return OIT::GetMethod() == EOITMethod::AVBOIT
 		&& IsSupportedForProject(Platform)

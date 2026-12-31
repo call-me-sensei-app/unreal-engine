@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "CoreMinimal.h"
+#include "ShaderFeatureMask.h"
 #include "Stats/Stats.h"
 #include "HAL/IConsoleManager.h"
 #include "RHI.h"
@@ -51,6 +52,10 @@ static TAutoConsoleVariable<int32> CVarDistanceFieldShadowingAllowCompile(
 
 static bool AllowDistanceFieldShadowingCompile(EShaderPlatform ShaderPlatform)
 {
+	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::DistanceFieldShadows))
+	{
+		return false;
+	}
 	static FShaderPlatformCachedIniValue<int32> AllowDFShadowCompileIni(TEXT("r.DistanceFieldShadowing.AllowCompile"));
 	return AllowDFShadowCompileIni.Get(ShaderPlatform) != 0;
 }

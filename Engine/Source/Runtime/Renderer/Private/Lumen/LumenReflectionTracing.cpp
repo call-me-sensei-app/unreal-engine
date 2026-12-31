@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "ScenePrivate.h"
+#include "ShaderFeatureMask.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
@@ -329,6 +330,10 @@ uint32 LumenReflections::GetMaxRefractionBounces(const FViewInfo& View)
 
 bool RayTracedTranslucency::IsEnabled(const FViewInfo& View)
 {
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenReflections))
+	{
+		return false;
+	}
 	const int32 RayTracedTranslucencyAllowed = CVarRayTracedTranslucencyAllowed.GetValueOnRenderThread();
 	const bool bTranslucencyEnabled = RayTracedTranslucencyAllowed < 0
 		? View.FinalPostProcessSettings.TranslucencyType == ETranslucencyType::RayTraced
@@ -809,7 +814,7 @@ class FReflectionTraceVoxelsCS : public FGlobalShader
 		const bool bDistantScreenTraces = GLumenReflectionsDistantScreenTraces != 0 && bScreenTraces;
 
 		const FPermutationDomain PermutationVector(Parameters.PermutationId);
-		if (PermutationVector.Get<FThreadGroupSize32>() != Lumen::UseThreadGroupSize32())
+		if (PermutationVector.Get<FThreadGroupSize32>() != Lumen::UseThreadGroupSize32(Parameters.Platform))
 		{
 			return EShaderPermutationPrecacheRequest::NotUsed;
 		}
@@ -821,7 +826,7 @@ class FReflectionTraceVoxelsCS : public FGlobalShader
 		}
 
 		// Different than default game engine show flags then it's a development only feature
-		if (PermutationVector.Get<FSimpleCoverageBasedExpand>() != (Lumen::UseGlobalSDFTracing(EngineShowFlags) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand()))
+		if (PermutationVector.Get<FSimpleCoverageBasedExpand>() != (Lumen::UseGlobalSDFTracing(EngineShowFlags) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(Parameters.Platform)))
 		{
 			return EShaderPermutationPrecacheRequest::NotPrecached;
 		}
@@ -1424,7 +1429,7 @@ void TraceReflections(
 					PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 
 					FReflectionTraceMeshSDFsCS::FPermutationDomain PermutationVector;
-					PermutationVector.Set< FReflectionTraceMeshSDFsCS::FThreadGroupSize32 >(Lumen::UseThreadGroupSize32());
+					PermutationVector.Set< FReflectionTraceMeshSDFsCS::FThreadGroupSize32 >(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()));
 					PermutationVector.Set< FReflectionTraceMeshSDFsCS::FHairStrands >(bNeedTraceHairVoxel);
 					PermutationVector.Set< FReflectionTraceMeshSDFsCS::FTraceMeshSDFs >(bTraceMeshSDFs);
 					PermutationVector.Set< FReflectionTraceMeshSDFsCS::FTraceHeightfields >(bTraceHeightfields);
@@ -1440,7 +1445,7 @@ void TraceReflections(
 						ComputeShader,
 						PassParameters,
 						CompactedTraceParameters.IndirectArgs,
-						(int32)(Lumen::UseThreadGroupSize32() ? ECompactedReflectionTracingIndirectArgs::NumTracesDiv32 : ECompactedReflectionTracingIndirectArgs::NumTracesDiv64));
+						(int32)(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()) ? ECompactedReflectionTracingIndirectArgs::NumTracesDiv32 : ECompactedReflectionTracingIndirectArgs::NumTracesDiv64));
 					bNeedTraceHairVoxel = false;
 				}
 			}
@@ -1488,9 +1493,9 @@ void TraceReflections(
 			PassParameters->DistantScreenTraceStepOffsetBias = LumenReflections::GetDistantScreenTraceStepOffsetBias();
 
 			FReflectionTraceVoxelsCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set< FReflectionTraceVoxelsCS::FThreadGroupSize32 >(Lumen::UseThreadGroupSize32());
+			PermutationVector.Set< FReflectionTraceVoxelsCS::FThreadGroupSize32 >(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()));
 			PermutationVector.Set< FReflectionTraceVoxelsCS::FTraceGlobalSDF >(Lumen::UseGlobalSDFTracing(View.Family->EngineShowFlags));
-			PermutationVector.Set< FReflectionTraceVoxelsCS::FSimpleCoverageBasedExpand>(Lumen::UseGlobalSDFTracing(View.Family->EngineShowFlags) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand());
+			PermutationVector.Set< FReflectionTraceVoxelsCS::FSimpleCoverageBasedExpand>(Lumen::UseGlobalSDFTracing(View.Family->EngineShowFlags) && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(View.GetShaderPlatform()));
 			PermutationVector.Set< FReflectionTraceVoxelsCS::FHairStrands >(bNeedTraceHairVoxel);
 			PermutationVector.Set< FReflectionTraceVoxelsCS::FRadianceCache >(bUseRadianceCache);
 			PermutationVector.Set< FReflectionTraceVoxelsCS::FSampleSceneColor >(bSampleSceneColorAtHit);
@@ -1504,12 +1509,13 @@ void TraceReflections(
 				ComputeShader,
 				PassParameters,
 				CompactedTraceParameters.IndirectArgs,
-				(int32)(Lumen::UseThreadGroupSize32() ? ECompactedReflectionTracingIndirectArgs::NumTracesDiv32 : ECompactedReflectionTracingIndirectArgs::NumTracesDiv64));
+				(int32)(Lumen::UseThreadGroupSize32(View.GetShaderPlatform()) ? ECompactedReflectionTracingIndirectArgs::NumTracesDiv32 : ECompactedReflectionTracingIndirectArgs::NumTracesDiv64));
 			bNeedTraceHairVoxel = false;
 		}
 	}
 
-	if (CVarLumenReflectionsVisualizeTraces.GetValueOnRenderThread())
+	if (CVarLumenReflectionsVisualizeTraces.GetValueOnRenderThread()
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 	{
 		ShaderPrint::SetEnabled(true);
 

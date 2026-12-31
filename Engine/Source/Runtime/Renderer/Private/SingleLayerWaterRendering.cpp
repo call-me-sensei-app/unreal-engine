@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "SingleLayerWaterRendering.h"
+#include "ShaderFeatureMask.h"
 #include "BasePassRendering.h"
 #include "DeferredShadingRenderer.h"
 #include "DistortionRendering.h"
@@ -287,6 +288,10 @@ bool SingleLayerWaterUsesSimpleShading(EShaderPlatform ShaderPlatform)
 
 bool ShouldRenderSingleLayerWater(TArrayView<const FViewInfo> Views)
 {
+	if (Views.Num() > 0 && IsShaderFeatureDisabledForTarget(Views[0].GetShaderPlatform(), UE::ShaderFeatureMask::SingleLayerWater))
+	{
+		return false;
+	}
 	if (CVarWaterSingleLayer.GetValueOnRenderThread() > 0)
 	{
 		for (const FViewInfo& View : Views)

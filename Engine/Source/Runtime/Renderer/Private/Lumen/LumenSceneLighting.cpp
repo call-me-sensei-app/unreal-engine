@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenSceneLighting.h"
+#include "ShaderFeatureMask.h"
 #include "ScenePrivate.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
@@ -247,7 +248,8 @@ void FDeferredShadingSceneRenderer::RenderLumenSceneLighting(
 			ComputePassFlags);
 
 		// Pointing cards debug data
-		if (GetLumenLightingStatMode() > 2)
+		if (GetLumenLightingStatMode() > 2
+			&& !IsShaderFeatureDisabledForTarget(ViewFamily.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 		{
 			FLumenSceneFrameTemporaries* NonCstFrameTemporaries = const_cast<FLumenSceneFrameTemporaries*>(&FrameTemporaries);
 			NonCstFrameTemporaries->DebugData = TraceLumenHardwareRayTracedDebug(GraphBuilder, Scene, Views[0], 0 /*ViewIndex*/, FrameTemporaries, ComputePassFlags);

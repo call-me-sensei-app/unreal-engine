@@ -68,6 +68,7 @@ namespace Lumen
 
 	ELumenFinalGatherMethod GetFinalGatherMethod(const FSceneViewFamily& ViewFamily, EShaderPlatform ShaderPlatform);
 	bool UseIrradianceFieldGather();
+	bool UseIrradianceFieldGather(EShaderPlatform ShaderPlatform);
 
 	void DebugResetSurfaceCache();
 
@@ -88,6 +89,7 @@ namespace Lumen
 	bool UseAsyncCompute(const FViewFamilyInfo& ViewFamily);
 	bool UseWaveOps(EShaderPlatform ShaderPlatform);
 	bool UseThreadGroupSize32();
+	bool UseThreadGroupSize32(EShaderPlatform ShaderPlatform);
 	EPixelFormat GetLightingDataFormat();
 	FVector3f GetLightingQuantizationError();
 	float GetCachedLightingPreExposure();
@@ -118,9 +120,11 @@ namespace Lumen
 	bool UseMeshSDFTracing(const FEngineShowFlags& EngineShowFlags);
 	bool UseGlobalSDFTracing(const FEngineShowFlags& EngineShowFlags);
 	bool UseGlobalSDFSimpleCoverageBasedExpand();
+	bool UseGlobalSDFSimpleCoverageBasedExpand(EShaderPlatform ShaderPlatform);
 	bool UseGlobalSDFObjectGrid(const FSceneViewFamily& ViewFamily);
 	bool UseHeightfieldTracing(const FSceneViewFamily& ViewFamily, const FLumenSceneData& LumenSceneData);
 	bool UseHeightfieldTracingForVoxelLighting(const FLumenSceneData& LumenSceneData);
+	bool UseHeightfieldTracingForVoxelLighting(const FLumenSceneData& LumenSceneData, EShaderPlatform ShaderPlatform);
 	int32 GetHeightfieldMaxTracingSteps();
 	bool IsUsingGlobalSDF(const FSceneViewFamily& ViewFamily);
 	bool IsUsingDistanceFieldRepresentationBit(const FViewInfo& View);

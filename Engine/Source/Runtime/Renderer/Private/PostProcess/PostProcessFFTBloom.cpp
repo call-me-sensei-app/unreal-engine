@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "PostProcess/PostProcessFFTBloom.h"
+#include "ShaderFeatureMask.h"
 #include "PostProcess/PostProcessTonemap.h"
 #include "PostProcess/PostProcessLocalExposure.h"
 #include "PostProcess/PostProcessDownsample.h"
@@ -40,6 +41,10 @@ TAutoConsoleVariable<int32> CVarBloomWarnKernelResolution(
 
 static bool DoesPlatformSupportFFTBloom(EShaderPlatform Platform)
 {
+	if (IsShaderFeatureDisabledForTarget(Platform, UE::ShaderFeatureMask::FFTBloom))
+	{
+		return false;
+	}
 	return FDataDrivenShaderPlatformInfo::GetSupportsFFTBloom(Platform);
 }
 

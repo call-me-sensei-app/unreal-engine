@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenVisualize.h"
+#include "ShaderFeatureMask.h"
 #include "Materials/Material.h"
 #include "ScenePrivate.h"
 #include "SceneUtils.h"
@@ -294,6 +295,10 @@ static TAutoConsoleVariable<int> CVarVisualizeUseShaderPrintForTraces(
 
 bool Lumen::ShouldVisualizeScene(const FEngineShowFlags& ShowFlags)
 {
+	if (IsShaderFeatureDisabledForTarget(GMaxRHIShaderPlatform, UE::ShaderFeatureMask::DebugVisualize))
+	{
+		return false;
+	}
 	return ShowFlags.VisualizeLumen || GLumenVisualize > 0;
 }
 
@@ -579,6 +584,10 @@ void RenderVisualizeTraces(
 	const FViewInfo& View,
 	const FMinimalSceneTextures& SceneTextures)
 {
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
+	{
+		return;
+	}
 	if (CVarVisualizeUseShaderPrintForTraces.GetValueOnRenderThread() != 0)
 	{
 		extern void GetReflectionsVisualizeTracesBuffer(TRefCountPtr<FRDGPooledBuffer>&VisualizeTracesData);
@@ -819,7 +828,7 @@ void FDeferredShadingSceneRenderer::RenderLumenMiscVisualizations(FRDGBuilder& G
 
 LumenRadianceCache::FRadianceCacheInputs GetFinalGatherRadianceCacheInputsForVisualize(const FViewInfo& View)
 {
-	if (Lumen::UseIrradianceFieldGather())
+	if (Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather)
 	{
 		return LumenIrradianceFieldGather::SetupRadianceCacheInputs(View);
 	}
@@ -929,8 +938,8 @@ void VisualizeLumenScene(
 			FVisualizeLumenSceneCS::FPermutationDomain PermutationVector;
 			PermutationVector.Set<FVisualizeLumenSceneCS::FTraceMeshSDF>(bTraceMeshSDF);
 			PermutationVector.Set<FVisualizeLumenSceneCS::FTraceGlobalSDF>(bTraceGlobalSDF);
-			PermutationVector.Set<FVisualizeLumenSceneCS::FSimpleCoverageBasedExpand>(bTraceGlobalSDF && Lumen::UseGlobalSDFSimpleCoverageBasedExpand());
-			PermutationVector.Set<FVisualizeLumenSceneCS::FRadianceCache>(GVisualizeLumenSceneTraceRadianceCache != 0 && LumenScreenProbeGather::UseRadianceCache());
+			PermutationVector.Set<FVisualizeLumenSceneCS::FSimpleCoverageBasedExpand>(bTraceGlobalSDF && Lumen::UseGlobalSDFSimpleCoverageBasedExpand(View.GetShaderPlatform()));
+			PermutationVector.Set<FVisualizeLumenSceneCS::FRadianceCache>(GVisualizeLumenSceneTraceRadianceCache != 0 && LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform()));
 			PermutationVector.Set<FVisualizeLumenSceneCS::FTraceHeightfields>(Lumen::UseHeightfieldTracing(*View.Family, *Scene->GetLumenSceneData(View)));
 			PermutationVector = FVisualizeLumenSceneCS::RemapPermutation(PermutationVector);
 
@@ -946,7 +955,8 @@ void VisualizeLumenScene(
 		}
 	}
 
-	if (FrameTemporaries.DebugData != nullptr)
+	if (FrameTemporaries.DebugData != nullptr
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 	{
 		FVisualizeLumenSceneCursorDataCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FVisualizeLumenSceneCursorDataCS::FParameters>();
 		PassParameters->DebugData = FrameTemporaries.DebugData;
@@ -1063,6 +1073,10 @@ void VisualizeLumenScene(
 
 int32 GetLumenVisualizeMode(const FViewInfo& View)
 {
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
+	{
+		return INDEX_NONE;
+	}
 	const FLumenVisualizationData& VisualizationData = GetLumenVisualizationData();
 	const int32 VisualizeMode = GLumenVisualize > 0 ? GLumenVisualize : VisualizationData.GetModeID(View.CurrentLumenVisualizationMode);
 	return VisualizeMode;
@@ -1080,7 +1094,8 @@ FScreenPassTexture AddVisualizeLumenScenePass(FRDGBuilder& GraphBuilder, const F
 	if (Lumen::IsLumenFeatureAllowedForView(Scene, View) 
 		&& (DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen || ReflectionsMethod == EReflectionsMethod::Lumen))
 	{
-		const bool bVisualizeScene = Lumen::ShouldVisualizeScene(ViewFamily.EngineShowFlags);
+		const bool bVisualizeScene = !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize)
+			&& Lumen::ShouldVisualizeScene(ViewFamily.EngineShowFlags);
 
 		if (bVisualizeScene && (Lumen::UseHardwareRayTracing(ViewFamily) || Lumen::IsSoftwareRayTracingSupported(View.GetShaderPlatform())))
 		{
@@ -1203,7 +1218,8 @@ FScreenPassTexture AddVisualizeLumenScenePass(FRDGBuilder& GraphBuilder, const F
 		}
 	}
 
-	if (FrameTemporaries.DebugData != nullptr)
+	if (FrameTemporaries.DebugData != nullptr
+		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 	{
 		// Create a new output just to make sure the right flags are set
 		FRDGTextureDesc VisualizeOutputDesc = Inputs.SceneColor.Texture->Desc;

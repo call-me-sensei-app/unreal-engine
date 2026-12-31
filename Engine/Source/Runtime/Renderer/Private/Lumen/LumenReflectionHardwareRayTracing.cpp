@@ -13,6 +13,7 @@
 #include "RayTracedTranslucency.h"
 #include "HairStrands/HairStrandsData.h"
 #include "RenderUtils.h"
+#include "ShaderFeatureMask.h"
 #include "LumenHardwareRayTracingCommon.h"
 #include "DeferredShadingRenderer.h"
 #include "Rendering/NaniteResources.h"
@@ -347,7 +348,8 @@ IMPLEMENT_GLOBAL_SHADER(FLumenReflectionHardwareRayTracingIndirectArgsCS, "/Engi
 
 void FDeferredShadingSceneRenderer::PrepareLumenHardwareRayTracingReflections(const FViewInfo& View, TArray<FRHIRayTracingShader*>& OutRayGenShaders)
 {
-	if (Lumen::UseHardwareRayTracing(*View.Family) && LumenReflections::UseHitLighting(View, GetViewPipelineState(View).DiffuseIndirectMethod))
+	if (!IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenReflections)
+		&& Lumen::UseHardwareRayTracing(*View.Family) && LumenReflections::UseHitLighting(View, GetViewPipelineState(View).DiffuseIndirectMethod))
 	{
 		const bool bFarFieldOcclusionOnly = Lumen::UseFarFieldOcclusionOnly();
 

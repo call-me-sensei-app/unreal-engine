@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenReflections.h"
+#include "ShaderFeatureMask.h"
 #include "AnisotropyRendering.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
@@ -783,6 +784,10 @@ IMPLEMENT_GLOBAL_SHADER(FLumenReflectionResolveCS, "/Engine/Private/Lumen/LumenR
 
 bool ShouldRenderLumenReflections(const FSceneView& View, bool bSkipTracingDataCheck, bool bSkipProjectCheck, bool bIncludeStandalone)
 {
+	if (IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::LumenReflections))
+	{
+		return false;
+	}
 	const FScene* Scene = (const FScene*)View.Family->Scene;
 	if (Scene)
 	{

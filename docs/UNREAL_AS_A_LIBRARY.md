@@ -94,37 +94,14 @@ Output:
 
 ---
 
-## Tree-Shaking (Tier 2) & Tree-Growing (Tier 1) for Unreal-as-a-Library
+## Auto-Trim & Modular Opt-In Trimming for Unreal-as-a-Library
 
-Both Auto-Trim strategies from [docs/WEB_AUTO_TREE_SHAKING.md](WEB_AUTO_TREE_SHAKING.md) apply directly to Unreal-as-a-Library builds and produce **drop-in compatible** Android `.aar` + `.dependencies.gradle` and iOS `UnrealEngine.xcframework` + `UnrealEngine.podspec` artifacts (`expo-unreal-embed` and native Kotlin/Swift hosts can swap between Tier 2 and Tier 1 with **zero host code changes**):
+Cross-platform Auto-Trim ([docs/WEB_AUTO_TREE_SHAKING.md](WEB_AUTO_TREE_SHAKING.md)) applies directly to Unreal-as-a-Library builds (`100%` real `Engine/Source/` UE 5.9) and produces self-contained Android `.aar` + `.dependencies.gradle` and iOS `UnrealEngine.xcframework` + `UnrealEngine.podspec` artifacts:
 
-### Tier 2 — Tree-Shaking Full UE 5.9 Libraries (Default)
 Add `ApplyAutoTrimProfile();` to your game's `Source/<Game>.Target.cs` and build with `RunUAT.sh BuildCookRun ... -BuildAsLibrary`:
-- **Automatic library-aware UBT profile (`AutoAndroidMinimal.json` / `AutoIOSMinimal.json`):** `BuildCookRun` and `TargetRules.ApplyAutoTrimProfile()` detect `-BuildAsLibrary` (or INI `bBuildAsLibrary=True`), pass `--build-as-library` to `ue59_auto_trim.py`, strip unused C++ subsystems (`bCompileNetworking`, `bCompileAudio`, `bCompileSequencer`, `bCompileVR`, `bCompileMedia`, `bCompileRecast`) and unused plugins (`Niagara`, `OnlineSubsystem`, `AndroidMedia`, `AvfMedia`, `AndroidFileServer`), keep the core `UnrealEmbed` runtime module intact, and clear `bNoStaticDestructors` on DLL/framework library targets automatically.
+- **Automatic library-aware UBT profile (`AutoAndroidMinimal.json` / `AutoIOSMinimal.json`):** `BuildCookRun` and `TargetRules.ApplyAutoTrimProfile()` detect `-BuildAsLibrary` (or INI `bBuildAsLibrary=True`), pass `--build-as-library` to `Engine/Extras/AgentTools/ue59_auto_trim.py`, strip unused C++ subsystems (`bCompileNetworking`, `bCompileAudio`, `bCompileAudioMixer`, `bCompileSequencer`, `bCompileVR`, `bCompileMedia`, `bCompileRecast`, `bCompileIris`, `bCompileLandscape`, `bCompileNanite`, `bCompileChaosCollision`, `bStripOodleData`, etc.) and unused plugins (`Niagara`, `OnlineSubsystem`, `AndroidMedia`, `AvfMedia`, `AndroidFileServer`), keep the core `UnrealEmbed` runtime module intact, and clear `bNoStaticDestructors` on DLL/framework library targets automatically.
 - **Permission & resource trimming in Shipping libraries:** When `bCompileNetworking=false` in Shipping, `UEDeployAndroid` omits `INTERNET`, `ACCESS_NETWORK_STATE`, and `ACCESS_WIFI_STATE` from the library `AndroidManifest.xml` (with `SecurityException` fallbacks in `NetworkChangedManager.java` & `GameActivity.java.template`). When `bCompileAudio=false`, Android library AARs omit `MODIFY_AUDIO_SETTINGS` and iOS `IOSLibraryPackager` skips bundling `mute.caf`.
-- **Automatic soundness gate:** `BuildCookRun` runs `--verify-cooked` against `AutoTrim.LinkedModules` + `AutoTrim.bCompile*` + `AutoTrim.bBuildAsLibrary` in the Shipping `.target` receipt before packaging. Disable all trimming at any time with `-NoAutoTrim` or `UE_DISABLE_AUTO_TRIM=1`.
-
-### Tier 1 — Tree-Growing Sub-100 KB Drop-In Libraries (`UnrealNano --library`)
-For ultra-lightweight 3D embedded views (product viewers, animated avatars/mascots, mini-scenes) where you want `< 60 KB` Android `.aar` or `< 160 KB/slice` iOS `.xcframework` instead of full UE C++, pass `--library` to `ue59_auto_trim.py` (requires `--allow-tier1-nano` or `--tier1-showcase`; supports `--runtime pbr` or `--runtime scene` and optional `--library-assets <dir>`):
-
-```bash
-# 1. Drop-in Android ARM64 .aar + zero-dependency .dependencies.gradle (~44-50 KB offline, 16 KB aligned, 0 libc++_shared.so):
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py LowSpecBench/LowSpecBench.uproject \
-  --target android --library --tier1-showcase --runtime pbr \
-  --out /tmp/ue59_nano_android_lib
-
-# 2. Drop-in dual-slice iOS UnrealEngine.xcframework (ios-arm64 + ios-arm64-simulator) + UnrealEngine.podspec (~125-142 KB/slice, 0 libc++):
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py LowSpecBench/LowSpecBench.uproject \
-  --target ios --library --tier1-showcase --runtime pbr \
-  --out /tmp/ue59_nano_ios_lib
-```
-
-| Tier 1 `--library` Target | Runtime | Drop-In Output | Verified Size | Host Compatibility |
-|---|---|---|---|---|
-| **Android (`--target android --library`)** | `scene` / `pbr` (offline) | `<Project>-Nano-Android-arm64.aar` + `.dependencies.gradle` | **`44.4 KB`** (`scene`) / **`50.1 KB`** (`pbr`) / **`66.5 KB`** (all 5 side-modules) | Exposes `com.epicgames.unreal.UnrealEmbedHost` & `UnrealEmbedView` + `NanoBridge`/`SceneBridge`, 0 permissions offline, 16 KB ELF aligned, 0 `libc++_shared.so` |
-| **iOS (`--target ios --library`)** | `scene` / `pbr` (dual-slice) | `UnrealEngine.xcframework` + `UnrealEngine.podspec` | **`252.9–287.0 KB`** dual-slice (`125–142 KB` device, `111–128 KB` sim) | Exposes `UnrealEngineHost` & `UnrealEmbedView` (`UnrealEngine` Swift module), `PrivacyInfo.xcprivacy`, `minos 15.0`, 0 `libc++` |
-
-Point `expo-unreal-embed`'s `androidAarPath` / `iosXcframeworkPath` / `iosPodspecPath` directly at these Tier 1 artifacts to embed them in React Native / Expo with zero JS, Kotlin, or Swift changes.
+- **Automatic soundness gate:** `BuildCookRun` runs `--verify-cooked` and `--verify-staged` against `AutoTrim.LinkedModules` + `AutoTrim.bCompile*` + `AutoTrim.bBuildAsLibrary` in the Shipping `.target` receipt before packaging. Disable all trimming at any time with `-NoAutoTrim` or `UE_DISABLE_AUTO_TRIM=1`.
 
 ---
 

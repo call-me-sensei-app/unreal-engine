@@ -465,11 +465,11 @@ namespace UnrealBuildTool
 			{
 				if (Target.WasmPlatform.bNoPthread)
 				{
-					throw new BuildException("-WasmNoPthread (WasmPlatform.bNoPthread) is reserved for future single-threaded UE Wasm runtime support; UE's Emscripten main loop currently requires pthreads. For zero-pthread / zero-COOP-COEP sub-1 MB mobile WebView builds, use Track B UnrealNanoWeb (Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py).");
+					throw new BuildException("-WasmNoPthread (WasmPlatform.bNoPthread) is reserved for future single-threaded UE Wasm runtime support; UE's Emscripten main loop currently requires pthreads (use default single-threaded desktop worker mode without ?threads=1 for low-memory Web builds).");
 				}
 				if (Target.WasmPlatform.bMinimalFileSystem)
 				{
-					throw new BuildException("-WasmMinimalFS (WasmPlatform.bMinimalFileSystem) is reserved until WasmFetchBackend.cpp is decoupled from WasmFS headers. For zero-WasmFS sub-1 MB builds, use Track B UnrealNanoWeb (Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py).");
+					throw new BuildException("-WasmMinimalFS (WasmPlatform.bMinimalFileSystem) is reserved until WasmFetchBackend.cpp is decoupled from WasmFS headers.");
 				}
 				Rules.PrivateIncludePaths.Add(DirectoryReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "system", "lib").FullName);
 				// Staging reads this from the receipt (WasmPlatform.Automation.cs): a build without ICU uses only the invariant culture

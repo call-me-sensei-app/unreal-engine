@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://call-me-sensei.local/schemas/ue59-autotrim.schema.json",
   "title": "UE 5.9 Build-Time AutoTrim Configuration (Config/AutoTrim.json)",
-  "description": "Developer override contract for ue59_auto_trim.py (Tier 1 Tree-Growing + Tier 2 Full-UE Tree-Shaking across Web, Android, iOS, Mac, Win64, Linux, and Quest 3). JSONC comments and trailing commas are supported by the parser.",
+  "description": "Developer override contract for Engine/Extras/AgentTools/ue59_auto_trim.py (100% real Engine/Source/ UE 5.9 build-time AutoTrim across Web, Android, iOS, Mac, Win64, Linux, and Quest 3). JSONC comments and trailing commas are supported by the parser.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -19,7 +19,7 @@
       "type": "string",
       "enum": ["standalone", "shared-core", "off"],
       "default": "standalone",
-      "description": "standalone = grow per-game minimal core; shared-core = pin core gates for cross-game HTTP caching; off = disable trimming."
+      "description": "standalone = per-project AutoTrim profile (default); shared-core = alias of standalone; off = disable trimming."
     },
     "ForceInclude": {
       "type": "array",
@@ -73,7 +73,7 @@
       "type": "array",
       "default": [],
       "uniqueItems": true,
-      "description": "Capabilities forced OFF (0 B). Also disables owning plugins via DisablePlugins in Tier 2. Core gates cannot be ForceStripped in shared-core mode.",
+      "description": "Capabilities forced OFF (0 B). Also disables owning plugins via DisablePlugins.",
       "items": {
         "type": "string",
         "enum": [
@@ -131,7 +131,7 @@
       "type": "array",
       "default": [],
       "uniqueItems": true,
-      "description": "Exact plugin names to force-disable via DisablePlugins in Tier 2 Auto<Platform>Minimal.json.",
+      "description": "Exact plugin names to force-disable via DisablePlugins in Auto<Platform>Minimal.json.",
       "items": {
         "type": "string",
         "pattern": "^[A-Za-z0-9_.-]+$"
@@ -142,42 +142,6 @@
       "default": false,
       "description": "Keep false for fast incremental Development/DebugGame builds (reuses fresh Auto<Platform>Minimal.json)."
     },
-    "StrictRuntimeChecks": {
-      "type": "boolean",
-      "default": true,
-      "description": "Emits JS UnrealNanoGuard stubs (Web) and UE59_REQUIRE_CAP(...) macros (Native) on stripped Tier 1 capabilities."
-    },
-    "AllowTier1Nano": {
-      "type": "boolean",
-      "default": false,
-      "description": "Explicit opt-in required to compile a standalone Tier 1 UnrealNano runtime when zero UE C++/BP blockers exist."
-    },
-    "Tier1ShowcaseOverride": {
-      "type": "boolean",
-      "default": false,
-      "description": "Allows Tier 1 standalone showcase builds even when the project contains UE C++/BP modules."
-    },
-    "Tier1Runtime": {
-      "type": "string",
-      "enum": ["pbr", "scene"],
-      "default": "pbr",
-      "description": "Tier 1 UnrealNano core runtime: 'pbr' (character showcase core) or 'scene' (generic instanced 3D mini-game scene renderer)."
-    },
-    "WebBackend": {
-      "type": "string",
-      "enum": ["auto", "webgpu", "webgl2"],
-      "default": "auto",
-      "description": "Tier 1 scene Web graphics backend: 'auto' (WebGPU default with automatic WebGL2 fallback), 'webgpu' (WebGPU only), or 'webgl2' (WebGL2 only)."
-    },
-    "ExtraAndroidPermissions": {
-      "type": "array",
-      "default": [],
-      "uniqueItems": true,
-      "description": "Additional Android <uses-permission> names to append to generated AndroidManifest.xml.",
-      "items": {
-        "type": "string"
-      }
-    },
     "TrackABaseProfile": {
       "type": "string",
       "pattern": "^[A-Za-z0-9_.-]+$",
@@ -185,7 +149,7 @@
     },
     "BaseProfiles": {
       "type": "object",
-      "description": "Per-platform Tier 2 base TrimProfile names under Config/TrimProfiles/ or Engine/Config/TrimProfiles/.",
+      "description": "Per-platform base TrimProfile names under Config/TrimProfiles/ or Engine/Config/TrimProfiles/.",
       "additionalProperties": {
         "type": "string",
         "pattern": "^[A-Za-z0-9_.-]+$"

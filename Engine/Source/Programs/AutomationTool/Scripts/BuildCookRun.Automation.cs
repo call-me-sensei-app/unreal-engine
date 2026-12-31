@@ -331,7 +331,7 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 
 	private bool ProjectUsesAutoTrim(ProjectParams Params, out FileReference ScriptFile, out string ExplicitBaseProfile, out bool bDevModeEnabled)
 	{
-		ScriptFile = FileReference.Combine(new DirectoryReference(CmdEnv.LocalRoot), "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
+		ScriptFile = FileReference.Combine(new DirectoryReference(CmdEnv.LocalRoot), "Engine", "Extras", "AgentTools", "ue59_auto_trim.py");
 		ExplicitBaseProfile = null;
 		bDevModeEnabled = false;
 		if (Params.RawProjectPath == null)

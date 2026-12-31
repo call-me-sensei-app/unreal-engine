@@ -521,7 +521,7 @@ namespace UnrealBuildTool
 
 		/// <summary>
 		/// UE 5.9 Fork: unified build-time auto-tree-shaking hook for ALL platforms (Wasm, Android, iOS, Mac, Win64, Linux).
-		/// Runs static 5-layer analysis (<c>Extras/UnrealNanoWeb/Tools/ue59_auto_tree_shake.py --ubt-only --platform &lt;Platform&gt;</c>)
+		/// Runs static 5-layer analysis (<c>Engine/Extras/AgentTools/ue59_auto_trim.py --ubt-only --platform &lt;Platform&gt;</c>)
 		/// to emit <c>&lt;Project&gt;/Config/TrimProfiles/AutoWebMinimal.json</c> (Wasm) or <c>Auto&lt;Platform&gt;Minimal.json</c>
 		/// (Android/IOS/Mac/Win64/Linux) — rewriting ONLY when contents change so unchanged builds never bust makefile caches.
 		///
@@ -761,7 +761,7 @@ namespace UnrealBuildTool
 				return;
 			}
 
-			FileReference ScriptFile = FileReference.Combine(Unreal.RootDirectory, "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
+			FileReference ScriptFile = FileReference.Combine(Unreal.RootDirectory, "Engine", "Extras", "AgentTools", "ue59_auto_trim.py");
 			FileReference AutoProfile = FileReference.Combine(ProjectFile.Directory, "Config", "TrimProfiles", AutoProfileName + ".json");
 			AutoTrimProfileFile = AutoProfile;
 			FileReference StampFile = FileReference.Combine(ProjectFile.Directory, "Intermediate", "AutoTrim", AutoProfileName + ".stamp");

@@ -31,6 +31,56 @@ TAutoConsoleVariable<bool> CVarMobileDiffuseFromCapture(
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<float> CVarMobileLumenToonDiffuseScale(
+	TEXT("r.Mobile.Lumen.ToonDiffuseScale"),
+	1.0f,
+	TEXT("[Fork] Opt-in stylized / anime multiplier on Mobile Deferred Lumen diffuse GI (1.0 = photoreal default)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
+static TAutoConsoleVariable<float> CVarMobileLumenToonSpecularScale(
+	TEXT("r.Mobile.Lumen.ToonSpecularScale"),
+	1.0f,
+	TEXT("[Fork] Opt-in stylized / anime multiplier on Mobile Deferred Lumen rough specular & reflection indirect lighting (1.0 = photoreal default)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
+static TAutoConsoleVariable<float> CVarMobileLumenToonSaturation(
+	TEXT("r.Mobile.Lumen.ToonSaturation"),
+	1.0f,
+	TEXT("[Fork] Opt-in stylized / anime chroma saturation multiplier on Mobile Deferred Lumen diffuse GI (1.0 = photoreal default)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
+static TAutoConsoleVariable<float> CVarMobileLumenToonShadowLift(
+	TEXT("r.Mobile.Lumen.ToonShadowLift"),
+	0.0f,
+	TEXT("[Fork] Opt-in minimum indirect irradiance lift floor for Mobile Deferred Lumen shadowed areas (0.0 = photoreal default)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
+static TAutoConsoleVariable<FString> CVarMobileLumenToonShadowTint(
+	TEXT("r.Mobile.Lumen.ToonShadowTint"),
+	TEXT("1.0,1.0,1.0"),
+	TEXT("[Fork] Opt-in RGB tint (comma-separated floats, e.g. '0.78,0.82,1.0') applied to r.Mobile.Lumen.ToonShadowLift."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
+static FVector3f GetMobileLumenToonShadowTintRT()
+{
+	const FString TintStr = CVarMobileLumenToonShadowTint.GetValueOnRenderThread();
+	TArray<FString> Parts;
+	TintStr.ParseIntoArray(Parts, TEXT(","), true);
+	if (Parts.Num() == 3)
+	{
+		return FVector3f(
+			FMath::Max(FCString::Atof(*Parts[0]), 0.0f),
+			FMath::Max(FCString::Atof(*Parts[1]), 0.0f),
+			FMath::Max(FCString::Atof(*Parts[2]), 0.0f));
+	}
+	return FVector3f(1.0f, 1.0f, 1.0f);
+}
+
 // Only runtime captures fill the low-mip diffuse irradiance that the FDiffuseFromCapture permutation samples,
 // so that permutation's selection is gated on this being non-zero too.
 static bool IsReflectionCaptureRuntimeModeEnabled()
@@ -449,6 +499,8 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray<float3>, LumenDiffuseIndirectTexture)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray<float3>, LumenRoughSpecularIndirectTexture)
 		SHADER_PARAMETER(float, LumenAmbientOcclusionIntensity)
+		SHADER_PARAMETER(FVector4f, LumenToonParams)
+		SHADER_PARAMETER(FVector3f, LumenToonShadowTint)
 		SHADER_PARAMETER_STRUCT_INCLUDE(LumenReflections::FCompositeParameters, ReflectionsCompositeParameters)
 	END_SHADER_PARAMETER_STRUCT()
 
@@ -765,6 +817,12 @@ void RenderReflectionEnvironmentSkyLighting(
 		PassParameters.LumenDiffuseIndirectTexture = LumenGI.DiffuseIndirect;
 		PassParameters.LumenRoughSpecularIndirectTexture = LumenGI.RoughSpecularIndirect;
 		PassParameters.LumenAmbientOcclusionIntensity = View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity;
+		const float ToonDiffuseScale = FMath::Max(CVarMobileLumenToonDiffuseScale.GetValueOnRenderThread(), 0.0f);
+		const float ToonSpecularScale = FMath::Max(CVarMobileLumenToonSpecularScale.GetValueOnRenderThread(), 0.0f);
+		const float ToonSaturation = FMath::Max(CVarMobileLumenToonSaturation.GetValueOnRenderThread(), 0.0f);
+		const float ToonShadowLift = FMath::Max(CVarMobileLumenToonShadowLift.GetValueOnRenderThread(), 0.0f);
+		PassParameters.LumenToonParams = FVector4f(ToonDiffuseScale, ToonSpecularScale, ToonSaturation, ToonShadowLift);
+		PassParameters.LumenToonShadowTint = (ToonShadowLift > 0.0f) ? GetMobileLumenToonShadowTintRT() : FVector3f(1.0f, 1.0f, 1.0f);
 		LumenReflections::SetupCompositeParameters(View, EReflectionsMethod::Disabled, PassParameters.ReflectionsCompositeParameters);
 		// No traced reflections on mobile: the Lumen rough specular is taken at every roughness.
 		PassParameters.ReflectionsCompositeParameters.MaxRoughnessToTrace = -1.0f;

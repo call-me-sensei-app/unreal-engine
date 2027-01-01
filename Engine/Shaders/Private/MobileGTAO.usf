@@ -1,0 +1,575 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	MobileGTAO.usf: GTAO for the mobile renderer, fragment passes only so the AO target needs no UAV
+=============================================================================*/
+
+#include "Common.ush"
+
+// Full-res scene depth (device Z) and the half-res linear depth
+Texture2D SceneDepthTexture;
+Texture2D HalfDepthTexture;
+SamplerState PointClampSampler;
+Texture2D AOTexture;
+
+// x = full-res pixels per unit of view-space tangent, y = world radius, z = intensity, w = power / 2
+float4 GTAOParams0;
+// x = fade mul, y = fade add, z = fade distance, w = largest radius in full-res pixels
+float4 GTAOParams1;
+// xy = full-res buffer UV -> half-res UV scale, zw = half-res texel size
+float4 HalfDepthUVScaleAndTexelSize;
+// Relative to the centre depth
+float BilateralDepthTolerance;
+// First and last written half-res texel of the view (inclusive); texels outside it may be NaN
+int2 HalfViewMin;
+int2 HalfViewMax;
+// Full-res UV range in which horizon taps read written half-res texels
+float4 ViewBufferUVMinMax;
+
+float MobileGTAOConvertDeviceZToLinear(float DeviceZ)
+{
+	// Sky (device Z 0 with inverted Z) maps to 65000 (64992 in R16F) so it never reads as an occluder
+	return DeviceZ > 0.0 ? min(ConvertFromDeviceZ(DeviceZ), 65000.0) : 65000.0;
+}
+
+#if DOWNSAMPLE_DEPTH_PASS
+// Quarter-res depth weighting: taps fade out over the last 61.5% of 0.75 x the world radius
+#define GTAO_DEPTH_WEIGHT_FALLOFF_RANGE 0.615
+#define GTAO_DEPTH_WEIGHT_RADIUS_SCALE 0.75
+
+// Half res keeps the furthest depth of each 2x2 as desktop GTAO's HZB; quarter res is a depth-weighted mean so edges keep the far surface
+void DownsampleDepthPS(float4 SvPosition : SV_POSITION, out float OutDepth : SV_Target0)
+{
+	const int2 HalfPixel = int2(SvPosition.xy);
+#if DOWNSAMPLE_QUARTER_RES
+	const int2 Base = HalfPixel * 2;
+	float4 Depths;
+	Depths.x = HalfDepthTexture.Load(int3(min(Base + int2(0, 0), HalfViewMax), 0)).r;
+	Depths.y = HalfDepthTexture.Load(int3(min(Base + int2(1, 0), HalfViewMax), 0)).r;
+	Depths.z = HalfDepthTexture.Load(int3(min(Base + int2(0, 1), HalfViewMax), 0)).r;
+	Depths.w = HalfDepthTexture.Load(int3(min(Base + int2(1, 1), HalfViewMax), 0)).r;
+	// Taps much nearer than the furthest fade out: edges keep the far surface, flat footprints get their mean (the furthest biased far taps lighter)
+	const float MaxDepth = max(max(Depths.x, Depths.y), max(Depths.z, Depths.w));
+	const float FalloffMul = -1.0 / (GTAO_DEPTH_WEIGHT_FALLOFF_RANGE * GTAO_DEPTH_WEIGHT_RADIUS_SCALE * GTAOParams0.y);
+	const float FalloffAdd = (1.0 - GTAO_DEPTH_WEIGHT_FALLOFF_RANGE) / GTAO_DEPTH_WEIGHT_FALLOFF_RANGE + 1.0;
+	const float4 DepthWeights = saturate((MaxDepth - Depths) * FalloffMul + FalloffAdd);
+	OutDepth = dot(DepthWeights, Depths) / dot(DepthWeights, 1.0);
+#else
+	// One gather instead of four loads (texture bound). Clamped into the view, so it never reads stale depth outside it
+	const float2 FullViewMax = View.ViewRectMin.xy + View.ViewSizeAndInvSize.xy - 1.0;
+	const float2 GatherCenter = float2(HalfPixel * 2) + 1.0;
+	float4 DeviceZ = SceneDepthTexture.GatherRed(PointClampSampler, min(GatherCenter, FullViewMax) * View.BufferSizeAndInvSize.zw);
+	// An odd view's last column or row clamps the gather onto the previous pixel: keep only the edge pixel's taps (gather order x = (0, 1), y = (1, 1), z = (1, 0), w = (0, 0))
+	DeviceZ = GatherCenter.x > FullViewMax.x ? DeviceZ.yyzz : DeviceZ;
+	DeviceZ = GatherCenter.y > FullViewMax.y ? DeviceZ.xyyx : DeviceZ;
+	OutDepth = MobileGTAOConvertDeviceZToLinear(min(min(DeviceZ.x, DeviceZ.y), min(DeviceZ.z, DeviceZ.w)));
+#endif
+}
+#endif
+
+#if HORIZON_PASS
+// 2 slices x MOBILE_GTAO_TAPS x 2 sides with the horizon falloff; MOBILE_GTAO_BITMASK swaps in the visibility bitmask
+Texture2D QuarterDepthTexture;
+// Bitmask radius fade amount = saturate(RadiusPixels * x + y), from r.Mobile.GTAO.BitmaskFadePixels; (0, 0) keeps the binary radius
+float2 BitmaskFadeScaleBias;
+// Offset of the 4x4 noise tile; it cycles only while the camera is still so the history averages every slice direction
+int2 NoiseShift;
+#define GTAO_SLICES 2
+// Bitmask thickness T0 + TZ * depth: a constant thickness plus a term that keeps it in scale with distance
+#define GTAO_BITMASK_T0 25.0
+#define GTAO_BITMASK_TZ 0.08
+// Scale of the per-pixel relative space (P' = GTAO_RELATIVE_SPACE_SCALE * P / z0)
+#define GTAO_RELATIVE_SPACE_SCALE 16.0
+#define GTAO_FALLOFF_START_FRACTION 0.8
+#define GTAO_PI_HALF 1.5707964
+
+// Smaller one-sided delta. A sky source sample (1 px silhouettes) would give an Inf depth and a NaN normal, so it gives a zero delta;
+// the sources are the samples actually read, so a mirrored side tests the opposite neighbour
+float SmallerSafeDeviceZDelta(float Left, float Mid, float Right, float LeftSource, float RightSource)
+{
+	const float DeltaLeft = Mid - Left;
+	const float DeltaRight = Right - Mid;
+	const bool bUseLeft = abs(DeltaLeft) < abs(DeltaRight);
+	return (bUseLeft ? LeftSource : RightSource) > 0.0 ? (bUseLeft ? DeltaLeft : DeltaRight) : 0.0;
+}
+
+// acos(c) - c sqrt(1 - c^2) without acos, so the per-side slice integral is 0.5 * (NdotV (1 - c^2) +- NdotT G(c))
+half2 GTAOHorizonArcIntegral(half2 HorizonCos)
+{
+	const half2 HorizonCos2 = HorizonCos * HorizonCos;
+	return GTAO_PI_HALF + HorizonCos * (((0.1806319 * HorizonCos2 - 0.1601223) * HorizonCos2 + 0.4158948) * HorizonCos2 - 2.0082583);
+}
+
+// Per-side slice integral up to horizon cosine c, the CDF that maps a cosine to a bitmask sector
+half2 GTAOSliceCDF(half2 HorizonCos, half NdotV, half2 SignedNdotT)
+{
+	return 0.5 * (NdotV * (1.0 - HorizonCos * HorizonCos) + SignedNdotT * GTAOHorizonArcIntegral(HorizonCos));
+}
+
+// Slice frame: a = N.V, b = N.T, T = normalize(D - V (V.D)); sin(gamma) = b / |(a, b)|
+void GTAOSliceFrame(half3 N, half3 V, half2 SliceDir, out half NdotV, out half NdotT, out half SinGamma)
+{
+	const half ViewDotSlice = SliceDir.x * V.x + SliceDir.y * V.y;
+	NdotV = dot(N, V);
+	// The clamp only binds past a ~176 degree field of view, where fp16 rounds the slice's in-plane length to 0
+	NdotT = (N.x * SliceDir.x + N.y * SliceDir.y - NdotV * ViewDotSlice) * rsqrt(max(1.0 - ViewDotSlice * ViewDotSlice, 1.0e-3));
+	SinGamma = NdotT * rsqrt(NdotV * NdotV + NdotT * NdotT + 1.0e-4);
+}
+
+void HorizonPS(float4 SvPosition : SV_POSITION, out float OutAO : SV_Target0)
+{
+	const uint2 HalfPixel = uint2(SvPosition.xy);
+	const float2 InvBufferSize = View.BufferSizeAndInvSize.zw;
+	const float2 PixelUV = (float2(HalfPixel * 2) + 0.5) * InvBufferSize;
+	const float DeviceZ = SceneDepthTexture.SampleLevel(PointClampSampler, PixelUV, 0).r;
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+	// Keeps the half maths finite when the fade distance is past the fp16 range (64992: largest R16F below the sky depth)
+	if (DeviceZ <= 0.0 || SceneDepth > GTAOParams1.z || SceneDepth >= 64992.0)
+	{
+		OutAO = 1.0;
+		return;
+	}
+
+	const float2 ViewRayXY = PixelUV * View.ScreenToViewSpace.xy + View.ScreenToViewSpace.zw;
+
+	// Normal from depth with the smaller one-sided delta, as desktop GTAO; neighbours clamp to the view, outside it depth is other views or stale
+	const float2 FullViewUVMin = (View.ViewRectMin.xy + 0.5) * InvBufferSize;
+	const float2 FullViewUVMax = (View.ViewRectMin.xy + View.ViewSizeAndInvSize.xy - 0.5) * InvBufferSize;
+	const float DeviceZLeft = SceneDepthTexture.SampleLevel(PointClampSampler, float2(max(PixelUV.x - InvBufferSize.x, FullViewUVMin.x), PixelUV.y), 0).r;
+	const float DeviceZTop = SceneDepthTexture.SampleLevel(PointClampSampler, float2(PixelUV.x, max(PixelUV.y - InvBufferSize.y, FullViewUVMin.y)), 0).r;
+	const float DeviceZRight = SceneDepthTexture.SampleLevel(PointClampSampler, float2(min(PixelUV.x + InvBufferSize.x, FullViewUVMax.x), PixelUV.y), 0).r;
+	const float DeviceZBottom = SceneDepthTexture.SampleLevel(PointClampSampler, float2(PixelUV.x, min(PixelUV.y + InvBufferSize.y, FullViewUVMax.y)), 0).r;
+	// A clamped neighbour repeats the centre, and its zero delta would always win: mirror the other side instead
+	const bool bMirrorLeft = PixelUV.x - InvBufferSize.x < FullViewUVMin.x;
+	const bool bMirrorRight = PixelUV.x + InvBufferSize.x > FullViewUVMax.x;
+	const bool bMirrorTop = PixelUV.y - InvBufferSize.y < FullViewUVMin.y;
+	const bool bMirrorBottom = PixelUV.y + InvBufferSize.y > FullViewUVMax.y;
+	const float DeviceZLeftOrMirror = bMirrorLeft ? 2.0 * DeviceZ - DeviceZRight : DeviceZLeft;
+	const float DeviceZRightOrMirror = bMirrorRight ? 2.0 * DeviceZ - DeviceZLeft : DeviceZRight;
+	const float DeviceZTopOrMirror = bMirrorTop ? 2.0 * DeviceZ - DeviceZBottom : DeviceZTop;
+	const float DeviceZBottomOrMirror = bMirrorBottom ? 2.0 * DeviceZ - DeviceZTop : DeviceZBottom;
+	const float DeviceZDdx = SmallerSafeDeviceZDelta(DeviceZLeftOrMirror, DeviceZ, DeviceZRightOrMirror,
+		bMirrorLeft ? DeviceZRight : DeviceZLeft, bMirrorRight ? DeviceZLeft : DeviceZRight);
+	const float DeviceZDdy = SmallerSafeDeviceZDelta(DeviceZTopOrMirror, DeviceZ, DeviceZBottomOrMirror,
+		bMirrorTop ? DeviceZBottom : DeviceZTop, bMirrorBottom ? DeviceZTop : DeviceZBottom);
+	// On a plane w = 1/z is linear in the view ray r, so N ~ -(dw/drx, dw/dry, w - r.grad(w)) (perspective only), scaled by the ray step area to avoid divides
+	const float2 RayStep = View.ScreenToViewSpace.xy * InvBufferSize;
+	const float RayStepArea = RayStep.x * RayStep.y;
+	const float NormalFacingSign = RayStepArea < 0.0 ? 1.0 : -1.0;
+	const float InvDepthGradX = DeviceZDdx * View.InvDeviceZToWorldZTransform[2] * RayStep.y * NormalFacingSign;
+	const float InvDepthGradY = DeviceZDdy * View.InvDeviceZToWorldZTransform[2] * RayStep.x * NormalFacingSign;
+	const float InvSceneDepth = DeviceZ * View.InvDeviceZToWorldZTransform[2] - View.InvDeviceZToWorldZTransform[3];
+	const half3 N = half3(normalize(float3(InvDepthGradX, InvDepthGradY, InvSceneDepth * RayStepArea * NormalFacingSign - ViewRayXY.x * InvDepthGradX - ViewRayXY.y * InvDepthGradY)));
+
+	const half2 ViewRay = half2(ViewRayXY);
+	const half3 V = -normalize(half3(ViewRay, 1.0));
+	// Relative space (GTAO_RELATIVE_SPACE_SCALE / SceneDepth) keeps half values O(1); TapRelZ from the depth difference avoids fp16 cancellation
+	const half ToRelativeSpace = half(GTAO_RELATIVE_SPACE_SCALE / SceneDepth);
+	const half SceneDepthH = half(SceneDepth);
+#if MOBILE_GTAO_BITMASK
+	// Thickness as a depth ratio: a tap's back face is at DepthRatio + ThicknessRatio along its view ray
+	const half ThicknessRatio = half(GTAO_BITMASK_T0 / SceneDepth + GTAO_BITMASK_TZ);
+#endif
+	const float WorldRadius = GTAOParams0.y;
+	const half RadiusPixels = half(clamp(WorldRadius * GTAOParams0.x / SceneDepth, (float)MOBILE_GTAO_TAPS, GTAOParams1.w));
+	const half InvRelativeRadius = half(SceneDepth / (GTAO_RELATIVE_SPACE_SCALE * WorldRadius));
+	const half FalloffScale = InvRelativeRadius * (1.0 / (1.0 - GTAO_FALLOFF_START_FRACTION));
+	const half ThicknessScale = 2.0 * InvRelativeRadius;
+#if MOBILE_GTAO_BITMASK
+	// With few pixels per radius, taps near the binary radius switch whole sectors as the camera moves, so they fade as in the max-horizon path
+	const half BitmaskFade = half(saturate(float(RadiusPixels) * BitmaskFadeScaleBias.x + BitmaskFadeScaleBias.y));
+#endif
+	const half2 PixelRayStep = half2(GTAO_RELATIVE_SPACE_SCALE * View.ScreenToViewSpace.x * InvBufferSize.x, -GTAO_RELATIVE_SPACE_SCALE * View.ScreenToViewSpace.y * InvBufferSize.y);
+
+	const int NoiseX = (int(HalfPixel.x) + NoiseShift.x) & 3;
+	const int NoiseY = (int(HalfPixel.y) + NoiseShift.y) & 3;
+	const half NoiseAngle = half(((NoiseX ^ NoiseY) << 2) | NoiseY) * 0.0625;
+	const half NoiseOffset = half((NoiseX * 3 + NoiseY * 2 + (NoiseY >> 1)) & 3) * 0.25 + 0.125;
+	// The slices split the half circle evenly, so the noise only has to cover the gap between two of them
+	const half SliceAngle = NoiseAngle * (GTAO_PI_HALF * 2.0 / GTAO_SLICES);
+	const half2 SliceDir0 = half2(cos(SliceAngle), sin(SliceAngle));
+
+	half TapDist[MOBILE_GTAO_TAPS];
+	UNROLL
+	for (int TapIndex = 0; TapIndex < MOBILE_GTAO_TAPS; ++TapIndex)
+	{
+		TapDist[TapIndex] = max((half(TapIndex) + NoiseOffset) * (1.0 / MOBILE_GTAO_TAPS) * RadiusPixels, 2.0 * half(TapIndex + 1));
+	}
+
+	// Divide by the unoccluded integral so an open surface is exactly 1 whatever the slice directions
+	half AO = 0.0;
+	half OpenIntegral = 0.0;
+	UNROLL
+	for (int SliceIndex = 0; SliceIndex < GTAO_SLICES; ++SliceIndex)
+	{
+		const half2 SliceDir = SliceIndex == 0 ? SliceDir0 : half2(-SliceDir0.y, SliceDir0.x);
+		const half2 SliceRayStep = SliceDir * PixelRayStep;
+#if MOBILE_GTAO_BITMASK
+		// 16 equal-light sectors per side, mapped from horizon cosines by the slice CDF without acos
+		half NdotV, NdotT, SinGamma;
+		GTAOSliceFrame(N, V, SliceDir, NdotV, NdotT, SinGamma);
+		const half2 TangentCos = half2(-SinGamma, SinGamma);
+		const half2 SignedNdotT = half2(NdotT, -NdotT);
+		const half2 SideIntegral = 0.5 * (NdotV * (1.0 - SinGamma * SinGamma) + SignedNdotT * GTAOHorizonArcIntegral(TangentCos));
+		const half2 SectorScale = 16.0 / max(SideIntegral, 1.0e-3);
+		uint2 OccludedSectors = uint2(0, 0);
+		half2 OccludedTopSector = half2(0.0, 0.0);
+#else
+		half2 HorizonCos = half2(-1.0, -1.0);
+#endif
+		UNROLL
+		for (int TapIndex = 0; TapIndex < MOBILE_GTAO_TAPS; ++TapIndex)
+		{
+			const half2 TapOffsetPixels = SliceDir * TapDist[TapIndex];
+			const float2 TapOffsetUV = float2(TapOffsetPixels) * float2(InvBufferSize.x, -InvBufferSize.y);
+			const float2 TapUVPos = clamp(PixelUV + TapOffsetUV, ViewBufferUVMinMax.xy, ViewBufferUVMinMax.zw) * HalfDepthUVScaleAndTexelSize.xy;
+			const float2 TapUVNeg = clamp(PixelUV - TapOffsetUV, ViewBufferUVMinMax.xy, ViewBufferUVMinMax.zw) * HalfDepthUVScaleAndTexelSize.xy;
+			// TapIndex is a compile-time constant here (UNROLL), so each tap reads one texture
+			const half2 TapDepth = TapIndex == 0
+				? half2(HalfDepthTexture.SampleLevel(PointClampSampler, TapUVPos, 0).r, HalfDepthTexture.SampleLevel(PointClampSampler, TapUVNeg, 0).r)
+				: half2(QuarterDepthTexture.SampleLevel(PointClampSampler, TapUVPos, 0).r, QuarterDepthTexture.SampleLevel(PointClampSampler, TapUVNeg, 0).r);
+			const half2 TapRelZ = min((TapDepth - SceneDepthH) * ToRelativeSpace, 7.0 * GTAO_RELATIVE_SPACE_SCALE);
+			const half2 DepthRatio = TapRelZ * (1.0 / GTAO_RELATIVE_SPACE_SCALE) + 1.0;
+			const half2 ScaledTapDist = DepthRatio * half2(TapDist[TapIndex], -TapDist[TapIndex]);
+			const half2 TapRelX = ViewRay.x * TapRelZ + SliceRayStep.x * ScaledTapDist;
+			const half2 TapRelY = ViewRay.y * TapRelZ + SliceRayStep.y * ScaledTapDist;
+			// Wide FOVs overflow far taps to Inf, and Inf * rsqrt(Inf) is NaN (not every GPU's max discards it)
+			const half2 TapRelLengthSq = min(TapRelX * TapRelX + TapRelY * TapRelY + TapRelZ * TapRelZ, 65504.0);
+			const half2 InvTapRelLength = rsqrt(TapRelLengthSq + 1.0e-3);
+			// TapRelLengthSq is clamped above, so InvTapRelLength can overestimate for far-behind taps: keep the cosine <= 1
+			const half2 TapCos = min((TapRelX * V.x + TapRelY * V.y + TapRelZ * V.z) * InvTapRelLength, 1.0);
+			const half2 TapRelLength = TapRelLengthSq * InvTapRelLength;
+#if MOBILE_GTAO_BITMASK
+			const half2 BackDepthRatio = DepthRatio + ThicknessRatio;
+			const half2 BackRelZ = BackDepthRatio * GTAO_RELATIVE_SPACE_SCALE - GTAO_RELATIVE_SPACE_SCALE;
+			const half2 BackScaledTapDist = BackDepthRatio * half2(TapDist[TapIndex], -TapDist[TapIndex]);
+			const half2 BackRelX = ViewRay.x * BackRelZ + SliceRayStep.x * BackScaledTapDist;
+			const half2 BackRelY = ViewRay.y * BackRelZ + SliceRayStep.y * BackScaledTapDist;
+			const half2 BackCos = min((BackRelX * V.x + BackRelY * V.y + BackRelZ * V.z) * rsqrt(min(BackRelX * BackRelX + BackRelY * BackRelY + BackRelZ * BackRelZ, 65504.0) + 1.0e-3), 1.0);
+			const half2 FrontCosClamped = max(TapCos, TangentCos);
+			const half2 BackCosClamped = max(BackCos, TangentCos);
+			const half2 FrontSector = GTAOSliceCDF(FrontCosClamped, NdotV, SignedNdotT) * SectorScale;
+			const half2 BackSector = GTAOSliceCDF(BackCosClamped, NdotV, SignedNdotT) * SectorScale;
+			const half2 RadiusFraction = TapRelLength * InvRelativeRadius;
+			const half2 FadeWeight = 1.0 - BitmaskFade * (1.0 - saturate((1.0 - RadiusFraction) * (1.0 / (1.0 - GTAO_FALLOFF_START_FRACTION))));
+			const half2 FirstSectorRounded = floor(clamp(min(FrontSector, BackSector) + 0.5, 0.0, 16.0));
+			const half2 EndSectorRounded = floor(clamp(max(FrontSector, BackSector) + 0.5, 0.0, 16.0));
+			// Binary within the radius, like the ray-traced reference (faded near it only at small screen radii); the bitmask replaces falloff and thickness
+			const half2 EndSectorFaded = select(RadiusFraction < 1.0, FirstSectorRounded + floor((EndSectorRounded - FirstSectorRounded) * FadeWeight + 0.5), FirstSectorRounded);
+			// GLSL ES mediump integers only guarantee a signed 16-bit range, so masks stay below bit 15 and sector 15 is counted in half
+			OccludedSectors |= (uint2(0x7FFF, 0x7FFF) >> uint2(max(15.0 - EndSectorFaded, 0.0))) ^ (uint2(0x7FFF, 0x7FFF) >> uint2(max(15.0 - FirstSectorRounded, 0.0)));
+			OccludedTopSector = max(OccludedTopSector, saturate(EndSectorFaded - max(FirstSectorRounded, 15.0)));
+#else
+			half2 FalloffWeight = saturate(1.0 / (1.0 - GTAO_FALLOFF_START_FRACTION) - TapRelLength * FalloffScale);
+			const half2 BehindFactor = saturate(-TapRelZ * ThicknessScale - 1.0);
+			FalloffWeight *= 1.0 - BehindFactor * BehindFactor * (3.0 - 2.0 * BehindFactor);
+			HorizonCos = max(HorizonCos, (TapCos + 1.0) * FalloffWeight - 1.0);
+#endif
+		}
+#if MOBILE_GTAO_BITMASK
+		AO += dot(SideIntegral, 1.0 - (half2(countbits(OccludedSectors)) + OccludedTopSector) * (1.0 / 16.0));
+		OpenIntegral += SideIntegral.x + SideIntegral.y;
+#else
+		half NdotV, NdotT, SinGamma;
+		GTAOSliceFrame(N, V, SliceDir, NdotV, NdotT, SinGamma);
+		const half2 ClampedHorizonCos = max(HorizonCos, half2(-SinGamma, SinGamma));
+		const half2 HorizonIntegral = GTAOHorizonArcIntegral(ClampedHorizonCos);
+		AO += 0.5 * (NdotV * (2.0 - ClampedHorizonCos.x * ClampedHorizonCos.x - ClampedHorizonCos.y * ClampedHorizonCos.y) + NdotT * (HorizonIntegral.x - HorizonIntegral.y));
+		// Unoccluded slice (horizons on the tangent plane), using G(-s) - G(s) = -2 s P(s^2)
+		const half SinGamma2 = SinGamma * SinGamma;
+		OpenIntegral += NdotV * (1.0 - SinGamma2) - NdotT * SinGamma * (((0.1806319 * SinGamma2 - 0.1601223) * SinGamma2 + 0.4158948) * SinGamma2 - 2.0082583);
+#endif
+	}
+	// Horizons clamp to the tangent plane, so AO <= 1; the guard keeps edge-on pixels (OpenIntegral -> 0) finite
+	AO = AO / max(OpenIntegral, 1.0e-3);
+	AO = lerp(AO, 1.0, half(saturate(SceneDepth * GTAOParams1.x + GTAOParams1.y)));
+	OutAO = saturate(AO);
+}
+#endif
+
+#if FILTER_PASS
+#if MOBILE_GTAO_TEMPORAL
+Texture2D HistoryAOTexture;
+Texture2D HistoryDepthTexture;
+// Camera-only reprojection, AO renders before any velocity: R = Z * (P.x * X.xyz + P.y * Y.xyz + C.xyz) + (X.w, Y.w, C.w), history texel R.xy / R.z
+float4 TemporalReprojX;
+float4 TemporalReprojY;
+float4 TemporalReprojC;
+// x = new-frame weight while moving, y = disocclusion depth tolerance, z = history valid, w = accumulation count N
+float4 TemporalParams;
+// First (xy) and last (zw) valid texel of the history view (inclusive)
+float4 TemporalHistoryMinMax;
+// x = 1 / motion at which the floor reaches TemporalParams.x, y = rejection start, z = 1 / ramp length, w = smallest step
+float4 TemporalMotion;
+// Previous minus current TAA jitter in half-res texels, so a still camera with TAA reads as still
+float2 TemporalJitterDelta;
+// Previous half-res texel to this frame's half-res grid (xy scale, zw offset), so a view size change alone isn't motion
+float4 TemporalHistoryToCurrent;
+// x = change threshold per unit of the raw window's AO range, y = 1 applies speed rejection only where the history failed the depth test
+float4 TemporalChangeParams;
+
+float MobileGTAOTemporalBlend(int2 WindowOrigin, half CenterDepth, float Filtered, half WindowMinAO, half WindowMaxAO)
+{
+	// The window centre owns this depth; at clamped borders the output pixel's position with it would fail the history depth test against itself
+	const float2 HalfPixelPos = float2(WindowOrigin);
+	const float3 Reprojected = float(CenterDepth) * (HalfPixelPos.x * TemporalReprojX.xyz + (HalfPixelPos.y * TemporalReprojY.xyz + TemporalReprojC.xyz)) + float3(TemporalReprojX.w, TemporalReprojY.w, TemporalReprojC.w);
+	// Reprojected.z <= 0 is rejected below; the guard keeps the coordinates finite until then
+	const float2 HistoryPos = Reprojected.xy / max(Reprojected.z, 1.0e-4);
+	const float2 HistoryFloor = floor(HistoryPos);
+	const half2 HistoryFrac = half2(HistoryPos - HistoryFloor);
+	const float2 HistoryUV = (HistoryFloor + 1.0) * HalfDepthUVScaleAndTexelSize.zw;
+	const half4 HistoryAO = half4(HistoryAOTexture.GatherRed(PointClampSampler, HistoryUV));
+	const half4 HistoryDepth = half4(HistoryDepthTexture.GatherRed(PointClampSampler, HistoryUV));
+	const half PrevDepth = half(Reprojected.z);
+	const bool bOnScreen = all(HistoryFloor >= TemporalHistoryMinMax.xy) && all(HistoryFloor < TemporalHistoryMinMax.zw) && Reprojected.z > 0.0;
+	half4 HistoryWeights = half4(1.0 - HistoryFrac.x, HistoryFrac.x, HistoryFrac.x, 1.0 - HistoryFrac.x) * half4(HistoryFrac.y, HistoryFrac.y, 1.0 - HistoryFrac.y, 1.0 - HistoryFrac.y) * half(bOnScreen ? TemporalParams.z : 0.0);
+	const bool4 bHistoryTapValid = abs(HistoryDepth - PrevDepth) < half(TemporalParams.y) * PrevDepth;
+	HistoryWeights = select(bHistoryTapValid, HistoryWeights, 0.0);
+	// Rejected taps may read unwritten texels: zero them first, since NaN * 0 is still NaN
+	const half4 SafeHistoryAO = select(HistoryWeights > 0.0, HistoryAO, 0.0);
+	const half SumHistoryWeight = dot(HistoryWeights, 1.0);
+	const half ClampedHistory = clamp(dot(HistoryWeights, SafeHistoryAO) / max(SumHistoryWeight, 1e-3), WindowMinAO, WindowMaxAO);
+	const half AccumulationCount = SumHistoryWeight > 0.5 ? half(TemporalParams.w) : 1.0;
+	// Floor of 1/32, raised where history and today's AO disagree so moved or new objects recover in a few frames
+	const float2 MotionVec = (HistoryPos * TemporalHistoryToCurrent.xy + TemporalHistoryToCurrent.zw) - HalfPixelPos - TemporalJitterDelta;
+	const half MotionTexels = half(sqrt(dot(MotionVec, MotionVec)));
+	half MinBlendWeight = lerp(half(1.0 / 32.0), half(TemporalParams.x), saturate(MotionTexels * half(TemporalMotion.x)));
+	// Camera reprojection is exact for static geometry, so with TemporalChangeParams.y a fully valid footprint keeps its history at speed
+	const bool bWarpValid = bOnScreen && all(bHistoryTapValid) && TemporalParams.z > 0.0;
+	const bool bSpeedRejection = MotionTexels > half(TemporalMotion.y) && !(TemporalChangeParams.y > 0.0 && bWarpValid);
+	MinBlendWeight = max(MinBlendWeight, bSpeedRejection ? lerp(half(TemporalParams.x), 1.0, saturate((MotionTexels - half(TemporalMotion.y)) * half(TemporalMotion.z))) : 0.0);
+	// Scaled by the raw window range, the noise of a crease or silhouette alone doesn't read as a change
+	const half ChangeThreshold = max(half(0.03), half(TemporalChangeParams.x) * (WindowMaxAO - WindowMinAO));
+	const half AccumulationFloor = half(1.0 / AccumulationCount);
+	const half BlendWeight = max(max(AccumulationFloor, MinBlendWeight), saturate((abs(ClampedHistory - half(Filtered)) - ChangeThreshold) * 10.0));
+	const half HistoryBlend = lerp(1.0, BlendWeight, saturate(SumHistoryWeight * 2.0));
+	// At least one R16F step: smaller steps round back to the stored value and stall convergence at the 1/32 floor
+	const half HistoryDelta = half(Filtered) - ClampedHistory;
+	const half MinHistoryStep = half(TemporalMotion.w);
+	return ClampedHistory + sign(HistoryDelta) * max(abs(HistoryDelta) * HistoryBlend, min(abs(HistoryDelta), MinHistoryStep));
+}
+
+// x = cycle phase (0-15), y = cycles published since the restart (0, 1, 2+), w = 1 while the camera is still and the cycle runs
+uint4 StillCycleParams;
+// x = 1 / (j + 1), y unused
+float2 StillCycleRcp;
+
+// Held-state alpha, exact fp16 integers in [-2048, 2048]: +-(codes + 1) or codes + STILL_NO_SIGN_CODE untagged, re-acquisition tags below STILL_TAGGED_BELOW; keep the ranges apart
+#define STILL_NO_SIGN_CODE 1025.0
+#define STILL_TAGGED_BELOW (-1024.5)
+#define STILL_TAG_SECOND_CYCLE (-1900.0)
+#define STILL_TAG_FIRST_CYCLE (-2000.0)
+#define STILL_TAG_RESTARTED (-2048.0)
+// The cycle length is MobileGTAO::StillCycleLength in PostProcessMobileGTAO.cpp
+#define STILL_CYCLE_LAST_PHASE 15u
+// Largest display change per frame (3 LSB of the 8-bit AO)
+#define STILL_MAX_DISPLAY_STEP (3.0 / 255.0)
+// Without a learned spread, only changes above this (or the window-range share) count
+#define STILL_CLEAR_CHANGE 0.06
+#define STILL_MIN_SPREAD (1.5 / 255.0)
+// A confirmed change above this jumps instead of walking (a disocclusion or a moving object)
+#define STILL_JUMP_DEVIATION 0.25
+
+// Spread codes: level(c) = 2^(c/4) 8-bit LSB, c in 1-31 (up to 215 LSB), ceil-encoded so a level is never below the measured spread
+float StillHoldSpreadLevel(uint Code)
+{
+	return Code == 0u ? 0.0 : exp2(float(Code) * 0.25) * (1.0 / 255.0);
+}
+
+uint StillHoldSpreadCode(float Spread)
+{
+	return Spread <= 0.0 ? 0u : uint(clamp(ceil(4.0 * log2(Spread * 255.0)), 1.0, 31.0));
+}
+
+void FilterPS(float4 SvPosition : SV_POSITION, out float4 OutState : SV_Target0)
+{
+#else
+void FilterPS(float4 SvPosition : SV_POSITION, out float OutAO : SV_Target0)
+{
+#endif
+	// 4x4 window matching the noise tile so every slice direction is averaged, clamped to the written view; gather order x=(0,1) y=(1,1) z=(1,0) w=(0,0)
+	const int2 WindowOrigin = clamp(int2(SvPosition.xy), HalfViewMin + 1, max(HalfViewMax - 2, HalfViewMin + 1));
+	const float2 GatherUV = float2(WindowOrigin) * HalfDepthUVScaleAndTexelSize.zw;
+	// half is fp16 only in the MOBILE_GTAO_HALF_PRECISION permutation (otherwise FORCE_FLOATS maps it to float), on platforms with fp16
+	const half4 DepthTopLeft = half4(HalfDepthTexture.GatherRed(PointClampSampler, GatherUV, int2(0, 0)));
+	const half4 DepthTopRight = half4(HalfDepthTexture.GatherRed(PointClampSampler, GatherUV, int2(2, 0)));
+	const half4 DepthBottomLeft = half4(HalfDepthTexture.GatherRed(PointClampSampler, GatherUV, int2(0, 2)));
+	const half4 DepthBottomRight = half4(HalfDepthTexture.GatherRed(PointClampSampler, GatherUV, int2(2, 2)));
+	const half4 AOTopLeft = half4(AOTexture.GatherRed(PointClampSampler, GatherUV, int2(0, 0)));
+	const half4 AOTopRight = half4(AOTexture.GatherRed(PointClampSampler, GatherUV, int2(2, 0)));
+	const half4 AOBottomLeft = half4(AOTexture.GatherRed(PointClampSampler, GatherUV, int2(0, 2)));
+	const half4 AOBottomRight = half4(AOTexture.GatherRed(PointClampSampler, GatherUV, int2(2, 2)));
+	// Centre depth from the first gather saves two loads in a texture-bound pass
+	const half CenterDepth = DepthTopLeft.y;
+	// fp32 reciprocal: for far depths it falls below the fp16 normal range; the min() keeps it finite for tiny depths
+	const half InvTolerance = half(min(1.0 / (float(CenterDepth) * BilateralDepthTolerance), 65000.0));
+	const half4 WeightTopLeft = saturate(1.0 - abs(DepthTopLeft - CenterDepth) * InvTolerance);
+	const half4 WeightTopRight = saturate(1.0 - abs(DepthTopRight - CenterDepth) * InvTolerance);
+	const half4 WeightBottomLeft = saturate(1.0 - abs(DepthBottomLeft - CenterDepth) * InvTolerance);
+	const half4 WeightBottomRight = saturate(1.0 - abs(DepthBottomRight - CenterDepth) * InvTolerance);
+	// fp32 sums: the fp16 sum error shows up as 1 LSB flicker in the 8-bit AO
+	const float SumWeight = dot(float4(WeightTopLeft + WeightTopRight + WeightBottomLeft + WeightBottomRight), float4(1.0, 1.0, 1.0, 1.0));
+	const float SumAO = dot(float4(WeightTopLeft * AOTopLeft + WeightTopRight * AOTopRight + WeightBottomLeft * AOBottomLeft + WeightBottomRight * AOBottomRight), float4(1.0, 1.0, 1.0, 1.0));
+	// The centre tap is in the window with weight 1, so SumWeight >= 1 (no fallback fetch)
+	const float Filtered = SumAO / SumWeight;
+#if MOBILE_GTAO_TEMPORAL
+	const half4 WindowMin4 = min(min(AOTopLeft, AOTopRight), min(AOBottomLeft, AOBottomRight));
+	const half4 WindowMax4 = max(max(AOTopLeft, AOTopRight), max(AOBottomLeft, AOBottomRight));
+	const half WindowMinAO = min(min(WindowMin4.x, WindowMin4.y), min(WindowMin4.z, WindowMin4.w));
+	const half WindowMaxAO = max(max(WindowMax4.x, WindowMax4.y), max(WindowMax4.z, WindowMax4.w));
+	// RGBA16F state: r = displayed, g = cycle running mean, b = last published mean (the display's target), a = spread codes and sign or a tag
+	const bool bStill = StillCycleParams.w != 0u;
+	float4 State = float4(0.0, 0.0, 0.0, 0.0);
+	bool bMovingBlend = true;
+	BRANCH
+	if (bStill)
+	{
+		State = HistoryAOTexture.Load(int3(int2(SvPosition.xy), 0));
+		// A moving object or a disocclusion changes the footprint's depth, a static silhouette doesn't; gathered again to keep register pressure down
+		const float2 FootprintUV = float2(WindowOrigin + 1) * HalfDepthUVScaleAndTexelSize.zw;
+		const half4 HistoryFootprintDepth = half4(HistoryDepthTexture.GatherRed(PointClampSampler, FootprintUV));
+		const half4 FootprintDepth = half4(HalfDepthTexture.GatherRed(PointClampSampler, FootprintUV));
+		const bool bFootprintChanged = !all(abs(HistoryFootprintDepth - FootprintDepth) < half(TemporalParams.y) * FootprintDepth);
+		// A restarted texel keeps the history blend until the next cycle start
+		bMovingBlend = bFootprintChanged || (round(State.a) < STILL_TAG_RESTARTED + 0.5 && StillCycleParams.x != 0u);
+	}
+	const uint Phase = StillCycleParams.x;
+	const float CycleMean = Phase == 0u ? Filtered : State.g + (Filtered - State.g) * StillCycleRcp.x;
+	BRANCH
+	if (bMovingBlend)
+	{
+		// Moving camera or a real geometry change: the history blend tracks it and a still texel's cycle restarts at the next cycle start
+		const float MovingAO = MobileGTAOTemporalBlend(WindowOrigin, CenterDepth, Filtered, WindowMinAO, WindowMaxAO);
+		OutState = bStill ? float4(MovingAO, CycleMean, MovingAO, STILL_TAG_RESTARTED) : float4(MovingAO, 0.0, MovingAO, STILL_NO_SIGN_CODE);
+	}
+	else
+	{
+		const float DisplayedAO = State.r;
+		const float PublishedMeanAO = State.b;
+		const float PackedCodes = round(State.a);
+		const bool bPublish = Phase == STILL_CYCLE_LAST_PHASE;
+		// Re-acquisition tags (restarted, first cycle, second cycle re-learning the spread against the published mean) never reach the spread decoder
+		const bool bTagged = PackedCodes < STILL_TAGGED_BELOW;
+		const bool bRestarted = PackedCodes < STILL_TAG_RESTARTED + 0.5;
+		BRANCH
+		if (bTagged)
+		{
+			// Re-acquisition (two cycles, as after a camera stop): the pre-learning detector, no jump, the display walks to the published value
+			const bool bSecondCycle = PackedCodes > STILL_TAG_SECOND_CYCLE - 0.5;
+			const float TagPayload = bSecondCycle ? PackedCodes + (-STILL_TAG_SECOND_CYCLE) : PackedCodes + (-STILL_TAG_FIRST_CYCLE);
+			const uint TagCode = bSecondCycle ? uint(floor(TagPayload * (1.0 / 3.0))) : 0u;
+			const int PreviousChangeSign = bRestarted ? 0 : (bSecondCycle ? int(TagPayload - 3.0 * float(TagCode)) - 1 : int(TagPayload));
+			const float Reference = bSecondCycle ? PublishedMeanAO : DisplayedAO;
+			const float Deviation = abs(Filtered - Reference);
+			const float Trigger = saturate((Deviation - max(STILL_CLEAR_CHANGE, TemporalChangeParams.x * float(WindowMaxAO - WindowMinAO))) * 10.0);
+			const int Sign = Trigger > 0.0 ? (Filtered > Reference ? 1 : -1) : 0;
+			const float Confirmed = (Sign != 0 && Sign == PreviousChangeSign) ? Trigger : 0.0;
+			const float StepToTarget = Confirmed > 0.0 ? (Filtered - DisplayedAO) * Confirmed : PublishedMeanAO - DisplayedAO;
+			const float NewDisplayedAO = DisplayedAO + clamp(StepToTarget, -STILL_MAX_DISPLAY_STEP, STILL_MAX_DISPLAY_STEP);
+			const uint NewTagCode = bSecondCycle ? max(TagCode, Confirmed > 0.0 ? 0u : StillHoldSpreadCode(Deviation)) : 0u;
+			const float NewCodes = float(NewTagCode * 32u + NewTagCode);
+			// The second cycle's publish hands the texel back to the shared cycle with the spread it learned
+			const float Untagged = Sign == 0 ? NewCodes + STILL_NO_SIGN_CODE : float(Sign) * (NewCodes + 1.0);
+			const float NewPacked = bSecondCycle
+				? (bPublish ? Untagged : STILL_TAG_SECOND_CYCLE + 3.0 * float(NewTagCode) + float(Sign) + 1.0)
+				: (bPublish ? STILL_TAG_SECOND_CYCLE + float(Sign) + 1.0 : STILL_TAG_FIRST_CYCLE + float(Sign));
+			OutState = float4(NewDisplayedAO, CycleMean, bPublish ? CycleMean : PublishedMeanAO, NewPacked);
+		}
+		else
+		{
+			const int PreviousChangeSign = PackedCodes > STILL_NO_SIGN_CODE - 0.5 ? 0 : (PackedCodes > 0.0 ? 1 : -1);
+			const uint Codes = uint(PreviousChangeSign == 0 ? PackedCodes - STILL_NO_SIGN_CODE : abs(PackedCodes) - 1.0);
+			const uint PreviousSpreadCode = Codes >> 5u;
+			const uint CurrentSpreadCode = Phase == 0u ? 0u : (Codes & 31u);
+			const bool bHasPublishedMean = StillCycleParams.y != 0u;
+			// The first cycle's spread was measured against the pre-publish value, so the second re-learns it and detects with the pre-learning threshold
+			const bool bRelearnSpread = StillCycleParams.y == 1u;
+			const bool bSpreadAnchored = StillCycleParams.y >= 2u;
+			const float Reference = bRelearnSpread ? PublishedMeanAO : DisplayedAO;
+			const float Deviation = abs(Filtered - Reference);
+			// Without a spread learned against the published mean, only clear changes count
+			const float Trigger = bSpreadAnchored
+				? saturate((Deviation - max(STILL_MIN_SPREAD, StillHoldSpreadLevel(PreviousSpreadCode))) / max(STILL_MIN_SPREAD, StillHoldSpreadLevel(PreviousSpreadCode)))
+				: saturate((Deviation - max(STILL_CLEAR_CHANGE, TemporalChangeParams.x * float(WindowMaxAO - WindowMinAO))) * 10.0);
+			const int Sign = Trigger > 0.0 ? (Filtered > Reference ? 1 : -1) : 0;
+			const float Confirmed = (Sign != 0 && Sign == PreviousChangeSign) ? Trigger : 0.0;
+			// Large confirmed changes jump only from the second publish on: before the spread is learned, thin-feature noise can exceed STILL_JUMP_DEVIATION
+			const float StepToTarget = Confirmed > 0.0 ? (Filtered - DisplayedAO) * Confirmed : (bHasPublishedMean ? PublishedMeanAO - DisplayedAO : 0.0);
+			const float NewDisplayedAO = (bSpreadAnchored && Confirmed > 0.0 && Deviation > STILL_JUMP_DEVIATION) ? Filtered : DisplayedAO + clamp(StepToTarget, -STILL_MAX_DISPLAY_STEP, STILL_MAX_DISPLAY_STEP);
+			const uint NewCurrentSpreadCode = max(CurrentSpreadCode, Confirmed > 0.0 ? 0u : StillHoldSpreadCode(Deviation));
+			const uint NewCodes = (bPublish ? NewCurrentSpreadCode : PreviousSpreadCode) * 32u + NewCurrentSpreadCode;
+			const float NewPacked = Sign == 0 ? float(NewCodes) + STILL_NO_SIGN_CODE : float(Sign) * (float(NewCodes) + 1.0);
+			OutState = float4(NewDisplayedAO, CycleMean, bPublish ? CycleMean : PublishedMeanAO, NewPacked);
+		}
+	}
+#else
+	OutAO = Filtered;
+#endif
+}
+#endif
+
+#if UPSAMPLE_PASS
+// Lowest gather position: 0.25 at the buffer origin (the sampler clamps), otherwise HalfViewMin + 0.5 to skip unwritten texels
+float2 UpsampleGatherMin;
+#if MOBILE_GTAO_UPSAMPLE_FAST_PATH
+SamplerState LinearClampSampler;
+#endif
+
+// 1 / Z is affine in device Z, so one reciprocal gives depth and the tolerance needs none; the max() matches MobileGTAOConvertDeviceZToLinear's sky clamp
+float JointBilateralUpsample(int2 FullPixel, float2 HalfPos, float2 GatherUV, half4 HalfDepths)
+{
+	const float DeviceZ = SceneDepthTexture.Load(int3(FullPixel, 0)).r;
+	const float InvDepth = max(DeviceZ * View.InvDeviceZToWorldZTransform.z - View.InvDeviceZToWorldZTransform.w, 1.0 / 65000.0);
+	// Named half locals: inline half() conversions lose RelaxedPrecision in the SPIR-V and the weights compile to fp32
+	const half SceneDepthH = half(1.0 / InvDepth);
+	const half InvTolerance = half(min(InvDepth * (1.0 / BilateralDepthTolerance), 65000.0));
+	const half4 GatheredAO = half4(AOTexture.GatherRed(PointClampSampler, GatherUV));
+	// Right column / bottom row weight 0.75 on even pixels and 0.25 on odd; clamped gathers weight texels as the fast path's sampler does:
+	// past the view end the last texel gets 0.75, before an offset view's start the first texel gets all of it
+	const half2 ParityFrac = select((FullPixel & 1) == 0, half2(0.75, 0.75), half2(0.25, 0.25));
+	const half2 BilinearFrac = select(HalfPos > float2(HalfViewMax), half2(0.75, 0.75), select(HalfPos < UpsampleGatherMin, half2(0.0, 0.0), ParityFrac));
+	const half4 BilinearWeight = half4(1.0 - BilinearFrac.x, BilinearFrac.x, BilinearFrac.x, 1.0 - BilinearFrac.x) * half4(BilinearFrac.y, BilinearFrac.y, 1.0 - BilinearFrac.y, 1.0 - BilinearFrac.y);
+	// The floor avoids 0 / 0 when all four texels are rejected (features thinner than a half-res texel)
+	const half4 Weight = BilinearWeight * max(1.0 - abs(HalfDepths - SceneDepthH) * InvTolerance, 0.004);
+	// fp32 sums, as in FilterPS
+	return dot(float4(Weight * GatheredAO), float4(1.0, 1.0, 1.0, 1.0)) / dot(float4(Weight), float4(1.0, 1.0, 1.0, 1.0));
+}
+
+void UpsamplePS(float4 SvPosition : SV_POSITION, out float OutAO : SV_Target0)
+{
+	const int2 FullPixel = int2(SvPosition.xy);
+	// Half-res texel k is centred on full-res 2k + 1; clamped to the written half view
+	const float2 HalfPos = float2(FullPixel) * 0.5 + 0.25;
+	const float2 GatherUV = clamp(HalfPos, UpsampleGatherMin, float2(HalfViewMax)) * HalfDepthUVScaleAndTexelSize.zw;
+	// half is fp16 even when the project forces full precision (the pass removes CFLAG_ForceFullFloatPrecision), on platforms with fp16
+	const half4 HalfDepths = half4(HalfDepthTexture.GatherRed(PointClampSampler, GatherUV));
+#if MOBILE_GTAO_UPSAMPLE_FAST_PATH
+	// Flat footprints skip the full-res depth read, the only uncached stream; thin foreground lost by the downsample can differ (UpsampleFastPath 0)
+	const half2 MaxDepth2 = max(HalfDepths.xy, HalfDepths.zw);
+	const half2 MinDepth2 = min(HalfDepths.xy, HalfDepths.zw);
+	const half MinDepth = min(MinDepth2.x, MinDepth2.y);
+	const half EdgeTolerance = half(0.2 * BilateralDepthTolerance);
+	float UpsampledAO;
+	BRANCH
+	if (max(MaxDepth2.x, MaxDepth2.y) - MinDepth > MinDepth * EdgeTolerance)
+	{
+		UpsampledAO = JointBilateralUpsample(FullPixel, HalfPos, GatherUV, HalfDepths);
+	}
+	else
+	{
+		// Same texels and weights as the gather (0.25 / 0.75 are exact in the sampler); + 0.25 keeps the last odd column inside
+		UpsampledAO = AOTexture.SampleLevel(LinearClampSampler, clamp(HalfPos, UpsampleGatherMin, float2(HalfViewMax) + 0.25) * HalfDepthUVScaleAndTexelSize.zw, 0).r;
+	}
+#else
+	const float UpsampledAO = JointBilateralUpsample(FullPixel, HalfPos, GatherUV, HalfDepths);
+#endif
+
+	// Desktop GTAO remap. A permutation rather than a uniform branch, because some GPUs if-convert it and would pay for pow anyway
+#if MOBILE_GTAO_UPSAMPLE_POW
+	OutAO = pow(abs(UpsampledAO), GTAOParams0.w) * GTAOParams0.z + (1.0 - GTAOParams0.z);
+#else
+	OutAO = UpsampledAO * GTAOParams0.z + (1.0 - GTAOParams0.z);
+#endif
+}
+#endif

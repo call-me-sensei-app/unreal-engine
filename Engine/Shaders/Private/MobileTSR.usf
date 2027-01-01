@@ -1,0 +1,359 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+// Single pass mobile temporal upscaler whose output is also the next frame's history
+
+#include "/Engine/Private/Common.ush"
+#include "/Engine/Private/ScreenPass.ush"
+
+SCREEN_PASS_TEXTURE_VIEWPORT(InputInfo)
+SCREEN_PASS_TEXTURE_VIEWPORT(OutputInfo)
+SCREEN_PASS_TEXTURE_VIEWPORT(HistoryInfo)
+
+float2 InputJitter;
+float HistoryPreExposureCorrection;
+float HistoryValid;
+float KernelScale;
+float DepthSeparation;
+// 0 when no velocity was drawn and the texture is the 1x1 dummy
+float VelocityValid;
+
+// Tuned on device
+static const float AlphaStatic = 0.08;
+static const float AlphaMoving = 0.25;
+static const float OutOfBoxAlpha = 0.5;
+static const float DepthEdgeAlpha = 0.3;
+// In standard deviations
+static const float ClipGammaStatic = 1.875;
+static const float ClipGammaMoving = 1.25;
+// In output pixels. Smaller depth changes are jitter or foliage without velocity
+static const float DepthHistoryParallaxMin = 0.25;
+// Relative to the history luma
+static const float OscillationThreshold = 0.02;
+static const float OscillationRise = 0.34;
+static const float OscillationFall = 0.125;
+static const float OscillationOnset = 0.3;
+static const float OscillationKillClip = 0.5;
+// In output pixels per frame
+static const float OscillationKillSpeed = 8.0;
+
+// Shared by the validity tests and divides so they agree
+static const float ProjectionWMin = 1.0e-7;
+
+Texture2D<half4> SceneColorTexture;
+Texture2D SceneDepthTexture;
+Texture2D<ENCODED_VELOCITY_TYPE> SceneVelocityTexture;
+// Alpha is the closest device depth
+Texture2D HistoryTexture;
+// Oscillation sign in bit 7, score in the low 6 bits
+Texture2D OscillationStateTexture;
+// One sampler per texture: without independent samplers a shared one binds to a single texture
+SamplerState SceneDepthSampler;
+SamplerState HistorySampler;
+SamplerState OscillationStateSampler;
+
+// Compressed colour must be unsigned and fp16 squares overflow. -min(-x, 0) maps NaN to 0 and, unlike a self-comparison, survives relaxed-float folding
+float3 SanitizeColor(float3 Color)
+{
+	return min(-min(-Color, 0.0), 65000.0);
+}
+
+// Bounded in [0, 1) so the statistics and blending are safe in fp16
+half3 CompressColor(float3 Linear)
+{
+	const float MaxChannel = max3(Linear.r, Linear.g, Linear.b);
+	return half3(Linear * rcp(1.0 + MaxChannel));
+}
+
+float3 DecompressColor(half3 Compressed)
+{
+	// About 499x pre-exposed: near 1, fp16 steps of ~0.0005 decompress to steps of hundreds
+	const float3 Bounded = clamp(float3(Compressed), 0.0, 0.998);
+	const float MaxChannel = max3(Bounded.r, Bounded.g, Bounded.b);
+	return Bounded * rcp(1.0 - MaxChannel);
+}
+
+half CompressedLuma(half3 Compressed)
+{
+	return dot(Compressed, half3(0.25, 0.5, 0.25));
+}
+
+// Lanczos 2 approximation on the squared distance, cut off at 2 pixels
+half4 LanczosWeight4(half4 DistanceSquared)
+{
+	const half4 X2 = min(DistanceSquared, half(4.0));
+	const half4 A = half(2.0 / 5.0) * X2 - half(1.0);
+	const half4 B = half(1.0 / 4.0) * X2 - half(1.0);
+	return (half(25.0 / 16.0) * A * A - half(9.0 / 16.0)) * (B * B);
+}
+
+half4 StatWeight4(half4 DistanceSquared)
+{
+	const half4 Falloff = saturate(half(1.0) - DistanceSquared * half(1.0 / 2.25));
+	return Falloff * Falloff;
+}
+
+// Clips toward the box centre (Karis 2014)
+half3 ClipToBox(half3 History, half3 BoxMin, half3 BoxMax, out half OutClipAmount)
+{
+	const half3 BoxCenter = (BoxMax + BoxMin) * half(0.5);
+	// The box collapses on flat areas; the floor stops history rounding reading as clipped
+	const half ExtentFloor = half(1.0 / 256.0) + half(0.03) * max(CompressedLuma(BoxCenter), half(0.0));
+	const half3 BoxExtents = max((BoxMax - BoxMin) * half(0.5), ExtentFloor.xxx);
+	const half3 Offset = History - BoxCenter;
+	const half3 UnitOffset = abs(Offset / BoxExtents);
+	const half MaxUnit = max3(UnitOffset.x, UnitOffset.y, UnitOffset.z);
+	OutClipAmount = saturate(MaxUnit - half(1.0));
+	return MaxUnit > half(1.0) ? BoxCenter + Offset / MaxUnit : History;
+}
+
+// Full float weights, unlike GetBicubic2DCatmullRomSamples. Dropping the corner taps lets it ring below zero
+float3 SampleHistoryCatmullRom(float2 HistoryUV)
+{
+	const float2 Position = HistoryUV * HistoryInfo_Extent;
+	const float2 Center = floor(Position - 0.5) + 0.5;
+	const float2 F = Position - Center;
+	const float2 W0 = F * (-0.5 + F * (1.0 - 0.5 * F));
+	const float2 W1 = 1.0 + F * F * (-2.5 + 1.5 * F);
+	const float2 W2 = F * (0.5 + F * (2.0 - 1.5 * F));
+	const float2 W3 = F * F * (-0.5 + 0.5 * F);
+	const float2 W12 = W1 + W2;
+	const float2 UV0 = clamp((Center - 1.0) * HistoryInfo_ExtentInverse, HistoryInfo_UVViewportBilinearMin, HistoryInfo_UVViewportBilinearMax);
+	const float2 UV12 = clamp((Center + W2 / W12) * HistoryInfo_ExtentInverse, HistoryInfo_UVViewportBilinearMin, HistoryInfo_UVViewportBilinearMax);
+	const float2 UV3 = clamp((Center + 2.0) * HistoryInfo_ExtentInverse, HistoryInfo_UVViewportBilinearMin, HistoryInfo_UVViewportBilinearMax);
+
+	const float WeightTop = W12.x * W0.y;
+	const float WeightLeft = W0.x * W12.y;
+	const float WeightMiddle = W12.x * W12.y;
+	const float WeightRight = W3.x * W12.y;
+	const float WeightBottom = W12.x * W3.y;
+	float3 Sum = HistoryTexture.SampleLevel(HistorySampler, float2(UV12.x, UV0.y), 0).rgb * WeightTop;
+	Sum += HistoryTexture.SampleLevel(HistorySampler, float2(UV0.x, UV12.y), 0).rgb * WeightLeft;
+	Sum += HistoryTexture.SampleLevel(HistorySampler, UV12, 0).rgb * WeightMiddle;
+	Sum += HistoryTexture.SampleLevel(HistorySampler, float2(UV3.x, UV12.y), 0).rgb * WeightRight;
+	Sum += HistoryTexture.SampleLevel(HistorySampler, float2(UV12.x, UV3.y), 0).rgb * WeightBottom;
+	return Sum * rcp(WeightTop + WeightLeft + WeightMiddle + WeightRight + WeightBottom);
+}
+
+void MainPS(
+	noperspective float4 UVAndScreenPos : TEXCOORD0,
+	float4 SvPosition : SV_POSITION,
+	out float4 OutColor : SV_Target0,
+	out float4 OutOscillationState : SV_Target1)
+{
+	const int2 InputPixelMin = int2(InputInfo_ViewportMin);
+	const int2 InputPixelMax = int2(InputInfo_ViewportMax) - 1;
+	const float2 OutputPixel = SvPosition.xy - OutputInfo_ViewportMin;
+	const float2 ViewportUV = OutputPixel * OutputInfo_ViewportSizeInverse;
+
+	// Input texel K is sampled at K + 0.5 - InputJitter
+	const float2 InputPos = ViewportUV * InputInfo_ViewportSize;
+	const float2 JitteredPos = InputPos + InputJitter;
+
+	// The closest depth of the 2x2 footprint dilates thin foreground edges
+	const float2 GatherCorner = clamp(floor(JitteredPos - 0.5) + 1.0, float2(1.0, 1.0), InputInfo_ViewportSize - 1.0);
+	const float2 GatherUV = (InputInfo_ViewportMin + GatherCorner) * InputInfo_ExtentInverse;
+	const float4 Depths = SceneDepthTexture.GatherRed(SceneDepthSampler, GatherUV);
+
+	float ClosestDepth = Depths.w;
+	int2 ClosestOffset = int2(0, 0);
+	if (Depths.z > ClosestDepth)
+	{
+		ClosestDepth = Depths.z;
+		ClosestOffset = int2(1, 0);
+	}
+	if (Depths.x > ClosestDepth)
+	{
+		ClosestDepth = Depths.x;
+		ClosestOffset = int2(0, 1);
+	}
+	if (Depths.y > ClosestDepth)
+	{
+		ClosestDepth = Depths.y;
+		ClosestOffset = int2(1, 1);
+	}
+	const int2 ClosestTexel = InputPixelMin + int2(GatherCorner) - int2(1, 1) + ClosestOffset;
+
+	// 1 when the 2x2 spans separate surfaces
+	half DepthEdge;
+	{
+		const float Separation = DepthSeparation * ClosestDepth;
+		// The epsilon matches equal zero depths, so the sky isn't an edge
+		const float4 Similarity = saturate((Separation + 1.0e-7) / (abs(Depths - ClosestDepth) + 1.0e-7));
+		DepthEdge = half(saturate(1.0 - (dot(Similarity, float4(1.0, 1.0, 1.0, 1.0)) - 1.0) * (1.0 / 3.0)));
+	}
+
+	// Velocity at the closest sample dilates foreground motion
+	const float2 ScreenPos = ViewportUV * float2(2.0, -2.0) + float2(-1.0, 1.0);
+	float2 ScreenMotion;
+	// -1 skips the depth history test where the object has velocity
+	float PrevDepthExpected = -1.0;
+	const float4 PrevClip = mul(float4(ScreenPos, ClosestDepth, 1.0), View.ClipToPrevClip);
+	// Behind the previous camera the divided position can still land in the viewport
+	const bool bPrevCameraValid = PrevClip.w > ProjectionWMin;
+	const float2 PrevScreenPos = PrevClip.xy / max(PrevClip.w, ProjectionWMin);
+	const float2 CameraMotion = ScreenPos - PrevScreenPos;
+	bool bHasVelocity = false;
+	{
+		ENCODED_VELOCITY_TYPE EncodedVelocity = (ENCODED_VELOCITY_TYPE)0;
+		if (VelocityValid > 0.0)
+		{
+			EncodedVelocity = SceneVelocityTexture.Load(int3(ClosestTexel, 0));
+		}
+		if (EncodedVelocity.x > 0)
+		{
+			ScreenMotion = DecodeVelocityFromTexture(EncodedVelocity).xy;
+			bHasVelocity = true;
+		}
+		else
+		{
+			// Rounding can push the sky's zero depth negative, which reads as velocity
+			PrevDepthExpected = max(PrevClip.z / max(PrevClip.w, ProjectionWMin), 0.0);
+			// Off screen, so no validity flag stays live to the end
+			ScreenMotion = bPrevCameraValid ? CameraMotion : float2(4.0, 4.0);
+		}
+	}
+	const float2 UVMotion = ScreenMotion * float2(0.5, -0.5);
+	const float2 PrevViewportUV = ViewportUV - UVMotion;
+	const float SpeedPixels = length(UVMotion * OutputInfo_ViewportSize);
+	const half MovingFactor = half(saturate(SpeedPixels));
+	const bool bHistoryOffscreen = any(PrevViewportUV < 0.0) || any(PrevViewportUV > 1.0);
+
+	// The diagonal toward the output position completes the 2x2 cell the cross misses
+	const int2 CenterTexel = int2(floor(JitteredPos));
+	const float2 D0 = (float2(CenterTexel) + 0.5 - InputJitter) - InputPos;
+	const int2 CellOffset = int2(D0.x < 0.0 ? 1 : -1, D0.y < 0.0 ? 1 : -1);
+	const int2 TapOffsets[6] = { int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1), CellOffset };
+	const int TapCount = 6;
+	half StatWeightSum = half(0.0);
+	const half KernelScale2 = half(KernelScale * KernelScale);
+
+	// From one float centre distance so the weights can run in half
+	const float R0 = dot(D0, D0);
+	const half4 D2Cross = half4(R0 + 1.0 + float4(-2.0 * D0.x, 2.0 * D0.x, -2.0 * D0.y, 2.0 * D0.y));
+	const half2 D2Other = half2(R0, R0 + 2.0 + 2.0 * dot(float2(CellOffset), D0));
+	const half4 LanczosCross = LanczosWeight4(D2Cross * KernelScale2);
+	const half2 LanczosOther = LanczosWeight4(half4(D2Other, D2Other) * KernelScale2).xy;
+	const half TapWeights[6] = { LanczosOther.x, LanczosCross.x, LanczosCross.y, LanczosCross.z, LanczosCross.w, LanczosOther.y };
+	// Not scaled by KernelScale so the statistics stay smooth as the cross snaps with jitter
+	const half4 StatCross = StatWeight4(D2Cross);
+	const half2 StatOther = StatWeight4(half4(D2Other, D2Other)).xy;
+	const half TapStatWeights[6] = { StatOther.x, StatCross.x, StatCross.y, StatCross.z, StatCross.w, StatOther.y };
+
+	half3 WeightedSum = half3(0.0, 0.0, 0.0);
+	half WeightSum = half(0.0);
+	half CenterWeight = half(0.0);
+	half3 NeighbourMin = half3(1.0, 1.0, 1.0);
+	half3 NeighbourMax = half3(-1.0, -1.0, -1.0);
+	half3 NeighbourMean = half3(0.0, 0.0, 0.0);
+	half3 NeighbourSquares = half3(0.0, 0.0, 0.0);
+
+	UNROLL
+	for (int TapIndex = 0; TapIndex < TapCount; TapIndex++)
+	{
+		const int2 TapTexel = CenterTexel + TapOffsets[TapIndex];
+		const int2 LoadTexel = clamp(InputPixelMin + TapTexel, InputPixelMin, InputPixelMax);
+		// -min(-x, 0) maps NaN and negatives to 0. 2048 keeps 1 / (1 + max) above fp16 denormals, which some GPUs flush to black
+		const half3 Linear = min(-min(-SceneColorTexture.Load(int3(LoadTexel, 0)).rgb, half(0.0)), half(2048.0));
+		const half3 Sample = Linear * rcp(half(1.0) + max(max(Linear.r, Linear.g), Linear.b));
+		const half Weight = TapWeights[TapIndex];
+		if (TapIndex == 0)
+		{
+			CenterWeight = Weight;
+		}
+
+		WeightedSum += Sample * Weight;
+		WeightSum += Weight;
+		NeighbourMin = min(NeighbourMin, Sample);
+		NeighbourMax = max(NeighbourMax, Sample);
+
+		const half StatWeight = TapStatWeights[TapIndex];
+		NeighbourMean += Sample * StatWeight;
+		NeighbourSquares += Sample * Sample * StatWeight;
+		StatWeightSum += StatWeight;
+	}
+
+	const half InvStatWeightSum = rcp(max(StatWeightSum, half(1.0e-3)));
+	NeighbourMean *= InvStatWeightSum;
+	const half3 NeighbourStdDev = sqrt(max(NeighbourSquares * InvStatWeightSum - NeighbourMean * NeighbourMean, half3(0.0, 0.0, 0.0)));
+
+	// Clamped to the taps to remove negative-lobe ringing
+	const half3 Current = clamp(WeightedSum / max(WeightSum, half(1.0e-3)), NeighbourMin, NeighbourMax);
+
+	const half ClipGamma = lerp(half(ClipGammaStatic), half(ClipGammaMoving), MovingFactor);
+	const half3 BoxMin = max(NeighbourMin, NeighbourMean - ClipGamma * NeighbourStdDev);
+	const half3 BoxMax = min(NeighbourMax, NeighbourMean + ClipGamma * NeighbourStdDev);
+
+	const float2 HistoryUV = clamp(
+		(PrevViewportUV * HistoryInfo_ViewportSize + HistoryInfo_ViewportMin) * HistoryInfo_ExtentInverse,
+		HistoryInfo_UVViewportBilinearMin,
+		HistoryInfo_UVViewportBilinearMax);
+	// Depth isn't filterable with negative lobes, so it keeps a bilinear fetch
+	const float4 HistorySample = float4(SampleHistoryCatmullRom(HistoryUV), HistoryTexture.SampleLevel(HistorySampler, HistoryUV, 0).a);
+	const float3 HistoryLinear = SanitizeColor(HistorySample.rgb * HistoryPreExposureCorrection);
+	half ClipAmount;
+	const half3 HistoryUnclipped = CompressColor(HistoryLinear);
+	half3 History = ClipToBox(HistoryUnclipped, BoxMin, BoxMax, ClipAmount);
+
+	const half Confidence = saturate(CenterWeight);
+	half Alpha = lerp(half(AlphaStatic), half(AlphaMoving), MovingFactor) * (half(0.5) + Confidence);
+	half OutOfBoxTerm = half(OutOfBoxAlpha) * saturate(ClipAmount * half(4.0)) * MovingFactor;
+
+	const bool bHistoryUsable = HistoryValid > 0.0 && !bHistoryOffscreen;
+
+	const float PrevCode = bHistoryUsable ? round(OscillationStateTexture.SampleLevel(OscillationStateSampler, HistoryUV, 0).r * 255.0) : 0.0;
+	const float PrevSign = PrevCode >= 128.0 ? 1.0 : 0.0;
+	const float PrevScoreCode = PrevCode - 128.0 * PrevSign;
+
+	// Luma flipping sign against the history under jitter is aliasing: keep the unclipped history
+	float OscillationCode = 0.25 * (1.0 / 255.0);
+	if (bHistoryUsable)
+	{
+		const half LumaDifference = CompressedLuma(Current) - CompressedLuma(HistoryUnclipped);
+		const bool bSignificant = abs(LumaDifference) > half(OscillationThreshold) * max(CompressedLuma(HistoryUnclipped), half(1.0 / 64.0));
+		const half PrevScore = half(PrevScoreCode * (1.0 / 63.0));
+		const float Sign = LumaDifference > half(0.0) ? 1.0 : 0.0;
+		half Score = (bSignificant && Sign != PrevSign) ? min(PrevScore + half(OscillationRise), half(1.0)) : max(PrevScore - half(OscillationFall), half(0.0));
+		// Real changes reject the history and must not count as oscillation
+		const bool bRealChange = ClipAmount > half(OscillationKillClip) || DepthEdge * MovingFactor > half(0.5) || bHasVelocity || SpeedPixels > OscillationKillSpeed;
+		Score = bRealChange ? half(0.0) : Score;
+		const half Instability = saturate((Score - half(OscillationOnset)) / max(half(1.0) - half(OscillationOnset), half(1.0e-3)));
+		History = lerp(History, HistoryUnclipped, Instability);
+		OutOfBoxTerm *= half(1.0) - Instability;
+		const half StaticAlpha = half(AlphaStatic) * (half(0.5) + Confidence);
+		Alpha = lerp(Alpha, min(Alpha, StaticAlpha), Instability);
+		const float NewSign = bSignificant ? Sign : PrevSign;
+		// A quarter step up reads back as the same code whether UNORM stores round to nearest or toward zero
+		OscillationCode = (NewSign * 128.0 + round(float(Score) * 63.0) + 0.25) * (1.0 / 255.0);
+	}
+
+	// History in front of this surface's previous depth is a disocclusion. The sky is tested too, so it reappears behind objects that moved
+	const float PrevSeparation = DepthSeparation * max(PrevDepthExpected, 1.0e-7);
+	float Disocclusion = PrevDepthExpected >= 0.0 ? saturate((HistorySample.a - PrevDepthExpected) / PrevSeparation - 1.0) : 0.0;
+	// Point on this pixel's ray at the history depth, scaled by Denominator so it stays finite without changing its projection
+	const float4 DepthAxis = View.ClipToPrevClip[2];
+	const float Denominator = DepthAxis.z - HistorySample.a * DepthAxis.w;
+	const float Numerator = HistorySample.a * PrevClip.w - PrevClip.z;
+	const float4 ScaledPoint = Denominator * PrevClip + Numerator * DepthAxis;
+	// In front of the previous camera when the scaled w has the sign of the scale
+	const bool bParallaxValid = abs(ScaledPoint.w) > ProjectionWMin && (Denominator == 0.0 ? ScaledPoint.w > 0.0 : ScaledPoint.w * Denominator > 0.0);
+	const float2 ParallaxScreen = PrevScreenPos - ScaledPoint.xy / (bParallaxValid ? ScaledPoint.w : 1.0);
+	const float ParallaxPixels = length(ParallaxScreen * 0.5 * OutputInfo_ViewportSize);
+	// Without a parallax measurement, keep the rejection
+	Disocclusion *= bParallaxValid ? saturate(ParallaxPixels - DepthHistoryParallaxMin) : 1.0;
+
+	Alpha = max(Alpha, OutOfBoxTerm);
+	Alpha = max(Alpha, half(DepthEdgeAlpha) * DepthEdge * MovingFactor);
+	Alpha = max(Alpha, half(Disocclusion));
+	if (!bHistoryUsable)
+	{
+		Alpha = half(1.0);
+	}
+	Alpha = saturate(Alpha);
+
+	const half3 Blended = lerp(History, Current, Alpha);
+	const float3 OutputLinear = DecompressColor(Blended);
+
+	OutColor = float4(SanitizeColor(OutputLinear), ClosestDepth);
+	OutOscillationState = float4(OscillationCode, 0.0, 0.0, 0.0);
+}

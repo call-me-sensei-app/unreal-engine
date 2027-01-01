@@ -733,7 +733,9 @@ FTAAOutputs AddTemporalAAPass(
 	const bool bIsMainPass = IsMainTAAConfig(Inputs.Pass);
 
 	// Whether to use camera cut shader permutation or not.
-	const bool bCameraCut = !InputHistory.IsValid() || View.bCameraCut || InputHistory.RT[0]->GetDesc().IsArray();
+	// Mobile TSR history holds depth in alpha, so TAA with alpha restarts its history
+	const bool bCameraCut = !InputHistory.IsValid() || View.bCameraCut || InputHistory.RT[0]->GetDesc().IsArray()
+		|| (bSupportsAlpha && bIsMainPass && View.PrevViewInfo.MobileTSRHistory.IsValid());
 
 	const FIntPoint OutputExtent = Inputs.GetOutputExtent();
 
@@ -1351,6 +1353,10 @@ EMainTAAPassConfig GetMainTAAPassConfig(const FViewInfo& View)
 	if (View.Family->GetTemporalUpscalerInterface() && CustomUpscalerMode != 0)
 	{
 		return EMainTAAPassConfig::ThirdParty;
+	}
+	else if (View.AntiAliasingMethod == AAM_TSR && IsMobilePlatform(View.GetShaderPlatform()))
+	{
+		return ShouldUseMobileTSR(View) ? EMainTAAPassConfig::MobileTSR : EMainTAAPassConfig::TAA;
 	}
 	else if (View.AntiAliasingMethod == AAM_TSR)
 	{

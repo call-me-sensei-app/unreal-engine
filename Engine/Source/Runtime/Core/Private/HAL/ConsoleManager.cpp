@@ -4729,7 +4729,8 @@ static TAutoConsoleVariable<int32> CVarMobileDefaultAntiAliasing(
 		 " 1: FXAA (faster than TemporalAA but much more shimmering for non static cases)\n"
 		 " 2: TemporalAA (default, it will fallback to FXAA if SupportsGen4TAA is disabled) \n"
 		 " 3: MSAA \n"
-		 " 4: TSR(it will fallback to TAA if SupportsGen5TAA is disabled) \n"
+		 " 4: Mobile TSR (falls back to FXAA if SupportsGen4TAA is disabled). Views that supersample, propagate alpha, use mobile multi-view,\n"
+		 "    an orthographic projection, are under 2 pixels wide or tall, or can't render to half float targets render TemporalAA with temporal upsampling \n"
 		 " 5: SMAA"),
 	ECVF_RenderThreadSafe | ECVF_Scalability);
 

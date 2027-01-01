@@ -935,6 +935,17 @@ RENDERCORE_API bool SupportsTSR(const FStaticShaderPlatform Platform)
 	return FDataDrivenShaderPlatformInfo::GetSupportsGen5TemporalAA(Platform);
 }
 
+RENDERCORE_API bool SupportsMobileTSR(const FStaticShaderPlatform Platform)
+{
+	// TAA is the fallback for views mobile TSR can't handle
+	return IsMobilePlatform(Platform) && SupportsGen4TAA(Platform);
+}
+
+RENDERCORE_API bool SupportsAnyTSR(const FStaticShaderPlatform Platform)
+{
+	return SupportsTSR(Platform) || SupportsMobileTSR(Platform);
+}
+
 EShaderPlatform GetEditorShaderPlatform(EShaderPlatform ShaderPlatform)
 {
 	EShaderPlatform ActualShaderPlatform = ShaderPlatform;

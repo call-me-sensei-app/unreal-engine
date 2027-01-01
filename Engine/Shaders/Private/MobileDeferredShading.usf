@@ -102,6 +102,10 @@ Texture2DArray<float3> LumenDiffuseIndirectTexture;
 Texture2DArray<float3> LumenRoughSpecularIndirectTexture;
 // FinalPostProcessSettings.LumenAmbientOcclusionIntensity: scales the screen-space AO on the Lumen diffuse, as in the desktop composite.
 float LumenAmbientOcclusionIntensity;
+// [Fork] Opt-in stylized / anime Toon GI controls (defaults: (1, 1, 1, 0) and (1, 1, 1) => bit-exact photoreal parity).
+// x: DiffuseScale, y: SpecularScale, z: Saturation, w: ShadowLift
+float4 LumenToonParams;
+float3 LumenToonShadowTint;
 #include "Lumen/LumenReflectionsCombine.ush"
 #endif
 
@@ -181,8 +185,8 @@ void ReflectionEnvironmentSkyLighting(
 
 #if APPLY_LUMEN_DIFFUSE_INDIRECT
 	bool bLumenNoSpecular = false;
-	half3 LumenToonDiffuseScale = 1;
-	half3 LumenToonSpecularScale = 1;
+	const half3 LumenToonDiffuseScale = (half3)LumenToonParams.xxx;
+	const half3 LumenToonSpecularScale = (half3)LumenToonParams.yyy;
 	{
 		half3 DiffuseColor = GBuffer.DiffuseColor;
 		half3 SpecularColor = GBuffer.SpecularColor;
@@ -192,7 +196,17 @@ void ReflectionEnvironmentSkyLighting(
 		const half3 LumenDiffuseColor = Colors.Front + Colors.Back * (1.0f / PI);
 		bLumenNoSpecular = Colors.bNoSpecular;
 		const half LumenDiffuseOcclusion = GBuffer.GBufferAO * lerp(1.0f, GatheredAmbientOcclusion, LumenAmbientOcclusionIntensity);
-		const float3 LumenDiffuse = LumenDiffuseIndirectTexture.Load(int4(int2(SvPosition.xy), 0, 0)) * View.OneOverPreExposure
+		float3 LumenIrradianceRaw = LumenDiffuseIndirectTexture.Load(int4(int2(SvPosition.xy), 0, 0)) * View.OneOverPreExposure;
+		if (LumenToonParams.z != 1.0f)
+		{
+			const float Luma = Luminance(LumenIrradianceRaw);
+			LumenIrradianceRaw = max(lerp(float3(Luma, Luma, Luma), LumenIrradianceRaw, LumenToonParams.z), 0.0f);
+		}
+		if (LumenToonParams.w > 0.0f)
+		{
+			LumenIrradianceRaw = max(LumenIrradianceRaw, LumenToonShadowTint * LumenToonParams.w);
+		}
+		const float3 LumenDiffuse = LumenIrradianceRaw
 			* LumenDiffuseColor * LumenDiffuseOcclusion * LumenToonDiffuseScale;
 		LightAccumulator_Add(DirectLighting, LumenDiffuse, LumenDiffuse, 1.0f, UseSubsurfaceProfile(GBuffer.ShadingModelID));
 	}

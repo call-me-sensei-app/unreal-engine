@@ -432,6 +432,12 @@ RENDERCORE_API bool SupportsGen4TAA(const FStaticShaderPlatform Platform);
 
 RENDERCORE_API bool SupportsTSR(const FStaticShaderPlatform Platform);
 
+/** Whether mobile TSR (r.Mobile.AntiAliasing=4) can run on this platform, which needs Gen4 TAA */
+RENDERCORE_API bool SupportsMobileTSR(const FStaticShaderPlatform Platform);
+
+/** Whether AAM_TSR can run on this platform, as desktop or mobile TSR */
+RENDERCORE_API bool SupportsAnyTSR(const FStaticShaderPlatform Platform);
+
 RENDERCORE_API bool PlatformSupportsVelocityRendering(const FStaticShaderPlatform Platform);
 
 RENDERCORE_API bool IsUsingDBuffers(const FStaticShaderPlatform Platform);

@@ -136,7 +136,7 @@ ENGINE_API EAntiAliasingMethod GetDefaultAntiAliasingMethod(const FStaticFeature
 	}
 	else if (AntiAliasingMethod == EAntiAliasingMethod::AAM_TSR)
 	{
-		if (!SupportsTSR(ShaderPlatform))
+		if (!SupportsAnyTSR(ShaderPlatform))
 		{
 			// Fallback to UE4's TAA if TSR isn't supported on that platform
 			AntiAliasingMethod = AAM_TemporalAA;

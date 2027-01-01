@@ -1164,6 +1164,9 @@ struct FPreviousViewInfo
 	// Temporal Super Resolution result of last frame
 	FTSRHistory TSRHistory;
 
+	// Last frame's mobile TSR output: RT[0] colour with closest depth in alpha, RT[1] oscillation state
+	FTemporalAAHistory MobileTSRHistory;
+
 	// Custom Temporal AA result of last frame, used by plugins
 	TRefCountPtr<UE::Renderer::Private::ITemporalUpscaler::IHistory> ThirdPartyTemporalUpscalerHistory;
 

@@ -822,7 +822,9 @@ FScreenPassTexture AddPostProcessMaterialPass(
 	}
 
 	const bool bValidShaderPlatform = (GMaxRHIShaderPlatform != SP_PCD3D_ES3_1);
-	if (!Output.IsValid() && !bInputReadsFromOutput && !bForceIntermediateTarget && Inputs.bAllowSceneColorInputAsOutput && bValidShaderPlatform && !Inputs.bUserSceneTextureOutput)
+	const bool bAllowSceneColorInputAsOutput = Inputs.bAllowSceneColorInputAsOutput
+		&& (Inputs.PreservedSceneColor == nullptr || SceneColorOutput.TextureSRV->GetParent() != Inputs.PreservedSceneColor);
+	if (!Output.IsValid() && !bInputReadsFromOutput && !bForceIntermediateTarget && bAllowSceneColorInputAsOutput && bValidShaderPlatform && !Inputs.bUserSceneTextureOutput)
 	{
 		FScreenPassTexture SceneColor = FScreenPassTexture::CopyFromSlice(GraphBuilder, SceneColorOutput);
 

@@ -29,6 +29,9 @@ enum class EMainTAAPassConfig : uint8
 
 	// Uses third party View.Family->GetTemporalUpscalerInterface()
 	ThirdParty,
+
+	// Uses the mobile renderer's single pass temporal upscaler
+	MobileTSR,
 };
 
 
@@ -239,6 +242,14 @@ struct FDefaultTemporalUpscaler
 };
 
 FDefaultTemporalUpscaler::FOutputs AddGen4MainTemporalAAPasses(
+	FRDGBuilder& GraphBuilder,
+	const FViewInfo& View,
+	const FDefaultTemporalUpscaler::FInputs& PassInputs);
+
+/** Whether a mobile view with AAM_TSR renders mobile TSR this frame; false keeps TAA */
+bool ShouldUseMobileTSR(const FViewInfo& View);
+
+FDefaultTemporalUpscaler::FOutputs AddMobileTSRPasses(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
 	const FDefaultTemporalUpscaler::FInputs& PassInputs);

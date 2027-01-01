@@ -170,6 +170,11 @@ struct FPostProcessMaterialInputs
 	 */
 	bool bAllowSceneColorInputAsOutput = true;
 
+	/** Scene color that must not be drawn into in place, such as a temporal upscaler output that is also its history.
+	 *  Only a material reading it loses the reuse, so a chain copies it once
+	 */
+	FRDGTextureRef PreservedSceneColor = nullptr;
+
 	bool bMetalMSAAHDRDecode = false;
 
 	bool bUserSceneTextureOutput = false;

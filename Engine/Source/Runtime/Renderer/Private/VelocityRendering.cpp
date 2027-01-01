@@ -878,9 +878,9 @@ bool FVelocityMeshProcessor::PrimitiveHasVelocityForView(const FViewInfo& View, 
 	{
 		return false;
 	}
-	// Only enabled on mobile when TAA is enabled or we're rendering OpenXR motion vectors.
-	const bool bUsesTAA = (View.AntiAliasingMethod == AAM_TemporalAA);
-	if (IsMobilePlatform(View.GetShaderPlatform()) && !(bUsesTAA || View.Family->EngineShowFlags.StereoMotionVectors))
+	// Only enabled on mobile when TAA or TSR is enabled or we're rendering OpenXR motion vectors
+	const bool bUsesTemporalAA = IsTemporalAccumulationBasedMethod(View.AntiAliasingMethod);
+	if (IsMobilePlatform(View.GetShaderPlatform()) && !(bUsesTemporalAA || View.Family->EngineShowFlags.StereoMotionVectors))
 	{
 		return false;
 	}

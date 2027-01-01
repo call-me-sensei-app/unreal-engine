@@ -189,6 +189,8 @@ uint64 FPreviousViewInfo::GetGPUSizeBytes(bool bLogSizes) const
 		GetRenderTargetGPUSizeBytes(ScreenSpaceRayTracingInput, bLogSizes) +
 		TemporalAAHistory.GetGPUSizeBytes(bLogSizes) +
 		TSRHistory.GetGPUSizeBytes(bLogSizes) +
+		// MobileTSRHistory.RT[0] is also TemporalAAHistory.RT[0], counted above
+		GetRenderTargetGPUSizeBytes(MobileTSRHistory.RT[1], bLogSizes) +
 		GetRenderTargetGPUSizeBytes(HalfResTemporalAAHistory, bLogSizes) +
 		DOFSetupHistory.GetGPUSizeBytes(bLogSizes) +
 		SSRHistory.GetGPUSizeBytes(bLogSizes) +

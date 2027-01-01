@@ -3030,9 +3030,13 @@ void AddMobilePostProcessingPasses(FRDGBuilder& GraphBuilder, FScene* Scene, con
 	// The scene color will be decoded at the first post-process material and output linear color space for the following passes
 	// bMetalMSAAHDRDecode will be set to false if there is any post-process material exist
 
-	auto AddPostProcessMaterialPass = [&GraphBuilder, &View, ViewIndex, &Inputs, &SceneColor, &CustomDepth, &bMetalMSAAHDRDecode, &PassSequence, &BloomOutput, &BlackAlphaOneDummy](EBlendableLocation BlendableLocation)
+	// Mobile TSR's output is its next history, so post-process materials must not draw into it
+	FRDGTextureRef MobileTSRHistoryOutput = nullptr;
+
+	auto AddPostProcessMaterialPass = [&GraphBuilder, &View, ViewIndex, &Inputs, &SceneColor, &CustomDepth, &bMetalMSAAHDRDecode, &PassSequence, &BloomOutput, &BlackAlphaOneDummy, &MobileTSRHistoryOutput](EBlendableLocation BlendableLocation)
 	{
 		FPostProcessMaterialInputs PostProcessMaterialInputs;
+		PostProcessMaterialInputs.PreservedSceneColor = MobileTSRHistoryOutput;
 
 		if (BlendableLocation == BL_SceneColorAfterTonemapping && PassSequence.IsEnabled(EPass::PostProcessMaterialAfterTonemapping))
 		{
@@ -3089,8 +3093,7 @@ void AddMobilePostProcessingPasses(FRDGBuilder& GraphBuilder, FScene* Scene, con
 			// Skip if we don't have any exposure range to generate (eye adaptation will clamp).
 			View.FinalPostProcessSettings.AutoExposureMinBrightness < View.FinalPostProcessSettings.AutoExposureMaxBrightness;
 
-		bool bUseTAA = View.AntiAliasingMethod == AAM_TemporalAA;
-		ensure(View.AntiAliasingMethod != AAM_TSR);
+		bool bUseTAA = IsTemporalAccumulationBasedMethod(View.AntiAliasingMethod);
 
 		bool bUseDistortion = IsMobileDistortionActive(View) && !IsMobileDistortionBeforeTranslucency();
 
@@ -3589,6 +3592,14 @@ void AddMobilePostProcessingPasses(FRDGBuilder& GraphBuilder, FScene* Scene, con
 					GraphBuilder,
 					View,
 					UpscalerPassInputs);
+			}
+			else if (TAAConfig == EMainTAAPassConfig::MobileTSR)
+			{
+				Outputs = AddMobileTSRPasses(
+					GraphBuilder,
+					View,
+					UpscalerPassInputs);
+				MobileTSRHistoryOutput = Outputs.FullRes.TextureSRV->GetParent();
 			}
 			else
 			{

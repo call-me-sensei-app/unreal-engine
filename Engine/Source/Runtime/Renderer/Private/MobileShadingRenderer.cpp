@@ -739,10 +739,11 @@ void FMobileSceneRenderer::InitViews(
 		Views[0].bIsReflectionCapture ||
 		(bDeferredShading && bPostProcessUsesSceneDepth) ||
 		(bDeferredShading && bSceneDepthCapture) ||
-		Views[0].AntiAliasingMethod == AAM_TemporalAA ||
+		IsTemporalAccumulationBasedMethod(Views[0].AntiAliasingMethod) ||
 		bRequireSeparateViewPass ||
 		bIsFullDepthPrepassEnabled ||
 		bShouldRenderHZB ||
+		(bRendererOutputFinalSceneColor && RequiresMobileAmbientOcclusionPass(Scene, Views[0])) ||
 		(bAdrenoOcclusionMode && IsVulkanPlatform(ShaderPlatform)) ||
 		GraphBuilder.IsDumpingFrame() ||
 		bVisualizeCSMOverlay;
@@ -1846,7 +1847,7 @@ void FMobileSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSceneRenderU
 
 		// When renderer is in ERendererOutput::DepthPrepassOnly mode, bRequiresAmbientOcclusionPass is set to false in InitViews()
 		// Render SSAO after base pass when possible, for GBuffer access. AsyncCompute is suspposed to run with a BasePass
-		if (bRendererOutputFinalSceneColor && ((!bDeferredShading || !bRequiresMultiPass) || MobileSSAOUsesCompute()))
+		if (bRendererOutputFinalSceneColor && ((!bDeferredShading || !bRequiresMultiPass) || MobileAmbientOcclusionUsesCompute()))
 		{
 			BasePassTextures.AmbientOcclusionTexture = RenderAmbientOcclusion(GraphBuilder, SceneTextures);
 		}
@@ -3653,8 +3654,7 @@ bool FMobileSceneRenderer::ShouldRenderHZB(TArrayView<FViewInfo> InViews)
 		return false;
 	}
 
-	// Mobile SSAO requests HZB
-	bool bIsFeatureRequested =  RequiresMobileAmbientOcclusionPass(Scene, InViews[0]);
+	bool bIsFeatureRequested = DoesMobileAmbientOcclusionRequireHZB(Scene, InViews);
 
 	// Instance occlusion culling requires HZB
 	if (FInstanceCullingContext::IsOcclusionCullingEnabled())

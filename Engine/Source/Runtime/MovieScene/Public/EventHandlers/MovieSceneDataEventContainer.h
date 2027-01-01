@@ -52,11 +52,12 @@ struct TDataEventContainer
 #if UE_MOVIESCENE_EVENTS
 	~TDataEventContainer()
 	{
-		if (IntrusiveHandlers)
+		// Unlink every handler so none are left pointing back into this container once it is destroyed
+		while (IntrusiveHandlers)
 		{
 			IntrusiveHandlers->Unlink();
 		}
-		if (NonIntrusiveHandlers)
+		while (NonIntrusiveHandlers)
 		{
 			NonIntrusiveHandlers->Unlink();
 		}

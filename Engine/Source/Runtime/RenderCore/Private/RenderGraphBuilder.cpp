@@ -1562,8 +1562,17 @@ void FRDGBuilder::Compile()
 		{
 			FRDGPass* NextPass = Passes[PassHandle];
 
-			if (NextPass->bCulled || NextPass->bEmptyParameters)
+			if (NextPass->bCulled)
 			{
+				continue;
+			}
+
+			if (NextPass->bEmptyParameters)
+			{
+				if (EnumHasAnyFlags(NextPass->Flags, ERDGPassFlags::NeverMerge))
+				{
+					CommitMerge();
+				}
 				continue;
 			}
 

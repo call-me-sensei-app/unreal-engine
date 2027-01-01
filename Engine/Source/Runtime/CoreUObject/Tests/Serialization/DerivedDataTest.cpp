@@ -55,6 +55,20 @@ TEST_CASE("CoreUObject::Serialization::DerivedData", "[CoreUObject][Serializatio
 		CHECK_FALSE(Request);
 	}
 
+	SECTION("Empty Batch")
+	{
+		bool bComplete = false;
+		FDerivedDataIoResponse Response;
+		FDerivedDataIoBatch Batch;
+		CHECK(Batch.IsEmpty());
+		Batch.Dispatch(Response, {}, [&bComplete] { bComplete = true; });
+		CHECK(bComplete);
+		CHECK(Response.IsNull());
+		CHECK(Response.Poll());
+		CHECK(Response.Cancel());
+		CHECK(Response.GetOverallStatus() == EDerivedDataIoStatus::Ok);
+	}
+
 	SECTION("Null")
 	{
 		const FDerivedData DerivedData;

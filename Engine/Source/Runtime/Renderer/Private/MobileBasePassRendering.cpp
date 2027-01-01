@@ -180,24 +180,26 @@ IMPLEMENT_MOBILE_SHADING_BASEPASS_LIGHTMAPPED_SHADER_TYPE(TUniformLightMapPolicy
 IMPLEMENT_MOBILE_SHADING_BASEPASS_LIGHTMAPPED_SHADER_TYPE(TUniformLightMapPolicy<LMP_MOBILE_DIRECTIONAL_LIGHT_CSM>, FMobileDirectionalLightAndCSMPolicy);
 IMPLEMENT_MOBILE_SHADING_BASEPASS_LIGHTMAPPED_SHADER_TYPE(FMobileSingleLayerWaterPolicy, FMobileSingleLayerWaterPolicy);
 
-bool MaterialRequiresColorTransmittanceBlending(const FMaterial& MaterialResource)
+bool MaterialRequiresColorTransmittanceBlending(const FMaterial& MaterialResource, bool bBlendsSingleLayerWater)
 {
-	return MaterialResource.GetShadingModels().HasShadingModel(MSM_ThinTranslucent) || (MaterialResource.IsSubstrateMaterial() && MaterialResource.GetBlendMode() == BLEND_TranslucentColoredTransmittance);
+	return MaterialResource.GetShadingModels().HasShadingModel(MSM_ThinTranslucent) || (MaterialResource.IsSubstrateMaterial() && MaterialResource.GetBlendMode() == BLEND_TranslucentColoredTransmittance)
+		|| (bBlendsSingleLayerWater && MaterialResource.GetShadingModels().HasShadingModel(MSM_SingleLayerWater));
 }
 
-bool MaterialRequiresColorTransmittanceBlending(const FMaterialShaderParameters& MaterialParameters)
+bool MaterialRequiresColorTransmittanceBlending(const FMaterialShaderParameters& MaterialParameters, bool bBlendsSingleLayerWater)
 {
-	return MaterialParameters.ShadingModels.HasShadingModel(MSM_ThinTranslucent) || (MaterialParameters.bIsSubstrateMaterial && MaterialParameters.BlendMode == BLEND_TranslucentColoredTransmittance);
+	return MaterialParameters.ShadingModels.HasShadingModel(MSM_ThinTranslucent) || (MaterialParameters.bIsSubstrateMaterial && MaterialParameters.BlendMode == BLEND_TranslucentColoredTransmittance)
+		|| (bBlendsSingleLayerWater && MaterialParameters.ShadingModels.HasShadingModel(MSM_SingleLayerWater));
 }
 
-bool ShouldCacheShaderForColorTransmittanceFallback(const FMaterialShaderPermutationParameters& Parameters, const EMobileTranslucentColorTransmittanceMode TranslucentColorTransmittanceFallback)
+bool ShouldCacheShaderForColorTransmittanceFallback(const FMaterialShaderPermutationParameters& Parameters, const EMobileTranslucentColorTransmittanceMode TranslucentColorTransmittanceFallback, bool bBlendsSingleLayerWater)
 {
 	if (TranslucentColorTransmittanceFallback == EMobileTranslucentColorTransmittanceMode::DEFAULT)
 	{
 		return true;
 	}
 	
-	if (!MaterialRequiresColorTransmittanceBlending(Parameters.MaterialParameters))
+	if (!MaterialRequiresColorTransmittanceBlending(Parameters.MaterialParameters, bBlendsSingleLayerWater))
 	{
 		return false;
 	}

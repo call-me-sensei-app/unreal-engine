@@ -367,7 +367,7 @@ FReply SSlider::OnTouchStarted(const FGeometry& MyGeometry, const FPointerEvent&
 
 FReply SSlider::OnTouchMoved(const FGeometry& MyGeometry, const FPointerEvent& InTouchEvent)
 {
-	if (HasMouseCaptureByUser(InTouchEvent.GetUserIndex(), InTouchEvent.GetPointerIndex()))
+	if (HasMouseCaptureByUser(InTouchEvent.GetUserIndex(), InTouchEvent.GetPointerIndex()) && !IsLocked())
 	{
 		CommitValue(PositionToValue(MyGeometry, InTouchEvent.GetScreenSpacePosition()));
 
@@ -376,7 +376,7 @@ FReply SSlider::OnTouchMoved(const FGeometry& MyGeometry, const FPointerEvent& I
 
 		return FReply::Handled();
 	}
-	else if (!HasMouseCapture())
+	else if (!HasMouseCapture() && !IsLocked())
 	{
 		if (FSlateApplication::Get().HasTraveledFarEnoughToTriggerDrag(InTouchEvent, PressedScreenSpaceTouchDownPosition, Orientation))
 		{
@@ -400,9 +400,14 @@ FReply SSlider::OnTouchEnded(const FGeometry& MyGeometry, const FPointerEvent& I
 	if (HasMouseCaptureByUser(InTouchEvent.GetUserIndex(), InTouchEvent.GetPointerIndex()))
 	{
 		SetCursor(CachedCursor);
+		// Read before the delegate runs, since a handler may lock the slider.
+		const bool bWasLocked = IsLocked();
 		OnMouseCaptureEnd.ExecuteIfBound();
 
-		CommitValue(PositionToValue(MyGeometry, InTouchEvent.GetScreenSpacePosition()));
+		if (!bWasLocked)
+		{
+			CommitValue(PositionToValue(MyGeometry, InTouchEvent.GetScreenSpacePosition()));
+		}
 
 		// Release capture for controller/keyboard when switching to mouse.
 		ResetControllerState();

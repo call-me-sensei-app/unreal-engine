@@ -4,6 +4,8 @@
 #include "NNEModelData.h"
 
 #include "NNE.h"
+#include "CoreGlobals.h"
+#include "Interfaces/ITargetPlatform.h"
 #include "UObject/AssetRegistryTagsContext.h"
 #include "UObject/WeakInterfacePtr.h"
 #include "Serialization/CustomVersion.h"
@@ -153,6 +155,78 @@ void UNNEModelData::GetAssetRegistryTags(FAssetRegistryTagsContext Context) cons
 	Super::GetAssetRegistryTags(Context);
 }
 
+#if WITH_EDITOR
+void UNNEModelData::BeginCacheForCookedPlatformData(const ITargetPlatform* TargetPlatform)
+{
+	Super::BeginCacheForCookedPlatformData(TargetPlatform);
+
+	// Non-cook commandlets such as the DDC fill call this without saving, so the model data would be built for nothing.
+	if (IsRunningCommandlet() && !IsRunningCookCommandlet())
+	{
+		return;
+	}
+
+	if (!TargetPlatform || FileData.IsEmpty() || CachedCookedPlatformData.Contains(TargetPlatform))
+	{
+		return;
+	}
+
+	CachedCookedPlatformData.Add(TargetPlatform, BuildCookedModelData(TargetPlatform));
+}
+
+void UNNEModelData::ClearCachedCookedPlatformData(const ITargetPlatform* TargetPlatform)
+{
+	Super::ClearCachedCookedPlatformData(TargetPlatform);
+
+	CachedCookedPlatformData.Remove(TargetPlatform);
+}
+
+void UNNEModelData::ClearAllCachedCookedPlatformData()
+{
+	Super::ClearAllCachedCookedPlatformData();
+
+	CachedCookedPlatformData.Empty();
+}
+
+UNNEModelData::FModelDataMap UNNEModelData::BuildCookedModelData(const ITargetPlatform* TargetPlatform) const
+{
+	FModelDataMap Result;
+	if (!TargetPlatform || FileData.IsEmpty())
+	{
+		return Result;
+	}
+
+	// No target runtime means all currently registered ones
+	TArray<FString, TInlineAllocator<10>> CookRuntimeNames;
+	if (GetTargetRuntimes().IsEmpty())
+	{
+		CookRuntimeNames.Append(UE::NNE::GetAllRuntimeNames());
+	}
+	else
+	{
+		CookRuntimeNames.Append(GetTargetRuntimes());
+	}
+
+	for (const FString& RuntimeName : CookRuntimeNames)
+	{
+		TSharedPtr<UE::NNE::FSharedModelData> SharedModelData = CreateModelData(RuntimeName, TargetPlatform);
+		if (SharedModelData.IsValid() && SharedModelData->GetView().Num() > 0)
+		{
+			Result.Add(RuntimeName, SharedModelData);
+		}
+	}
+
+	return Result;
+}
+#endif
+
+void UNNEModelData::InvalidateCachedCookedPlatformData()
+{
+#if WITH_EDITOR
+	CachedCookedPlatformData.Empty();
+#endif
+}
+
 void UNNEModelData::Serialize(FArchive& Ar)
 {
 	// Store the asset version (no effect in load)
@@ -160,6 +234,10 @@ void UNNEModelData::Serialize(FArchive& Ar)
 
 	if (Ar.IsSaving() || Ar.IsCountingMemory())	{
 		bool bWriteModelData = true;
+		const FModelDataMap* ModelDataToWrite = &ModelData;
+#if WITH_EDITOR
+		FModelDataMap LocalCookedData;
+#endif
 		if (Ar.IsCooking())
 		{
 			// Optimize storage: FileData, AdditionalFileData and RuntimeSettings are not required anymore because we have the model and can cook it for every runtime
@@ -179,26 +257,34 @@ void UNNEModelData::Serialize(FArchive& Ar)
 			// Cooking must recreate all model data but only if file data is still available
 			if (FileData.Num() > 0)
 			{
-				ModelData.Reset();
-
-				// No target runtime means all currently registered ones
-				TArray<FString, TInlineAllocator<10>> CookRuntimeNames;
-				if (GetTargetRuntimes().IsEmpty())
+				if (Ar.IsObjectReferenceCollector())
 				{
-					CookRuntimeNames.Append(UE::NNE::GetAllRuntimeNames());
+					// The model data section is only strings, integers and raw bytes, none of which the package harvester collects
+					// (object references, names, soft paths), so it does not need the model data built.
+					bWriteModelData = false;
 				}
 				else
 				{
-					CookRuntimeNames.Append(GetTargetRuntimes());
-				}
-
-				for (const FString& RuntimeName : CookRuntimeNames)
-				{
-					TSharedPtr<UE::NNE::FSharedModelData> SharedModelData = CreateModelData(RuntimeName, Ar.GetArchiveState().CookingTarget());
-					if (SharedModelData.IsValid() && SharedModelData->GetView().Num() > 0)
+#if WITH_EDITOR
+					const ITargetPlatform* TargetPlatform = Ar.GetArchiveState().CookingTarget();
+					if (const FModelDataMap* CachedCookedData = CachedCookedPlatformData.Find(TargetPlatform))
 					{
-						ModelData.Add(RuntimeName, SharedModelData);
+						ModelDataToWrite = CachedCookedData;
 					}
+					else if (IsInGameThread())
+					{
+						LocalCookedData = BuildCookedModelData(TargetPlatform);
+						ModelDataToWrite = &LocalCookedData;
+					}
+					else
+					{
+						// Runtimes may compile shaders or create UObjects in CreateModelData, so it must not run on a save worker thread.
+						UE_LOGF(LogNNE, Error, "Cooked model data of '%ls' for platform '%ls' was not cached before saving off the game thread, the cooked asset holds no model data.", *GetPathName(), TargetPlatform ? *TargetPlatform->IniPlatformName() : TEXT("Unknown"));
+						bWriteModelData = false;
+					}
+#else
+					bWriteModelData = false;
+#endif
 				}
 			}
 		}
@@ -236,7 +322,7 @@ void UNNEModelData::Serialize(FArchive& Ar)
 		if (bWriteModelData)
 		{
 			TArray<FString> RuntimeNames;
-			ModelData.GetKeys(RuntimeNames);
+			ModelDataToWrite->GetKeys(RuntimeNames);
 			int32 NumItems = RuntimeNames.Num();
 
 			Ar << NumItems;
@@ -244,13 +330,14 @@ void UNNEModelData::Serialize(FArchive& Ar)
 			{
 				Ar << RuntimeNames[i];
 
-				uint32 MemoryAlignment = ModelData[RuntimeNames[i]]->GetMemoryAlignment();
+				const TSharedPtr<UE::NNE::FSharedModelData>& RuntimeModelData = (*ModelDataToWrite)[RuntimeNames[i]];
+				uint32 MemoryAlignment = RuntimeModelData->GetMemoryAlignment();
 				Ar << MemoryAlignment;
 
-				uint64 DataSize = ModelData[RuntimeNames[i]]->GetView().Num();
+				uint64 DataSize = RuntimeModelData->GetView().Num();
 				Ar << DataSize;
 
-				Ar.Serialize((void*)ModelData[RuntimeNames[i]]->GetView().GetData(), DataSize);
+				Ar.Serialize((void*)RuntimeModelData->GetView().GetData(), DataSize);
 			}
 		}
 		else
@@ -261,6 +348,9 @@ void UNNEModelData::Serialize(FArchive& Ar)
 	}
 	else if (Ar.IsLoading())
 	{
+		// Loading replaces the source data without going through the setters, e.g. on undo
+		InvalidateCachedCookedPlatformData();
+
 		TObjectPtr<class UAssetImportData> AssetImportData;
 		int32 NumItems = 0;
 		int32 NumAdditionalFileDataItems = 0;
@@ -436,6 +526,7 @@ void UNNEModelData::Init(const FString& Type, TConstArrayView64<uint8> Buffer, c
 	RuntimeSettings.Empty();
 	FPlatformMisc::CreateGuid(FileId);
 	ModelData.Empty();
+	InvalidateCachedCookedPlatformData();
 }
 
 TArrayView<const FString> UNNEModelData::GetTargetRuntimes() const 
@@ -460,6 +551,7 @@ void UNNEModelData::SetTargetRuntimes(TArrayView<const FString> RuntimeNames)
 		}
 		ModelData.Compact();
 	}
+	InvalidateCachedCookedPlatformData();
 }
 
 FString UNNEModelData::GetFileType() const
@@ -482,6 +574,7 @@ void UNNEModelData::ClearFileDataAndFileType()
 	FileType = "";
 	FileData.Empty();
 	AdditionalFileData.Empty();
+	InvalidateCachedCookedPlatformData();
 }
 
 UNNEModelData::EDeserializeRuntimeSettings UNNEModelData::DeserializeRuntimeSettings(const TMap<FString, TConstArrayView64<uint8>>& InAdditionalFileData, UObject& InOutSettings)
@@ -578,6 +671,7 @@ UNNEModelData::ESetRuntimeSettingsStatus UNNEModelData::SetRuntimeSettings(const
 	RuntimeSettings.Add(InRuntimeName, SerializedSetting);
 	// Invalidate model data cache
 	ModelData.Remove(InRuntimeName);
+	InvalidateCachedCookedPlatformData();
 	return ESetRuntimeSettingsStatus::Success;
 }
 
@@ -629,6 +723,7 @@ TSharedPtr<UE::NNE::FSharedModelData> UNNEModelData::GetModelData(const FString&
 void UNNEModelData::ClearModelData()
 {
 	ModelData.Empty();
+	InvalidateCachedCookedPlatformData();
 }
 
 TSharedPtr<UE::NNE::FSharedModelData> UNNEModelData::CreateModelData(const FString& RuntimeName, const ITargetPlatform* TargetPlatform) const

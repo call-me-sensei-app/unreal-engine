@@ -34,6 +34,11 @@ void UWorldPartitionEditorSpatialHash::Initialize()
 	AlwaysLoadedCell->Bounds.Init();
 }
 
+bool UWorldPartitionEditorSpatialHash::IsInitialized() const
+{
+	return AlwaysLoadedCell.IsValid();
+}
+
 void UWorldPartitionEditorSpatialHash::SetDefaultValues()
 {}
 

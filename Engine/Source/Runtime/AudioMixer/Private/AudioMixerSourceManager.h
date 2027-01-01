@@ -738,6 +738,10 @@ namespace Audio
 			// Set on game thread, cleared from render thread when rendering is complete
 			std::atomic<uint8> bSourceBusy = false;
 
+			// Set on game thread by FreeGeneratorSource, cleared from render thread once the queued release has run.
+			// The slot can't be reallocated while it is set, or that release would reset the new allocation.
+			std::atomic<uint8> bReleasePending = false;
+
 			// Is this voice allocated on the game thread?
 			uint8 bAllocated:1 = false;
 		};

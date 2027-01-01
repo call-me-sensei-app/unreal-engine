@@ -381,6 +381,14 @@ void FGLTFDelayedSkeletalMeshTask::Process()
 	{
 		if (MeshData->Description.IsEmpty())
 		{
+			if (FGLTFMeshUtilities::HasSectionWithMissingMaterialSlot(SkeletalMesh, MeshData->LODIndex))
+			{
+				Builder.LogWarning(FString::Printf(
+					TEXT("Skeletal mesh %s (LOD %d) has a section that refers to a material slot that does not exist, so mesh data cannot be used. Simple baking will be used as fallback"),
+					*SkeletalMesh->GetName(),
+					MeshData->LODIndex));
+			}
+
 			// TODO: report warning in case the mesh actually has data, which means we failed to extract a mesh description.
 			MeshData = nullptr;
 		}

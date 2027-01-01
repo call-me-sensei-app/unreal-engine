@@ -99,6 +99,7 @@ class USmartObjectZoneAnnotations : public UZoneGraphAnnotationComponent
 
 public:
 	UE_API const FSmartObjectAnnotationData* GetAnnotationData(FZoneGraphDataHandle DataHandle) const;
+	/** @return The lane location stored for the smart object, unset when the annotation data of the zone graph data does not hold the object. */
 	UE_API TOptional<FSmartObjectLaneLocation> GetSmartObjectLaneLocation(const FZoneGraphDataHandle DataHandle, const FSmartObjectHandle SmartObjectHandle) const;
 	UE_API void ApplyComponentInstanceData(FSmartObjectZoneAnnotationsInstanceData* InstanceData);
 

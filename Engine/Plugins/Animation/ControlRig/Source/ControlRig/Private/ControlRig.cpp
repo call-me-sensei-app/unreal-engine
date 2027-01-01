@@ -531,12 +531,65 @@ void UControlRig::OnAddShapeLibrary(const FControlRigExecuteContext* InContext, 
 
 bool UControlRig::OnShapeExists(const FName& InShapeName) const
 {
-	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& Libraries = GetShapeLibraries();
-	if (UControlRigShapeLibrary::GetShapeByName(InShapeName, Libraries, ShapeLibraryNameMap, false))
+#if WITH_EDITOR
+	if (IsInGameThread())
+	{
+		return UControlRigShapeLibrary::GetShapeByName(InShapeName, GetShapeLibraries(), ShapeLibraryNameMap, false) != nullptr;
+	}
+#endif
+
+	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& Libraries = GetShapeLibrariesNoLoad();
+	const TArray<FControlRigCachedShapeLibraryNames>& CachedNames = GetCachedShapeLibraryNames();
+	if (UControlRigShapeLibrary::DoesShapeExist(InShapeName, Libraries, ShapeLibraryNameMap, CachedNames))
 	{
 		return true;
 	}
-	
+
+#if WITH_EDITOR
+	// Warn once per unloaded, uncached shape library when Shape Exists runs off the game thread in editor.
+	for (const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : Libraries)
+	{
+		if (ShapeLibrary.IsNull() || ShapeLibrary.IsLoaded())
+		{
+			continue;
+		}
+		const FSoftObjectPath LibraryPath = ShapeLibrary.ToSoftObjectPath();
+		const bool bHasCache = CachedNames.ContainsByPredicate([&LibraryPath](const FControlRigCachedShapeLibraryNames& Entry)
+		{
+			return Entry.LibraryPath == LibraryPath;
+		});
+		if (!bHasCache)
+		{
+			bool bAlreadyLogged = false;
+			{
+				static FTransactionallySafeCriticalSection LoggedUncachedLibrariesLock;
+				static TSet<FSoftObjectPath> LoggedUncachedLibraries;
+				UE::TScopeLock ScopeLock(LoggedUncachedLibrariesLock);
+				LoggedUncachedLibraries.Add(LibraryPath, &bAlreadyLogged);
+			}
+			if (!bAlreadyLogged)
+			{
+				UE_LOGF(LogControlRig, Warning, "OnShapeExists (%ls): shape library '%ls' is not loaded and has no cached shape names on worker thread; resave the rig to populate the cache.",
+					*GetPathName(), *LibraryPath.ToString());
+			}
+		}
+	}
+#else
+	// Backwards compatibility for legacy cooked data saved before CachedShapeLibraryNames existed:
+	// newly cooked rigs always set bHasCachedShapeLibraryNames = true and never enter this path.
+	if (!HasCachedShapeLibraryNames() && IsInGameThread())
+	{
+		for (const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : Libraries)
+		{
+			if (!ShapeLibrary.IsLoaded() && !ShapeLibrary.IsNull())
+			{
+				ShapeLibrary.LoadSynchronous();
+			}
+		}
+		return UControlRigShapeLibrary::GetShapeByName(InShapeName, Libraries, ShapeLibraryNameMap, false) != nullptr;
+	}
+#endif
+
 	return false;
 }
 
@@ -2754,7 +2807,7 @@ FVector UControlRig::GetControlSpecifiedEulerAngle(const FRigControlElement* InC
 	}
 }
 
-const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& UControlRig::GetShapeLibraries() const
+const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& UControlRig::GetShapeLibrariesNoLoad() const
 {
 	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>* LibrariesPtr = &ShapeLibraries;
 
@@ -2773,15 +2826,61 @@ const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& UControlRig::GetShapeLibr
 		}
 	}
 
-	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& Libraries = *LibrariesPtr;
-	for(const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : Libraries)
+	return *LibrariesPtr;
+}
+
+const TArray<FControlRigCachedShapeLibraryNames>& UControlRig::GetCachedShapeLibraryNames() const
+{
+	if (TScriptInterface<IControlRigRuntimeAssetInterface> RuntimeAsset = GeneratedBy.GetObject())
 	{
-		if (!ShapeLibrary.IsValid())
+		return RuntimeAsset->GetCachedShapeLibraryNames();
+	}
+
+	if (!HasAnyFlags(RF_ClassDefaultObject) && !GetClass()->IsNative())
+	{
+		if (const UControlRig* CDO = Cast<UControlRig>(GetClass()->GetDefaultObject()))
 		{
-			checkf(IsInGameThread(), TEXT("GetShapeLibraries: LoadSynchronous called off the game thread -- shape libraries must be preloaded before async evaluation"));
-			ShapeLibrary.LoadSynchronous();
+			return CDO->CachedShapeLibraryNames;
 		}
 	}
+
+	return CachedShapeLibraryNames;
+}
+
+bool UControlRig::HasCachedShapeLibraryNames() const
+{
+	if (TScriptInterface<IControlRigRuntimeAssetInterface> RuntimeAsset = GeneratedBy.GetObject())
+	{
+		return RuntimeAsset->HasCachedShapeLibraryNames();
+	}
+
+	if (!HasAnyFlags(RF_ClassDefaultObject) && !GetClass()->IsNative())
+	{
+		if (const UControlRig* CDO = Cast<UControlRig>(GetClass()->GetDefaultObject()))
+		{
+			return CDO->bHasCachedShapeLibraryNames;
+		}
+	}
+
+	return bHasCachedShapeLibraryNames;
+}
+
+const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& UControlRig::GetShapeLibraries() const
+{
+	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& Libraries = GetShapeLibrariesNoLoad();
+
+#if WITH_EDITOR
+	if (IsInGameThread())
+	{
+		for (const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : Libraries)
+		{
+			if (!ShapeLibrary.IsLoaded())
+			{
+				ShapeLibrary.LoadSynchronous();
+			}
+		}
+	}
+#endif
 
 	return Libraries;
 }

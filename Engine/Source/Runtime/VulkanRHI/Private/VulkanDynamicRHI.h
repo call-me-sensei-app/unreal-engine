@@ -385,6 +385,8 @@ protected:
 	FVulkanSemaphore* CPUTimelineSemaphore = nullptr;  // used to wake up interrupt thread from CPU
 	std::atomic<uint64> CPUTimelineSemaphoreValue = 1;
 	TQueue<FVulkanPlatformCommandList*, EQueueMode::Mpsc> PendingPayloadsForSubmission;
+	// Highest FVulkanPayload::FrameNumber handed to RHISubmitCommandLists so far. Written and read on the submit pipe only.
+	uint32 LastSubmittedFrameNumber = 0;
 	TMap<VkSemaphore, FBinarySemaphoreSignalInfo> SignaledSemaphores;
 	FGraphEventRef EopTask;
 

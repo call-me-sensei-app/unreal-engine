@@ -20,6 +20,7 @@ struct FStateTreeWeakTaskRef;
 struct FStateTreeExecutionState;
 struct FStateTreeInstanceStorage;
 struct FStateTreeExecutionContext;
+struct FStateTreeSharedEvent;
 struct FStateTreeWeakExecutionContext;
 
 enum class EStateTreeFinishTaskType : uint8;
@@ -143,6 +144,13 @@ struct TStateTreeStrongExecutionContext
 	 * @return false if the context is not valid.
 	 */
 	UE_API bool UpdateScheduledTickRequest(UE::StateTree::FScheduledTickHandle Handle, FStateTreeScheduledTick ScheduledTick) const requires bWithWriteAccess;
+
+	/**
+	 * For the execution extension of a tree that shares this context's event queue (the tree of a Run Parallel Tree task):
+	 * Tells this context's execution extension that the tree consumed Event. Doesn't consume anything itself.
+	 * @return false if the context's instance data is gone.
+	 */
+	UE_API bool NotifyEventConsumed(const FStateTreeSharedEvent& Event) const requires bWithWriteAccess;
 
 	/**
 	 * Get the Instance Data of recorded node. Only callable on lvalue because it would have lost the access track.

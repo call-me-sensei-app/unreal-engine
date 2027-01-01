@@ -50,7 +50,11 @@ bool UHLODLayer::DoesRequireWarmup() const
 	IWorldPartitionHLODUtilitiesModule* WPHLODUtilitiesModule = FModuleManager::Get().LoadModulePtr<IWorldPartitionHLODUtilitiesModule>("WorldPartitionHLODUtilities");
 	if (IWorldPartitionHLODUtilities* WPHLODUtilities = WPHLODUtilitiesModule != nullptr ? WPHLODUtilitiesModule->GetUtilities() : nullptr)
 	{
-		return WPHLODUtilities->GetHLODBuilderClass(this)->GetDefaultObject<UHLODBuilder>()->RequiresWarmup();
+		// A Custom layer has no builder class until one is assigned
+		if (const UClass* BuilderClass = WPHLODUtilities->GetHLODBuilderClass(this))
+		{
+			return BuilderClass->GetDefaultObject<UHLODBuilder>()->RequiresWarmup();
+		}
 	}
 
 	return false;
@@ -94,10 +98,12 @@ UHLODLayer* UHLODLayer::DuplicateHLODLayersSetup(UHLODLayer* HLODLayer, const FS
 
 		FObjectDuplicationParameters ObjParameters(CurrentHLODLayer, Package);
 		ObjParameters.DestName = FName(Prefix + TEXT("_") + CurrentHLODLayer->GetName());
-		ObjParameters.ApplyFlags = RF_Public | RF_Standalone;
+		ObjParameters.ApplyFlags = RF_Public;
 
 		UHLODLayer* NewHLODLayer = CastChecked<UHLODLayer>(StaticDuplicateObjectEx(ObjParameters));
 		check(NewHLODLayer);
+		// Not through ApplyFlags, which is set on every duplicated object
+		NewHLODLayer->SetFlags(RF_Standalone);
 
 		if (LastHLODLayer)
 		{

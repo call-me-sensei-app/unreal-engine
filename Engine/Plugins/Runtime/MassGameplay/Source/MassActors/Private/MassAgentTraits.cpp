@@ -51,7 +51,8 @@ void UMassAgentCapsuleCollisionSyncTrait::BuildTemplate(FMassEntityTemplateBuild
 		BuildContext.AddFragment<FTransformFragment>();
 	}
 	
-	BuildContext.GetMutableObjectFragmentInitializers().Add([this](UObject& Owner, FMassEntityView& EntityView, const EMassTranslationDirection CurrentDirection)
+	// the initializer can run after this trait is destroyed
+	BuildContext.GetMutableObjectFragmentInitializers().Add([bSyncTransform = bSyncTransform](UObject& Owner, FMassEntityView& EntityView, const EMassTranslationDirection CurrentDirection)
 		{
 			if (UCapsuleComponent* CapsuleComponent = FMassAgentTraitsHelper::AsComponent<UCapsuleComponent>(Owner))
 			{

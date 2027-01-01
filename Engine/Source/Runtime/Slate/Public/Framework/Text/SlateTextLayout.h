@@ -35,6 +35,9 @@ public:
 	SLATE_API void SetDefaultTextStyle(FTextBlockStyle InDefaultTextStyle);
 	SLATE_API const FTextBlockStyle& GetDefaultTextStyle() const;
 
+	/** The overflow policy in effect: the override if one is set, else the default text style's. */
+	inline ETextOverflowPolicy GetOverflowPolicy() const { return TextOverflowPolicyOverride.Get(DefaultTextStyle.OverflowPolicy); }
+
 	SLATE_API void SetIsPassword(const TAttribute<bool>& InIsPassword);
 
 	/** Sets the delegate that is Called when all font faces for the text have finished loading asynchronously. */

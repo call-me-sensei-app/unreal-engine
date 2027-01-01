@@ -95,6 +95,9 @@ public:
 	virtual bool& GetAllowMultipleInstances() override { return bAllowMultipleInstances; }
 	UE_API virtual FRigElementKeyRedirector& GetElementKeyRedirector() override;
 	UE_API virtual TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& GetShapeLibraries() override;
+	UE_API virtual const TArray<FControlRigCachedShapeLibraryNames>& GetCachedShapeLibraryNames() const override;
+	UE_API virtual bool HasCachedShapeLibraryNames() const override;
+	UE_API virtual void SetCachedShapeLibraryNames(const TArray<FControlRigCachedShapeLibraryNames>& InCachedNames) override;
 	UE_API virtual TMap<FRigElementKey, FRigElementKeyCollection>& GetArrayConnectionMap() override;
 	UE_API virtual TSoftObjectPtr<UObject>& GetSourceCurveImport() override;
 	UE_API virtual TSoftObjectPtr<UObject>& GetSourceHierarchyImport() override;

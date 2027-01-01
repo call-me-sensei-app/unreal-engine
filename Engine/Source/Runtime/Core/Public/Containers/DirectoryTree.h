@@ -276,6 +276,7 @@ private:
 	{
 	public:
 		FTreeNode() = default;
+		~FTreeNode();
 		FTreeNode(FTreeNode&& Other);
 		FTreeNode& operator=(FTreeNode&& Other);
 		FTreeNode(const FTreeNode& Other);
@@ -800,6 +801,13 @@ typename TDirectoryTree<ValueType>::FTreeNode& TDirectoryTree<ValueType>::FTreeN
 
 	SetNumChildNodes(Other.GetNumChildNodes());
 	return *this;
+}
+
+template <typename ValueType>
+TDirectoryTree<ValueType>::FTreeNode::~FTreeNode()
+{
+	// Value is raw storage, so the implicit destructor would leave it unreleased; destruct it explicitly.
+	RemoveValue();
 }
 
 template <typename ValueType>

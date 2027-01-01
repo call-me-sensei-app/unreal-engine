@@ -39,6 +39,10 @@ public:
 	[[nodiscard]] inline FPaintArgs WithNewHitTestGrid(FHittestGrid& NewHitTestGrid) const
 	{
 		FPaintArgs NewArgs(PaintParentPtr, RootGrid, NewHitTestGrid, WindowOffset, CurrentTime, DeltaTime);
+		if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION)
+		{
+			NewArgs.bGlobalInvalidationActive = bGlobalInvalidationActive;
+		}
 		return NewArgs;
 	}
 
@@ -88,6 +92,18 @@ public:
 	{
 		return bDeferredPainting;
 	}
+
+	/** True if this paint runs under global invalidation: Slate.EnableGlobalInvalidation is on, or a root above turned it on for its widgets. */
+	bool IsGlobalInvalidationActive() const
+	{
+		return GSlateEnableGlobalInvalidation || (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bGlobalInvalidationActive);
+	}
+
+	/** Turns on global invalidation for the widgets painted with these args. */
+	void ActivateGlobalInvalidation()
+	{
+		bGlobalInvalidationActive = true;
+	}
 	
 private:
 
@@ -104,5 +120,6 @@ private:
 	float DeltaTime;
 	uint8 bInheritedHittestability : 1;
 	uint8 bDeferredPainting : 1;
+	uint8 bGlobalInvalidationActive : 1;
 
 };

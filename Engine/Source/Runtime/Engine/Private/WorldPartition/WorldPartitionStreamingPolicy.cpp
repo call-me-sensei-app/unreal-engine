@@ -88,6 +88,8 @@ UWorldPartitionStreamingPolicy::UWorldPartitionStreamingPolicy(const FObjectInit
 	, UpdateStreamingHash(0)
 	, UpdateStreamingSourcesHash(0)
 	, UpdateStreamingStateCounter(0)
+	, TargetStateUpdateCounter(0)
+	, AsyncUpdateTaskCounter(0)
 	, AsyncUpdateTaskState(EAsyncUpdateTaskState::None)
 	, AsyncShouldSkipUpdateCounter(0)
 #if !UE_BUILD_SHIPPING
@@ -284,6 +286,7 @@ void UWorldPartitionStreamingPolicy::UpdateStreamingState()
 	ProcessedToLoadCells = 0;
 	ProcessedToActivateCells = 0;
 	TargetState.Reset();
+	TargetStateUpdateCounter = 0;
 
 	// Last update was asynchronous
 	if (WaitForAsyncUpdateStreamingState())
@@ -309,6 +312,7 @@ void UWorldPartitionStreamingPolicy::UpdateStreamingState()
 				TargetState.ToLoadCells.Add(Cell);
 			}
 		}
+		TargetStateUpdateCounter = AsyncUpdateTaskCounter;
 
 		// Reset everything related to last asynchronous tasks
 		check(AsyncUpdateTaskState == EAsyncUpdateTaskState::Started);
@@ -338,6 +342,11 @@ void UWorldPartitionStreamingPolicy::UpdateStreamingState()
 		(ServerStreamingEnabledEpoch == ComputeServerStreamingEnabledEpoch()) &&
 		(ServerStreamingStateEpoch == WorldPartition->GetStreamingStateEpoch()))
 	{
+		// Keep the stamp of an asynchronous result collected above, it is one update behind
+		if (TargetStateUpdateCounter == 0)
+		{
+			TargetStateUpdateCounter = UpdateStreamingStateCounter;
+		}
 		return;
 	}
 
@@ -366,6 +375,8 @@ void UWorldPartitionStreamingPolicy::UpdateStreamingState()
 	const bool bShouldSkipUpdate = bIsUpdateStreamingHashIdentical && (!bCanUpdateAsync || (AsyncShouldSkipUpdateCounter >= 2));
 	if (bShouldSkipUpdate)
 	{
+		// Nothing changed and nothing is outstanding (see bCanOptimizeUpdate): the target is current
+		TargetStateUpdateCounter = UpdateStreamingStateCounter;
 		return;
 	}
 
@@ -379,11 +390,13 @@ void UWorldPartitionStreamingPolicy::UpdateStreamingState()
 		// Wait for WorldPartitionSubsystem to finish accessing streaming cells (used to sort)
 		// Once it's the case, OnStreamingStateUpdated will be called and async tasks will be created and dispatched
 		AsyncUpdateTaskState = EAsyncUpdateTaskState::Pending;
+		AsyncUpdateTaskCounter = UpdateStreamingStateCounter;
 	}
 	else
 	{
 		TargetState.Reset();
 		UWorldPartitionStreamingPolicy::UpdateStreamingStateInternal(FUpdateStreamingStateParams(this, CurrentState), TargetState);
+		TargetStateUpdateCounter = UpdateStreamingStateCounter;
 		PostUpdateStreamingStateInternal_GameThread(TargetState);
 	}
 }
@@ -1081,6 +1094,14 @@ bool UWorldPartitionStreamingPolicy::CanAddCellToWorld(const UWorldPartitionRunt
 
 	// When performance is degrading, start skipping non blocking cells
 	return InCell->GetBlockOnSlowLoading();
+}
+
+bool UWorldPartitionStreamingPolicy::IsCellPendingActivation(const UWorldPartitionRuntimeCell* InCell) const
+{
+	check(IsInGameThread());
+	// Activated and waiting to be added to the world, or still waiting for a loading slot
+	const bool bIsPending = CurrentState.ActivatedCells.GetPendingAddToWorldCells().Contains(InCell) || (!CurrentState.ActivatedCells.Contains(InCell) && TargetState.ToActivateCells.Contains(InCell));
+	return bIsPending && (InCell->GetStreamingStatus() != LEVEL_FailedToLoad);
 }
 
 bool UWorldPartitionStreamingPolicy::IsStreamingCompleted(const TArray<FWorldPartitionStreamingSource>* InStreamingSources) const

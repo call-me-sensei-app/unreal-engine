@@ -306,7 +306,11 @@ TSharedRef<SWidget> UDynamicEntryBoxBase::RebuildWidget()
 		EntryWidgetPool.RebuildWidgets();
 		for (UUserWidget* ActiveWidget : EntryWidgetPool.GetActiveWidgets())
 		{
-			AddEntryChild(*ActiveWidget);
+			// Pool entries are UPROPERTY references and can be nulled by GC if an entry was marked as garbage.
+			if (ActiveWidget)
+			{
+				AddEntryChild(*ActiveWidget);
+			}
 		}
 	}
 

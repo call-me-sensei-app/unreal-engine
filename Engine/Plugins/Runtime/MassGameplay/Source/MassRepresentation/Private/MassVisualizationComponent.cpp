@@ -9,6 +9,7 @@
 #include "MassRepresentationTypes.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/CollisionProfile.h"
+#include "Engine/StaticMesh.h"
 #include "RenderUtils.h"
 #include "SceneInterface.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
@@ -172,6 +173,40 @@ namespace UE::Mass::Representation
 #endif // STATS
 }  // UE::Mass::Representation
 
+UMassVisualizationComponent::FMeshDescBackendKey::FMeshDescBackendKey(const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc)
+	: Mesh(MeshDesc.Mesh.Get())
+	, ISMComponentClass(MeshDesc.ISMComponentClass.Get())
+	, Mobility(MeshDesc.Mobility)
+	, bCastShadows(MeshDesc.bCastShadows)
+	, bRequiresExternalInstanceIDTracking(MeshDesc.bRequiresExternalInstanceIDTracking)
+{
+	// Canonicalize quaternion hemisphere (q and -q) and negative zeros (+0.0 and -0.0) so equivalent transforms share one group.
+	auto NormalizeZero = [](const double Value) -> double
+	{
+		return Value == 0.0 ? 0.0 : Value;
+	};
+	const FVector Translation = MeshDesc.LocalTransform.GetTranslation();
+	const FVector Scale = MeshDesc.LocalTransform.GetScale3D();
+	FQuat Rotation = MeshDesc.LocalTransform.GetRotation();
+	if (Rotation.W < 0.0
+		|| (Rotation.W == 0.0 && (Rotation.Z < 0.0
+			|| (Rotation.Z == 0.0 && (Rotation.Y < 0.0
+				|| (Rotation.Y == 0.0 && Rotation.X < 0.0))))))
+	{
+		Rotation = -Rotation;
+	}
+	LocalTransform = FTransform(
+		FQuat(NormalizeZero(Rotation.X), NormalizeZero(Rotation.Y), NormalizeZero(Rotation.Z), NormalizeZero(Rotation.W))
+		, FVector(NormalizeZero(Translation.X), NormalizeZero(Translation.Y), NormalizeZero(Translation.Z))
+		, FVector(NormalizeZero(Scale.X), NormalizeZero(Scale.Y), NormalizeZero(Scale.Z)));
+
+	MaterialOverrides.Reserve(MeshDesc.MaterialOverrides.Num());
+	for (const UMaterialInterface* MaterialOverride : MeshDesc.MaterialOverrides)
+	{
+		MaterialOverrides.Add(MaterialOverride);
+	}
+}
+
 void UMassVisualizationComponent::PostInitProperties()
 {
 	Super::PostInitProperties();
@@ -217,7 +252,7 @@ FStaticMeshInstanceVisualizationDescHandle UMassVisualizationComponent::FindOrAd
 					// tied to it. Regardless we need to process all MeshDesc instances here so that we have all the 
 					// data ready when InstancedSMComponentsRequiringConstructing gets processed next time
 					// UMassVisualizationComponent::ConstructStaticMeshComponents gets called.
-					MeshDescToISMCMap.FindOrAdd(GetTypeHash(MeshDesc), FISMCSharedDataKey());
+					MeshDescToISMCMap.FindOrAdd(FMeshDescBackendKey(MeshDesc), FISMCSharedDataKey());
 				}
 			}
 
@@ -319,15 +354,28 @@ void UMassVisualizationComponent::RemoveVisualDesc(const FStaticMeshInstanceVisu
 				continue;
 			}
 
+			FMassISMCSharedData* SharedData = ISMCSharedData.Find(ISMComponent.Get());
+			const int32 RemainingRefs = SharedData != nullptr ? SharedData->OnISMComponentReferenceReleased() : 0;
+			if (RemainingRefs > 0)
+			{
+				continue;
+			}
+
 			const bool bValidKey = ISMComponentMap.Contains(ISMComponent.Get());
 			checkf(bValidKey, TEXT("Failed to find ISMC in ISMComponentMap, path: %s"), *ISMComponent->GetPathName());
 			if (bValidKey)
 			{
-				const FStaticMeshInstanceVisualizationDescHandle StoredVisualizationDescHandle = ISMComponentMap.FindAndRemoveChecked(ISMComponent.Get());
-				ensure(StoredVisualizationDescHandle == VisualizationHandle);
+				ISMComponentMap.Remove(ISMComponent.Get());
 			}
 
 			ISMCSharedData.Remove(ISMComponent.Get());
+			for (auto MeshMapIt = MeshDescToISMCMap.CreateIterator(); MeshMapIt; ++MeshMapIt)
+			{
+				if (MeshMapIt.Value() == ISMComponent.Get())
+				{
+					MeshMapIt.RemoveCurrent();
+				}
+			}
 		}
 	}
 	else
@@ -381,7 +429,7 @@ void UMassVisualizationComponent::ConstructStaticMeshComponents()
 			// FMassStaticMeshInstanceVisualizationMeshDesc that has been added to the system without specifying an
 			// ISM component to handle the instances (i.e. added via FindOrAddVisualDesc rather than AddVisualDescWithISMComponents).
 			// This is the only kind of FMassStaticMeshInstanceVisualizationMeshDesc were processing here. 
-			FISMCSharedDataKey& ISMCKey = MeshDescToISMCMap.FindChecked(GetTypeHash(MeshDesc));
+			FISMCSharedDataKey& ISMCKey = MeshDescToISMCMap.FindOrAdd(FMeshDescBackendKey(MeshDesc), FISMCSharedDataKey());
 			FMassISMCSharedData* SharedData = ISMCSharedData.Find(ISMCKey);
 			UInstancedStaticMeshComponent* ISMC = SharedData ? SharedData->GetMutableISMComponent() : nullptr;
 
@@ -596,6 +644,7 @@ void UMassVisualizationComponent::HandleChangesWithExternalIDTracking(UInstanced
 	{
 		INC_DWORD_STAT_BY(STAT_Mass_VisualizationComponent_InstancesAddedNum, EntityHandles.Num());
 
+		const int32 NumCustomDataFloatsPerInstance = SharedData.GetStaticMeshInstanceCustomFloats().Num() / EntityHandles.Num();
 		FMassISMCSharedData::FEntityToPrimitiveIdMap& SharedIdMap = SharedData.GetMutableEntityPrimitiveToIdMap();
 		TArray<Experimental::FHashElementId> ElementIds;
 		ElementIds.SetNumUninitialized(EntityHandles.Num());
@@ -607,8 +656,8 @@ void UMassVisualizationComponent::HandleChangesWithExternalIDTracking(UInstanced
 
 			if (bWasAlreadyInMap)
 			{
-				SharedData.RemoveUpdatedInstanceIdsAtSwap(IDIndex);
-				ElementIds.RemoveAtSwap(IDIndex);
+				SharedData.RemoveUpdatedInstanceIdsAtSwap(IDIndex, NumCustomDataFloatsPerInstance);
+				ElementIds.RemoveAtSwap(IDIndex, EAllowShrinking::No);
 			}
 			else
 			{
@@ -623,7 +672,6 @@ void UMassVisualizationComponent::HandleChangesWithExternalIDTracking(UInstanced
 
 			const TArray<FTransform>& InstanceTransforms = SharedData.GetStaticMeshInstanceTransformsArray();
 			TConstArrayView<float> CustomFloatData = SharedData.GetStaticMeshInstanceCustomFloats();
-			const int32 NumCustomDataFloatsPerInstance = CustomFloatData.Num() / EntityHandles.Num();
 
 			// if these are the first entities we're adding we need to set NumCustomDataFloats so that the PerInstanceSMCustomData
 			// gets populated properly by the AddInstancesById call below
@@ -680,6 +728,33 @@ void UMassVisualizationComponent::ProcessRemoves(UInstancedStaticMeshComponent& 
 			}
 		}
 
+		if (SharedData.SubInstanceToPrimitiveIdMap.Num() > 0)
+		{
+			TSet<FMassEntityHandle> RemoveEntitySet;
+			RemoveEntitySet.Reserve(EntityHandles.Num());
+			for (const FMassEntityHandle MassInstanceId : EntityHandles)
+			{
+				RemoveEntitySet.Add(MassInstanceId);
+			}
+
+			FMassISMCSharedData::FSubInstanceToPrimitiveIdMap& SubIdMap = SharedData.SubInstanceToPrimitiveIdMap;
+			TArray<Experimental::FHashElementId> SubElementsToRemove;
+			for (auto SubIt = SubIdMap.begin(); SubIt != SubIdMap.end(); ++SubIt)
+			{
+				if (RemoveEntitySet.Contains((*SubIt).Key.EntityHandle))
+				{
+					const FPrimitiveInstanceId InstanceId = (*SubIt).Value;
+					check(InstanceId.IsValid());
+					ISMInstanceIds.Add(InstanceId);
+					SubElementsToRemove.Add(SubIt.GetElementId());
+				}
+			}
+			for (const Experimental::FHashElementId ElementId : SubElementsToRemove)
+			{
+				SubIdMap.RemoveByElementId(ElementId);
+			}
+		}
+
 		ISMComponent.RemoveInstancesById(ISMInstanceIds, bUpdateNavigation);
 	}
 }
@@ -728,14 +803,23 @@ void UMassVisualizationComponent::EndVisualChanges()
 				ensure(NumCustomDataFloats == 0 || (SharedData.StaticMeshInstanceCustomFloats.Num() == NumCustomDataFloats * SharedData.UpdateInstanceIds.Num()));
 				ISMComponent->SetNumCustomDataFloats(NumCustomDataFloats);
 				TArray<FMassEntityHandle>& EntityHandles = SharedData.UpdateInstanceIds;
+				const TArray<uint32>& SubInstanceIds = SharedData.UpdateSubInstanceIds;
+				const bool bHasSubInstanceIds = !SubInstanceIds.IsEmpty();
+				check(!bHasSubInstanceIds || SubInstanceIds.Num() == EntityHandles.Num());
 				{
 					// Loop over all the instances in the update and 
 					// 1. Sort the data such that all Adds are last
 					// 2. Remove any duplicates (unsure if they may exist)
 					FMassISMCSharedData::FEntityToPrimitiveIdMap& SharedIdMap = SharedData.GetMutableEntityPrimitiveToIdMap();
+					FMassISMCSharedData::FSubInstanceToPrimitiveIdMap& SubIdMap = SharedData.SubInstanceToPrimitiveIdMap;
 					// Filter out all updates & duplicate adds
 					TBitArray<> Unprocessed;
-					Unprocessed.SetNum(SharedIdMap.GetMaxIndex(), true);
+					Unprocessed.SetNum(static_cast<int32>(SharedIdMap.GetMaxIndex()), true);
+					TBitArray<> UnprocessedSubInstances;
+					if (SubIdMap.Num() > 0)
+					{
+						UnprocessedSubInstances.SetNum(static_cast<int32>(SubIdMap.GetMaxIndex()), true);
+					}
 					// Process interval
 
 					TConstArrayView<FTransform> PrevInstanceTransforms = SharedData.GetStaticMeshInstancePrevTransforms();
@@ -749,26 +833,53 @@ void UMassVisualizationComponent::EndVisualChanges()
 					{
 						Experimental::FHashElementId ElementId;
 						int32 IDIndex;
+						bool bIsSubInstance;
 					};
 					TArray<FAddItem> ToAdd;
 					ToAdd.Reserve(EntityHandles.Num());
+					// Looks up or inserts Key in IdMap, rejects same-frame duplicates via UnprocessedBits,
+					// marks the slot processed, and outputs ElementId and the existing primitive Id.
+					auto TryResolveEntry = []<typename IdMapType, typename KeyType>(
+						IdMapType& IdMap
+						, TBitArray<>& UnprocessedBits
+						, const KeyType& Key
+						, Experimental::FHashElementId& OutElementId
+						, bool& bOutWasAlreadyInMap
+						, FPrimitiveInstanceId& OutId) -> bool
+					{
+						OutElementId = IdMap.FindOrAddId(Key, FPrimitiveInstanceId{INDEX_NONE}, bOutWasAlreadyInMap);
+						if (bOutWasAlreadyInMap && !UnprocessedBits[OutElementId.GetIndex()])
+						{
+							return false;
+						}
+						OutId = IdMap.GetByElementId(OutElementId).Value;
+						UnprocessedBits.SetNum(static_cast<int32>(IdMap.GetMaxIndex()), true);
+						UnprocessedBits[OutElementId.GetIndex()] = false;
+						return true;
+					};
+
 					for (int32 IDIndex = 0; IDIndex < EntityHandles.Num(); ++IDIndex)
 					{
+						const uint32 SubInstanceIndex = bHasSubInstanceIds ? SubInstanceIds[IDIndex] : 0;
+						const bool bIsSubInstance = (SubInstanceIndex != 0);
 						bool bWasAlreadyInMap = false;
-						Experimental::FHashElementId ElementId = SharedIdMap.FindOrAddId(EntityHandles[IDIndex], FPrimitiveInstanceId{INDEX_NONE}, bWasAlreadyInMap);
+						Experimental::FHashElementId ElementId;
+						FPrimitiveInstanceId Id;
 
-						// if it was already in the map, it may be a duplicate if we have processed it already
-						bool bIsDuplicate = bWasAlreadyInMap && !Unprocessed[ElementId.GetIndex()];
-						if (bIsDuplicate)
+						const bool bShouldProcess = bIsSubInstance
+							? TryResolveEntry(SubIdMap, UnprocessedSubInstances
+								, FMassISMCSharedData::FMassISMSubInstanceKey{ EntityHandles[IDIndex], SubInstanceIndex }
+								, ElementId, bWasAlreadyInMap, Id)
+							: TryResolveEntry(SharedIdMap, Unprocessed, EntityHandles[IDIndex], ElementId, bWasAlreadyInMap, Id);
+						if (!bShouldProcess)
 						{
 							continue;
 						}
 
-						FPrimitiveInstanceId Id = SharedIdMap.GetByElementId(ElementId).Value;
 						if (!Id.IsValid())
 						{
 							check(!bWasAlreadyInMap);
-							ToAdd.Emplace(FAddItem{ElementId, IDIndex});
+							ToAdd.Emplace(FAddItem{ ElementId, IDIndex, bIsSubInstance });
 						}
 						else
 						{
@@ -782,34 +893,41 @@ void UMassVisualizationComponent::EndVisualChanges()
 								ISMComponent->SetCustomDataById(Id, MakeArrayView(CustomDataFloats.GetData() + IDIndex * NumCustomDataFloats, NumCustomDataFloats));
 							}
 						}
-
-						// Make sure we have enough space to track the already processed IDs
-						Unprocessed.SetNum(SharedIdMap.GetMaxIndex(), true);
-						Unprocessed[ElementId.GetIndex()] = false;
 					}
 					// Collect unwanted items & remove
 					TArray<FPrimitiveInstanceId> RemovedISMInstanceIds;
-					RemovedISMInstanceIds.Reserve(Unprocessed.Num());
+					RemovedISMInstanceIds.Reserve(Unprocessed.Num() + UnprocessedSubInstances.Num());
 					{
-						for(TConstSetBitIterator<> BitIt(Unprocessed); BitIt; ++BitIt)
+						// Removes map entries whose UnprocessedBits remain set and appends their primitive IDs for ISMC removal.
+						auto CollectUnprocessedRemovals = [&RemovedISMInstanceIds]<typename IdMapType>(
+							IdMapType& IdMap
+							, const TBitArray<>& UnprocessedBits) -> void
 						{
-							Experimental::FHashElementId ElementId(BitIt.GetIndex());
-							if (SharedIdMap.ContainsElementId(ElementId))
+							for (TConstSetBitIterator<> BitIt(UnprocessedBits); BitIt; ++BitIt)
 							{
-								FPrimitiveInstanceId InstanceId = SharedIdMap.GetByElementId(ElementId).Value;
-								check(InstanceId.IsValid());
-								SharedIdMap.RemoveByElementId(ElementId);
-								RemovedISMInstanceIds.Add(InstanceId);
+								const Experimental::FHashElementId ElementId(BitIt.GetIndex());
+								if (IdMap.ContainsElementId(ElementId))
+								{
+									const FPrimitiveInstanceId InstanceId = IdMap.GetByElementId(ElementId).Value;
+									check(InstanceId.IsValid());
+									IdMap.RemoveByElementId(ElementId);
+									RemovedISMInstanceIds.Add(InstanceId);
+								}
 							}
-						}		
+						};
+						CollectUnprocessedRemovals(SharedIdMap, Unprocessed);
+						CollectUnprocessedRemovals(SubIdMap, UnprocessedSubInstances);
 						ISMComponent->RemoveInstancesById(RemovedISMInstanceIds);
 					}
 					// Process deferred adds.
-					for (FAddItem AddItem : ToAdd)
+					for (const FAddItem& AddItem : ToAdd)
 					{
 						FPrimitiveInstanceId Id = ISMComponent->AddInstanceById(InstanceTransforms[AddItem.IDIndex]);
-						check(!SharedIdMap.GetByElementId(AddItem.ElementId).Value.IsValid());
-						SharedIdMap.GetByElementId(AddItem.ElementId).Value = Id;
+						FPrimitiveInstanceId& StoredId = AddItem.bIsSubInstance
+							? SubIdMap.GetByElementId(AddItem.ElementId).Value
+							: SharedIdMap.GetByElementId(AddItem.ElementId).Value;
+						check(!StoredId.IsValid());
+						StoredId = Id;
 
 						if (!PrevInstanceTransforms.IsEmpty())
 						{
@@ -964,7 +1082,11 @@ void UMassVisualizationComponent::EndVisualChanges()
 								RemovedInstancedSkinnedMeshInstanceIds.Add(InstanceId);
 							}
 						}
-						InstancedSkinnedMeshComponent->RemoveInstances(RemovedInstancedSkinnedMeshInstanceIds);
+						// RemoveInstances calls Modify() even for an empty list, once per component per frame.
+						if (!RemovedInstancedSkinnedMeshInstanceIds.IsEmpty())
+						{
+							InstancedSkinnedMeshComponent->RemoveInstances(RemovedInstancedSkinnedMeshInstanceIds);
+						}
 					}
 					// Process deferred adds.
 					for (FAddItem AddItem : ToAdd)
@@ -1022,7 +1144,8 @@ void UMassVisualizationComponent::EndVisualChanges()
 // FMassLODSignificanceRange
 //---------------------------------------------------------------
 
-void FMassLODSignificanceRange::AddBatchedTransform(const FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform, TConstArrayView<FISMCSharedDataKey> ExcludeStaticMeshRefs)
+void FMassLODSignificanceRange::AddBatchedTransform(const FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform
+	, const TConstArrayView<FISMCSharedDataKey> ExcludeStaticMeshRefs, const uint32 SubInstanceIndex)
 {
 	check(ISMCSharedDataPtr);
 	for (int32 StaticMeshIndex = 0; StaticMeshIndex < StaticMeshRefs.Num(); ++StaticMeshIndex)
@@ -1034,6 +1157,21 @@ void FMassLODSignificanceRange::AddBatchedTransform(const FMassEntityHandle Enti
 
 		if (FMassISMCSharedData* SharedData = ISMCSharedDataPtr->GetAndMarkDirty(StaticMeshRefs[StaticMeshIndex]))
 		{
+			if (SubInstanceIndex != 0)
+			{
+				ensureMsgf(!SharedData->RequiresExternalInstanceIDTracking()
+					, TEXT("SubInstanceIndex (%u) is not supported with bRequiresExternalInstanceIDTracking."), SubInstanceIndex);
+				if (SharedData->UpdateSubInstanceIds.IsEmpty())
+				{
+					SharedData->UpdateSubInstanceIds.SetNumZeroed(SharedData->UpdateInstanceIds.Num());
+				}
+				SharedData->UpdateSubInstanceIds.Add(SubInstanceIndex);
+			}
+			else if (!SharedData->UpdateSubInstanceIds.IsEmpty())
+			{
+				SharedData->UpdateSubInstanceIds.Add(0);
+			}
+
 			SharedData->UpdateInstanceIds.Add(EntityHandle);
 
 			SharedData->StaticMeshInstanceTransforms.Add(SharedData->LocalTransform * Transform);
@@ -1066,6 +1204,10 @@ void FMassLODSignificanceRange::AddInstance(const FMassEntityHandle EntityHandle
 	{
 		if (FMassISMCSharedData* SharedData = ISMCSharedDataPtr->GetAndMarkDirty(StaticMeshRefs[StaticMeshIndex]))
 		{
+			if (!SharedData->UpdateSubInstanceIds.IsEmpty())
+			{
+				SharedData->UpdateSubInstanceIds.Add(0);
+			}
 			SharedData->UpdateInstanceIds.Add(EntityHandle);
 
 			FTransform AdjustedTransform{SharedData->LocalTransform * Transform};
@@ -1228,7 +1370,8 @@ void UMassVisualizationComponent::RemoveSkinnedMeshInstanceVisualDesc(const FSki
 
 	FMassInstancedSkinnedMeshInfo& Info = InstancedSkinnedMeshInfos[VisualizationHandle.ToIndex()];
 
-	if (Info.IsValid())
+	// A built desc can have no LOD significance ranges, and it still holds a reference on each of its components.
+	if (!Info.InstancedSkinnedMeshComponents.IsEmpty())
 	{
 		for (TWeakObjectPtr<UInstancedSkinnedMeshComponent> InstancedSkinnedMeshComponent : InstancedSkinnedMeshInfos[VisualizationHandle.ToIndex()].InstancedSkinnedMeshComponents)
 		{
@@ -1238,12 +1381,36 @@ void UMassVisualizationComponent::RemoveSkinnedMeshInstanceVisualDesc(const FSki
 				continue;
 			}
 
-			const bool bValidKey = InstancedSkinnedMeshComponentMap.Contains(InstancedSkinnedMeshComponent.Get());
-			checkf(bValidKey, TEXT("Failed to find Instanced Mesh in InstancedSkinnedMeshComponentMap, path: %s"), *InstancedSkinnedMeshComponent->GetPathName());
-			if (bValidKey)
+			// Mesh entries with the same GetTypeHash, in this or other descs, share this component, so only its last user
+			// drops its shared data. The component itself stays registered.
+			FMassInstancedSkinnedMeshComponentSharedData* const SharedData =
+				InstancedSkinnedMeshComponentSharedData.Find(InstancedSkinnedMeshComponent.Get());
+			if (SharedData && SharedData->OnInstancedSkinnedMeshComponentReferenceReleased() > 0)
 			{
-				const FSkinnedMeshInstanceVisualizationDescHandle StoredVisualizationDescHandle = InstancedSkinnedMeshComponentMap.FindAndRemoveChecked(InstancedSkinnedMeshComponent.Get());
-				ensure(StoredVisualizationDescHandle == VisualizationHandle);
+				continue;
+			}
+
+			const bool bValidKey = InstancedSkinnedMeshComponentMap.Remove(InstancedSkinnedMeshComponent.Get()) > 0;
+			checkf(bValidKey, TEXT("Failed to find Instanced Mesh in InstancedSkinnedMeshComponentMap, path: %s"),
+				*InstancedSkinnedMeshComponent->GetPathName());
+
+			if (SharedData)
+			{
+				UAnimSequenceTransformProviderDataInstance* ASTPDI = Cast<UAnimSequenceTransformProviderDataInstance>(InstancedSkinnedMeshComponent->GetTransformProvider());
+				FMassInstancedSkinnedMeshComponentSharedData::FEntityToTrackIdMap& TrackMap = SharedData->GetMutableEntityToTrackMap();
+				for (auto TrackIt = TrackMap.begin(); TrackIt != TrackMap.end(); ++TrackIt)
+				{
+					if (ASTPDI)
+					{
+						ASTPDI->DeallocateTrack((*TrackIt).Value);
+					}
+					Experimental::FHashElementId AnimStateId = ResolvedAnimStates.FindId((*TrackIt).Key);
+					if (AnimStateId.IsValid())
+					{
+						ResolvedAnimStates.RemoveByElementId(AnimStateId);
+					}
+				}
+				TrackMap.Empty();
 			}
 
 			InstancedSkinnedMeshComponentSharedData.Remove(InstancedSkinnedMeshComponent.Get());

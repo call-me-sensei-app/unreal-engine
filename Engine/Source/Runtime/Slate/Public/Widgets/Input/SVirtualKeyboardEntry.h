@@ -20,6 +20,7 @@ class FSlateWindowElementList;
 
 class SVirtualKeyboardEntry : public SLeafWidget, public IVirtualKeyboardEntry
 {
+	SLATE_DECLARE_WIDGET_API(SVirtualKeyboardEntry, SLeafWidget, SLATE_API)
 
 public:
 
@@ -166,6 +167,7 @@ protected:
 	//~ Begin SWidget Interface
 	SLATE_API virtual void Tick( const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime ) override;
 	SLATE_API virtual FVector2D ComputeDesiredSize(float) const override;
+	SLATE_API virtual bool ComputeVolatility() const override;
 	SLATE_API virtual int32 OnPaint( const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled ) const override;
 	SLATE_API virtual bool SupportsKeyboardFocus() const override;
 	SLATE_API virtual FReply OnFocusReceived( const FGeometry& MyGeometry, const FFocusEvent& InFocusEvent ) override;
@@ -176,6 +178,8 @@ private:
 
 	/** @return The string that needs to be rendered */
 	SLATE_API FString GetStringToRender() const;
+
+	void UpdateVolatilePrepass();
 
 private:
 

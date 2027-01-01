@@ -147,7 +147,7 @@ void UMoviePipeline::StopAudioRecording()
 			// Copy the data returned by the Submix.
 			Audio::AlignedFloatBuffer& AudioRecording = Submix->OnStopRecordingOutput(NewSegment.NumChannels, NewSegment.SampleRate);
 			NewSegment.SegmentData = AudioRecording; 
-			NewSegment.SubmixName = Submix->GetName();
+			NewSegment.SubmixName = GetNameSafe(Submix->GetOwningSubmixObject());
 		}
 	}
 

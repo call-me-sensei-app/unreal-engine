@@ -102,12 +102,12 @@ public:
 
 	SLATE_API virtual FChildren* GetChildren() override;
 
-	void SetStartingAngle(float InStartingAngle) { StartingAngle = InStartingAngle; }
-	void SetAngleBetweenItems(float InAngleBetweenItems) { AngleBetweenItems = InAngleBetweenItems; }
-	void SetDistributeItemsEvenly(bool bInDistributeItemsEvenly) { bDistributeItemsEvenly = bInDistributeItemsEvenly; }
-	void SetClockwiseOrder(bool bInClockwiseOrder) { bClockwiseOrder = bInClockwiseOrder; }
+	SLATE_API void SetStartingAngle(float InStartingAngle);
+	SLATE_API void SetAngleBetweenItems(float InAngleBetweenItems);
+	SLATE_API void SetDistributeItemsEvenly(bool bInDistributeItemsEvenly);
+	SLATE_API void SetClockwiseOrder(bool bInClockwiseOrder);
 	SLATE_API void SetSectorCentralAngle(float InSectorCentralAngle);
-	void SetMarginSize(float InMarginSize) { MarginSize = InMarginSize; }
+	SLATE_API void SetMarginSize(float InMarginSize);
 
 	SLATE_API void SetUseAllottedWidth(bool bInUseAllottedWidth);
 

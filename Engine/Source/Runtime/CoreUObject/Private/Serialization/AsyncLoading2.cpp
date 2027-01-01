@@ -569,6 +569,14 @@ static FAutoConsoleVariableRef CVarGFailLoadOnNotInstalledImport(
 	ECVF_Default
 );
 
+static bool GRecheckNotInstalledImports = true;
+static FAutoConsoleVariableRef CVarGRecheckNotInstalledImports(
+	TEXT("s.RecheckNotInstalledImports"),
+	GRecheckNotInstalledImports,
+	TEXT("Do not exit package load early if an imported package is flagged as Not Installed. Attempt to load the package, because it may have been installed since."),
+	ECVF_Default
+);
+
 static bool GFailLoadOnMissingImport = false;
 static FAutoConsoleVariableRef CVarGFailLoadOnMissingImport(
 	TEXT("s.FailLoadOnMissingImport"),
@@ -5216,6 +5224,11 @@ public:
 		return Algo::AnyOf(RequestIDs, [this](int32 RequestID) { return PendingRequests.Contains(RequestID); });
 	}
 
+	bool HasPendingRequests(TConstArrayView<int32> RequestIDs) override
+	{
+		return RequestIDs.IsEmpty() ? ContainsAnyPendingRequests() : ContainsAnyRequestID(RequestIDs);
+	}
+
 	/**
 	 * [ASYNC/GAME THREAD] Adds a request ID to the list of pending requests
 	 */
@@ -5319,6 +5332,7 @@ private:
 				bool bFoundNotInstalled = false;
 				const bool bLocalFailLoadOnMissingImport = GFailLoadOnMissingImport;
 				const bool bLocalFailLoadOnNotInstalledImport = GFailLoadOnNotInstalledImport;
+				const bool bLocalRecheckNotInstalledImports = GRecheckNotInstalledImports;
 				FPackageId UnloadableImportPackageId;
 				TArray<FPackageId> ImportsToCheck(OutPackageStoreEntry.ImportedPackageIds);
 				TSet<FPackageId> ImportsSeen(OutPackageStoreEntry.ImportedPackageIds); // Out of paranoia, don't loop forever if there is somehow a circular import chain
@@ -5352,7 +5366,7 @@ private:
 							UnloadableImportPackageId = ImportId;
 							break;
 						}
-						else if (bLocalFailLoadOnNotInstalledImport && PackageRef->IsNotInstalled())
+						else if (bLocalFailLoadOnNotInstalledImport && !bLocalRecheckNotInstalledImports && PackageRef->IsNotInstalled())
 						{
 							bFoundNotInstalled |= PackageRef->IsNotInstalled();
 							UnloadableImportPackageId = ImportId;

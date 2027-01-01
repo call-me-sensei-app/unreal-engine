@@ -97,11 +97,27 @@ void UNiagaraStackRoot::RefreshChildrenInternal(const TArray<UNiagaraStackEntry*
 	if (bIncludeEmitterInformation && GetEmitterViewModel().IsValid())
 	{
 		TSharedPtr<FNiagaraEmitterHandleViewModel> EmitterHandleViewModel = GetSystemViewModel()->GetEmitterHandleViewModelForEmitter(GetEmitterViewModel()->GetEmitter());
+		// Cooking strips the standard emitter from stateless handles, leaving no emitter data to match on.
+		if (!EmitterHandleViewModel.IsValid())
+		{
+			for (const TSharedRef<FNiagaraEmitterHandleViewModel>& CandidateViewModel : GetSystemViewModel()->GetEmitterHandleViewModels())
+			{
+				if (CandidateViewModel->GetEmitterViewModel() == GetEmitterViewModel())
+				{
+					EmitterHandleViewModel = CandidateViewModel;
+					break;
+				}
+			}
+		}
 		bool bShouldShowEmitterStatelessView = EmitterHandleViewModel.IsValid() && EmitterHandleViewModel->GetEmitterHandle()->GetEmitterMode() == ENiagaraEmitterMode::Stateless;
 		
 		if (bShouldShowEmitterStatelessView)
 		{
-			RefreshEmitterStatelessChildren(CurrentChildren, NewChildren, EmitterHandleViewModel);
+			// Cooking can also prune the stateless emitter itself, leaving nothing to show.
+			if (EmitterHandleViewModel->GetEmitterHandle()->GetStatelessEmitter() != nullptr)
+			{
+				RefreshEmitterStatelessChildren(CurrentChildren, NewChildren, EmitterHandleViewModel);
+			}
 		}
 		else
 		{

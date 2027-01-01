@@ -409,7 +409,7 @@ bool UWorldPartitionLevelStreamingDynamic::IssueLoadRequests()
 	UWorld* World = GetWorld();
 	for (FWorldPartitionRuntimeCellObjectMapping& ChildPackage : ChildPackages)
 	{
-		bool bNeedDup = false;
+		bool bShouldLoad = true;
 		if (ChildPackage.ContainerID.IsMainContainer())
 		{
 			if (UnsavedActorsContainer)
@@ -418,16 +418,20 @@ bool UWorldPartitionLevelStreamingDynamic::IssueLoadRequests()
 				FString SubObjectContext;
 				if (ChildPackage.LoadedPath.ToString().Split(TEXT("."), &SubObjectContext, &SubObjectName, ESearchCase::IgnoreCase, ESearchDir::FromEnd))
 				{
-					if (AActor* ActorModifiedForPIE = UnsavedActorsContainer->Actors.FindRef(*SubObjectName))
+					if (const TObjectPtr<AActor>* ActorModifiedForPIE = UnsavedActorsContainer->Actors.Find(*SubObjectName))
 					{
-						ChildPackagesToDuplicate.Add(ChildPackage.Package);
-						bNeedDup = true;
+						// Actor was captured in UnsavedActorsContainer when PIE started; duplicate if still valid, or skip loading if deleted/GC'd during PIE.
+						if (IsValid(*ActorModifiedForPIE))
+						{
+							ChildPackagesToDuplicate.Add(ChildPackage.Package);
+						}
+						bShouldLoad = false;
 					}
 				}
 			}
 		}
 
-		if (!bNeedDup)
+		if (bShouldLoad)
 		{
 			ChildPackagesToLoad.Add(ChildPackage);
 		}
@@ -456,7 +460,10 @@ bool UWorldPartitionLevelStreamingDynamic::IssueLoadRequests()
 		// Add the duplicated actors to the corresponding cell level
 		for (auto& ActorPair : ActorContainerDup->Actors)
 		{
-			ActorPair.Value->Rename(nullptr, RuntimeLevel);
+			if (IsValid(ActorPair.Value))
+			{
+				ActorPair.Value->Rename(nullptr, RuntimeLevel);
+			}
 		}
 
 		ActorContainerDup->MarkAsGarbage();

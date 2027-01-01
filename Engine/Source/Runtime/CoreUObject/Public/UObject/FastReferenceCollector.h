@@ -204,6 +204,13 @@ public:
 		return PartialNum() != 0;
 	}
 
+	// @return if objects are queued, in the partial block or in full blocks that other workers haven't stolen
+	template<EGCOptions Options>
+	bool HasQueuedObjects() const
+	{
+		return PartialNum() != 0 || (IsParallel(Options) ? !IsAsyncQueueEmpty() : SyncQueue != nullptr);
+	}
+
 private:
 	UObject** WipIt; // Wip->Objects cursor
 	FWorkBlock* Wip;
@@ -221,6 +228,7 @@ private:
 	COREUOBJECT_API FWorkBlock* PopFullBlockAsync();
 	COREUOBJECT_API FWorkBlock* PopWipBlock();
 	COREUOBJECT_API FWorkBlock* StealAsyncBlock() const;
+	COREUOBJECT_API bool IsAsyncQueueEmpty() const;
 
 	FORCEINLINE int32 PartialNum() const 
 	{
@@ -234,7 +242,8 @@ struct FSlowARO
 {
 	COREUOBJECT_API static void CallSync(uint32 SlowAROIndex, UObject* Object, FReferenceCollector& Collector);
 	COREUOBJECT_API static bool TryQueueCall(uint32 SlowAROIndex, UObject* Object, FWorkerContext& Context);
-	COREUOBJECT_API static void ProcessUnbalancedCalls(FWorkerContext& Context, FReferenceCollector& Collector);
+	// @return if any calls were made
+	COREUOBJECT_API static bool ProcessUnbalancedCalls(FWorkerContext& Context, FReferenceCollector& Collector);
 	// @return if any calls were made
 	COREUOBJECT_API static bool ProcessAllCalls(FWorkerContext& Context, FReferenceCollector& Collector);
 };
@@ -886,7 +895,8 @@ struct TGetDispatcherType
 enum class ELoot { Nothing, Block, ARO, Context };
 AUTORTFM_DISABLE COREUOBJECT_API ELoot StealWork(FWorkerContext& Context, FReferenceCollector& Collector, FWorkBlock*& OutBlock, EGCOptions Options);
 
-COREUOBJECT_API void SuspendWork(FWorkerContext& Context);
+/** Stops a worker at the time limit. Its context is only suspended if it has work of its own left. */
+COREUOBJECT_API void SuspendWork(FWorkerContext& Context, bool bHasQueuedObjects);
 
 /** Allocates contexts and coordinator, kicks worker tasks that also call ProcessSync. Processor is type-erased to void* to avoid templated code. */
 AUTORTFM_DISABLE COREUOBJECT_API void ProcessAsync(void (*ProcessSync)(void*, FWorkerContext&), void* Processor, FWorkerContext& InitialContext);
@@ -910,6 +920,8 @@ public:
 
 	void ProcessObjectArray(FWorkerContext& Context)
 	{
+		// The time limit can be used up before we get here, so only suspend after making progress
+		bool bMaySuspend = !Context.bIsSuspended && (!Context.InitialObjects.IsEmpty() || !Context.InitialNativeReferences.IsEmpty());
 		Context.bDidWork = true;
 		Context.bIsSuspended = false;
 		static_assert(!EnumHasAllFlags(Options, EGCOptions::Parallel | EGCOptions::AutogenerateSchemas), "Can't assemble token streams in parallel");
@@ -942,13 +954,14 @@ StoleContext:
 			if (CurrentObjects.GetData() != Context.InitialObjects.GetData())
 			{
 				Context.ObjectsToSerialize.FreeOwningBlock(CurrentObjects.GetData());
+				bMaySuspend = true;
 			}
 
-			if (Processor.IsTimeLimitExceeded())
+			if (bMaySuspend && Processor.IsTimeLimitExceeded())
 			{
 				FlushWork(Dispatcher);
 				Dispatcher.Suspend();
-				SuspendWork(Context);
+				SuspendWork(Context, Context.ObjectsToSerialize.HasQueuedObjects<Options>());
 				return;
 			}
 
@@ -959,11 +972,18 @@ StoleContext:
 			{
 				if constexpr (bIsParallel)
 				{
-					FSlowARO::ProcessUnbalancedCalls(Context, Collector);
+					bMaySuspend |= FSlowARO::ProcessUnbalancedCalls(Context, Collector);
 				}
 
 StoleARO:
 				FlushWork(Dispatcher);
+
+				if (bMaySuspend && Processor.IsTimeLimitExceeded())
+				{
+					Dispatcher.Suspend();
+					SuspendWork(Context, RemainingObjects.HasQueuedObjects<Options>());
+					return;
+				}
 
 				if (	 Block = RemainingObjects.PopFullBlock<Options>(); Block);
 				else if (Block = RemainingObjects.PopPartialBlock(/* out if successful */ BlockSize); Block);
@@ -973,7 +993,7 @@ StoleARO:
 					{
 						case ELoot::Nothing:	break;				// Done, stop working
 						case ELoot::Block:		break;				// Stole full block, process it
-						case ELoot::ARO:		goto StoleARO;		// Stole and made ARO calls that feed into Dispatcher queues and RemainingObjects
+						case ELoot::ARO:		bMaySuspend = true; goto StoleARO;	// Stole and made ARO calls that feed into Dispatcher queues and RemainingObjects
 						case ELoot::Context:	goto StoleContext;	// Stole initial references and initial objects worker that hasn't started working
 					}
 				}

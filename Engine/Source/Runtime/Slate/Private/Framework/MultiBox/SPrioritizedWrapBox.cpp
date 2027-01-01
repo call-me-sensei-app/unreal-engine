@@ -525,6 +525,11 @@ namespace UE::Slate::PrioritizedWrapBox
 				Lines.SetNum(LineIndex);
 				BlockLines = Lines;
 			}
+			else
+			{
+				// Nothing changed: keep the last result
+				DesiredSize = LastDesiredSize;
+			}
 
 			return FVector2D(DesiredSize);
 		}
@@ -852,8 +857,8 @@ namespace UE::Slate::PrioritizedWrapBox
 		int32 LastParentLineLength = INDEX_NONE;
 		FVector2f LastParentSize = FVector2f::ZeroVector;
 
-		FVector2f LastDesiredSize;
-		float LastLinePadding;
+		FVector2f LastDesiredSize = FVector2f::ZeroVector;
+		float LastLinePadding = 0.0f;
 
 		TArray<FBlock> Blocks;
 

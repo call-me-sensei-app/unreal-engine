@@ -60,6 +60,7 @@ class SObjectWidget : public SCompoundWidget, public FGCObject
 	UMG_API virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
 
 	UMG_API virtual FVector2D ComputeDesiredSize(float LayoutScaleMultiplier) const override;
+	UMG_API virtual bool ComputeVolatility() const override;
 
 	UMG_API virtual bool IsInteractable() const override;
 	UMG_API virtual bool SupportsKeyboardFocus() const override;
@@ -119,6 +120,8 @@ private:
 	{
 		return WidgetObject && WidgetObject->CanSafelyRoutePaint();
 	}
+
+	bool HasScriptPaint() const;
 
 #if SLATE_VERBOSE_NAMED_EVENTS
 	FString DebugName;

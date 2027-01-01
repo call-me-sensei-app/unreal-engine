@@ -77,7 +77,7 @@ private:
 	TSharedPtr<SHeaderRow> HeaderRow;
 	FName SortColumn = FName(TEXT("Seq"));
 	bool bSortAscending = true;
-	/** Timestamp of the first retained row; the Time column is shown relative to it. */
+	/** Origin of the Time column; set from the first retained row after a reset and not updated when rows are trimmed. */
 	double BaseTimeSeconds = 0.0;
 	TArray<FName> HiddenColumnsCfg;
 

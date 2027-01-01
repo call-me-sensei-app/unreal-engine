@@ -3147,6 +3147,19 @@ bool FWindowsPlatformProcess::TryGetMemoryUsage(FProcHandle& ProcessHandle, FPla
 	return true;
 }
 
+EProcessMemoryQueryResult FWindowsPlatformProcess::QueryMemoryUsage(uint32 ProcessId, FPlatformProcessMemoryStats& OutStats)
+{
+	FProcHandle ProcessHandle(::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, ProcessId));
+	if (!ProcessHandle.IsValid())
+	{
+		return EProcessMemoryQueryResult::Unavailable;
+	}
+
+	const bool bMeasured = TryGetMemoryUsage(ProcessHandle, OutStats);
+	CloseProc(ProcessHandle);
+	return bMeasured ? EProcessMemoryQueryResult::Success : EProcessMemoryQueryResult::Failed;
+}
+
 static bool InitShouldExpectLowIntegrityLevel()
 {
 	// Set default based on preprocessor flag, but the behavior can be overridden on the command line at runtime.

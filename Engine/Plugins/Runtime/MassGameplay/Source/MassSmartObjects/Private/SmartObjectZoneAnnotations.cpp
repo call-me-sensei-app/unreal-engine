@@ -140,10 +140,11 @@ TOptional<FSmartObjectLaneLocation> USmartObjectZoneAnnotations::GetSmartObjectL
 	TOptional<FSmartObjectLaneLocation> SmartObjectLaneLocation;
 	if (const FSmartObjectAnnotationData* AnnotationData = GetAnnotationData(DataHandle))
 	{
-		const int32 Index = AnnotationData->SmartObjectToLaneLocationIndexLookup.FindChecked(SmartObjectHandle);
-		if (AnnotationData->SmartObjectLaneLocations.IsValidIndex(Index))
+		// the lookup holds only the objects that were assigned a lane of this graph when the annotations were built
+		const int32* Index = AnnotationData->SmartObjectToLaneLocationIndexLookup.Find(SmartObjectHandle);
+		if (Index && AnnotationData->SmartObjectLaneLocations.IsValidIndex(*Index))
 		{
-			SmartObjectLaneLocation = AnnotationData->SmartObjectLaneLocations[Index];
+			SmartObjectLaneLocation = AnnotationData->SmartObjectLaneLocations[*Index];
 		}
 	}
 	return SmartObjectLaneLocation;

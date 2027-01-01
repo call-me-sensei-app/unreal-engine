@@ -7088,49 +7088,66 @@ void UEditorEngine::SetPreviewPlatform(const FPreviewPlatformInfo& NewPreviewPla
 #endif
 		};
 
-		// Full platform change: re-register components, compile shaders
-		if (bCompileShaders)
+		// The world moves to another platform, so re-register its components once. Turning the preview on or off goes the same way, without the shader setup.
+		if (bCompileShaders || bChangedEffectiveShaderPlatform)
 		{
 			constexpr bool bUpdateProgressDialog = true;
 			constexpr bool bCacheAllRemainingShaders = false;
 
-			//invalidate global bound shader states so they will be created with the new shaders the next time they are set (in SetGlobalBoundShaderState)
-			for (TLinkedList<FGlobalBoundShaderStateResource*>::TIterator It(FGlobalBoundShaderStateResource::GetGlobalBoundShaderStateList()); It; It.Next())
+			if (bCompileShaders)
 			{
-				BeginUpdateResourceRHI(*It);
+				//invalidate global bound shader states so they will be created with the new shaders the next time they are set (in SetGlobalBoundShaderState)
+				for (TLinkedList<FGlobalBoundShaderStateResource*>::TIterator It(FGlobalBoundShaderStateResource::GetGlobalBoundShaderStateList()); It; It.Next())
+				{
+					BeginUpdateResourceRHI(*It);
+				}
 			}
 
-			FGlobalComponentReregisterContext RecreateComponents;
+			FGlobalComponentReregisterContext RecreateComponents(FGlobalComponentReregisterContext::ESceneRecreate::Tag);
 			FlushRenderingCommands();
 
-			// Set only require the preview feature level and the max feature level. The Max feature level is required for the toggle feature.
-			for (uint32 i = (uint32)ERHIFeatureLevel::ES3_1; i < (uint32)ERHIFeatureLevel::Num; i++)
+			if (bCompileShaders)
 			{
-				ERHIFeatureLevel::Type FeatureLevel = (ERHIFeatureLevel::Type)i;
-				UMaterialInterface::SetGlobalRequiredFeatureLevel(FeatureLevel, FeatureLevel == PreviewPlatform.PreviewFeatureLevel || FeatureLevel == GMaxRHIFeatureLevel);
+				// Set only require the preview feature level and the max feature level. The Max feature level is required for the toggle feature.
+				for (uint32 i = (uint32)ERHIFeatureLevel::ES3_1; i < (uint32)ERHIFeatureLevel::Num; i++)
+				{
+					ERHIFeatureLevel::Type FeatureLevel = (ERHIFeatureLevel::Type)i;
+					UMaterialInterface::SetGlobalRequiredFeatureLevel(FeatureLevel, FeatureLevel == PreviewPlatform.PreviewFeatureLevel || FeatureLevel == GMaxRHIFeatureLevel);
+				}
+
+				// Restore editor's shader platform in case a previous SM6 preview left it stale
+				GShaderPlatformForFeatureLevel[GMaxRHIFeatureLevel] = GMaxRHIShaderPlatform;
+				if (PreviewPlatform.bPreviewShaderPlatformActive || PreviewPlatform.PreviewFeatureLevel != GMaxRHIFeatureLevel)
+				{
+					GShaderPlatformForFeatureLevel[PreviewPlatform.PreviewFeatureLevel] = ShaderPlatform;
+				}
+
+				SlowTask.EnterProgressFrame(35.0f);
+				UMaterial::AllMaterialsCacheResourceShadersForRendering(bUpdateProgressDialog, bCacheAllRemainingShaders);
+
+				SlowTask.EnterProgressFrame(35.0f);
+				UMaterialInstance::AllMaterialsCacheResourceShadersForRendering(bUpdateProgressDialog, bCacheAllRemainingShaders);
+
+				SlowTask.EnterProgressFrame(15.0f, NSLOCTEXT("Engine", "SlowTaskGlobalShaderMapMessage", "Compiling global shaders"));
+				CompileGlobalShaderMap(PreviewPlatform.PreviewFeatureLevel);
+
+				SlowTask.EnterProgressFrame(15.0f, NSLOCTEXT("Engine", "SlowTaskFinalizingMessage", "Finalizing"));
+				GShaderCompilingManager->ProcessAsyncResults(false, true);
 			}
 
-			// Restore editor's shader platform in case a previous SM6 preview left it stale
-			GShaderPlatformForFeatureLevel[GMaxRHIFeatureLevel] = GMaxRHIShaderPlatform;
-			if (PreviewPlatform.bPreviewShaderPlatformActive)
+			// Update device profiles after shaders are compiled
+			UpdateDeviceProfile(/*bRestore=*/bCompileShaders);
+
+			// Switch the world now, while its components have nothing in the scene. They are then added once, to the new scene.
+			// Skip this when reflection captures need a rebuild. The level editor builds them first, while the world still renders at SM5.
+			UWorld* EditorContextWorld = GetEditorWorldContext().World();
+			const bool bLevelEditorBuildsReflectionCaptures = EditorContextWorld && EditorContextWorld->NumUnbuiltReflectionCaptures >= 1 && EffectiveFeatureLevel == ERHIFeatureLevel::ES3_1;
+			if (EditorContextWorld && !bLevelEditorBuildsReflectionCaptures)
 			{
-				GShaderPlatformForFeatureLevel[PreviewPlatform.PreviewFeatureLevel] = ShaderPlatform;
+				// Code that reacts to the world's change reads this editor default, so set it first.
+				DefaultWorldFeatureLevel = EffectiveFeatureLevel;
+				EditorContextWorld->ShaderPlatformChanged(GetActiveShaderPlatform());
 			}
-
-			SlowTask.EnterProgressFrame(35.0f);
-			UMaterial::AllMaterialsCacheResourceShadersForRendering(bUpdateProgressDialog, bCacheAllRemainingShaders);
-
-			SlowTask.EnterProgressFrame(35.0f);
-			UMaterialInstance::AllMaterialsCacheResourceShadersForRendering(bUpdateProgressDialog, bCacheAllRemainingShaders);
-
-			SlowTask.EnterProgressFrame(15.0f, NSLOCTEXT("Engine", "SlowTaskGlobalShaderMapMessage", "Compiling global shaders"));
-			CompileGlobalShaderMap(PreviewPlatform.PreviewFeatureLevel);
-
-			SlowTask.EnterProgressFrame(15.0f, NSLOCTEXT("Engine", "SlowTaskFinalizingMessage", "Finalizing"));
-			GShaderCompilingManager->ProcessAsyncResults(false, true);
-
-			// Update device profiles after shaders are compiled 
-			UpdateDeviceProfile(/*bRestore=*/true);
 		}
 		else
 		{

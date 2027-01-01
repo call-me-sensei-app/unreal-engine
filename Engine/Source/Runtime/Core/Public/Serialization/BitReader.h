@@ -42,6 +42,23 @@ public:
 	/** Equivalent to SetData (reset position, copy from Src into internal buffer), but uses Reset not Empty to avoid a realloc if possible. The internal buffer wiill be able to hold at least the maximum of CountBits and CountBitsWithSlack */
 	CORE_API void ResetData(FBitReader& Src, int64 CountBits, int64 CountBitsWithSlack=0);
 
+	/**
+	 * Equivalent to SetData(uint8*, int64) (copies CountBits bits from Src, and resets the position and the error state), but keeps the buffer's
+	 * capacity, so that a reader reused for many packets stops allocating once it held its largest one.
+	 *
+	 * @param Src			The data to copy, which must not overlap this reader's buffer. Null sizes the reader for CountBits bits without writing them:
+	 *						the buffer then holds whatever it held before.
+	 * @param CountBits		The number of bits to copy
+	 */
+	CORE_API void ResetData(const uint8* Src, int64 CountBits);
+
+	/**
+	 * Removes the bits before the current position, moving the unread bits to the start of the buffer in place, without allocating.
+	 * Afterwards the position is 0 and the reader holds the bits which were left to read, or nothing if the position was past the end.
+	 * Marks and positions taken before the call no longer match the data. Does nothing at position 0, and leaves the error state as it is.
+	 */
+	CORE_API void DiscardReadBits();
+
 // Disable false positive buffer overrun warning during pgoprofile linking step
 PGO_LINK_DISABLE_WARNINGS
 	inline void SerializeBits( void* Dest, int64 LengthBits )

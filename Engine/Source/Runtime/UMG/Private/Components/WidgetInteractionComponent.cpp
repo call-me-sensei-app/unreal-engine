@@ -113,7 +113,7 @@ void UWidgetInteractionComponent::SetCustomHitResult(const FHitResult& HitResult
 
 void UWidgetInteractionComponent::SetFocus(UWidget* FocusWidget)
 {
-	if (VirtualUser.IsValid())
+	if (VirtualUser.IsValid() && FocusWidget)
 	{
 		FSlateApplication::Get().SetUserFocus(VirtualUser->GetUserIndex(), FocusWidget->GetCachedWidget(), EFocusCause::SetDirectly);
 	}
@@ -447,15 +447,24 @@ void UWidgetInteractionComponent::SimulatePointerMovement()
 		0.0f,
 		ModifierKeys);
 	
-	if (WidgetPathUnderFinger.IsValid())
+	// The hovered component can already be invalid here if an OnHoveredWidgetChanged handler destroyed it,
+	// in which case we treat it as if nothing is hovered.
+	if (WidgetPathUnderFinger.IsValid() && WeakHoveredWidgetComponent.IsValid())
 	{
-		check(WeakHoveredWidgetComponent.IsValid());
 		LastWidgetPath = WidgetPathUnderFinger;
 		
 		FSlateApplication::Get().RoutePointerMoveEvent(WidgetPathUnderFinger, PointerEvent, false);
 	}
 	else
 	{
+		// The hover flags may have been computed for a component that has since been destroyed.
+		if (!WeakHoveredWidgetComponent.IsValid())
+		{
+			bIsHoveredWidgetInteractable = false;
+			bIsHoveredWidgetFocusable = false;
+			bIsHoveredWidgetHitTestVisible = false;
+		}
+
 		FWidgetPath EmptyWidgetPath;
 		FSlateApplication::Get().RoutePointerMoveEvent(EmptyWidgetPath, PointerEvent, false);
 

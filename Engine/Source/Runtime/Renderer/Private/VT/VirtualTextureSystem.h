@@ -10,6 +10,7 @@
 #include "RHI.h"
 #include "RendererInterface.h"
 #include "Templates/UniquePtr.h"
+#include "VT/VirtualTextureUpdateBudget.h"
 #include "VT/VirtualTextureProducer.h"
 #include "VT/TexturePageLocks.h"
 #include "VirtualTexturing.h"
@@ -36,6 +37,11 @@ struct FPageUpdateBuffer;
 class ISceneRenderer;
 class FViewFamilyInfo;
 
+namespace UE::VirtualTextureUpdate
+{
+	struct FSubmitDeadline;
+}
+
 struct FVirtualTextureUpdateSettings
 {
 	FVirtualTextureUpdateSettings();
@@ -47,12 +53,14 @@ struct FVirtualTextureUpdateSettings
 		if (!bEnable)
 		{
 			bSyncProduceAllTiles = true;
+			bAdaptiveUpdateWindow = false;
 			MaxRVTPageUploads = 99999;
 			MaxSVTPageUploads = 99999;
 			MaxPagesProduced = 99999;
 			MaxGatherTime = 0.0f;
 			MaxSubmitTime = 0.0f;
 			MinSubmitAsyncEarlyOutTime = 0.0f;
+			MaxUpdateWindowTime = 0.0f;
 		}
 		return *this;
 	}
@@ -79,6 +87,9 @@ struct FVirtualTextureUpdateSettings
 		return *this;
 	}
 
+	/** Using update window to throttle the streaming. */
+	bool HasUpdateWindow() const { return MaxUpdateWindowTime > 0.0f; }
+
 	bool bEnablePageRequests = true;
 	bool bEnableFeedback = true;
 	bool bEnableFeedbackProduce = true;
@@ -87,6 +98,7 @@ struct FVirtualTextureUpdateSettings
 	bool bSyncProduceAllTiles = false;
 	bool bSyncProduceLockedTiles = false;
 	bool bEnableAsyncTasks = true;
+	bool bAdaptiveUpdateWindow = false;
 	int32 MaxRVTPageUploads = 0;
 	int32 MaxSVTPageUploads = 0;
 	int32 MaxPagesProduced = 0;
@@ -94,6 +106,7 @@ struct FVirtualTextureUpdateSettings
 	float MaxGatherTime = 0.0f;
 	float MaxSubmitTime = 0.0f;
 	float MinSubmitAsyncEarlyOutTime = 0.0f;
+	float MaxUpdateWindowTime = 0.0f;
 	FIntPoint PlaybackViewSize = FIntPoint(0, 0);
 };
 
@@ -115,6 +128,14 @@ private:
 	bool bAsyncTaskAllowed = false;
 	int32 PageUploadBudgetRVT = 0;
 	int32 PageUploadBudgetSVT = 0;
+	int32 GeneratedPageBudget = 0;
+	double LaunchSeconds = 0.0;
+	double WindowEndSeconds = 0.0;
+	double GatherEndSeconds = 0.0;
+	double WindowSeconds = 0.0;
+	double TaskEndSeconds = 0.0;
+	double IntervalSeconds = 0.0;
+	bool bIntervalSampled = false;
 
 	friend FVirtualTextureSystem;
 };
@@ -228,6 +249,8 @@ private:
 	void ForceUnlockAllTiles(const FVirtualTextureProducerHandle& ProducerHandle, const FVirtualTextureProducer* Producer);
 
 	void BeginUpdate(FRDGBuilder& GraphBuilder, FVirtualTextureUpdater* Updater);
+	/** Records the time from the launch to now as the interval the render thread left the task, once per update and only for the update that drives the budget. */
+	void SampleUpdateInterval(FVirtualTextureUpdater& InOutUpdater);
 
 	void AllocateResources(FRDGBuilder& GraphBuilder);
 	void DestroyPendingVirtualTextures(bool bForceDestroyAll);
@@ -240,7 +263,7 @@ private:
 	int32 SubmitRequestsFromLocalTileRequests(FConcurrentLinearBulkObjectAllocator& Allocator, FRHICommandList& RHICmdList, TSet<FVirtualTextureLocalTileRequest>& OutDeferredTileRequests, const TSet<FVirtualTextureLocalTileRequest>& LocalTileRequests, EVTProducePageFlags Flags, ERHIFeatureLevel::Type FeatureLevel, uint32 MaxRequestsToProduce);
 	TArrayView<FVTLocalTilePriorityAndIndex> SortLocalTileRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const TConstArrayView<FVirtualTextureLocalTileRequest>& InLocalTileRequests);
 
-	void GatherFeedbackRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const FVirtualTextureUpdateSettings& Settings, const FVirtualTextureFeedback::FMapResult& FeedbackResult, FUniqueRequestList* MergedRequestList);
+	void GatherFeedbackRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const FVirtualTextureUpdateSettings& Settings, const FVirtualTextureFeedback::FMapResult& FeedbackResult, FUniqueRequestList* MergedRequestList, double InLoadRequestEndSeconds);
 	void GatherLockedTileRequests(FUniqueRequestList* MergedRequestList);
 	void GatherPackedTileRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const FVirtualTextureUpdateSettings& Settings, FUniqueRequestList* MergedRequestList);
 
@@ -250,10 +273,13 @@ private:
 		End
 	};
 
+	/** Adds load requests for the streaming tiles that came back pending in an earlier update, so that they are produced once their data is ready. */
+	void AddPendingProduceRequests(FVirtualTextureUpdater const& InUpdater);
 	void SubmitThrottledRequests(FRHICommandList& RHICmdList, FVirtualTextureUpdater* Updater, EUpdatePhase UpdatePhase);
-	void SubmitRequests(FRHICommandList& RHICmdList, ERHIFeatureLevel::Type FeatureLevel, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, FUniqueRequestList* RequestList);
+	/** Returns the seconds of essential work: all of it apart from asking producers for new streaming tiles that could wait for a later frame. */
+	float SubmitRequests(FRHICommandList& RHICmdList, ERHIFeatureLevel::Type FeatureLevel, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, FUniqueRequestList* RequestList, UE::VirtualTextureUpdate::FSubmitDeadline const& InDeadline);
 
-	void GatherRequests(FUniqueRequestList* MergedRequestList, const FUniquePageList* UniquePageList, uint32 FrameRequested, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings);
+	void GatherRequests(FUniqueRequestList* MergedRequestList, const FUniquePageList* UniquePageList, uint32 FrameRequested, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, double InLoadRequestEndSeconds);
 
 	void AddPageUpdate(uint32 PhysicalSpaceID, uint16 pAddress, uint8 vLevelOffset, uint32 CurrentFrame);
 
@@ -311,14 +337,31 @@ private:
 
 	TArray<uint32> RequestedPackedTiles;
 
+	/** A streaming load request that came back pending, kept so its page is produced once the data is ready, without waiting for another request. */
+	struct FPendingProduceTile
+	{
+		FVirtualTextureLocalTileRequest Request;
+		uint8 GroupMask = 0u;
+		uint32 FrameRequested = 0u;
+	};
+
 	TArray<FVirtualTextureLocalTile> TilesToLock;
 	TArray<FVirtualTextureLocalTile> TilesToLockForNextFrame;
+	/** Streaming tiles waiting for their data, keyed by FVirtualTextureLocalTile::PackedValue. Only touched by the update. */
+	TMap<uint64, FPendingProduceTile> PendingProduceTiles;
 	FTexturePageLocks TileLocks;
 
 	TSet<FVirtualTextureLocalTileRequest> ContinuousUpdateTilesToProduce;  
 	TSet<FVirtualTextureLocalTileRequest> MappedTilesToProduce; 
 	TSet<FVirtualTextureLocalTileRequest> TransientCollectedTilesToProduce; 
 	TArray<IVirtualTextureFinalizer*> Finalizers;
+
+	UE::VirtualTextureUpdate::FUpdateBudgetState UpdateBudgetState;
+	/** Set by the update task when its gather deadline had passed before the first page, read and cleared by EndUpdate after the wait. */
+	bool bGatherCutAtStart = false;
+	/** Updates in a row whose gather was cut before the first page, and whether that was reported. */
+	uint32 NumUpdatesGatherCutAtStart = 0u;
+	bool bReportedGatherCutAtStart = false;
 
 #if WITH_EDITOR
 	uint64 PageRequestRecordHandle;

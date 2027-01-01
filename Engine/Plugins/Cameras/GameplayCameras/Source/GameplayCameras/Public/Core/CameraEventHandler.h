@@ -82,6 +82,15 @@ struct TCameraEventHandlerContainer
 {
 #if UE_GAMEPLAY_CAMERAS_EVENT_HANDLERS
 
+	~TCameraEventHandlerContainer()
+	{
+		// Unlink every listener so none are left pointing back into this container once it is destroyed
+		while (EventHandlers)
+		{
+			EventHandlers->Unlink();
+		}
+	}
+
 	/** Invokes the given callback, with the given parameters, on any registered listener. */
 	template<typename FuncType, typename... ArgTypes>
 	void Notify(FuncType&& Func, ArgTypes&&... Args) const

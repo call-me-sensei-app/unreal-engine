@@ -804,7 +804,7 @@ public:
 	VkFormat ViewFormat = VK_FORMAT_UNDEFINED;
 
 	VkMemoryPropertyFlags MemProps = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-	VkMemoryRequirements MemoryRequirements;
+	VkMemoryRequirements MemoryRequirements = {};
 
 	FVulkanRHIExternalImageDeleteCallbackInfo ExternalImageDeleteCallbackInfo;
 

@@ -4,6 +4,7 @@
 #include "Widgets/Text/SlateTextBlockLayout.h"
 #include "Fonts/FontCache.h"
 #include "Framework/Text/SlateTextHighlightRunRenderer.h"
+#include "Framework/Text/SlateTextUtils.h"
 
 FSlateTextBlockLayout::FSlateTextBlockLayout(SWidget* InOwner, FTextBlockStyle InDefaultTextStyle, const TOptional<ETextShapingMethod> InTextShapingMethod, const TOptional<ETextFlowDirection> InTextFlowDirection, const FCreateSlateTextLayout& InCreateSlateTextLayout, TSharedRef<ITextLayoutMarshaller> InMarshaller, TSharedPtr<IBreakIterator> InLineBreakPolicy)
 	: TextLayout((InCreateSlateTextLayout.IsBound()) ? InCreateSlateTextLayout.Execute(InOwner, MoveTemp(InDefaultTextStyle)) : FSlateTextLayout::Create(InOwner, MoveTemp(InDefaultTextStyle)))
@@ -256,7 +257,23 @@ int32 FSlateTextBlockLayout::OnPaint(const FPaintArgs& InPaintArgs, const FGeome
 			switch(VisualJustification)
 			{
 			case ETextJustify::Center:
-				AutoScrollValue.X = (ActualWidth - VisibleWidth) * 0.5f; // Scroll to the center
+				{
+					// An ellipsized single line that overflows is placed as if aligned to its reading direction,
+					// which is the side the ellipsis is laid out from.
+					// The layout's margins alone can make it wider than the widget. A line whose glyphs still fit the widget
+					// is drawn without an ellipsis, as the ellipsis is only drawn where glyphs pass the clip, so it stays centered.
+					const ETextOverflowPolicy OverflowPolicy = TextLayout->GetOverflowPolicy();
+					const TArray<FTextLayout::FLineView>& LineViews = TextLayout->GetLineViews();
+					if (LineViews.Num() == 1 && SlateTextUtils::IsEllipsisPolicy(OverflowPolicy)
+						&& LineViews[0].DrawWidth > VisibleWidth * TextLayout->GetScale())
+					{
+						AutoScrollValue.X = LineViews[0].TextBaseDirection == TextBiDi::ETextDirection::LeftToRight ? 0.0f : (ActualWidth - VisibleWidth);
+					}
+					else
+					{
+						AutoScrollValue.X = (ActualWidth - VisibleWidth) * 0.5f; // Scroll to the center
+					}
+				}
 				break;
 
 			case ETextJustify::Right:

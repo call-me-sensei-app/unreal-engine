@@ -178,7 +178,10 @@ TSharedRef<FUMGDragDropOp> FUMGDragDropOp::New(UDragDropOperation* InOperation, 
 	Operation->MouseDownOffset = ScreenPositionOfDragee - PointerPosition;
 	Operation->StartingScreenPos = ScreenPositionOfDragee;
 	Operation->SourceUserWidget = SourceUserWidget;
-	Operation->GameViewport = SourceUserWidget->GetWidgetObject()->GetWorld()->GetGameViewport();
+	// The source widget may not have a user widget or a world (e.g. widgets hosted outside of a game world).
+	UUserWidget* SourceWidgetObject = SourceUserWidget->GetWidgetObject();
+	UWorld* SourceWorld = SourceWidgetObject ? SourceWidgetObject->GetWorld() : nullptr;
+	Operation->GameViewport = SourceWorld ? SourceWorld->GetGameViewport() : nullptr;
 	Operation->DragOperation = InOperation;
 
 	TSharedPtr<SWidget> DragVisual;

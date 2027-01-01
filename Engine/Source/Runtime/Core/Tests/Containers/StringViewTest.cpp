@@ -8,6 +8,7 @@
 #include "Containers/UnrealString.h"
 #include "Misc/StringBuilder.h"
 #include "Tests/TestHarnessAdapter.h"
+#include <type_traits>
 
 static_assert(std::is_same_v<typename FStringView::ElementType, TCHAR>, "FStringView must use TCHAR.");
 static_assert(std::is_same_v<typename FAnsiStringView::ElementType, ANSICHAR>, "FAnsiStringView must use ANSICHAR.");
@@ -538,6 +539,68 @@ TEST_CASE_NAMED(FStringViewModifiersTest, "System::Core::String::StringView::Mod
 	}
 }
 
+template <typename CharType>
+static void TestStringViewStartsWithNullTerminated()
+{
+	const TStringView<CharType> View(CHARTEXT(CharType, "String to test"));
+	const TStringView<CharType> Empty;
+	const CharType* NullPrefix = nullptr;
+
+	// Literals, with the default of IgnoreCase
+	CHECK(View.StartsWith(CHARTEXT(CharType, "S")));
+	CHECK(View.StartsWith(CHARTEXT(CharType, "String")));
+	CHECK(View.StartsWith(CHARTEXT(CharType, "sTrInG")));
+	CHECK(View.StartsWith(CHARTEXT(CharType, "String to test")));
+	CHECK_FALSE(View.StartsWith(CHARTEXT(CharType, "test")));
+	CHECK_FALSE(View.StartsWith(CHARTEXT(CharType, "Strinx")));
+
+	// Case sensitivity
+	CHECK(View.StartsWith(CHARTEXT(CharType, "String"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(View.StartsWith(CHARTEXT(CharType, "sTrInG"), ESearchCase::CaseSensitive));
+	CHECK(View.StartsWith(CHARTEXT(CharType, "sTrInG"), ESearchCase::IgnoreCase));
+
+	// Only letters are folded, not the characters 32 below or above them
+	const TStringView<CharType> Symbols(CHARTEXT(CharType, "@[\\]^_"));
+	CHECK(Symbols.StartsWith(CHARTEXT(CharType, "@[\\]^_"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.StartsWith(CHARTEXT(CharType, "`"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.StartsWith(CHARTEXT(CharType, "@{"), ESearchCase::IgnoreCase));
+
+	// A prefix longer than the view, including when the memory beyond the view would match
+	const TStringView<CharType> Truncated = View.Left(3);
+	CHECK_FALSE(View.StartsWith(CHARTEXT(CharType, "String to test!")));
+	CHECK_FALSE(View.StartsWith(CHARTEXT(CharType, "String to test!"), ESearchCase::CaseSensitive));
+	CHECK(Truncated.StartsWith(CHARTEXT(CharType, "Str")));
+	CHECK_FALSE(Truncated.StartsWith(CHARTEXT(CharType, "Stri")));
+	CHECK_FALSE(Truncated.StartsWith(CHARTEXT(CharType, "Stri"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.StartsWith(CHARTEXT(CharType, "S")));
+
+	// An empty or null prefix always matches
+	CHECK(View.StartsWith(CHARTEXT(CharType, "")));
+	CHECK(View.StartsWith(NullPrefix));
+	CHECK(View.StartsWith(NullPrefix, ESearchCase::CaseSensitive));
+	CHECK(Empty.StartsWith(CHARTEXT(CharType, "")));
+	CHECK(Empty.StartsWith(NullPrefix));
+
+	// Pointers, const and non-const, and buffers which are compared up to their terminator, not their extent
+	const CharType* ConstPrefix = CHARTEXT(CharType, "STRING");
+	CharType Buffer[32] = {};
+	FMemory::Memcpy(Buffer, ConstPrefix, sizeof(CharType) * 6);
+	CharType* MutablePrefix = Buffer;
+	CHECK(View.StartsWith(ConstPrefix));
+	CHECK_FALSE(View.StartsWith(ConstPrefix, ESearchCase::CaseSensitive));
+	CHECK(View.StartsWith(MutablePrefix));
+	CHECK_FALSE(View.StartsWith(MutablePrefix, ESearchCase::CaseSensitive));
+	CHECK(View.StartsWith(Buffer));
+	CHECK_FALSE(View.StartsWith(Buffer, ESearchCase::CaseSensitive));
+
+	// Types which already know their length
+	CHECK(View.StartsWith(TStringView<CharType>(CHARTEXT(CharType, "string"))));
+	CHECK_FALSE(View.StartsWith(TStringView<CharType>(CHARTEXT(CharType, "string")), ESearchCase::CaseSensitive));
+	TStringBuilderWithBuffer<CharType, 32> Builder;
+	Builder << CHARTEXT(CharType, "String");
+	CHECK(View.StartsWith(Builder, ESearchCase::CaseSensitive));
+}
+
 TEST_CASE_NAMED(FStringViewStartsWithTest, "System::Core::String::StringView::StartsWith", "[Core][String][SmokeFilter]")
 {
 	SECTION("Test an empty view")
@@ -570,6 +633,87 @@ TEST_CASE_NAMED(FStringViewStartsWithTest, "System::Core::String::StringView::St
 		// Searching by char is case sensitive to keep compatibility with FString
 		CHECK_FALSE(View.StartsWith(TEXT('s')));
 	}
+
+	SECTION("Test null-terminated prefixes")
+	{
+		TestStringViewStartsWithNullTerminated<TCHAR>();
+		TestStringViewStartsWithNullTerminated<UTF8CHAR>();
+		TestStringViewStartsWithNullTerminated<ANSICHAR>();
+
+		// A prefix of a compatible character type
+		FUtf8StringView View(UTF8TEXT("String to test"));
+		CHECK(View.StartsWith("sTrInG"));
+		CHECK_FALSE(View.StartsWith("sTrInG", ESearchCase::CaseSensitive));
+		CHECK_FALSE(View.StartsWith("String to test!"));
+
+		// High-bit characters are not folded, including where char is signed
+		FAnsiStringView HighBit("\xC9" "cole");
+		CHECK(HighBit.StartsWith("\xC9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(HighBit.StartsWith("\xE9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(HighBit.StartsWith("\xC9" "x", ESearchCase::IgnoreCase));
+	}
+}
+
+template <typename CharType>
+static void TestStringViewEndsWithNullTerminated()
+{
+	const TStringView<CharType> View(CHARTEXT(CharType, "String to test"));
+	const TStringView<CharType> Empty;
+	const CharType* NullSuffix = nullptr;
+
+	// Literals, with the default of IgnoreCase
+	CHECK(View.EndsWith(CHARTEXT(CharType, "t")));
+	CHECK(View.EndsWith(CHARTEXT(CharType, "test")));
+	CHECK(View.EndsWith(CHARTEXT(CharType, "tEsT")));
+	CHECK(View.EndsWith(CHARTEXT(CharType, "String to test")));
+	CHECK_FALSE(View.EndsWith(CHARTEXT(CharType, "String")));
+	CHECK_FALSE(View.EndsWith(CHARTEXT(CharType, "xest")));
+
+	// Case sensitivity
+	CHECK(View.EndsWith(CHARTEXT(CharType, "test"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(View.EndsWith(CHARTEXT(CharType, "tEsT"), ESearchCase::CaseSensitive));
+	CHECK(View.EndsWith(CHARTEXT(CharType, "tEsT"), ESearchCase::IgnoreCase));
+
+	// Only letters are folded, not the characters 32 below or above them
+	const TStringView<CharType> Symbols(CHARTEXT(CharType, "@[]^"));
+	CHECK(Symbols.EndsWith(CHARTEXT(CharType, "@[]^"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.EndsWith(CHARTEXT(CharType, "`{}~"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.EndsWith(CHARTEXT(CharType, "~"), ESearchCase::IgnoreCase));
+
+	// A suffix longer than the view, including when the memory before the view would match
+	const TStringView<CharType> Truncated = View.Right(3);
+	CHECK_FALSE(View.EndsWith(CHARTEXT(CharType, "!String to test")));
+	CHECK_FALSE(View.EndsWith(CHARTEXT(CharType, "!String to test"), ESearchCase::CaseSensitive));
+	CHECK(Truncated.EndsWith(CHARTEXT(CharType, "est")));
+	CHECK_FALSE(Truncated.EndsWith(CHARTEXT(CharType, "test")));
+	CHECK_FALSE(Truncated.EndsWith(CHARTEXT(CharType, "test"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.EndsWith(CHARTEXT(CharType, "t")));
+
+	// An empty or null suffix always matches
+	CHECK(View.EndsWith(CHARTEXT(CharType, "")));
+	CHECK(View.EndsWith(NullSuffix));
+	CHECK(View.EndsWith(NullSuffix, ESearchCase::CaseSensitive));
+	CHECK(Empty.EndsWith(CHARTEXT(CharType, "")));
+	CHECK(Empty.EndsWith(NullSuffix));
+
+	// Pointers, const and non-const, and buffers which are compared up to their terminator, not their extent
+	const CharType* ConstSuffix = CHARTEXT(CharType, "TEST");
+	CharType Buffer[32] = {};
+	FMemory::Memcpy(Buffer, ConstSuffix, sizeof(CharType) * 4);
+	CharType* MutableSuffix = Buffer;
+	CHECK(View.EndsWith(ConstSuffix));
+	CHECK_FALSE(View.EndsWith(ConstSuffix, ESearchCase::CaseSensitive));
+	CHECK(View.EndsWith(MutableSuffix));
+	CHECK_FALSE(View.EndsWith(MutableSuffix, ESearchCase::CaseSensitive));
+	CHECK(View.EndsWith(Buffer));
+	CHECK_FALSE(View.EndsWith(Buffer, ESearchCase::CaseSensitive));
+
+	// Types which already know their length
+	CHECK(View.EndsWith(TStringView<CharType>(CHARTEXT(CharType, "TEST"))));
+	CHECK_FALSE(View.EndsWith(TStringView<CharType>(CHARTEXT(CharType, "TEST")), ESearchCase::CaseSensitive));
+	TStringBuilderWithBuffer<CharType, 32> Builder;
+	Builder << CHARTEXT(CharType, "test");
+	CHECK(View.EndsWith(Builder, ESearchCase::CaseSensitive));
 }
 
 TEST_CASE_NAMED(FStringViewEndsWithTest, "System::Core::String::StringView::EndsWith", "[Core][String][SmokeFilter]")
@@ -603,6 +747,25 @@ TEST_CASE_NAMED(FStringViewEndsWithTest, "System::Core::String::StringView::Ends
 
 		// Searching by char is case sensitive to keep compatibility with FString
 		CHECK_FALSE(View.EndsWith(TEXT('T'))); 
+	}
+
+	SECTION("Test null-terminated suffixes")
+	{
+		TestStringViewEndsWithNullTerminated<TCHAR>();
+		TestStringViewEndsWithNullTerminated<UTF8CHAR>();
+		TestStringViewEndsWithNullTerminated<ANSICHAR>();
+
+		// A suffix of a compatible character type
+		FUtf8StringView View(UTF8TEXT("String to test"));
+		CHECK(View.EndsWith("tO tEsT"));
+		CHECK_FALSE(View.EndsWith("tO tEsT", ESearchCase::CaseSensitive));
+		CHECK_FALSE(View.EndsWith("!String to test"));
+
+		// High-bit characters are not folded, including where char is signed
+		FAnsiStringView HighBit("Ecol" "\xC9");
+		CHECK(HighBit.EndsWith("\xC9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(HighBit.EndsWith("\xE9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(HighBit.EndsWith("x" "\xC9", ESearchCase::IgnoreCase));
 	}
 }
 

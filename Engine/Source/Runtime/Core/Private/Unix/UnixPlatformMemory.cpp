@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "Unix/UnixPlatformMemory.h"
+#include "Unix/UnixPlatformProcess.h"
 #include "Unix/UnixForkPageProtector.h"
 #include "Misc/AssertionMacros.h"
 #include "Misc/CoreDelegates.h"
@@ -803,7 +804,7 @@ static uint64 ParseProcFieldsChunk(ANSICHAR *Buffer, uint64 BufferSize, FProcFie
 	return ParsePos ? ParsePos : BufferSize;
 }
 
-static uint32 ReadProcFields(const char *FileName, FProcField *ProcFields, uint32 NumFields)
+static uint32 ReadProcFields(const char *FileName, FProcField *ProcFields, uint32 NumFields, bool bLogFailures = true)
 {
 	uint32 NumFieldsFound = 0;
 
@@ -845,7 +846,7 @@ static uint32 ReadProcFields(const char *FileName, FProcField *ProcFields, uint3
 
 		close(Fd);
 
-		if (NumFieldsFound != NumFields)
+		if (bLogFailures && NumFieldsFound != NumFields)
 		{
 			static bool bLogOnceMissing = false;
 			if (!bLogOnceMissing)
@@ -860,7 +861,7 @@ static uint32 ReadProcFields(const char *FileName, FProcField *ProcFields, uint3
 			}
 		}
 	}
-	else
+	else if (bLogFailures)
 	{
 		static bool bLogOnceFileNotFound = false;
 		if (!bLogOnceFileNotFound)
@@ -872,6 +873,36 @@ static uint32 ReadProcFields(const char *FileName, FProcField *ProcFields, uint3
 	}
 
 	return NumFieldsFound;
+}
+
+EProcessMemoryQueryResult FUnixPlatformProcess::QueryMemoryUsage(uint32 ProcessId, FPlatformProcessMemoryStats& OutStats)
+{
+	char Path[64];
+	snprintf(Path, sizeof(Path), "/proc/%u/status", ProcessId);
+	uint64 Rss = MAX_uint64;
+	uint64 RssAnon = MAX_uint64;
+	uint64 Swap = 0;
+	uint64 PeakRss = 0;
+	FProcField Fields[] =
+	{
+		{ "VmRSS:", &Rss },
+		{ "RssAnon:", &RssAnon },
+		{ "VmSwap:", &Swap },
+		{ "VmHWM:", &PeakRss }
+	};
+	ReadProcFields(Path, Fields, UE_ARRAY_COUNT(Fields), /* bLogFailures */ false);
+	if (Rss == MAX_uint64 || RssAnon == MAX_uint64)
+	{
+		return EProcessMemoryQueryResult::Unavailable;
+	}
+
+	// Approximate private commit with resident and swapped anonymous pages. VmSize includes untouched reservations.
+	// Linux has no high-water mark for this counter.
+	OutStats = {};
+	OutStats.UsedPhysical = Rss;
+	OutStats.PeakUsedPhysical = PeakRss;
+	OutStats.UsedVirtual = RssAnon + Swap;
+	return EProcessMemoryQueryResult::Success;
 }
 
 static float ReadOvercommitRatio()

@@ -158,9 +158,65 @@ FChildren* SRadialBox::GetChildren()
 	return &Slots;	
 }
 
+void SRadialBox::SetStartingAngle(float InStartingAngle)
+{
+	if (StartingAngle == InStartingAngle)
+	{
+		return;
+	}
+	StartingAngle = InStartingAngle;
+	Invalidate(EInvalidateWidgetReason::Layout);
+}
+
+void SRadialBox::SetAngleBetweenItems(float InAngleBetweenItems)
+{
+	if (AngleBetweenItems == InAngleBetweenItems)
+	{
+		return;
+	}
+	AngleBetweenItems = InAngleBetweenItems;
+	Invalidate(EInvalidateWidgetReason::Layout);
+}
+
+void SRadialBox::SetDistributeItemsEvenly(bool bInDistributeItemsEvenly)
+{
+	if (bDistributeItemsEvenly == bInDistributeItemsEvenly)
+	{
+		return;
+	}
+	bDistributeItemsEvenly = bInDistributeItemsEvenly;
+	Invalidate(EInvalidateWidgetReason::Layout);
+}
+
+void SRadialBox::SetClockwiseOrder(bool bInClockwiseOrder)
+{
+	if (bClockwiseOrder == bInClockwiseOrder)
+	{
+		return;
+	}
+	bClockwiseOrder = bInClockwiseOrder;
+	Invalidate(EInvalidateWidgetReason::Layout);
+}
+
 void SRadialBox::SetSectorCentralAngle(float InSectorCentralAngle)
 {
-	SectorCentralAngle = InternalNormalizeAngle(InSectorCentralAngle);
+	const float NewAngle = InternalNormalizeAngle(InSectorCentralAngle);
+	if (SectorCentralAngle == NewAngle)
+	{
+		return;
+	}
+	SectorCentralAngle = NewAngle;
+	Invalidate(EInvalidateWidgetReason::Layout);
+}
+
+void SRadialBox::SetMarginSize(float InMarginSize)
+{
+	if (MarginSize == InMarginSize)
+	{
+		return;
+	}
+	MarginSize = InMarginSize;
+	Invalidate(EInvalidateWidgetReason::Layout);
 }
 
 void SRadialBox::SetUseAllottedWidth(bool bInUseAllottedWidth)

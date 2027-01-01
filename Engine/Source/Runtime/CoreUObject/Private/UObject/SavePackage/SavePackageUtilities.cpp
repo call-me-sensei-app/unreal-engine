@@ -1519,7 +1519,15 @@ void SaveMetaData(UPackage* InOuter, FLinkerSave* Linker, FStructuredArchive::FR
 			FStructuredArchive::FStream ObjectMetaDataMapStream = MetaDataRecord.EnterStream(TEXT("ObjectMetaDataMap"));
 			for (TPair<FSoftObjectPath, TMap<FName, FString>>& ObjectMetaData : PackageMetaData.ObjectMetaDataMap)
 			{
-				ObjectMetaDataMapStream.EnterElement() << ObjectMetaData;
+				// Serialize a copy of the key so FSoftObjectPath::PreSavePath cannot mutate the TMap key in place.
+				// Apply PreSavePath to the copy to match the path harvested by FPackageHarvester::operator<<(FSoftObjectPath&).
+				FStructuredArchive::FStream PairStream = ObjectMetaDataMapStream.EnterElement().EnterStream();
+				FSoftObjectPath KeyCopy = ObjectMetaData.Key;
+#if WITH_EDITOR
+				KeyCopy.PreSavePath();
+#endif
+				PairStream.EnterElement() << KeyCopy;
+				PairStream.EnterElement() << ObjectMetaData.Value;
 			}
 		}
 

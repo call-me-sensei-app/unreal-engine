@@ -244,11 +244,11 @@ void AEQSTestingPawn::RunEQSQuery()
 
 	Reset();
 	
-	// make one step if TimeLimitPerStep > 0.f, else all steps
+	// make one step if TimeLimitPerStep > 0.f, else all steps up to one that leaves a node running async (TickActor resumes it where the pawn ticks)
 	do
 	{
 		MakeOneStep();
-	} while (TimeLimitPerStep <= 0.f && QueryInstance.IsValid() == true && QueryInstance->IsFinished() == false);
+	} while (TimeLimitPerStep <= 0.f && QueryInstance.IsValid() == true && QueryInstance->IsFinished() == false && QueryInstance->IsCurrentlyRunningAsync() == false);
 }
 
 void AEQSTestingPawn::Reset()

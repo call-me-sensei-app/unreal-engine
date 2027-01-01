@@ -66,10 +66,14 @@ void UCommonBorder::SetStyle(TSubclassOf<UCommonBorderStyle> InStyle)
 
 void UCommonBorder::ReleaseSlateResources(bool bReleaseChildren)
 {
-	if (bReducePaddingBySafezone)
+	// Unbind unconditionally: bReducePaddingBySafezone may have changed since RebuildWidget bound these delegates.
+	FCoreDelegates::OnSafeFrameChangedEvent.RemoveAll(this);
+#if WITH_EDITOR
+	if (FSlateApplication::IsInitialized())
 	{
-		FCoreDelegates::OnSafeFrameChangedEvent.RemoveAll(this);
+		FSlateApplication::Get().OnDebugSafeZoneChanged.RemoveAll(this);
 	}
+#endif
 
 	Super::ReleaseSlateResources(bReleaseChildren);
 }

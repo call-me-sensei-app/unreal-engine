@@ -2,7 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 /*=============================================================================
-	ShaderCompilerMemoryLimit.h: Wrapper for Windows specific Process Tree functionality.
+	ShaderCompilerMemoryLimit.h: Memory accounting for shader compiler process trees.
 =============================================================================*/
 
 #pragma once
@@ -10,17 +10,17 @@
 #include "CoreMinimal.h"
 #include "HAL/PlatformProcess.h"
 
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_LINUX
 
-/** Wrapper for measuring memory of a process tree. This is only available on Windows and acts as a placeholder on other platforms. */
-class FWindowsResourceProcessTreeMemory
+/** Measures memory used by worker processes and their descendants. */
+class FResourceProcessTreeMemory
 {
 public:
-	FWindowsResourceProcessTreeMemory(const FWindowsResourceProcessTreeMemory&) = delete;
-	FWindowsResourceProcessTreeMemory& operator = (const FWindowsResourceProcessTreeMemory&) = delete;
+	FResourceProcessTreeMemory(const FResourceProcessTreeMemory&) = delete;
+	FResourceProcessTreeMemory& operator = (const FResourceProcessTreeMemory&) = delete;
 
-	FWindowsResourceProcessTreeMemory() = default;
-	~FWindowsResourceProcessTreeMemory() = default;
+	FResourceProcessTreeMemory() = default;
+	~FResourceProcessTreeMemory() = default;
 
 	/** Add a ProcessId as the root of a set of processess to measure. */
 	void AddRootProcessId(uint32 ProcessId);
@@ -65,11 +65,9 @@ private:
 	void RebuildSystemProcessIdList();
 };
 
-using FResourceProcessTreeMemory = FWindowsResourceProcessTreeMemory;
-
 #else
 
-/** Wrapper for measuring memory of a process tree. This is only available on Windows and acts as a placeholder on other platforms. */
+/** Fallback for platforms without process-tree memory accounting. */
 class FGenericResourceProcessTreeMemory
 {
 public:
@@ -88,4 +86,4 @@ public:
 
 using FResourceProcessTreeMemory = FGenericResourceProcessTreeMemory;
 
-#endif // PLATFORM_WINDOWS
+#endif // PLATFORM_WINDOWS || PLATFORM_LINUX

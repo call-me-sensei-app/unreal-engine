@@ -1014,11 +1014,17 @@ namespace Chaos
 		InProxy->NewData(); // Buffers data on the proxy.
 
 		// Need to immediately add to the SQ to make sure that the GC is in the external SQ even after the SQ's flip.
-		for (const TUniquePtr<FPBDRigidParticle>& Particle : InProxy->GetUnorderedParticles_External())
 		{
-			if (Particle && !Particle->Disabled())
+			// With p.Chaos.EnableAsyncInitBody, single-particle proxies are (un)registered from task workers under
+			// the external data lock, and they write to the same PendingSpatialOperations_External queue.
+			// Scope is kept to the queue writes so the lock is not held across Initialize()/NewData().
+			UE_CHAOS_ASYNC_INITBODY_WRITESCOPELOCK(GetExternalDataLock_External());
+			for (const TUniquePtr<FPBDRigidParticle>& Particle : InProxy->GetUnorderedParticles_External())
 			{
-				UpdateParticleInAccelerationStructure_External(Particle.Get(), EPendingSpatialDataOperation::Add);
+				if (Particle && !Particle->Disabled())
+				{
+					UpdateParticleInAccelerationStructure_External(Particle.Get(), EPendingSpatialDataOperation::Add);
+				}
 			}
 		}
 
@@ -1093,7 +1099,12 @@ namespace Chaos
 			}
 
 			Particle->SetUniqueIdx(GetEvolution()->GenerateUniqueIdx());
-			UpdateParticleInAccelerationStructure_External(Particle, EPendingSpatialDataOperation::Add);
+			{
+				// Same lock as RegisterObject/UnregisterObject(FSingleParticlePhysicsProxy*), which can run on task workers with
+				// p.Chaos.EnableAsyncInitBody and write to the same PendingSpatialOperations_External queue.
+				UE_CHAOS_ASYNC_INITBODY_WRITESCOPELOCK(GetExternalDataLock_External());
+				UpdateParticleInAccelerationStructure_External(Particle, EPendingSpatialDataOperation::Add);
+			}
 		}
 		Proxy->SetSolver(this);
 		AddDirtyProxy(Proxy);

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 #pragma once
 
+#include "Async/Mutex.h"
 #include "Chaos/Array.h"
 #include "Chaos/Collision/PBDCollisionSolver.h"
 #include "Chaos/Evolution/IndexedConstraintContainer.h"
@@ -117,13 +118,17 @@ namespace Chaos
 
 		/*
 		* Disconnect the constraints from the attached input particles.
-		* This will set the constrained Particle elements to nullptr and
-		* set the Enable flag to false.
-		*
-		* The constraint is unuseable at this point and pending deletion.
+		* When the vehicle particle is removed, this sets the constrained Particle elements to nullptr and
+		* sets the Enable flag to false: the constraint is unuseable at this point and pending deletion.
+		* When the ground particle is removed, only the ground is cleared and the constraint stays enabled.
 		*/
+		CHAOS_API virtual void DisconnectConstraints(const TSet<TGeometryParticleHandle<FReal, 3>*>& RemovedParticles) override final;
 
-		void DisconnectConstraints(const TSet<TGeometryParticleHandle<FReal, 3>*>& RemovedParticles);
+		/** Disables the constraint if its vehicle particle is disabled, or clears the ground if the ground particle is. */
+		CHAOS_API virtual void OnDisableParticle(FGeometryParticleHandle* DisabledParticle) override final;
+
+		/** Re-enables the constraint only when its vehicle particle is enabled, not its ground. */
+		CHAOS_API virtual void OnEnableParticle(FGeometryParticleHandle* EnabledParticle) override final;
 
 		bool IsConstraintEnabled(int32 ConstraintIndex) const
 		{
@@ -264,5 +269,8 @@ namespace Chaos
 
 		TArray<Private::FPBDCollisionSolver> CollisionSolvers;
 		TArray<Private::FPBDCollisionSolverManifoldPoint> CollisionSolverManifoldPoints;
+
+		// Guards the ground particles' ParticleConstraints() lists, which SetGroundParticle edits from inside the parallel vehicle update
+		UE::FMutex GroundParticleConstraintsMutex;
 	};
 }

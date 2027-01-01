@@ -18,6 +18,7 @@ class SCommonButtonTableRow : public SObjectTableRow<ItemType>
 public:
 	SLATE_BEGIN_ARGS(SCommonButtonTableRow<ItemType>)
 		:_bAllowDragging(true),
+		_bAllowDragDrop(false),
 		_bAllowKeepPreselectedItems(true)
 	{}
 		SLATE_ARGUMENT(bool, bAllowDragging)

@@ -2,21 +2,14 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 /*=============================================================================
-	ShaderCompilerMemoryLimit.cpp: Wrapper for Windows specific Process Tree functionality.
+	ShaderCompilerMemoryLimit.cpp: Memory accounting for shader compiler process trees.
 =============================================================================*/
 
 #include "ShaderCompilerMemoryLimit.h"
-#include "HAL/ConsoleManager.h"
 
-#if PLATFORM_WINDOWS
+#if PLATFORM_WINDOWS || PLATFORM_LINUX
 
-#include "Windows/MinimalWindowsApi.h"
-#include "Windows/WindowsHWrapper.h"
-#include "Windows/AllowWindowsPlatformTypes.h"
-	#include <Psapi.h>
-#include "Windows/HideWindowsPlatformTypes.h"
-
-void FWindowsResourceProcessTreeMemory::AddRootProcessId(uint32 ProcessId)
+void FResourceProcessTreeMemory::AddRootProcessId(uint32 ProcessId)
 {
 	if (ProcessId != 0 )
 	{
@@ -24,7 +17,7 @@ void FWindowsResourceProcessTreeMemory::AddRootProcessId(uint32 ProcessId)
 	}
 }
 
-void FWindowsResourceProcessTreeMemory::Reset()
+void FResourceProcessTreeMemory::Reset()
 {
 	RootProcessIds.Empty();
 
@@ -34,7 +27,7 @@ void FWindowsResourceProcessTreeMemory::Reset()
 	TreeProcessIds.Empty();
 }
 
-void FWindowsResourceProcessTreeMemory::CacheSystemProcessIds()
+void FResourceProcessTreeMemory::CacheSystemProcessIds()
 {
 	if (!bCachedSystemProcessIds)
 	{
@@ -43,57 +36,40 @@ void FWindowsResourceProcessTreeMemory::CacheSystemProcessIds()
 	bCachedSystemProcessIds = true;
 }
 
-void FWindowsResourceProcessTreeMemory::ClearSystemProcessIdsCache()
+void FResourceProcessTreeMemory::ClearSystemProcessIdsCache()
 {
 	AllProcesses.Empty();
 	bCachedSystemProcessIds = false;
 }
 
-bool FWindowsResourceProcessTreeMemory::TryGetMemoryUsage(FPlatformProcessMemoryStats& OutStats)
+bool FResourceProcessTreeMemory::TryGetMemoryUsage(FPlatformProcessMemoryStats& OutStats)
 {
 	CollectTreeProcessIds();
 
-	OutStats = { };
-
+	OutStats = {};
+	bool bMeasuredAny = false;
 	for (const uint32 ProcessId : TreeProcessIds)
 	{
-		HANDLE ProcessHandle = ::OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, ProcessId);
-
-		if (ProcessHandle != NULL)
+		FPlatformProcessMemoryStats Stats;
+		switch (FPlatformProcess::QueryMemoryUsage(ProcessId, Stats))
 		{
-			PROCESS_MEMORY_COUNTERS ProcessMemoryCounters;
-			FPlatformMemory::Memzero(&ProcessMemoryCounters, sizeof(ProcessMemoryCounters));
-
-			if (!::GetProcessMemoryInfo(ProcessHandle, &ProcessMemoryCounters, sizeof(ProcessMemoryCounters)))
-			{
-				if (FWindowsPlatformMisc::IsWine() && ::GetLastError() == ERROR_ACCESS_DENIED)
-				{
-					// Under Wine, GetProcessMemoryInfo() incorrectly returns ERROR_ACCESS_DENIED if a process is no longer running.
-				}
-				else
-				{
-					UE_LOGF(LogWindows, Warning, "Failure in call to GetProcessMemoryInfo (GetLastError=%d)", ::GetLastError());
-				}
-
-				::CloseHandle(ProcessHandle);
-				return false;
-			}
-			else
-			{
-				OutStats.UsedPhysical += ProcessMemoryCounters.WorkingSetSize;
-				OutStats.PeakUsedPhysical += ProcessMemoryCounters.PeakWorkingSetSize;
-				OutStats.UsedVirtual += ProcessMemoryCounters.PagefileUsage;
-				OutStats.PeakUsedVirtual += ProcessMemoryCounters.PeakPagefileUsage;
-			}
-
-			::CloseHandle(ProcessHandle);
+		case EProcessMemoryQueryResult::Success:
+			OutStats.UsedPhysical += Stats.UsedPhysical;
+			OutStats.PeakUsedPhysical += Stats.PeakUsedPhysical;
+			OutStats.UsedVirtual += Stats.UsedVirtual;
+			OutStats.PeakUsedVirtual += Stats.PeakUsedVirtual;
+			bMeasuredAny = true;
+			break;
+		case EProcessMemoryQueryResult::Unavailable:
+			break;
+		case EProcessMemoryQueryResult::Failed:
+			return false;
 		}
 	}
-
-	return true;
+	return bMeasuredAny;
 }
 
-void FWindowsResourceProcessTreeMemory::CollectTreeProcessIds()
+void FResourceProcessTreeMemory::CollectTreeProcessIds()
 {
 	if (!bCachedSystemProcessIds)
 		AllProcesses.Empty();
@@ -110,7 +86,7 @@ void FWindowsResourceProcessTreeMemory::CollectTreeProcessIds()
 	}
 }
 
-void FWindowsResourceProcessTreeMemory::CollectTreeProcessIdsRecurse(uint32 RootProcessId)
+void FResourceProcessTreeMemory::CollectTreeProcessIdsRecurse(uint32 RootProcessId)
 {
 	if (RootProcessId == 0)
 	{
@@ -134,7 +110,7 @@ void FWindowsResourceProcessTreeMemory::CollectTreeProcessIdsRecurse(uint32 Root
 	}
 }
 
-void FWindowsResourceProcessTreeMemory::RebuildSystemProcessIdList()
+void FResourceProcessTreeMemory::RebuildSystemProcessIdList()
 {
 	// Dont rebuild if we already cached
 	if (bCachedSystemProcessIds)
@@ -182,5 +158,5 @@ bool FGenericResourceProcessTreeMemory::TryGetMemoryUsage(FPlatformProcessMemory
 	return false; // dummy
 }
 
-#endif // PLATFORM_WINDOWS
+#endif // PLATFORM_WINDOWS || PLATFORM_LINUX
 

@@ -5,7 +5,12 @@
 
 #include "Containers/ContainerAllocationPolicies.h"
 #include "Containers/CompactHashTable.h"
+#include "Containers/ContainerHelpers.h"
+#include "Containers/SetUtilities.h"
+#include "HAL/UnrealMemory.h"
 #include "Templates/AlignmentTemplates.h"
+
+#include <type_traits>
 
 /** Used to describe the data layout of the contents of the set */
 struct FCompactSetLayout
@@ -152,7 +157,164 @@ protected:
 		return (SizeType)FMath::Min<size_t>(MaxElements, RealAvailableBytes / Layout.Size); // Now we can get the true number of elements we could potentially use within the aligned space
 	}
 
-	[[nodiscard]] SizeType AllocatorCalculateSlackGrow(SizeType NewMaxElements, const FCompactSetLayout& Layout) const
+	// The cold paths of TCompactSet (grow, rehash, empty, reset, reserve, shrink, remove) live here, type-erased so that every element type
+	// shares one copy. This trades program size for an extra call on inserts and removals, and an indirect key hash call per element on rehash.
+
+	/** Type-erased KeyFuncs hash of the element at the given address */
+	using FGetElementKeyHash = uint32 (*)(const void* Element);
+
+	/** Type-erased destructor of the element at the given address; null when the element type has none to run */
+	using FDestroyElement = void (*)(void* Element);
+
+	FORCENOINLINE void RehashImpl(const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash)
+	{
+		if (MaxElements > 0)
+		{
+			const uint8* ElementData = Elements.GetAllocation();
+			FCompactHashTableView HashTable = GetHashTableView(Layout);
+
+			HashTable.Reset();
+
+			for (SizeType Index = 0; Index < NumElements; ++Index)
+			{
+				HashTable.Add(Index, GetElementKeyHash(ElementData + (size_t)Index * Layout.Size));
+			}
+		}
+	}
+
+	/** Grows if needed and links a new uninitialized slot into the hash table; returns its index */
+	FORCENOINLINE SizeType AddUninitializedImpl(uint32 KeyHash, const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash)
+	{
+		checkSlow(MaxElements >= 0);
+		if (NumElements == MaxElements)
+		{
+			ReserveImpl(AllocatorCalculateSlackGrow(NumElements + 1, Layout), Layout, GetElementKeyHash);
+		}
+		GetHashTableView(Layout).Add(NumElements, KeyHash);
+		return NumElements++;
+	}
+
+	/** Resizes the storage and clears the hash table; the caller destroys the elements first */
+	FORCENOINLINE void EmptyImpl(SizeType ExpectedNumElements, const FCompactSetLayout Layout)
+	{
+		NumElements = 0;
+
+		ResizeAllocation(ExpectedNumElements, Layout);
+
+		if (MaxElements > 0)
+		{
+			GetHashTableView(Layout).Reset();
+		}
+	}
+
+	/** Clears the hash entries of the current elements; the caller then destroys them and zeroes NumElements */
+	FORCENOINLINE void ResetHashImpl(const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash)
+	{
+		FCompactHashTableView HashTable = GetHashTableView(Layout);
+
+		#if UE_ENABLE_COMPACTHASHTABLE_KEYSTORAGE
+		if (NumElements < (SizeType)(HashTable.GetHashCount() / UE_SET_UNHASH_THRESHOLD_STORED_KEY))
+		{
+			for (SizeType Index = 0; Index < NumElements; ++Index)
+			{
+				HashTable.RemoveHashElement(HashTable.GetStoredKey(Index, NumElements));
+			}
+		}
+		#else
+		if (NumElements < (SizeType)(HashTable.GetHashCount() / UE_SET_UNHASH_THRESHOLD_CALCULATE_KEY))
+		{
+			// Cheaper than clearing the whole table when the set is sparse
+			const uint8* ElementData = Elements.GetAllocation();
+			for (SizeType Index = 0; Index < NumElements; ++Index)
+			{
+				HashTable.RemoveHashElement(GetElementKeyHash(ElementData + (size_t)Index * Layout.Size));
+			}
+		}
+		#endif
+		else
+		{
+			HashTable.Reset();
+		}
+	}
+
+	FORCENOINLINE void ReserveImpl(SizeType Number, const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash)
+	{
+		using USizeType = std::make_unsigned_t<SizeType>;
+		if ((USizeType)Number > (USizeType)MaxElements)
+		{
+			if (Number < 0)
+			{
+				UE::Core::Private::OnInvalidSetNum((unsigned long long)Number);
+			}
+
+			if (ResizeAllocationPreserveData(Number, Layout))
+			{
+				RehashImpl(Layout, GetElementKeyHash);
+			}
+		}
+	}
+
+	FORCENOINLINE void ShrinkImpl(const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash)
+	{
+		if (NumElements != MaxElements)
+		{
+			if (ResizeAllocationPreserveData(NumElements, Layout))
+			{
+				RehashImpl(Layout, GetElementKeyHash);
+			}
+		}
+	}
+
+	/** Unlinks the element, destroys it and byte-relocates the one filling its slot; returns the next index in its hash chain */
+	FORCENOINLINE SizeType RemoveSlotImpl(const SizeType ElementIndex, const uint32 KeyHash, const bool bStable, const FCompactSetLayout Layout, FGetElementKeyHash GetElementKeyHash, FDestroyElement DestroyElement)
+	{
+		const SizeType LastElementIndex = NumElements - 1;
+		uint8* ElementData = Elements.GetAllocation();
+		FCompactHashTableView HashTable = GetHashTableView(Layout);
+		SizeType NextIndex;
+
+		if (ElementIndex == LastElementIndex)
+		{
+			NextIndex = HashTable.Remove(ElementIndex, KeyHash, ElementIndex, KeyHash);
+		}
+		else if (bStable)
+		{
+			NextIndex = HashTable.RemoveStable(ElementIndex, KeyHash);
+		}
+		else
+		{
+			#if UE_ENABLE_COMPACTHASHTABLE_KEYSTORAGE
+			const uint32 LastElementHash = HashTable.GetStoredKey(LastElementIndex, NumElements);
+			#else
+			const uint32 LastElementHash = GetElementKeyHash(ElementData + (size_t)LastElementIndex * Layout.Size);
+			#endif
+			NextIndex = HashTable.Remove(ElementIndex, KeyHash, LastElementIndex, LastElementHash);
+		}
+
+		// Destroyed only once unlinked, so a destructor that looks up or removes its own key in this set no longer finds it
+		if (DestroyElement)
+		{
+			DestroyElement(ElementData + (size_t)ElementIndex * Layout.Size);
+		}
+
+		if (ElementIndex != LastElementIndex)
+		{
+			if (bStable)
+			{
+				FMemory::Memmove(ElementData + (size_t)ElementIndex * Layout.Size, ElementData + (size_t)(ElementIndex + 1) * Layout.Size, (size_t)(LastElementIndex - ElementIndex) * Layout.Size);
+			}
+			else
+			{
+				FMemory::Memcpy(ElementData + (size_t)ElementIndex * Layout.Size, ElementData + (size_t)LastElementIndex * Layout.Size, Layout.Size);
+			}
+		}
+
+		--NumElements;
+
+		return NextIndex;
+	}
+
+	[[nodiscard]] FORCENOINLINE SizeType AllocatorCalculateSlackGrow(SizeType NewMaxElements, const FCompactSetLayout& Layout) const
 	{
 		const HashCountType OldHashCount = MaxElements > 0 ? *(HashCountType*)(Elements.GetAllocation() + GetElementsSizeInBytes(MaxElements, Layout)) : 0;
 		const size_t OldSize = GetTotalMemoryRequiredInBytes(MaxElements, OldHashCount, Layout);
@@ -207,7 +369,7 @@ protected:
 	}
 
 	// Use this is you'll be keeping the element data
-	[[nodiscard]] bool ResizeAllocationPreserveData(const SizeType NewMaxElements, const FCompactSetLayout& Layout, bool bPreserve = true)
+	[[nodiscard]] FORCENOINLINE bool ResizeAllocationPreserveData(const SizeType NewMaxElements, const FCompactSetLayout& Layout, bool bPreserve = true)
 	{
 		bool bRequiresRehash = false;
 

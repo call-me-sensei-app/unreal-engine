@@ -313,7 +313,10 @@ bool UControlRigBlueprint::CopyBlueprintToAsset(UControlRigBlueprint* InBlueprin
 	InAsset->bExposesAnimatableControls = InBlueprint->bExposesAnimatableControls; 
 	InAsset->bAllowMultipleInstances = InBlueprint->bAllowMultipleInstances; 
 	InAsset->CustomThumbnail = InBlueprint->CustomThumbnail; 
-	InAsset->ShapeLibraries = InBlueprint->ShapeLibraries; 
+	InAsset->ShapeLibraries = InBlueprint->ShapeLibraries;
+	const FString AssetPath = InAsset->GetPathName();
+	UControlRigShapeLibrary::BuildCachedShapeLibraryNames(InAsset->ShapeLibraries, InAsset->CachedShapeLibraryNames, /*bAllowLoad=*/true, *AssetPath);
+	InAsset->bHasCachedShapeLibraryNames = true;
 	
 	return true;
 }

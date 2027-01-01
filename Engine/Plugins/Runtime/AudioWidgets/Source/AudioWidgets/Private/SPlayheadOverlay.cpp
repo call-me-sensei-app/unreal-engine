@@ -15,7 +15,12 @@ void SPlayheadOverlay::Construct(const FArguments& InArgs)
 
 void SPlayheadOverlay::SetPlayheadPosition(const float InNewPosition)
 {
+	if (PlayheadPosition == InNewPosition)
+	{
+		return;
+	}
 	PlayheadPosition = InNewPosition;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SPlayheadOverlay::OnStyleUpdated(const FPlayheadOverlayStyle UpdatedStyle)
@@ -24,11 +29,17 @@ void SPlayheadOverlay::OnStyleUpdated(const FPlayheadOverlayStyle UpdatedStyle)
 	PlayheadWidth = UpdatedStyle.PlayheadWidth;
 	DesiredWidth = UpdatedStyle.DesiredWidth;
 	DesiredHeight = UpdatedStyle.DesiredHeight;
+	Invalidate(EInvalidateWidgetReason::Layout);
 }
 
 void SPlayheadOverlay::SetPlayheadVisible(bool Enable)
 {
+	if (bIsVisible == Enable)
+	{
+		return;
+	}
 	bIsVisible = Enable;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 int32 SPlayheadOverlay::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const

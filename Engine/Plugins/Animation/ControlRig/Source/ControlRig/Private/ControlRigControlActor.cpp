@@ -4,6 +4,8 @@
 #include "ControlRigControlActor.h"
 #include "Components/StaticMeshComponent.h"
 #include "ControlRigGizmoLibrary.h"
+#include "Engine/AssetManager.h"
+#include "Engine/StreamableManager.h"
 #include "IControlRigObjectBinding.h"
 #include "Sequencer/MovieSceneControlRigParameterTrack.h"
 #include "ControlRig.h"
@@ -53,8 +55,85 @@ void AControlRigControlActor::RemoveUnbindDelegate() const
 
 void AControlRigControlActor::HandleControlRigUnbind()
 {
+	CancelPendingAssetLoads();
+	FailedAssetLoadPaths.Reset();
 	Clear();
 	Refresh();
+}
+
+void AControlRigControlActor::CancelPendingAssetLoads()
+{
+	++AsyncLoadRequestId;
+
+	if (PendingAssetLoadHandle.IsValid())
+	{
+		PendingAssetLoadHandle->CancelHandle();
+		PendingAssetLoadHandle.Reset();
+	}
+	if (ShapeLibrariesLoadHandle.IsValid())
+	{
+		ShapeLibrariesLoadHandle->CancelHandle();
+		ShapeLibrariesLoadHandle.Reset();
+	}
+}
+
+bool AControlRigControlActor::RequestAsyncAssetLoad(TArray<FSoftObjectPath>&& InAssetsToLoad, bool bIsShapeLibraryStage)
+{
+	if (InAssetsToLoad.IsEmpty() || !UAssetManager::IsInitialized())
+	{
+		return false;
+	}
+
+	const uint64 RequestId = ++AsyncLoadRequestId;
+	TArray<FSoftObjectPath> RequestedPaths = InAssetsToLoad;
+	TSharedRef<bool> bIsInRequestCall = MakeShared<bool>(true);
+	TSharedRef<bool> bCompletedSynchronously = MakeShared<bool>(false);
+
+	TSharedPtr<FStreamableHandle> Handle = UAssetManager::GetStreamableManager().RequestAsyncLoad(
+		MoveTemp(InAssetsToLoad),
+		FStreamableDelegate::CreateWeakLambda(this, [this, RequestId, RequestedPaths = MoveTemp(RequestedPaths), bIsInRequestCall, bCompletedSynchronously]()
+		{
+			for (const FSoftObjectPath& Path : RequestedPaths)
+			{
+				if (Path.ResolveObject() == nullptr)
+				{
+					FailedAssetLoadPaths.Add(Path);
+				}
+			}
+
+			if (RequestId != AsyncLoadRequestId)
+			{
+				return;
+			}
+
+			if (*bIsInRequestCall)
+			{
+				*bCompletedSynchronously = true;
+				return;
+			}
+
+			PendingAssetLoadHandle.Reset();
+			Refresh();
+		}),
+		FStreamableManager::AsyncLoadHighPriority);
+
+	*bIsInRequestCall = false;
+
+	if (*bCompletedSynchronously || !Handle.IsValid() || Handle->HasLoadCompleted())
+	{
+		if (bIsShapeLibraryStage && Handle.IsValid())
+		{
+			ShapeLibrariesLoadHandle = MoveTemp(Handle);
+		}
+		return false;
+	}
+
+	PendingAssetLoadHandle = Handle;
+	if (bIsShapeLibraryStage)
+	{
+		ShapeLibrariesLoadHandle = MoveTemp(Handle);
+	}
+	return true;
 }
 
 void AControlRigControlActor::Serialize(FArchive& Ar)
@@ -86,6 +165,7 @@ void AControlRigControlActor::PostEditChangeProperty(FPropertyChangedEvent& Prop
 		MemberPropertyName == GET_MEMBER_NAME_CHECKED(AControlRigControlActor, ColorParameter) ||
 		MemberPropertyName == GET_MEMBER_NAME_CHECKED(AControlRigControlActor, bCastShadows))
 	{
+		FailedAssetLoadPaths.Reset();
 		ResetControlActor();
 		Refresh();
 	}
@@ -139,6 +219,7 @@ void AControlRigControlActor::Clear()
 
 void AControlRigControlActor::ResetControlActor()
 {
+	CancelPendingAssetLoads();
 	RemoveUnbindDelegate();
 	ControlRig = nullptr;
 	Clear();
@@ -146,6 +227,7 @@ void AControlRigControlActor::ResetControlActor()
 
 void AControlRigControlActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	FailedAssetLoadPaths.Reset();
 	ResetControlActor();
 	Super::EndPlay(EndPlayReason);
 }
@@ -154,6 +236,7 @@ void AControlRigControlActor::BeginDestroy()
 {
 	// since end play is not always called, we have to clear the delegate here
 	// clearing it at destructor might be too late as in some cases, the control rig was already GCed
+	FailedAssetLoadPaths.Reset();
 	ResetControlActor();
 	Super::BeginDestroy();
 }
@@ -165,10 +248,21 @@ void AControlRigControlActor::Refresh()
 		return;
 	}
 
+	// If an async asset load is already in flight for the currently bound ControlRig, wait for its callback
+	// instead of resetting and restarting the request on every Tick.
+	if (ControlRig.IsLoaded() && PendingAssetLoadHandle.IsValid() && PendingAssetLoadHandle->IsLoadingInProgress())
+	{
+		return;
+	}
+
 	// workaround to make sure we get a clean reset when the object was initialized from an existing template instance but some arrays didn't get populated somehow...
 	if (ControlNames.IsEmpty() || ControlNames.Num() != Components.Num() || ControlNames.Num() != Materials.Num() || ControlNames.Num() != ShapeTransforms.Num())
 	{
+		// Preserve ShapeLibrariesLoadHandle across Stage 1 -> Stage 2 so GC cannot evict freshly loaded libraries
+		// while Stage 2 is loading their materials and shape proxies.
+		TSharedPtr<FStreamableHandle> PreservedLibrariesHandle = MoveTemp(ShapeLibrariesLoadHandle);
 		ResetControlActor();
+		ShapeLibrariesLoadHandle = MoveTemp(PreservedLibrariesHandle);
 	}
 
 	if (ControlRig == nullptr)
@@ -181,6 +275,7 @@ void AControlRigControlActor::Refresh()
 		
 		if (ControlRig == nullptr)
 		{
+			ShapeLibrariesLoadHandle.Reset();
 			return;
 		}
 
@@ -190,31 +285,40 @@ void AControlRigControlActor::Refresh()
 			Binding->OnControlRigUnbind().AddUObject(this, &AControlRigControlActor::HandleControlRigUnbind);
 		}
 
-		const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& ShapeLibraries = ControlRig->GetShapeLibraries();
+		const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& ShapeLibraries = ControlRig->GetShapeLibrariesNoLoad();
 		if(ShapeLibraries.IsEmpty())
 		{
+			ShapeLibrariesLoadHandle.Reset();
 			return;
 		}
 		
 		// disable collision again
 		SetActorEnableCollision(false);
 
-		for(const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : ShapeLibraries)
+		// Stage 1: ensure any unloaded shape libraries are loaded asynchronously before inspecting their shapes/materials.
 		{
-			ShapeLibrary->DefaultMaterial.LoadSynchronous();
-		}
-
-		const FShapeProxyComponentProviderRegistry& ProviderRegistry = FShapeProxyComponentProviderRegistry::Get();
-		URigHierarchy* Hierarchy = ControlRig->GetHierarchy();
-		Hierarchy->ForEach<FRigControlElement>([this, ShapeLibraries, Hierarchy, &ProviderRegistry](FRigControlElement* ControlElement) -> bool
-        {
-			const FControlSettingsTopology& TopologyControlSettings = Hierarchy->GetControlSettingsTopology(ControlElement);
-			if (!TopologyControlSettings.SupportsShape())
+			TArray<FSoftObjectPath> LibrariesToLoad;
+			for (const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : ShapeLibraries)
 			{
-				return true;
+				if (!ShapeLibrary.IsLoaded() && !ShapeLibrary.IsNull())
+				{
+					const FSoftObjectPath LibraryPath = ShapeLibrary.ToSoftObjectPath();
+					if (!FailedAssetLoadPaths.Contains(LibraryPath))
+					{
+						LibrariesToLoad.AddUnique(LibraryPath);
+					}
+				}
 			}
 
-			switch (TopologyControlSettings.ControlType)
+			if (RequestAsyncAssetLoad(MoveTemp(LibrariesToLoad), /*bIsShapeLibraryStage=*/true))
+			{
+				return;
+			}
+		}
+
+		auto IsSupportedControlType = [](ERigControlType ControlType) -> bool
+		{
+			switch (ControlType)
 			{
 				case ERigControlType::Float:
 				case ERigControlType::ScaleFloat:
@@ -226,70 +330,123 @@ void AControlRigControlActor::Refresh()
 				case ERigControlType::Transform:
 				case ERigControlType::TransformNoScale:
 				case ERigControlType::EulerTransform:
+					return true;
+				default:
+					return false;
+			}
+		};
+
+		const bool bUseMaterialOverride = (MaterialOverride != nullptr && !ColorParameter.IsEmpty());
+		URigHierarchy* Hierarchy = ControlRig->GetHierarchy();
+
+		// Stage 2: collect any unloaded materials and shape proxies referenced by controls and load them asynchronously in one batch.
+		{
+			TArray<FSoftObjectPath> AssetsToLoad;
+			Hierarchy->ForEach<FRigControlElement>([this, &ShapeLibraries, Hierarchy, bUseMaterialOverride, &IsSupportedControlType, &AssetsToLoad](FRigControlElement* ControlElement) -> bool
+			{
+				const FControlSettingsTopology& TopologyControlSettings = Hierarchy->GetControlSettingsTopology(ControlElement);
+				if (!TopologyControlSettings.SupportsShape() || !IsSupportedControlType(TopologyControlSettings.ControlType))
 				{
-					const FRigControlShapeData& ControlShapeData = Hierarchy->GetControlSettingsShapeData(ControlElement);
-					if (const FControlRigShapeDefinition* ShapeDef = UControlRigShapeLibrary::GetShapeByName(ControlShapeData.ShapeName, ShapeLibraries, ControlRig->ShapeLibraryNameMap))
+					return true;
+				}
+
+				const FRigControlShapeData& ControlShapeData = Hierarchy->GetControlSettingsShapeData(ControlElement);
+				if (const FControlRigShapeDefinition* ShapeDef = UControlRigShapeLibrary::GetShapeByName(ControlShapeData.ShapeName, ShapeLibraries, ControlRig->ShapeLibraryNameMap))
+				{
+					if (!bUseMaterialOverride && ShapeDef->Library.IsValid())
 					{
-						UMaterialInterface* BaseMaterial = nullptr;
-						if (MaterialOverride && !ColorParameter.IsEmpty())
+						const TSoftObjectPtr<UMaterial>& DefaultMaterial = ShapeDef->Library->DefaultMaterial;
+						if (!DefaultMaterial.IsLoaded() && !DefaultMaterial.IsNull())
 						{
-							BaseMaterial = MaterialOverride;
-							ColorParameterName = *ColorParameter;
+							const FSoftObjectPath MaterialPath = DefaultMaterial.ToSoftObjectPath();
+							if (!FailedAssetLoadPaths.Contains(MaterialPath))
+							{
+								AssetsToLoad.AddUnique(MaterialPath);
+							}
 						}
-						else
+					}
+
+					if (!ShapeDef->ShapeProxy.IsLoaded() && !ShapeDef->ShapeProxy.IsNull())
+					{
+						const FSoftObjectPath ProxyPath = ShapeDef->ShapeProxy.ToSoftObjectPath();
+						if (!FailedAssetLoadPaths.Contains(ProxyPath))
 						{
-							if(!ShapeDef->Library.IsValid())
-							{
-								return true;
-							}
-
-							if(ShapeDef->Library->DefaultMaterial.IsValid())
-							{
-								BaseMaterial = ShapeDef->Library->DefaultMaterial.Get();
-							}
-							else
-							{
-								BaseMaterial = ShapeDef->Library->DefaultMaterial.LoadSynchronous();
-							}
-							ColorParameterName = ShapeDef->Library->MaterialColorParameter;
-						}
-
-						UPrimitiveComponent* Component = [ShapeDef, Outer = ActorRootComponent, &ProviderRegistry]() -> UPrimitiveComponent*
-						{
-							if (UObject* Proxy = ShapeDef->GetShapeProxy())
-							{
-								return ProviderRegistry.GetNewProxyComponent(Proxy, Outer);	
-							}
-							return nullptr;
-						}();
-						
-						if (Component)
-						{
-							Component->SetupAttachment(ActorRootComponent);
-							Component->RegisterComponent();
-							Component->bCastStaticShadow = bCastShadows;
-							Component->bCastDynamicShadow = bCastShadows;
-
-							UMaterialInstanceDynamic* MaterialInstance = UMaterialInstanceDynamic::Create(BaseMaterial, Component);
-							for (int32 Index = 0; Index < Component->GetNumMaterials(); ++Index)
-							{
-								Component->SetMaterial(Index, MaterialInstance);
-							}
-
-							ControlNames.Add(ControlElement->GetFName());
-							ShapeTransforms.Add(UControlRigShapeLibrary::ComposeShapeTransform(ShapeDef->Transform, Hierarchy->GetControlShapeTransform(ControlElement, ERigTransformType::CurrentLocal)));
-							Components.Add(Component);
-							Materials.Add(MaterialInstance);
+							AssetsToLoad.AddUnique(ProxyPath);
 						}
 					}
 				}
-				default:
+				return true;
+			});
+
+			if (RequestAsyncAssetLoad(MoveTemp(AssetsToLoad), /*bIsShapeLibraryStage=*/false))
+			{
+				return;
+			}
+		}
+
+		const FShapeProxyComponentProviderRegistry& ProviderRegistry = FShapeProxyComponentProviderRegistry::Get();
+		Hierarchy->ForEach<FRigControlElement>([this, &ShapeLibraries, Hierarchy, bUseMaterialOverride, &IsSupportedControlType, &ProviderRegistry](FRigControlElement* ControlElement) -> bool
+        {
+			const FControlSettingsTopology& TopologyControlSettings = Hierarchy->GetControlSettingsTopology(ControlElement);
+			if (!TopologyControlSettings.SupportsShape() || !IsSupportedControlType(TopologyControlSettings.ControlType))
+			{
+				return true;
+			}
+
+			const FRigControlShapeData& ControlShapeData = Hierarchy->GetControlSettingsShapeData(ControlElement);
+			if (const FControlRigShapeDefinition* ShapeDef = UControlRigShapeLibrary::GetShapeByName(ControlShapeData.ShapeName, ShapeLibraries, ControlRig->ShapeLibraryNameMap))
+			{
+				UMaterialInterface* BaseMaterial = nullptr;
+				if (bUseMaterialOverride)
 				{
-					break;
+					BaseMaterial = MaterialOverride;
+					ColorParameterName = *ColorParameter;
+				}
+				else
+				{
+					if (!ShapeDef->Library.IsValid())
+					{
+						return true;
+					}
+
+					BaseMaterial = ShapeDef->Library->DefaultMaterial.Get();
+					ColorParameterName = ShapeDef->Library->MaterialColorParameter;
+				}
+
+				UPrimitiveComponent* Component = [ShapeDef, Outer = ActorRootComponent, &ProviderRegistry]() -> UPrimitiveComponent*
+				{
+					constexpr bool bLoadPending = false;
+					if (UObject* Proxy = ShapeDef->GetShapeProxy(bLoadPending))
+					{
+						return ProviderRegistry.GetNewProxyComponent(Proxy, Outer);
+					}
+					return nullptr;
+				}();
+
+				if (Component)
+				{
+					Component->SetupAttachment(ActorRootComponent);
+					Component->RegisterComponent();
+					Component->bCastStaticShadow = bCastShadows;
+					Component->bCastDynamicShadow = bCastShadows;
+
+					UMaterialInstanceDynamic* MaterialInstance = UMaterialInstanceDynamic::Create(BaseMaterial, Component);
+					for (int32 Index = 0; Index < Component->GetNumMaterials(); ++Index)
+					{
+						Component->SetMaterial(Index, MaterialInstance);
+					}
+
+					ControlNames.Add(ControlElement->GetFName());
+					ShapeTransforms.Add(UControlRigShapeLibrary::ComposeShapeTransform(ShapeDef->Transform, Hierarchy->GetControlShapeTransform(ControlElement, ERigTransformType::CurrentLocal)));
+					Components.Add(Component);
+					Materials.Add(MaterialInstance);
 				}
 			}
 			return true;
 		});
+
+		// Components and MaterialInstances now hold strong references to the loaded proxies and materials.
+		ShapeLibrariesLoadHandle.Reset();
 	}
 
 	for (int32 GizmoIndex = 0; GizmoIndex < ControlNames.Num(); GizmoIndex++)

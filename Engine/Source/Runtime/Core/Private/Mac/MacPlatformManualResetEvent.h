@@ -5,4 +5,4 @@
 
 #include "Apple/ApplePlatformManualResetEvent.h"
 
-namespace UE { using FPlatformManualResetEvent = UE::HAL::Private::FApplePlatformManualResetEvent; }
+namespace UE { using FPlatformManualResetEvent = UE::HAL::Private::FAppleManualResetEvent; }

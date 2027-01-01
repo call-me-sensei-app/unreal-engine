@@ -42,9 +42,9 @@ bool UCommonGameViewportClient::InputKey(const FInputKeyEventArgs& InEventArgs)
 		}
 	}
 
-	// The input is fair game for handling - the UI gets first dibs
+	// The input is fair game for handling - the UI gets first dibs (unless the console is open and consuming it)
 #if ALLOW_CONSOLE
-	if (ViewportConsole && !ViewportConsole->ConsoleState.IsEqual(NAME_Typing) && !ViewportConsole->ConsoleState.IsEqual(NAME_Open))
+	if (!ViewportConsole || (!ViewportConsole->ConsoleState.IsEqual(NAME_Typing) && !ViewportConsole->ConsoleState.IsEqual(NAME_Open)))
 #endif
 	{		
 		FReply Result = FReply::Unhandled();
@@ -82,7 +82,8 @@ bool UCommonGameViewportClient::InputTouch(FViewport* const InViewport, const FT
 	const float Force, const uint64 Timestamp)
 {
 #if ALLOW_CONSOLE
-	if (ViewportConsole != nullptr && (ViewportConsole->ConsoleState != NAME_Typing) && (ViewportConsole->ConsoleState != NAME_Open))
+	// Without a console there is nothing that could be consuming the touch, so the UI gets it as in builds without ALLOW_CONSOLE
+	if (ViewportConsole == nullptr || ((ViewportConsole->ConsoleState != NAME_Typing) && (ViewportConsole->ConsoleState != NAME_Open)))
 #endif
 	{
 		FReply Result = FReply::Unhandled();

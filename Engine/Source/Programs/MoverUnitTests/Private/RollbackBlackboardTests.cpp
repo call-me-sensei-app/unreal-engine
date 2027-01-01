@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "CoreMinimal.h"
+#include "Async/Async.h"
 #include "MoveLibrary/RollbackBlackboardWrappers.h"
 #include "MoverTypes.h"
 #include "MoverSimulationTypes.h"
@@ -163,11 +164,406 @@ TEST_CASE("Mover::RollbackBlackboard::TestOperations", "[Mover][Blackboard]")
 	}
 }
 
+TEST_CASE("Mover::RollbackBlackboard::TestWriteDuringRollback", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestRollbackBlackboardWriteDuringRollback"), RF_Transient);
+
+	REQUIRE(RBBB != nullptr);
+
+	FRollbackBlackboardSimWrapper RBBBSimAccessor(*RBBB, /*bPredictiveMode*/ false);
+	FRollbackBlackboardExternalWrapper RBBBExternalAccessor(*RBBB);
+
+	URollbackBlackboard::EntrySettings Integer32TestSettings;
+	Integer32TestSettings.SizingPolicy = EBlackboardSizingPolicy::FixedDeclaredSize;
+	Integer32TestSettings.FixedSize = 6;
+	Integer32TestSettings.PersistencePolicy = EBlackboardPersistencePolicy::Forever;
+	Integer32TestSettings.RollbackPolicy = EBlackboardRollbackPolicy::InvalidatedOnRollback;
+
+	static const FName Integer32TestEntryName = TEXT("Integer32TestEntry");
+	RBBBSimAccessor.CreateEntry<int32>(Integer32TestEntryName, Integer32TestSettings);
+
+	FMoverTimeStep CurrentSimTime;
+	CurrentSimTime.ServerFrame = 22;
+	CurrentSimTime.BaseSimTimeMs = 300;
+	CurrentSimTime.StepMs = FixedMsPerFrame;
+
+	const FMoverTimeStep FirstFrameTime = CurrentSimTime;
+
+	// Frames 22, 23 and 24 write 22, 23 and 24
+	for (int32 i = 0; i < 3; ++i)
+	{
+		RBBB->BeginSimulationFrame(CurrentSimTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, CurrentSimTime.ServerFrame));
+		RBBB->EndSimulationFrame();
+		AdvanceTimeStepFrame(CurrentSimTime);
+	}
+
+	int32 Int32Val = -1;
+
+	// A rollback to frame 24 leaves frame 23's value, and a write made during it is readable once it ends
+	FMoverTimeStep RollbackTime = FirstFrameTime;
+	AdvanceTimeStepFrame(RollbackTime);
+	AdvanceTimeStepFrame(RollbackTime);
+
+	RBBB->BeginRollback(RollbackTime);
+	REQUIRE(RBBBSimAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	CHECK(Int32Val == 23);
+	REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 1000));
+	RBBB->EndRollback();
+
+	REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	CHECK(Int32Val == 1000);
+
+	// A second rollback with no simulation frame in between, to frame 23: the write made during the first rollback is gone with frame 23's
+	RollbackTime = FirstFrameTime;
+	AdvanceTimeStepFrame(RollbackTime);
+
+	RBBB->BeginRollback(RollbackTime);
+	RBBB->EndRollback();
+
+	REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	CHECK(Int32Val == 22);
+
+	// The simulation carries on from there
+	RBBB->BeginSimulationFrame(RollbackTime);
+	REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 2000));
+	RBBB->EndSimulationFrame();
+
+	REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	CHECK(Int32Val == 2000);
+}
+
+TEST_CASE("Mover::RollbackBlackboard::TestRepeatedRollbackToSameFrame", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestRollbackBlackboardRepeatedRollback"), RF_Transient);
+
+	REQUIRE(RBBB != nullptr);
+
+	FRollbackBlackboardSimWrapper RBBBSimAccessor(*RBBB, /*bPredictiveMode*/ false);
+	FRollbackBlackboardExternalWrapper RBBBExternalAccessor(*RBBB);
+
+	URollbackBlackboard::EntrySettings Integer32TestSettings;
+	Integer32TestSettings.SizingPolicy = EBlackboardSizingPolicy::FixedDeclaredSize;
+	Integer32TestSettings.FixedSize = 6;
+	Integer32TestSettings.PersistencePolicy = EBlackboardPersistencePolicy::Forever;
+	Integer32TestSettings.RollbackPolicy = EBlackboardRollbackPolicy::InvalidatedOnRollback;
+
+	static const FName Integer32TestEntryName = TEXT("Integer32TestEntry");
+	RBBBSimAccessor.CreateEntry<int32>(Integer32TestEntryName, Integer32TestSettings);
+
+	FMoverTimeStep CurrentSimTime;
+	CurrentSimTime.ServerFrame = 22;
+	CurrentSimTime.BaseSimTimeMs = 300;
+	CurrentSimTime.StepMs = FixedMsPerFrame;
+
+	// Frames 22, 23 and 24 write 22, 23 and 24
+	for (int32 i = 0; i < 3; ++i)
+	{
+		RBBB->BeginSimulationFrame(CurrentSimTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, CurrentSimTime.ServerFrame));
+		RBBB->EndSimulationFrame();
+		AdvanceTimeStepFrame(CurrentSimTime);
+	}
+
+	// A rollback to frame 24 writes the entry, as a mode change caused by the rollback does
+	FMoverTimeStep RollbackTime = CurrentSimTime;
+	--RollbackTime.ServerFrame;
+	RollbackTime.BaseSimTimeMs -= FixedMsPerFrame;
+
+	RBBB->BeginRollback(RollbackTime);
+	REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 1000));
+	RBBB->EndRollback();
+
+	int32 Int32Val = -1;
+	REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	CHECK(Int32Val == 1000);
+
+	// The write is stamped with the frame rolled back to, so another rollback to that frame discards it and leaves frame 23's value.
+	// Whoever wrote during the first rollback has to write again during the second for the value to survive.
+	SECTION("No simulation frame between the rollbacks")
+	{
+		RBBB->BeginRollback(RollbackTime);
+		RBBB->EndRollback();
+
+		REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+		CHECK(Int32Val == 23);
+	}
+
+	SECTION("A simulation frame that does not write between the rollbacks")
+	{
+		RBBB->BeginSimulationFrame(RollbackTime);
+		RBBB->EndSimulationFrame();
+
+		REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+		CHECK(Int32Val == 1000);
+
+		RBBB->BeginRollback(RollbackTime);
+		RBBB->EndRollback();
+
+		REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+		CHECK(Int32Val == 23);
+	}
+}
+
+TEST_CASE("Mover::RollbackBlackboard::TestRollbackWriteHistoryDepth", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestRollbackBlackboardHistoryDepth"), RF_Transient);
+
+	REQUIRE(RBBB != nullptr);
+
+	FRollbackBlackboardSimWrapper RBBBSimAccessor(*RBBB, /*bPredictiveMode*/ false);
+	FRollbackBlackboardExternalWrapper RBBBExternalAccessor(*RBBB);
+
+	// Four slots, as LastModeChangeRecord has
+	URollbackBlackboard::EntrySettings Integer32TestSettings;
+	Integer32TestSettings.SizingPolicy = EBlackboardSizingPolicy::FixedDeclaredSize;
+	Integer32TestSettings.FixedSize = 4;
+	Integer32TestSettings.PersistencePolicy = EBlackboardPersistencePolicy::Forever;
+	Integer32TestSettings.RollbackPolicy = EBlackboardRollbackPolicy::InvalidatedOnRollback;
+
+	static const FName Integer32TestEntryName = TEXT("Integer32TestEntry");
+	RBBBSimAccessor.CreateEntry<int32>(Integer32TestEntryName, Integer32TestSettings);
+
+	FMoverTimeStep CurrentSimTime;
+	CurrentSimTime.ServerFrame = 22;
+	CurrentSimTime.BaseSimTimeMs = 300;
+	CurrentSimTime.StepMs = FixedMsPerFrame;
+
+	const FMoverTimeStep FirstFrameTime = CurrentSimTime;
+
+	// Frames 22 to 25 write 22 to 25, filling the four slots
+	for (int32 i = 0; i < 4; ++i)
+	{
+		RBBB->BeginSimulationFrame(CurrentSimTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, CurrentSimTime.ServerFrame));
+		RBBB->EndSimulationFrame();
+		AdvanceTimeStepFrame(CurrentSimTime);
+	}
+
+	FMoverTimeStep ShallowRollbackTime = CurrentSimTime;
+	--ShallowRollbackTime.ServerFrame;
+	ShallowRollbackTime.BaseSimTimeMs -= FixedMsPerFrame;
+
+	FMoverTimeStep DeepRollbackTime = FirstFrameTime;
+	AdvanceTimeStepFrame(DeepRollbackTime);
+
+	int32 Int32Val = -1;
+
+	SECTION("A rollback that does not write leaves the resimulated frame its slot")
+	{
+		RBBB->BeginRollback(ShallowRollbackTime);
+		RBBB->EndRollback();
+
+		RBBB->BeginSimulationFrame(ShallowRollbackTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 2000));
+		RBBB->EndSimulationFrame();
+
+		// Frame 22's value is still held, for a rollback to frame 23
+		RBBB->BeginRollback(DeepRollbackTime);
+		RBBB->EndRollback();
+
+		REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+		CHECK(Int32Val == 22);
+	}
+
+	SECTION("A rollback that writes takes a slot of its own")
+	{
+		RBBB->BeginRollback(ShallowRollbackTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 1000));
+		RBBB->EndRollback();
+
+		RBBB->BeginSimulationFrame(ShallowRollbackTime);
+		REQUIRE(RBBBSimAccessor.TrySet(Integer32TestEntryName, 2000));
+		RBBB->EndSimulationFrame();
+
+		REQUIRE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+		CHECK(Int32Val == 2000);
+
+		// The rollback's write was committed when the rollback ended, so the resimulated frame's write went to the next slot, which held
+		// frame 22's value. A rollback to frame 23 finds nothing older than it and invalidates the entry.
+		RBBB->BeginRollback(DeepRollbackTime);
+		RBBB->EndRollback();
+
+		CHECK_FALSE(RBBBExternalAccessor.TryGet(Integer32TestEntryName, Int32Val));
+	}
+}
+
 // A type with no LexToString or ToString support, used to verify the introspection fallback formatting
 struct FUnprintableRollbackBlackboardValue
 {
 	int32 Number = 0;
 };
+
+TEST_CASE("Mover::RollbackBlackboard::ReadsReportWhenTheValueWasWritten", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestWriteTimeRollbackBlackboard"), RF_Transient);
+	REQUIRE(RBBB != nullptr);
+
+	FRollbackBlackboardSimWrapper SimAccessor(*RBBB, /*bPredictiveMode*/ false);
+	FRollbackBlackboardExternalWrapper ExternalAccessor(*RBBB);
+
+	URollbackBlackboard::EntrySettings Settings;
+	Settings.SizingPolicy = EBlackboardSizingPolicy::FixedDeclaredSize;
+	Settings.FixedSize = 8;
+	Settings.PersistencePolicy = EBlackboardPersistencePolicy::Forever;
+	Settings.RollbackPolicy = EBlackboardRollbackPolicy::InvalidatedOnRollback;
+
+	const FName EntryName(TEXT("WriteTimeTestEntry"));
+	REQUIRE(SimAccessor.CreateEntry<int32>(EntryName, Settings));
+
+	FMoverTimeStep TimeStep;
+	TimeStep.ServerFrame = 22;
+	TimeStep.BaseSimTimeMs = 300;
+	TimeStep.StepMs = FixedMsPerFrame;
+
+	int32 Value = 0;
+	URollbackBlackboard::FEntryWriteTime WriteTime;
+
+	// Frame 22 writes the value.
+	RBBB->BeginSimulationFrame(TimeStep);
+	REQUIRE(SimAccessor.TrySet(EntryName, 32));
+	RBBB->EndSimulationFrame();
+
+	// Frame 23 reads it without writing: the write time is still frame 22.
+	AdvanceTimeStepFrame(TimeStep);
+	RBBB->BeginSimulationFrame(TimeStep);
+	REQUIRE(SimAccessor.TryGet(EntryName, Value, WriteTime));
+	CHECK(Value == 32);
+	CHECK(WriteTime.Frame == 22);
+	CHECK(WriteTime.TimeMs == 300.0);
+	RBBB->EndSimulationFrame();
+
+	WriteTime = URollbackBlackboard::FEntryWriteTime();
+	REQUIRE(ExternalAccessor.TryGet(EntryName, Value, WriteTime));
+	CHECK(WriteTime.Frame == 22);
+	CHECK(WriteTime.TimeMs == 300.0);
+
+	// Frame 24 writes again and reads its own write.
+	AdvanceTimeStepFrame(TimeStep);
+	const FMoverTimeStep Frame24TimeStep = TimeStep;
+	RBBB->BeginSimulationFrame(TimeStep);
+	REQUIRE(SimAccessor.TrySet(EntryName, 64));
+	REQUIRE(SimAccessor.TryGet(EntryName, Value, WriteTime));
+	CHECK(Value == 64);
+	CHECK(WriteTime.Frame == 24);
+	RBBB->EndSimulationFrame();
+
+	// A rollback to frame 24 brings back the frame 22 value and its write time.
+	RBBB->BeginRollback(Frame24TimeStep);
+	RBBB->EndRollback();
+	RBBB->BeginSimulationFrame(Frame24TimeStep);
+	REQUIRE(SimAccessor.TryGet(EntryName, Value, WriteTime));
+	CHECK(Value == 32);
+	CHECK(WriteTime.Frame == 22);
+	RBBB->EndSimulationFrame();
+}
+
+TEST_CASE("Mover::RollbackBlackboard::PredictedWritesReportThePredictedFrame", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestPredictedWriteTimeRollbackBlackboard"), RF_Transient);
+	REQUIRE(RBBB != nullptr);
+
+	FRollbackBlackboardSimWrapper SimAccessor(*RBBB, /*bPredictiveMode*/ false);
+	FRollbackBlackboardSimWrapper PredictionAccessor(*RBBB, /*bPredictiveMode*/ true);
+
+	URollbackBlackboard::EntrySettings Settings;
+	Settings.SizingPolicy = EBlackboardSizingPolicy::FixedDeclaredSize;
+	Settings.FixedSize = 8;
+	Settings.PersistencePolicy = EBlackboardPersistencePolicy::Forever;
+	Settings.RollbackPolicy = EBlackboardRollbackPolicy::InvalidatedOnRollback;
+
+	const FName EntryName(TEXT("PredictedWriteTimeTestEntry"));
+	REQUIRE(SimAccessor.CreateEntry<int32>(EntryName, Settings));
+
+	FMoverTimeStep TimeStep;
+	TimeStep.ServerFrame = 40;
+	TimeStep.BaseSimTimeMs = 400;
+	TimeStep.StepMs = FixedMsPerFrame;
+
+	int32 Value = 0;
+	URollbackBlackboard::FEntryWriteTime WriteTime;
+
+	RBBB->BeginSimulationFrame(TimeStep);
+	REQUIRE(SimAccessor.TrySet(EntryName, 40));
+
+	// A prediction of the next three frames, writing in the second one
+	FMoverTimeStep PredictedTimeStep = TimeStep;
+	RBBB->BeginPrediction();
+	for (int32 PredictedStep = 1; PredictedStep <= 3; ++PredictedStep)
+	{
+		AdvanceTimeStepFrame(PredictedTimeStep);
+		RBBB->BeginPredictionFrame(PredictedTimeStep);
+		if (PredictedStep == 2)
+		{
+			REQUIRE(PredictionAccessor.TrySet(EntryName, 42));
+		}
+		if (PredictedStep == 3)
+		{
+			REQUIRE(PredictionAccessor.TryGet(EntryName, Value, WriteTime));
+			CHECK(Value == 42);
+			CHECK(WriteTime.Frame == 42);
+			CHECK(WriteTime.TimeMs == 420.0);
+		}
+	}
+	RBBB->EndPrediction();
+
+	// The step's own value and write time are unchanged by the prediction
+	REQUIRE(SimAccessor.TryGet(EntryName, Value, WriteTime));
+	CHECK(Value == 40);
+	CHECK(WriteTime.Frame == 40);
+	RBBB->EndSimulationFrame();
+}
+
+TEST_CASE("Mover::RollbackBlackboard::ViewQueriesAreTrueOnlyOnTheOwningThread", "[Mover][Blackboard]")
+{
+	TObjectPtr<URollbackBlackboard> RBBB = NewObject<URollbackBlackboard>(GetTransientPackage(), TEXT("TestThreadQueriesRollbackBlackboard"), RF_Transient);
+	REQUIRE(RBBB != nullptr);
+
+	// Returns { simulation in progress on this thread, prediction in progress on this thread } as seen from another thread
+	auto QueryFromOtherThread = [&RBBB]()
+	{
+		return Async(EAsyncExecution::Thread, [&RBBB]()
+		{
+			return TPair<bool, bool>(RBBB->IsSimulationInProgressOnThisThread(), RBBB->IsPredictionInProgressOnThisThread());
+		}).Get();
+	};
+
+	FMoverTimeStep TimeStep;
+	TimeStep.ServerFrame = 10;
+	TimeStep.BaseSimTimeMs = 100;
+	TimeStep.StepMs = FixedMsPerFrame;
+
+	CHECK_FALSE(RBBB->IsSimulationInProgressOnThisThread());
+	CHECK_FALSE(RBBB->IsPredictionInProgressOnThisThread());
+
+	RBBB->BeginSimulationFrame(TimeStep);
+	CHECK(RBBB->IsSimulationInProgressOnThisThread());
+	CHECK_FALSE(RBBB->IsPredictionInProgressOnThisThread());
+
+	RBBB->BeginPrediction();
+	RBBB->BeginPredictionFrame(TimeStep);
+	CHECK(RBBB->IsPredictionInProgressOnThisThread());
+
+	// Another thread sees both in progress, but may use neither view
+	CHECK(RBBB->IsSimulationInProgress());
+	CHECK(RBBB->IsPredictionInProgress());
+	const TPair<bool, bool> OtherThread = QueryFromOtherThread();
+	CHECK_FALSE(OtherThread.Key);
+	CHECK_FALSE(OtherThread.Value);
+
+	RBBB->EndPrediction();
+	CHECK_FALSE(RBBB->IsPredictionInProgressOnThisThread());
+	RBBB->EndSimulationFrame();
+	CHECK_FALSE(RBBB->IsSimulationInProgressOnThisThread());
+
+	// A rollback counts as simulation in progress for the thread that began it
+	AdvanceTimeStepFrame(TimeStep);
+	RBBB->BeginRollback(TimeStep);
+	CHECK(RBBB->IsSimulationInProgressOnThisThread());
+	CHECK_FALSE(QueryFromOtherThread().Key);
+	RBBB->EndRollback();
+	CHECK_FALSE(RBBB->IsSimulationInProgressOnThisThread());
+}
 
 TEST_CASE("Mover::RollbackBlackboard::TestIntrospection", "[Mover][Blackboard]")
 {

@@ -252,6 +252,12 @@ protected:
 	UPROPERTY(transient)
 	TArray<TObjectPtr<UBlackboardKeyType>> KeyInstances;
 	
+#if WITH_EDITORONLY_DATA
+	/** key type initialized for each key ID, so values are freed by their initialization layout after asset keys are added, removed or reordered */
+	UPROPERTY(transient)
+	TArray<TObjectPtr<UBlackboardKeyType>> InitializedKeyTypes;
+#endif // WITH_EDITORONLY_DATA
+
 	/** tracks whether memory used to store values in the blackboard has been fully initialized */
 	bool bBlackboardMemoryInitialized = false;
 

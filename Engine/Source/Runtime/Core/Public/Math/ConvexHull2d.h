@@ -4,6 +4,7 @@
 #pragma once
 
 #include "CoreTypes.h"
+#include "Containers/BitArray.h"
 #include "Math/Vector2D.h"
 #include "Math/Vector.h"
 
@@ -284,27 +285,63 @@ namespace ConvexHull2D
 			}
 		}
 
-		int32 PointOnHullIndex = LeftmostIndex;
-		int32 EndPointIndex;
+		const typename TArray<int32, Allocator>::SizeType StartNum = OutIndices.Num();
+		TBitArray<> Visited;
 
-		do 
+		// The next vertex depends only on the current one, so revisiting a vertex is a cycle that never returns to LeftmostIndex.
+		auto March = [&Points, &OutIndices, &Visited, LeftmostIndex, StartNum](bool bBreakCollinearTies) -> bool
 		{
-			OutIndices.Add(PointOnHullIndex);
-			EndPointIndex = 0;
+			OutIndices.SetNum(StartNum, EAllowShrinking::No);
+			Visited.Init(false, Points.Num());
 
-			// Find the 'leftmost' point to the line from the last hull vertex to a candidate
-			for (int32 j = 1; j < Points.Num(); j++)
+			int32 PointOnHullIndex = LeftmostIndex;
+			do
 			{
-				if (EndPointIndex == PointOnHullIndex 
-					|| ComputeDeterminant2D(Points[EndPointIndex], Points[OutIndices.Last()], Points[j]) < 0)
+				if (Visited[PointOnHullIndex])
 				{
-					EndPointIndex = j;
+					OutIndices.SetNum(StartNum, EAllowShrinking::No);
+					return false;
 				}
-			}
 
-			PointOnHullIndex = EndPointIndex;
-		} 
-		while (EndPointIndex != LeftmostIndex);
+				Visited[PointOnHullIndex] = true;
+				OutIndices.Add(PointOnHullIndex);
+				const FVector2D& PointOnHull = Points[PointOnHullIndex];
+				int32 EndPointIndex = 0;
+
+				// Find the 'leftmost' point to the line from the last hull vertex to a candidate
+				for (int32 j = 1; j < Points.Num(); j++)
+				{
+					if (EndPointIndex == PointOnHullIndex)
+					{
+						EndPointIndex = j;
+						continue;
+					}
+
+					const FVector2D::FReal Determinant = ComputeDeterminant2D(Points[EndPointIndex], PointOnHull, Points[j]);
+					if (Determinant < 0)
+					{
+						EndPointIndex = j;
+					}
+					else if (bBreakCollinearTies
+						&& (Points[EndPointIndex] == PointOnHull
+							|| (Determinant == 0 && FVector2D::DistSquared(PointOnHull, Points[j]) > FVector2D::DistSquared(PointOnHull, Points[EndPointIndex]))))
+					{
+						EndPointIndex = j;
+					}
+				}
+
+				PointOnHullIndex = EndPointIndex;
+			}
+			while (bBreakCollinearTies ? Points[PointOnHullIndex] != Points[LeftmostIndex] : PointOnHullIndex != LeftmostIndex);
+
+			return true;
+		};
+
+		// Cached SubUV cutouts depend on the plain march's output, so the tie-break pass only runs when the plain march cycles.
+		if (!March(false))
+		{
+			March(true);
+		}
 	}
 
 /*

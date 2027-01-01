@@ -96,6 +96,14 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 	checkf(IsInGameThread(), TEXT("Shader library closure is expected to happen only on the game thread, at the \'top\' of the pipeline"));
 	FlushRenderingCommands();
 
+	// Read once so BeginShaderWorkMove, DetachFromShaderLibrary and EndShaderWorkMove agree if r.ShaderLibrary.ShaderWorkGate changes in between.
+	const bool bShaderWorkGate = UE::ShaderLibrary::Private::ShouldGateShaderWorkClose();
+	if (bShaderWorkGate)
+	{
+		UE::ShaderLibrary::Private::BeginShaderWorkMove();
+		UE::ShaderLibrary::Private::WaitShaderWorkDrained();
+	}
+
 	// release RHI resources on all of the resources (note: this has nothing to do with their own lifetime and refcount)
 	for (FShaderMapResource_SharedCode* Resource : Resources)
 	{
@@ -113,7 +121,14 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 					// If no new shader library was found, something is still holding on to this resource which it shouldn't.
 					// If the reference was leaked, we'll only see the warning above. Otherwise, we'll see another warning or failure later on.
 					// Either way, this resource must be released or it could attempt to create shaders from a library that's being destroyed.
+					if (bShaderWorkGate)
+					{
+						// Detach on the game thread while Moving is set, before BeginReleaseResource queues ReleaseRHI on the render thread,
+						// so neither ReleaseRHI nor woken Required shader work races clearing LibraryInstance during the second FlushRenderingCommands.
+						Resource->DetachFromShaderLibrary();
+					}
 					BeginReleaseResource(Resource);
+					TryRemoveResource(Resource, true);
 				}
 			}
 			else
@@ -121,6 +136,12 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 				BeginReleaseResource(Resource);
 			}
 		}
+	}
+
+	// Before any wait on other threads: the second FlushRenderingCommands runs render commands that may park in a Required FShaderWorkAdmissionScope while Moving is set.
+	if (bShaderWorkGate)
+	{
+		UE::ShaderLibrary::Private::EndShaderWorkMove();
 	}
 
 	// if rendering thread is active, the actual teardown may happen later, so flush the rendering commands here.
@@ -303,21 +324,34 @@ bool FShaderLibraryInstance::HasAnyShaderRHICreated() const
 
 bool FShaderLibraryInstance::TryRemoveResource(FShaderMapResource_SharedCode* Resource, bool bForceRemoval)
 {
-	if (Resource->GetNumRefs() == 0 || bForceRemoval)
-	{
-		FRWScopeLock Locker(ResourceLock, SLT_Write);
+	FRWScopeLock Locker(ResourceLock, SLT_Write);
 
-		// If this resource is not registered in this library instance, it must have been transferred from another library for a slot that was already occupied
-		const int32 ShaderMapIndex = Resource->ShaderMapIndex;
-		if (Resources[ShaderMapIndex] == Resource)
+	if (!bForceRemoval)
+	{
+		// Refcount check is only conclusive under the write lock, which excludes handouts under ResourceLock
+		// (GetResource / AddResource).
+		if (Resource->GetNumRefs() > 0)
 		{
-			Resources[ShaderMapIndex] = nullptr;
-			return true;
+			// Resurrected: a lookup re-referenced the resource after the caller's decrement-to-zero.
+			// The new holder owns the eventual release.
+			return false;
+		}
+		// Single atomic claim (bForceRemoval must not claim: its return value is ignored and the real
+		// release is still owed). No handout can follow - the slot is cleared below or already re-occupied.
+		if (Resource->bReleaseClaimed.exchange(true))
+		{
+			return false;
 		}
 	}
 
-	// Another thread found the resource after ref-count was decremented to zero
-	return false;
+	// If this resource is not registered in this library instance, it must have been transferred from another library for a slot that was already occupied
+	const int32 ShaderMapIndex = Resource->ShaderMapIndex;
+	if (Resources[ShaderMapIndex] == Resource)
+	{
+		Resources[ShaderMapIndex] = nullptr;
+	}
+
+	return true;
 }
 
 TRefCountPtr<FRHIShader> FShaderLibraryInstance::GetOrCreateShader(int32 ShaderIndex, bool bRequired)

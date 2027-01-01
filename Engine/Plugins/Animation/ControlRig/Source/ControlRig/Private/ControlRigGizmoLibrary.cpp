@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "ControlRigGizmoLibrary.h"
+#include "ControlRig.h"
 
 #include "Components/SkeletalMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -201,6 +202,141 @@ const FString UControlRigShapeLibrary::GetShapeName(const UControlRigShapeLibrar
 		
 	const FString NameSpace = bUseNameSpace ? LibraryName + TEXT(".") : FString();
 	return NameSpace + InShape.ShapeName.ToString();
+}
+
+void UControlRigShapeLibrary::BuildCachedShapeLibraryNames(
+	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& InShapeLibraries,
+	TArray<FControlRigCachedShapeLibraryNames>& InOutCachedNames,
+	bool bAllowLoad,
+	const TCHAR* InOwnerContext)
+{
+	TArray<FControlRigCachedShapeLibraryNames> PreviousCachedNames = MoveTemp(InOutCachedNames);
+	InOutCachedNames.Reset();
+	InOutCachedNames.Reserve(InShapeLibraries.Num());
+
+	for (const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary : InShapeLibraries)
+	{
+		if (ShapeLibrary.IsNull())
+		{
+			continue;
+		}
+
+		const FSoftObjectPath LibraryPath = ShapeLibrary.ToSoftObjectPath();
+		const UControlRigShapeLibrary* LoadedLibrary = ShapeLibrary.Get();
+#if WITH_EDITOR
+		if (!LoadedLibrary && bAllowLoad && IsInGameThread() && !IsInAsyncLoadingThread())
+		{
+			LoadedLibrary = ShapeLibrary.LoadSynchronous();
+		}
+#endif
+		if (!LoadedLibrary)
+		{
+			if (const FControlRigCachedShapeLibraryNames* PreviousEntry = PreviousCachedNames.FindByPredicate(
+				[&LibraryPath](const FControlRigCachedShapeLibraryNames& Entry)
+				{
+					return Entry.LibraryPath == LibraryPath;
+				}))
+			{
+				InOutCachedNames.Add(*PreviousEntry);
+			}
+
+			if (bAllowLoad)
+			{
+				UE_LOGF(LogControlRig, Warning, "BuildCachedShapeLibraryNames (%ls): failed to load shape library '%ls' while caching shape names.",
+					InOwnerContext ? InOwnerContext : TEXT("Unknown"),
+					*LibraryPath.ToString());
+			}
+			continue;
+		}
+
+		FControlRigCachedShapeLibraryNames& Entry = InOutCachedNames.AddDefaulted_GetRef();
+		Entry.LibraryPath = LibraryPath;
+		Entry.ShapeNames.Reserve(1 + LoadedLibrary->Shapes.Num());
+		Entry.ShapeNames.AddUnique(LoadedLibrary->DefaultShape.ShapeName);
+		for (const FControlRigShapeDefinition& Shape : LoadedLibrary->Shapes)
+		{
+			Entry.ShapeNames.AddUnique(Shape.ShapeName);
+		}
+	}
+}
+
+bool UControlRigShapeLibrary::DoesShapeExist(
+	const FName& InName,
+	const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& InShapeLibraries,
+	const TMap<FString, FString>& InLibraryNameMap,
+	const TArray<FControlRigCachedShapeLibraryNames>& InCachedLibraryNames)
+{
+	const FString InString = InName.ToString();
+	FString Left, Right;
+	FName RightName;
+	if (!InString.Split(TEXT("."), &Left, &Right))
+	{
+		Left = FString();
+		Right = InString;
+		RightName = InName;
+	}
+	else
+	{
+		RightName = *Right;
+	}
+
+	// Match GetShapeByName's two-pass namespace lookup without loading unloaded shape library assets.
+	for (int32 Pass = 0; Pass < 2; Pass++)
+	{
+		for (int32 Index = InShapeLibraries.Num() - 1; Index >= 0; Index--)
+		{
+			const TSoftObjectPtr<UControlRigShapeLibrary>& ShapeLibrary = InShapeLibraries[Index];
+			if (ShapeLibrary.IsNull())
+			{
+				continue;
+			}
+
+			if (ShapeLibrary.IsLoaded())
+			{
+				FString ShapeLibraryName = ShapeLibrary->GetName();
+				if (const FString* RemappedName = InLibraryNameMap.Find(ShapeLibraryName))
+				{
+					ShapeLibraryName = *RemappedName;
+				}
+
+				if (ShapeLibraryName.Equals(Left) || Left.IsEmpty())
+				{
+					if (ShapeLibrary->GetShapeByName(RightName, false) != nullptr)
+					{
+						return true;
+					}
+				}
+			}
+			else
+			{
+				const FSoftObjectPath LibraryPath = ShapeLibrary.ToSoftObjectPath();
+				const FString RawLibraryName = LibraryPath.GetAssetName();
+				FString EffectiveLibraryName = RawLibraryName;
+				if (const FString* RemappedName = InLibraryNameMap.Find(RawLibraryName))
+				{
+					EffectiveLibraryName = *RemappedName;
+				}
+
+				if (EffectiveLibraryName.Equals(Left) || Left.IsEmpty())
+				{
+					const FControlRigCachedShapeLibraryNames* CachedEntry = InCachedLibraryNames.FindByPredicate(
+						[&LibraryPath](const FControlRigCachedShapeLibraryNames& Entry)
+						{
+							return Entry.LibraryPath == LibraryPath;
+						});
+
+					if (CachedEntry && CachedEntry->ShapeNames.Contains(RightName))
+					{
+						return true;
+					}
+				}
+			}
+		}
+
+		Left.Reset();
+	}
+
+	return false;
 }
 
 FTransform UControlRigShapeLibrary::ComposeShapeTransform(const FTransform& InShapeTransform, const FTransform& InParentTransform)

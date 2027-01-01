@@ -96,6 +96,7 @@ public:
 
 	//~Begin Widget Interface
 	UMG_API virtual int32 OnPaint( const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled ) const override;
+	UMG_API virtual void Tick( const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime ) override;
 	//~End Widget Interface
 
 protected:
@@ -106,8 +107,16 @@ protected:
 
 private:
 
+#if !UE_SERVER
+	/** Sends the drawer the rectangle to limit processing to */
+	void SendPaintGeometry(const FGeometry& PaintSpaceGeometry) const;
+#endif // !UE_SERVER
+
 	/** True if we should limit processing to our paint geometry */
 	bool bUsePaintGeometry;
+
+	/** The rectangle the drawer was last sent */
+	mutable FSlateRect SentRenderBoundingRect;
 
 	/** Game instance this widget is associated with, used to look up the correct per-instance processor proxies */
 	UGameInstance* GameInstance;

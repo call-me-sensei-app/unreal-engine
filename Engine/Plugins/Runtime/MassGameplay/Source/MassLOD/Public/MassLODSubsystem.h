@@ -50,8 +50,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	FMassViewerHandle Handle;
 	uint32 HashValue = 0;
 
-	FVector Location;
-	FRotator Rotation;
+	FVector Location = FVector::ZeroVector;
+	FRotator Rotation = FRotator::ZeroRotator;
 
 	/** Effective horizontal field of view in degrees at the viewer's actual viewport. */
 	float FOV = 90.0f;
@@ -61,7 +61,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 	bool bEnabled = true;
 
-	void Reset();
+	/** Returns the viewer slot to the value-initialized state, so that the next viewer to take the slot inherits nothing from this one. */
+	MASSLOD_API void Reset();
 
 	bool IsLocal() const;
 
@@ -89,10 +90,10 @@ public:
 	/** Returns the index of the viewer if valid, otherwise INDEX_NONE is return */
 	MASSLOD_API int32 GetValidViewerIdx(const FMassViewerHandle& ViewerHandle) const;
 
-	/** Returns the array of viewers */
+	/** Returns the array of viewer slots. A slot whose Handle is not valid is not occupied by a viewer. */
 	const TArray<FViewerInfo>& GetViewers() const { return Viewers; }
 
-	/** Synchronize the viewers if not done this frame and returns the updated array */
+	/** Synchronize the viewers if not done this frame and returns the updated array of viewer slots, see GetViewers. */
 	MASSLOD_API const TArray<FViewerInfo>& GetSynchronizedViewers();
 
 	/** Returns viewer handle from the PlayerController pointer */

@@ -1052,6 +1052,8 @@ static bool InternalCreateDirectoryTree(IPlatformFile& Ipf, const FString& Direc
 		}
 	}
 
+	// The existence probe below overwrites the platform's last error (errno becomes ENOENT on POSIX), so on failure restore the
+	// code of the mkdir that actually failed: callers read FPlatformMisc::GetLastError after a false return.
 	uint32 ErrorCode = FPlatformMisc::GetLastError();
 	const bool bExists = Ipf.DirectoryExists(*Directory);
 	if (!bExists)

@@ -119,6 +119,10 @@ struct FTextureLODGroup
 	UPROPERTY()
 	uint8 CookPlatformTilingDisabled : 1 = false;
 
+	/** If true, virtual textures sample as transparent black until their root tiles are streamed in. */
+	UPROPERTY()
+	uint8 bVirtualTextureTransparentFallback : 1 = false;
+
 	UPROPERTY()
 	ETextureDownscaleOptions DownscaleOptions = ETextureDownscaleOptions::Default;
 	

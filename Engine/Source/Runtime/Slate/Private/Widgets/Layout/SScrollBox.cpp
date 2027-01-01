@@ -579,7 +579,11 @@ float SScrollBox::GetScrollOffsetOfEnd() const
 
 float SScrollBox::GetViewFraction() const
 {
-	const FGeometry ScrollPanelGeometry = FindChildGeometry(CachedGeometry, ScrollPanel.ToSharedRef());
+	return ComputeViewFraction(FindChildGeometry(CachedGeometry, ScrollPanel.ToSharedRef()));
+}
+
+float SScrollBox::ComputeViewFraction(const FGeometry& ScrollPanelGeometry) const
+{
 	const float ContentSize = GetScrollComponentFromVector(GetScrollPanelContentSize());
 
 	return FMath::Clamp<float>(GetScrollComponentFromVector(CachedGeometry.GetLocalSize()) > 0 ? GetScrollComponentFromVector(ScrollPanelGeometry.Size) / ContentSize : 1, 0.0f, 1.0f);
@@ -587,10 +591,13 @@ float SScrollBox::GetViewFraction() const
 
 float SScrollBox::GetViewOffsetFraction() const
 {
-	const FGeometry ScrollPanelGeometry = FindChildGeometry(CachedGeometry, ScrollPanel.ToSharedRef());
+	return ComputeViewOffsetFraction(GetViewFraction());
+}
+
+float SScrollBox::ComputeViewOffsetFraction(float ViewFraction) const
+{
 	const float ContentSize = GetScrollComponentFromVector(GetScrollPanelContentSize());
 
-	const float ViewFraction = GetViewFraction();
 	return FMath::Clamp( DesiredScrollOffset/ContentSize, 0.f, 1.f - ViewFraction );
 }
 
@@ -913,8 +920,8 @@ void SScrollBox::Tick( const FGeometry& AllottedGeometry, const double InCurrent
 	}
 	
 	// If this scroll box has no size, do not compute a view fraction because it will be wrong and causes pop in when the size is available
-	const float ViewFraction = GetViewFraction();
-	const float TargetViewOffset = GetViewOffsetFraction();
+	const float ViewFraction = ComputeViewFraction(ScrollPanelGeometry);
+	const float TargetViewOffset = ComputeViewOffsetFraction(ViewFraction);
 	
 	const float CurrentViewOffset = bAnimateScroll ? FMath::FInterpTo(ScrollBar->DistanceFromTop(), TargetViewOffset, InDeltaTime, ScrollingAnimationInterpolationSpeed) : TargetViewOffset;
 

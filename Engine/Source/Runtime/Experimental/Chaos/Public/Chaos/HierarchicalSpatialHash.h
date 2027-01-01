@@ -443,6 +443,47 @@ public:
 		return FindAllIntersections(FVectorAABB(LookupBounds), [](const int32) { return true; });
 	}
 
+	/** Calls Visitor(Payload) once for each stored entry whose bounds intersect LookupBounds, in no particular order, without allocating. Unlike FindAllIntersections, entries sharing a payload are not merged. */
+	template<typename VisitorType>
+	void ForEachIntersection(const TAABB<T, 3>& InLookupBounds, VisitorType&& Visitor) const
+	{
+		const FVectorAABB LookupBounds(InLookupBounds);
+		for (const typename TMap<int32, T>::ElementType& UsedLod : UsedLods)
+		{
+			const int32 Lod = UsedLod.Key;
+			const TVectorRegisterType<T> CellSize = MakeVectorRegister(UsedLod.Value, UsedLod.Value, UsedLod.Value, UsedLod.Value);
+
+			const TVec3<int32> MinCellIdx = Base::CellIdxForPoint(LookupBounds.GetMin(), CellSize);
+			const TVec3<int32> MaxCellIdx = Base::CellIdxForPoint(LookupBounds.GetMax(), CellSize);
+
+			for (int32 XIdx = MinCellIdx[0]; XIdx <= MaxCellIdx[0]; ++XIdx)
+			{
+				for (int32 YIdx = MinCellIdx[1]; YIdx <= MaxCellIdx[1]; ++YIdx)
+				{
+					for (int32 ZIdx = MinCellIdx[2]; ZIdx <= MaxCellIdx[2]; ++ZIdx)
+					{
+						const FHashIndex Key{ {XIdx, YIdx, ZIdx}, Lod };
+						for (int32 HashIndex = HashMap.First(Key); HashMap.IsValid(HashIndex); HashIndex = HashMap.Next(HashIndex))
+						{
+							if (!HashMap.KeyMatches(HashIndex, Key))
+							{
+								continue;
+							}
+							const FPayloadAndBounds& Value = HashMap.GetValue(HashIndex);
+							const FVectorAABB& PayloadBounds = Bounds[Value.BoundsLookupIdx];
+							// A payload is stored in every cell its bounds overlap; only the cell holding the min corner of the overlap reports it
+							if (PayloadBounds.Intersects(LookupBounds)
+								&& Base::CellIdxForPoint(VectorMax(PayloadBounds.GetMin(), LookupBounds.GetMin()), CellSize) == TVec3<int32>(XIdx, YIdx, ZIdx))
+							{
+								Visitor(Value.Payload);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	TArray<PayloadType> FindAllIntersections(const TVec3<T>& Point) const
 	{
 		TVectorRegisterType<T> PointVec(MakeVectorRegister(Point.X, Point.Y, Point.Z, (T)0));

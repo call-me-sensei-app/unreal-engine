@@ -33,6 +33,7 @@
 #include "Slate/SceneViewport.h"
 #include "Slate/SGameLayerManager.h"
 #include "Framework/Application/SlateApplication.h"
+#include "FastUpdate/SlateInvalidationRoot.h"
 #include "Misc/FrameValue.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(WidgetLayoutLibrary)
@@ -409,6 +410,42 @@ FWidgetDesignTimeInfo UWidgetLayoutLibrary::GetDesignTimeInfo(const UWidget* Wid
 #endif
 
 	return Info;
+}
+
+static bool IsSlateWidgetDrawnByInvalidationRoot(const SWidget& Widget)
+{
+	const FWidgetProxyHandle ProxyHandle = Widget.GetProxyHandle();
+	const FSlateWidgetPersistentState& PaintState = Widget.GetPersistentState();
+
+	// The fast path does not cull, so a widget outside its culling rect is still visible in the root's list.
+	if (!ProxyHandle.IsValid(&Widget) || !ProxyHandle.GetWidgetVisibility(&Widget).IsVisible() || !Widget.HasEverPainted()
+		|| !FSlateRect::DoRectanglesIntersect(PaintState.CullingBounds, PaintState.AllottedGeometry.GetRenderBoundingRect()))
+	{
+		return false;
+	}
+
+	const FSlateInvalidationRoot* InvalidationRoot = ProxyHandle.GetInvalidationRootHandle().GetInvalidationRoot();
+	const SWidget* Root = InvalidationRoot ? InvalidationRoot->GetInvalidationRootWidget() : nullptr;
+	if (!Root)
+	{
+		return false;
+	}
+	if (Root->Advanced_IsWindow())
+	{
+		// A window that is hidden or minimized is not painted, and its list keeps the last state.
+		const SWindow* Window = static_cast<const SWindow*>(Root);
+		return Window->IsVisible() && !Window->IsWindowMinimized();
+	}
+
+	// A nested root, such as a retainer, is a widget in the list of the root around it.
+	// A root in no other root's list, such as a retainer with global invalidation off, is not known to be drawn.
+	return Root->GetProxyHandle().IsValid(Root) && IsSlateWidgetDrawnByInvalidationRoot(*Root);
+}
+
+bool UWidgetLayoutLibrary::IsDrawnByInvalidationRoot(const UWidget* Widget)
+{
+	const TSharedPtr<SWidget> SlateWidget = Widget ? Widget->GetCachedWidget() : nullptr;
+	return SlateWidget && IsSlateWidgetDrawnByInvalidationRoot(*SlateWidget);
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -95,6 +95,7 @@ uint32 SMeshWidget::AddMesh(USlateVectorArtData& InMeshData)
 		NewRenderData.RenderingResourceHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle( *NewRenderData.Brush );
 	}
 	SlateMeshToSlateRenderData(InMeshData, NewRenderData.VertexData, NewRenderData.IndexData);
+	Invalidate(EInvalidateWidgetReason::Paint);
 	return RenderData.Num()-1;
 }
 
@@ -108,7 +109,17 @@ uint32 SMeshWidget::AddMeshWithInstancing(USlateVectorArtData& InMeshData, int32
 
 UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 {
+	if (!ensureMsgf(RenderData.IsValidIndex(MeshId), TEXT("SMeshWidget::ConvertToMID() called with invalid MeshId %u."), MeshId))
+	{
+		return nullptr;
+	}
+
 	FRenderData& MeshRenderData = RenderData[MeshId];
+	if (!MeshRenderData.Brush.IsValid())
+	{
+		// The mesh had no material when it was added (see AddMesh), so there is nothing to convert.
+		return nullptr;
+	}
 	UObject* ResourceObject = MeshRenderData.Brush->GetResourceObject();
 	UMaterialInterface* Material = Cast<UMaterialInterface>(ResourceObject);
 
@@ -118,6 +129,7 @@ UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 		UMaterialInstanceDynamic* NewMID = UMaterialInstanceDynamic::Create(Material, nullptr);
 		MeshRenderData.Brush->SetResourceObject(NewMID);
 		MeshRenderData.RenderingResourceHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*MeshRenderData.Brush);
+		Invalidate(EInvalidateWidgetReason::Paint);
 		return NewMID;
 	}
 	else
@@ -129,6 +141,10 @@ UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 
 void SMeshWidget::ClearRuns(int32 NumRuns)
 {
+	if (RenderRuns.Num() > 0)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
 	RenderRuns.Reset(NumRuns);
 }
 
@@ -138,13 +154,15 @@ void SMeshWidget::EnableInstancing(uint32 MeshId, int32 InitialSize)
 	if (!RenderData[MeshId].PerInstanceBuffer.IsValid())
 	{
 		RenderData[MeshId].PerInstanceBuffer = FModuleManager::Get().GetModuleChecked<ISlateRHIRendererModule>(SlateRHIModuleName).CreateInstanceBuffer(InitialSize);
+		Invalidate(EInvalidateWidgetReason::Paint);
 	}
 }
 
 void SMeshWidget::UpdatePerInstanceBuffer(uint32 MeshId, FSlateInstanceBufferData& Data)
 {
-	EnableInstancing(MeshId, Data.Num() * Data.GetTypeSize());
+	EnableInstancing(MeshId, Data.Num());
 	RenderData[MeshId].PerInstanceBuffer->Update(Data);
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 

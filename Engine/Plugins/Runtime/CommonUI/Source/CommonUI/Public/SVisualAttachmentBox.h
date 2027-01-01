@@ -22,7 +22,7 @@ public:
 	UE_API void SetContentAnchor(FVector2D InContentAnchor);
 
 private:
-	mutable FVector2D InnerDesiredSize;
+	mutable FVector2D InnerDesiredSize = FVector2D::ZeroVector;
 
 	FVector2D ContentAnchor = FVector2D::ZeroVector;
 };

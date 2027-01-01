@@ -646,7 +646,7 @@ TIoStatusOr<FMultiEndpointHttpClientResponse> FMultiEndpointHttpClient::Get(FAns
 	HTTP::FTicketPerf::FSample PerfSample;
 	uint32 StatusCode = 0;
 
-	const uint32 MaxAttempts = Config.MaxRetryCount == -1 ? 3u : static_cast<uint32>(Config.MaxRetryCount);
+	const uint32 MaxAttempts = Config.MaxRetryCount < 0 ? 3u : static_cast<uint32>(Config.MaxRetryCount);
 	for (uint32 Attempt = 0; Attempt <= MaxAttempts; ++Attempt)
 	{
 		Loop.Send(Loop.Request("GET", Url, &Params), [&Body, &Reason, &PerfSample, &StatusCode](const FTicketStatus& Status)
@@ -1299,7 +1299,7 @@ FMultiEndpointHttpClient::FConnection* FMultiEndpointHttpClient::FindConnection(
 
 uint32 FMultiEndpointHttpClient::GetRetryLimitForRequest(const FRequest& Request) const
 {
-	return Config.MaxRetryCount == -1 ? Request.Connection.HostGroup.Hosts().Num() : Config.MaxRetryCount;
+	return Config.MaxRetryCount < 0 ? Request.Connection.HostGroup.Hosts().Num() : Config.MaxRetryCount;
 }
 
 void FMultiEndpointHttpClient::Log(const FMultiEndpointHttpClientResponse& Response, const FRequest& Request) const

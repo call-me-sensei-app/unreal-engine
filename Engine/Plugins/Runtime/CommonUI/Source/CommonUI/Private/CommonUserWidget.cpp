@@ -130,30 +130,36 @@ TArray<FUIActionBindingHandle> UCommonUserWidget::RegisterUIActionsFromMappingCo
 
 void UCommonUserWidget::RemoveUIAction(FUIActionBindingHandle ActionBinding)
 {
-	ActionBinding.Unregister();
+	// Remove from our list first: Unregister() resets the handle's RegistrationId, after which it no longer matches the stored handle
 	RemoveActionBinding(ActionBinding);
+	ActionBinding.Unregister();
 }
 
 void UCommonUserWidget::RemoveAllUIActionBinding()
 {
-	if (UCommonUIActionRouterBase* ActionRouter = UCommonUIActionRouterBase::Get(*this))
+	if (UCommonUIActionRouterBase::Get(*this))
 	{
-		for (FUIActionBindingHandle& ActionBinding : ActionBindings)
+		// Iterate a copy: OnBoundActionsUpdated listeners can change the list or destruct this widget, and NativeDestruct needs it populated
+		const TArray<FUIActionBindingHandle> BindingsToRemove = ActionBindings;
+		for (const FUIActionBindingHandle& ActionBinding : BindingsToRemove)
 		{
-			ActionBinding.Unregister();
-			ActionRouter->RemoveBinding(ActionBinding);
+			RemoveUIAction(ActionBinding);
 		}
 	}
-	ActionBindings.Reset();
+	else
+	{
+		ActionBindings.Reset();
+	}
 }
 
 void UCommonUserWidget::RemoveActionBinding(FUIActionBindingHandle ActionBinding)
 {
-	ActionBindings.Remove(ActionBinding);
+	// Router first: a listener of its OnBoundActionsUpdated broadcast can destruct this widget, and NativeDestruct needs the binding listed
 	if (UCommonUIActionRouterBase* ActionRouter = UCommonUIActionRouterBase::Get(*this))
 	{
 		ActionRouter->RemoveBinding(ActionBinding);
 	}
+	ActionBindings.Remove(ActionBinding);
 }
 
 void UCommonUserWidget::AddActionBinding(FUIActionBindingHandle ActionBinding)

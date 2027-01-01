@@ -179,7 +179,8 @@ public:
 	 * SceneTools.take_screenshot for Editor UI; use SceneTools only for 3D viewport.
 	 * Pass a window ref from Windows("list") to capture a specific window; with no ref
 	 * it captures the active window, falling back to the main editor window when nothing
-	 * is active. A widget partly outside its window is cropped to the part inside it. Fails with an error naming the
+	 * is active. Game viewports in the window are redrawn first, so their debug canvas (showdebug, stat text) is included.
+	 * A widget partly outside its window is cropped to the part inside it. Fails with an error naming the
 	 * reason when there is nothing to capture: rendering is disabled (-nullrhi), an unknown ref, a widget in no visible
 	 * window, or one entirely outside it.
 	 * @param Ref  Slate widget or window ref. Empty = active window, else main window. */

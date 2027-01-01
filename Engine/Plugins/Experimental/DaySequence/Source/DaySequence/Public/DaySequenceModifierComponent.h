@@ -136,6 +136,15 @@ private:
 	TFunction<float(float)> EvaluateImpl;
 };
 
+namespace UE::DaySequence
+{
+	/** Returns one subtractive shape's weight: 1 on and inside the shape, falling linearly to 0 at BlendAmount outside it; BlendAmount <= 0 gives a hard edge. */
+	DAYSEQUENCE_API float ComputeSubtractiveShapeWeight(float SignedDistance, float BlendAmount);
+
+	/** Returns BaseWeight * (1 - max(SubtractiveWeights)), with each input and the result clamped to [0,1]; overlapping subtractive shapes act as their union, like additive shapes. */
+	DAYSEQUENCE_API float ApplySubtractiveWeights(float BaseWeight, TConstArrayView<float> SubtractiveWeights);
+}
+
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnPostReinitializeSubSequences);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnPostEnableModifier);
 
@@ -231,6 +240,7 @@ public:
 	void EmptyVolumeShapeComponents();
 	void AddVolumeShapeComponent(const FComponentReference& InShapeReference);
 	DAYSEQUENCE_API TArray<UShapeComponent*> GetVolumeShapeComponents() const;
+	DAYSEQUENCE_API TArray<UShapeComponent*> GetSubtractiveVolumeShapeComponents() const;
 
 	FOnPostEnableModifier& GetOnPostEnableModifier();
 
@@ -285,6 +295,10 @@ protected:
 	/** When set, the shape components will be used for the modifier volume, otherwise the default Box component will be used. */
 	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category="Day Sequence", meta=(UseComponentPicker, AllowedClasses="/Script/Engine.ShapeComponent", AllowAnyActor))
 	TArray<FComponentReference> VolumeShapeComponents;
+
+	/** Shape components carved out of the volume: fully excluded inside them, fading back in over BlendAmount outside them. */
+	UPROPERTY(BlueprintReadWrite, EditAnywhere, Category="Day Sequence", meta=(UseComponentPicker, AllowedClasses="/Script/Engine.ShapeComponent", AllowAnyActor))
+	TArray<FComponentReference> SubtractiveVolumeShapeComponents;
 
 	/** The actor to use for distance-based volume blend calculations */
 	UPROPERTY(Transient, DuplicateTransient)
@@ -426,7 +440,9 @@ private:
 	void RemoveSubSequenceTrack();
 
 	void UpdateCachedExternalShapes() const;
+	TArray<UShapeComponent*> ResolveCachedShapes(bool bSubtractive) const;
 	mutable TArray<TWeakObjectPtr<UShapeComponent>> CachedExternalShapes;
+	mutable TArray<TWeakObjectPtr<UShapeComponent>> CachedSubtractiveShapes;
 	mutable bool bCachedExternalShapesInvalid = true;
 	
 	/*~ Transient state for active gameplay */

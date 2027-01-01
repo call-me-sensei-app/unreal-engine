@@ -605,7 +605,7 @@ public:
 	virtual TRefCountPtr<FRHIShader> CreateShader(int32 Index, bool bRequired = true) override;
 	virtual void Teardown() override;
 
-	void OnShaderPreloadFinished(int32 ShaderIndex, const IMemoryReadStreamRef& PreloadData);
+	void OnShaderPreloadFinished(int32 ShaderIndex, IMemoryReadStreamRef PreloadData);
 
 protected:
 	FShaderCodeArchive(EShaderPlatform InPlatform, const FString& InLibraryDir, const FString& InLibraryName);

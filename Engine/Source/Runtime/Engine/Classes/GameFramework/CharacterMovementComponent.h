@@ -3286,8 +3286,12 @@ class FNetworkPredictionData_Server_Character : public FNetworkPredictionData_Se
 {
 public:
 
+	using Super = FNetworkPredictionData_Server;
+
 	ENGINE_API FNetworkPredictionData_Server_Character(const UCharacterMovementComponent& ServerMovement);
 	ENGINE_API virtual ~FNetworkPredictionData_Server_Character();
+
+	ENGINE_API virtual void AddStructReferencedObjects(FReferenceCollector& Collector) const override;
 
 	FClientAdjustment PendingAdjustment;
 

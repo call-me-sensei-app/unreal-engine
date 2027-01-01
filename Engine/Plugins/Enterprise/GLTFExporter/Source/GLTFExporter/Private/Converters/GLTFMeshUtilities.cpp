@@ -9,6 +9,7 @@
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
 #include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkeletalMeshModel.h"
 #include "StaticMeshCompiler.h"
 #include "SkinnedAssetCompiler.h"
 #include "LandscapeComponent.h"
@@ -201,6 +202,38 @@ FGLTFIndexArray FGLTFMeshUtilities::GetSectionIndices(const FSkeletalMeshLODRend
 	}
 
 	return SectionIndices;
+}
+
+bool FGLTFMeshUtilities::HasSectionWithMissingMaterialSlot(const USkeletalMesh* SkeletalMesh, int32 LODIndex)
+{
+#if WITH_EDITOR
+	const FSkeletalMeshModel* ImportedModel = SkeletalMesh->GetImportedModel();
+	const FSkeletalMeshLODInfo* LODInfo = SkeletalMesh->GetLODInfo(LODIndex);
+	if (ImportedModel == nullptr || LODInfo == nullptr || !ImportedModel->LODModels.IsValidIndex(LODIndex))
+	{
+		return false;
+	}
+
+	const TArray<FSkeletalMaterial>& Materials = SkeletalMesh->GetMaterials();
+	const TArray<FSkelMeshSection>& Sections = ImportedModel->LODModels[LODIndex].Sections;
+
+	for (int32 SectionIndex = 0; SectionIndex < Sections.Num(); ++SectionIndex)
+	{
+		// Same material slot as the one FMeshMergeHelpers::RetrieveMesh reads (without a bounds check)
+		int32 MaterialIndex = Sections[SectionIndex].MaterialIndex;
+		if (LODInfo->LODMaterialMap.IsValidIndex(SectionIndex) && LODInfo->LODMaterialMap[SectionIndex] != INDEX_NONE)
+		{
+			MaterialIndex = FMath::Clamp<int32>(LODInfo->LODMaterialMap[SectionIndex], 0, Materials.Num() - 1);
+		}
+
+		if (!Materials.IsValidIndex(MaterialIndex))
+		{
+			return true;
+		}
+	}
+#endif
+
+	return false;
 }
 
 int32 FGLTFMeshUtilities::GetLOD(const UStaticMesh* StaticMesh, const UStaticMeshComponent* StaticMeshComponent, int32 DefaultLOD)

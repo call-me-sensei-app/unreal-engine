@@ -180,7 +180,12 @@ FMargin SSafeZone::GetSafeMargin(float InLayoutScale) const
 
 void SSafeZone::SetSafeAreaScale(FMargin InSafeAreaScale)
 {
+	if (SafeAreaScale == InSafeAreaScale)
+	{
+		return;
+	}
 	SafeAreaScale = InSafeAreaScale;
+	Invalidate(EInvalidateWidgetReason::Layout);
 }
 
 FMargin SSafeZone::ComputeScaledSafeMargin(float Scale) const

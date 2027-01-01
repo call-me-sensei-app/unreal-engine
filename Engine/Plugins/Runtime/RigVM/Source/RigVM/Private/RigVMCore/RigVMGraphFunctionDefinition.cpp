@@ -203,12 +203,14 @@ bool FRigVMGraphFunctionArgument::IsValid() const
 
 bool FRigVMGraphFunctionArgument::IsCPPTypeObjectValid() const
 {
-	if(!CPPTypeObject.IsValid())
+#if WITH_EDITORONLY_DATA
+	if (!CPPTypeObject.IsValid())
 	{
 		// this is potentially a user defined struct or user defined enum
 		// so we have to try to load it.
 		(void)CPPTypeObject.LoadSynchronous();
 	}
+#endif
 	return CPPTypeObject.IsValid();
 }
 

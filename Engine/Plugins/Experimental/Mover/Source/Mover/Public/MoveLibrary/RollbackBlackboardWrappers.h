@@ -68,6 +68,18 @@ public:
 		return Blackboard->TryGet_External(ObjName, OutFoundValue);
 	}
 
+	/** As TryGet, and also reports when the value was written. */
+	template<typename EntryT>
+	bool TryGet(FName ObjName, EntryT& OutFoundValue, URollbackBlackboard::FEntryWriteTime& OutWriteTime) const
+	{
+		if (Blackboard == nullptr)
+		{
+			return false;
+		}
+
+		return Blackboard->TryGet_External(ObjName, OutFoundValue, &OutWriteTime);
+	}
+
 	template<typename EntryT>
 	const EntryT* TryGetRef(FName ObjName) const
 	{
@@ -187,6 +199,25 @@ public:
 		else
 		{
 			return Blackboard->TryGet_Internal(ObjName, OutFoundValue);
+		}
+	}
+
+	/** As TryGet, and also reports when the value was written. */
+	template<typename EntryT>
+	bool TryGet(FName ObjName, EntryT& OutFoundValue, URollbackBlackboard::FEntryWriteTime& OutWriteTime) const
+	{
+		if (Blackboard == nullptr)
+		{
+			return false;
+		}
+
+		if (bInPredictiveMode)
+		{
+			return Blackboard->TryGet_Predictive(ObjName, OutFoundValue, &OutWriteTime);
+		}
+		else
+		{
+			return Blackboard->TryGet_Internal(ObjName, OutFoundValue, &OutWriteTime);
 		}
 	}
 

@@ -503,6 +503,9 @@ void UCommonTabListWidgetBase::HandleTabButtonSelected(UCommonButtonBase* Select
 			}
 
 			OnTabSelected.Broadcast(TabPair.Key);
+
+			// Each tab button is unique. Stop iterating, as listeners may register/remove tabs and invalidate the iteration.
+			break;
 		}
 	}
 }

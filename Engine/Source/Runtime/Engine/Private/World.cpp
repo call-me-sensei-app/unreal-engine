@@ -6202,15 +6202,17 @@ bool UWorld::EndPlay(EEndPlayReason::Type EndPlayReason)
 		BeginTearingDown();
 	}
 
+	for (FActorIterator ActorIt(this); ActorIt; ++ActorIt)
+	{
+		ActorIt->RouteEndPlay(EndPlayReason);
+	}
+
+	// End play is routed above even if the world never began play (e.g. a client that hasn't received begin play),
+	// so initialized components are uninitialized neatly instead of by garbage collection.
 	if (!HasBegunPlay())
 	{
 		// Ignore requests on worlds that did not fully start play, such as test worlds with no game mode
 		return false;
-	}
-
-	for (FActorIterator ActorIt(this); ActorIt; ++ActorIt)
-	{
-		ActorIt->RouteEndPlay(EndPlayReason);
 	}
 
 	SubsystemCollection.ForEachSubsystem([this](UWorldSubsystem* WorldSubsystem)
@@ -8456,6 +8458,20 @@ void FSeamlessTravelHandler::CancelTravel()
 	}
 }
 
+void FSeamlessTravelHandler::CancelTravelForTeardown()
+{
+	// With no transition map configured, StartTravel creates the transition world itself. That world is already
+	// initialized, so it has to be cleaned up before it can be collected. CleanupWorld is enough: the world has no
+	// streaming levels to flush. Clean it up while the handler still holds and roots it; CancelTravel then releases it.
+	if (LoadedPackage == nullptr && LoadedWorld != nullptr && LoadedWorld->IsInitialized())
+	{
+		LoadedWorld->BeginTearingDown();
+		LoadedWorld->CleanupWorld();
+	}
+
+	CancelTravel();
+}
+
 void FSeamlessTravelHandler::SetPauseAtMidpoint(bool bNowPaused)
 {
 	if (!bTransitionInProgress)
@@ -10136,7 +10152,12 @@ void UWorld::ShaderPlatformChanged(EShaderPlatform InShaderPlatform, bool bShowS
 			}
 
 			SlowTask.EnterProgressFrame(10.0f);
+#if WITH_EDITOR
+			// Components that only need new render state stay registered and keep their physics.
+			FGlobalComponentReregisterContext RecreateComponents(FGlobalComponentReregisterContext::ESceneRecreate::Tag);
+#else
 			FGlobalComponentReregisterContext RecreateComponents;
+#endif
 			// Finish any deferred / async render cleanup work.
 			GetRendererModule().PerFrameCleanupIfSkipRenderer();
 			FlushRenderingCommands();

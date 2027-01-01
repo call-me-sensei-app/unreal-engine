@@ -338,6 +338,9 @@ int32 FMemCache::Drop(uint32 Size)
 
 ////////////////////////////////////////////////////////////////////////////////
 static const uint32 SIZE_BITS = 25;
+static const uint32 OFFSET_BITS = 23;
+// An entry's offset is relative to its phrase, so a phrase can hold at most this many bytes
+static const int32 MAX_PHRASE_DATA_SIZE = 1 << OFFSET_BITS;
 static const uint32 MARKER_MAX = 0x3fffffff;
 static const uint32	HASH_CHECKSUM_SIZE = 64;
 
@@ -346,7 +349,7 @@ using EntryHash = uint32;
 struct FDataEntry
 {
 	uint64		Key;
-	uint64		Offset : 23;
+	uint64		Offset : OFFSET_BITS;
 	uint64		Size : SIZE_BITS;
 	uint64		EntryCount : 16;
 };
@@ -1603,6 +1606,10 @@ uint32 FCache::Flush()
 uint32 FCache::WriteMemToDisk(int32 Allowance)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(IasCache::Flush_MemCache);
+
+	// A governor can grant more than a phrase can address, for example all pending bytes or MAX_int32 when ungoverned.
+	// Entries added at the phrase end (evictions, journal padding) also need an offset below the limit.
+	Allowance = FMath::Min(Allowance, MAX_PHRASE_DATA_SIZE - 1);
 
 	bool bEof = false;
 	if (int64 UntilWrap = DiskCache.RemainingUntilWrap(); UntilWrap <= int64(Allowance))

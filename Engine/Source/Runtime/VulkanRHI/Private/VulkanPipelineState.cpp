@@ -16,8 +16,21 @@
 #include "VulkanBindlessDescriptorManager.h"
 #include "RHICoreShader.h"
 #include "RHIUniformBufferUtilities.h"
+#include "ShaderCore.h"
 #include "GlobalRenderResources.h"  // For GBlackTexture
 
+
+// Parallel (non-immediate) translate contexts normally share the device-wide descriptor set cache, which is protected
+// by a lock. Setting this to 0 routes them to the per-context descriptor pools instead (descriptors rewritten on every
+// draw: slower, but a useful diagnostic to isolate the shared cache).
+static int32 GDSetCacheParallelContexts = 1;
+static FAutoConsoleVariableRef CVarDSetCacheParallelContexts(
+	TEXT("r.Vulkan.DSetCacheParallelContexts"),
+	GDSetCacheParallelContexts,
+	TEXT("1: parallel translate contexts use the shared (locked) descriptor set cache (default)\n")
+	TEXT("0: parallel translate contexts use per-context descriptor pools (diagnostic, slower)"),
+	ECVF_RenderThreadSafe
+);
 
 #if UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
 static TAutoConsoleVariable<int32> GAlwaysWriteDS(
@@ -300,7 +313,7 @@ bool FVulkanComputePipelineDescriptorState::InternalUpdateDescriptorSets(FVulkan
 		if (ComputePipeline && ComputePipeline->GetComputeShader()->HasSpecializationConstants())
 		{
 			check(ComputePipeline->GetSpecializationConstants().Num());
-			const uint32 SpecializationHash = GetTypeHash(ComputePipeline->GetSpecializationConstants());
+			const uint32 SpecializationHash = FSpecializationConstantData::HashValues(ComputePipeline->GetSpecializationConstants());
 			SetDefaultDescriptorsForMissingBuffers(DSWriter[ShaderStage::Compute], ComputePipeline->GetComputeShader(), SpecializationHash);
 		}
 
@@ -426,7 +439,7 @@ TArray<uint32> FVulkanComputePipelineDescriptorState::GetExcludedResources(uint3
 	FRHIShader* RHIShader = ComputePipeline->GetComputeShader();
 	if (RHIShader && RHIShader->HasSpecializationConstants())
 	{
-		const uint32 SpecializationHash = GetTypeHash(ComputePipeline->GetSpecializationConstants());
+		const uint32 SpecializationHash = FSpecializationConstantData::HashValues(ComputePipeline->GetSpecializationConstants());
 
 		for (auto& Pair : RHIShader->GetSpecializationExclusions())
 		{
@@ -545,7 +558,7 @@ bool FVulkanGraphicsPipelineDescriptorState::InternalUpdateDescriptorSets(FVulka
 		}
 	}
 
-	if (UseVulkanDescriptorCache() && !HasVolatileResources())
+	if (UseVulkanDescriptorCache() && !HasVolatileResources() && (GDSetCacheParallelContexts || Context.IsImmediate()))
 	{
 		if (bIsResourcesDirty)
 		{
@@ -592,7 +605,7 @@ bool FVulkanGraphicsPipelineDescriptorState::InternalUpdateDescriptorSets(FVulka
 				FRHIShader* Shader = GfxPipeline->GetShader(GetFrequencyForGfxStage((ShaderStage::EStage)Stage));
 				if (Shader && Shader->HasSpecializationConstants())
 				{
-					const uint32 SpecializationHash = GetTypeHash(GfxPipeline->SpecializationConstants[Stage]);
+					const uint32 SpecializationHash = FSpecializationConstantData::HashValues(GfxPipeline->SpecializationConstants[Stage]);
 					SetDefaultDescriptorsForMissingBuffers(DSWriter[Stage], Shader, SpecializationHash);
 				}
 			}
@@ -775,7 +788,7 @@ TArray<uint32> FVulkanGraphicsPipelineDescriptorState::GetExcludedResources(uint
 	FRHIShader* RHIShader = GfxPipeline->GetShader(GetFrequencyForGfxStage((ShaderStage::EStage)SetIndex));
 	if (RHIShader && RHIShader->HasSpecializationConstants())
 	{
-		const uint32 SpecializationHash = GetTypeHash(GfxPipeline->SpecializationConstants[SetIndex]);
+		const uint32 SpecializationHash = FSpecializationConstantData::HashValues(GfxPipeline->SpecializationConstants[SetIndex]);
 
 		for (auto& Pair : RHIShader->GetSpecializationExclusions())
 		{

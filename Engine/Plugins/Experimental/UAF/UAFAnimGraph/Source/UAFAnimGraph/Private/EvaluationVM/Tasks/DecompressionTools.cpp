@@ -642,9 +642,7 @@ void FDecompressionTools::GetBonePose(
 	const bool bTreatAnimAsAdditive = (AnimSequence->IsValidAdditive() && !bForceUseRawData); // Raw data is never additive
 	const bool bApplyForceRootLock =
 		!bSuppressForceRootLock &&
-#if WITH_EDITOR
 		!ExtractionContext.bIgnoreRootLock &&
-#endif
 		AnimSequence->bForceRootLock;
 	const FRootMotionReset RootMotionReset(AnimSequence->bEnableRootMotion, AnimSequence->RootMotionRootLock, bApplyForceRootLock, AnimSequence->ExtractRootTrackTransform(FAnimExtractContext(0.0), /*&RequiredBones*/nullptr), bTreatAnimAsAdditive);
 

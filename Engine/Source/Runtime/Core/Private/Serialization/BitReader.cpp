@@ -232,6 +232,74 @@ void FBitReader::ResetData(FBitReader& Src, int64 CountBits, int64 CountBitsWith
 	Src.SerializeBits(Buffer.GetData(), CountBits);
 }
 
+void FBitReader::ResetData(const uint8* Src, int64 CountBits)
+{
+	const int64 NumBytes = (CountBits + 7) >> 3;
+
+	checkSlow(Src == nullptr || (UPTRINT)(Src + NumBytes) <= (UPTRINT)Buffer.GetData() || (UPTRINT)Src >= (UPTRINT)(Buffer.GetData() + Buffer.Max()));
+
+	Num = CountBits;
+	Pos = 0;
+	ClearError();
+
+	Buffer.Reset(NumBytes);
+	Buffer.AddUninitialized(NumBytes);
+
+	if (Src != nullptr)
+	{
+		FMemory::Memcpy(Buffer.GetData(), Src, NumBytes);
+
+		if (Num & 7)
+		{
+			Buffer[Num >> 3] &= GMask[Num & 7];
+		}
+	}
+}
+
+void FBitReader::DiscardReadBits()
+{
+	if (Pos == 0)
+	{
+		return;
+	}
+
+	const int64 ReadBits = FMath::Min(Pos, Num);
+	const int64 NewNum = Num - ReadBits;
+	const int64 NewNumBytes = (NewNum + 7) >> 3;
+	const int64 ByteOffset = ReadBits >> 3;
+	const int32 BitOffset = (int32)(ReadBits & 7);
+	uint8* Data = Buffer.GetData();
+
+	if (BitOffset == 0)
+	{
+		if (NewNumBytes > 0)
+		{
+			FMemory::Memmove(Data, Data + ByteOffset, NewNumBytes);
+		}
+	}
+	else
+	{
+		const int64 OldNumBytes = (Num + 7) >> 3;
+
+		for (int64 ByteIdx=0; ByteIdx<NewNumBytes; ByteIdx++)
+		{
+			const int64 SrcIdx = ByteIdx + ByteOffset;
+			const uint8 HighByte = (SrcIdx + 1 < OldNumBytes) ? Data[SrcIdx + 1] : 0;
+
+			Data[ByteIdx] = (uint8)((Data[SrcIdx] >> BitOffset) | (HighByte << (8 - BitOffset)));
+		}
+	}
+
+	if (NewNum & 7)
+	{
+		Data[NewNum >> 3] &= GMask[NewNum & 7];
+	}
+
+	Buffer.SetNum(NewNumBytes, EAllowShrinking::No);
+	Num = NewNum;
+	Pos = 0;
+}
+
 /** This appends data from another BitReader. It checks that this bit reader is byte-aligned so it can just do a TArray::Append instead of a bitcopy.
  *	It is intended to be used by performance minded code that wants to ensure an appBitCpy is avoided.
  */

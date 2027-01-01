@@ -732,7 +732,10 @@ namespace Metasound
 #if WITH_EDITORONLY_DATA
 			// Cache off member metadata so it be can be readded if necessary after the graph is cleared 
 			FMemberIDToMetadataMap CachedMemberMetadata = CacheMemberMetadata(*PresetTemplate, InOutBuilderToTransform);
-#endif // WITH_EDITORONLY_DATA
+			const FInputNodeIDToTemplateNodeIDMap CachedTemplateNodeIDs = CacheInputTemplateNodeIDs(InOutBuilderToTransform);
+#else // !WITH_EDITORONLY_DATA
+			const FInputNodeIDToTemplateNodeIDMap CachedTemplateNodeIDs{};
+#endif // !WITH_EDITORONLY_DATA
 
 			FGuid PresetNodeID;
 			InOutBuilderToTransform.IterateNodesByClassType([&](const FMetasoundFrontendClass&, const FMetasoundFrontendNode& Node)
@@ -777,7 +780,7 @@ namespace Metasound
 #endif // WITH_EDITOR
 
 			// Connect parent graph to referenced graph
-			AddAndConnectInputs(*PresetTemplate, ClassInputs, InOutBuilderToTransform, PresetNodeID);
+			AddAndConnectInputs(*PresetTemplate, ClassInputs, CachedTemplateNodeIDs, InOutBuilderToTransform, PresetNodeID);
 			AddAndConnectOutputs(ClassOutputs, InOutBuilderToTransform, PresetNodeID);
 
 #if WITH_EDITORONLY_DATA
@@ -871,15 +874,30 @@ namespace Metasound
 
 			return CachedMemberMetadata;
 		}
+
+		FRebuildPresetRootGraph::FInputNodeIDToTemplateNodeIDMap FRebuildPresetRootGraph::CacheInputTemplateNodeIDs(FMetaSoundFrontendDocumentBuilder& InOutBuilderToTransform) const
+		{
+			FInputNodeIDToTemplateNodeIDMap CachedTemplateNodeIDs;
+			for (const FMetasoundFrontendClassInput& ClassInput : InOutBuilderToTransform.GetConstDocumentChecked().RootGraph.GetDefaultInterface().Inputs)
+			{
+				const TArray<const FMetasoundFrontendNode*> TemplateNodes = InOutBuilderToTransform.GetGraphInputTemplateNodes(ClassInput.Name);
+				if (!TemplateNodes.IsEmpty())
+				{
+					CachedTemplateNodeIDs.Add(ClassInput.NodeID, TemplateNodes[0]->GetID());
+				}
+			}
+			return CachedTemplateNodeIDs;
+		}
 #endif // WITH_EDITORONLY_DATA
 
-		void FRebuildPresetRootGraph::AddAndConnectInputs(const FMetaSoundFrontendPresetTemplate& PresetTemplate, const TArray<FMetasoundFrontendClassInput>& InClassInputs, FMetaSoundFrontendDocumentBuilder& InOutBuilderToTransform, const FGuid& InReferencedNodeID) const
+		void FRebuildPresetRootGraph::AddAndConnectInputs(const FMetaSoundFrontendPresetTemplate& PresetTemplate, const TArray<FMetasoundFrontendClassInput>& InClassInputs, const FInputNodeIDToTemplateNodeIDMap& InCachedTemplateNodeIDs, FMetaSoundFrontendDocumentBuilder& InOutBuilderToTransform, const FGuid& InReferencedNodeID) const
 		{
 			TArray<const FMetasoundFrontendVertex*> ReferencedNodeInputVertices;
 
 #if WITH_EDITORONLY_DATA
 			// Input template node IDs with associated connected vertex (from ReferencedNodeInputVertices)
 			TMap<const FMetasoundFrontendVertex*, const FGuid> InputTemplateNodeIDs;
+			TSet<FGuid> ReusedTemplateNodeIDs;
 #endif // WITH_EDITORONLY_DATA
 
 			for (const FMetasoundFrontendClassInput& ClassInput : InClassInputs)
@@ -916,7 +934,17 @@ namespace Metasound
 				check(InputTemplate);
 
 				FNodeTemplateGenerateInterfaceParams Params{ { }, { DataType } };
-				const FMetasoundFrontendNode* TemplateNode = InOutBuilderToTransform.AddNodeByTemplate(*InputTemplate, MoveTemp(Params));
+				FGuid TemplateNodeID = FGuid::NewGuid();
+				bool bIsAlreadyReused = false;
+				if (const FGuid* CachedTemplateNodeID = InCachedTemplateNodeIDs.Find(ClassInput.NodeID))
+				{
+					ReusedTemplateNodeIDs.Add(*CachedTemplateNodeID, &bIsAlreadyReused);
+					if (!bIsAlreadyReused)
+					{
+						TemplateNodeID = *CachedTemplateNodeID;
+					}
+				}
+				const FMetasoundFrontendNode* TemplateNode = InOutBuilderToTransform.AddNodeByTemplate(*InputTemplate, MoveTemp(Params), TemplateNodeID);
 
 				check(TemplateNode);
 				InputTemplateNodeIDs.Add(ReferencedNodeInputVertex, TemplateNode->GetID());

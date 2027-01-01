@@ -67,10 +67,27 @@ void SWorldWidgetScreenLayer::AddComponent(USceneComponent* Component, TSharedRe
 {
 	if ( Component )
 	{
+		// Destroying the previous container or widget of this component can run game code (e.g. NativeDestruct) that adds or removes
+		// components, which changes ComponentMap and invalidates Entry. Keep them alive until Entry is no longer used.
+		TSharedPtr<SWidget> PreviousContainerWidget;
+		TSharedPtr<SWidget> PreviousWidget;
+
 		FComponentEntry& Entry = ComponentMap.FindOrAdd(FObjectKey(Component));
+
+		// If this component was already added, remove its previous container from the canvas,
+		// otherwise the old slot would be orphaned and never updated or removed.
+		if (Entry.ContainerWidget.IsValid())
+		{
+			RemoveEntryFromCanvas(Entry);
+			PreviousContainerWidget = MoveTemp(Entry.ContainerWidget);
+			Entry.Slot = nullptr;
+		}
+		PreviousWidget = MoveTemp(Entry.Widget);
+
 		Entry.Component = Component;
 		Entry.WidgetComponent = Cast<UWidgetComponent>(Component);
 		Entry.Widget = Widget;
+		Entry.bRemoving = false;
 
 		Canvas->AddSlot()
 		.Expose(Entry.Slot)
@@ -80,6 +97,9 @@ void SWorldWidgetScreenLayer::AddComponent(USceneComponent* Component, TSharedRe
 				Widget
 			]
 		];
+
+		// Entry must not be used after this point. The previous widgets are released when this scope ends;
+		// a removal of this component requested by their destruction then removes the new entry, as the component asked.
 	}
 }
 

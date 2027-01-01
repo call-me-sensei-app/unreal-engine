@@ -154,14 +154,14 @@ public:
 	static UMG_API FEventReply UnlockMouse( UPARAM( ref ) FEventReply& Reply );
 
 	/**  */
-	UFUNCTION(BlueprintPure, meta= (HidePin="CapturingWidget", DefaultToSelf="CapturingWidget"), Category="Widget|Event Reply")
+	UFUNCTION(BlueprintPure, Category="Widget|Event Reply")
 	static UMG_API FEventReply SetUserFocus(UPARAM(ref) FEventReply& Reply, UWidget* FocusWidget, bool bInAllUsers = false);
 
 	UFUNCTION(BlueprintPure, meta = (DeprecatedFunction, DeprecationMessage = "Use SetUserFocus() instead"), Category = "Widget|Event Reply")
 	static UMG_API FEventReply CaptureJoystick(UPARAM(ref) FEventReply& Reply, UWidget* CapturingWidget, bool bInAllJoysticks = false);
 
 	/**  */
-	UFUNCTION(BlueprintPure, meta = (HidePin = "CapturingWidget", DefaultToSelf = "CapturingWidget"), Category = "Widget|Event Reply")
+	UFUNCTION(BlueprintPure, Category = "Widget|Event Reply")
 	static UMG_API FEventReply ClearUserFocus(UPARAM(ref) FEventReply& Reply, bool bInAllUsers = false);
 
 	UFUNCTION(BlueprintPure, meta = (DeprecatedFunction, DeprecationMessage = "Use ClearUserFocus() instead"), Category = "Widget|Event Reply")
@@ -235,7 +235,7 @@ public:
 	static UMG_API FSlateBrush MakeBrushFromTexture(UTexture2D* Texture, int32 Width = 0, int32 Height = 0);
 
 	/**
-	 * Creates a Slate Brush from a Material.  Materials don't have an implicit size, so providing a widget and height
+	 * Creates a Slate Brush from a Material.  Materials don't have an implicit size, so providing a width and height
 	 * is required to hint slate with how large the image wants to be by default.
 	 *
 	 * @return A new slate brush using the material.
@@ -310,7 +310,7 @@ public:
 	* @param FoundWidgets Output array of widgets that implement the specified interface.
 	* @param TopLevelOnly Only the widgets that are direct children of the viewport will be returned.
 	*/
-	UFUNCTION(BlueprintCallable, BlueprintCosmetic, Category="Widget", meta = (WorldContext = "WorldContextObject", DeterminesOutputType = "WidgetClass", DynamicOutputParam = "FoundWidgets"))
+	UFUNCTION(BlueprintCallable, BlueprintCosmetic, Category="Widget", meta = (WorldContext = "WorldContextObject"))
 	static UMG_API void GetAllWidgetsWithInterface(const UObject* WorldContextObject, TArray<UUserWidget*>& FoundWidgets, TSubclassOf<UInterface> Interface, bool TopLevelOnly);
 
 	UFUNCTION(BlueprintPure, Category="Widget", meta = (CompactNodeTitle = "->", BlueprintAutocast))

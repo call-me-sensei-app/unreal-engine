@@ -143,14 +143,18 @@ void UComboBoxKey::SetSelectedOption(FName Option)
 {
 	if (SelectedOption != Option)
 	{
-		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedOption);
 		if (MyComboBox)
 		{
-			MyComboBox->SetSelectedItem(Option);
+			// HandleSelectionChanged updates SelectedOption and broadcasts the field change.
+			// Keep the combo box alive: a listener can release our Slate widget while the selection callback runs.
+			const TSharedRef<SComboBox<FName>> ComboBox = MyComboBox.ToSharedRef();
+			ComboBox->SetSelectedItem(Option);
 		}
 		else
 		{
+			// Broadcast after the value is assigned, so listeners reading GetSelectedOption() see the new value.
 			SelectedOption = Option;
+			BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedOption);
 		}
 	}
 }

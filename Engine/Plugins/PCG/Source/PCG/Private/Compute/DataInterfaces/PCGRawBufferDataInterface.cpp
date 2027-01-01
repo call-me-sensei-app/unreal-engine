@@ -285,8 +285,7 @@ FPCGRawBufferDataProviderProxy::FPCGRawBufferDataProviderProxy(const FParams& In
 	, DataProviderWeakPtr(InParams.DataProviderWeakPtr)
 	, AsyncReadbackCallback_RenderThread(InParams.AsyncReadbackCallback_RenderThread)
 {
-	// Ensure we will create at least a minimal valid resource (4 bytes).
-	SizeBytes = FMath::Max(4, InParams.SizeBytes);
+	SizeBytes = FMath::Max(0, InParams.SizeBytes);
 
 	if (InParams.DataToUpload)
 	{
@@ -307,7 +306,10 @@ bool FPCGRawBufferDataProviderProxy::IsValid(FValidationData const& InValidation
 
 void FPCGRawBufferDataProviderProxy::AllocateResources(FRDGBuilder& GraphBuilder, FAllocationData const& InAllocationData)
 {
-	FRDGBufferDesc Desc = FRDGBufferDesc::CreateByteAddressDesc(SizeBytes);
+	// A buffer has to exist to be bound, even when it has no elements.
+	const int32 AllocatedSizeBytes = FMath::Max(4, SizeBytes);
+
+	FRDGBufferDesc Desc = FRDGBufferDesc::CreateByteAddressDesc(AllocatedSizeBytes);
 
 	if (ExportMode != EPCGExportMode::NoExport)
 	{
@@ -324,10 +326,11 @@ void FPCGRawBufferDataProviderProxy::AllocateResources(FRDGBuilder& GraphBuilder
 		TRACE_CPUPROFILER_EVENT_SCOPE(FPCGRawBufferDataProviderProxy::AllocateResources::UploadData);
 		GraphBuilder.QueueBufferUpload(Data, MakeConstArrayView(DataToUpload));
 	}
-	else if (bZeroInitialize)
+	else if (bZeroInitialize || SizeBytes == 0)
 	{
+		// A buffer with no elements is zeroed too, so a kernel that reads it anyway gets a defined value.
 		TRACE_CPUPROFILER_EVENT_SCOPE(FPCGRawBufferDataProviderProxy::AllocateResources::UploadZeroes);
-		DataToUpload.SetNumZeroed(SizeBytes / sizeof(uint32));
+		DataToUpload.SetNumZeroed(AllocatedSizeBytes / sizeof(uint32));
 		GraphBuilder.QueueBufferUpload(Data, MakeConstArrayView(DataToUpload));
 	}
 #if !UE_BUILD_SHIPPING

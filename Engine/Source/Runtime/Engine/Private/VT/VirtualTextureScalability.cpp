@@ -78,6 +78,14 @@ namespace VirtualTextureScalability
 		ECVF_RenderThreadSafe | ECVF_Scalability
 	);
 
+	static TAutoConsoleVariable<float> CVarVTUpdateWindowMs(
+		TEXT("r.VT.UpdateWindowMs"),
+		2.0f,
+		TEXT("Time in milliseconds that the virtual texture update task may use each frame for gathering and producing pages.\n")
+		TEXT("The task adapts inside it to the time the render thread leaves before it needs the result. 0 disables the limit."),
+		ECVF_RenderThreadSafe | ECVF_Scalability
+	);
+
 	static TAutoConsoleVariable<float> CVarVTMaxSubmitTimePerFrame(
 		TEXT("r.VT.MaxSubmitTimePerFrame"),
 		0,
@@ -211,6 +219,13 @@ namespace VirtualTextureScalability
 
 	int32 GetMaxUploadsPerFrameForStreamingVT()
 	{
+		// The update window bounds the streaming work, so the count limit only applies without one (r.VT.UpdateWindowMs 0).
+		// This also ends the shared limit of a streaming budget of 0: generated pages keep their own count budget.
+		if (GetUpdateWindowTime() > 0.0f)
+		{
+			return MAX_int32;
+		}
+
 		int32 Budget = CVarVTMaxUploadsPerFrameStreaming.GetValueOnAnyThread();
 #if WITH_EDITOR
 		// Vary setting in editor because we rely on reactive updates while editing.
@@ -221,6 +236,12 @@ namespace VirtualTextureScalability
 
 	int32 GetMaxPagesProducedPerFrame()
 	{
+		// The update window bounds the produced pages, so the count limit only applies without one (r.VT.UpdateWindowMs 0).
+		if (GetUpdateWindowTime() > 0.0f)
+		{
+			return MAX_int32;
+		}
+
 #if WITH_EDITOR
 		// Vary setting in editor because we rely on reactive updates while editing.
 		return GIsEditor ? CVarMaxPagesProducedPerFrameInEditor.GetValueOnAnyThread() : CVarMaxPagesProducedPerFrame.GetValueOnAnyThread();
@@ -248,6 +269,11 @@ namespace VirtualTextureScalability
 		}
 #endif
 		return CVarVTMaxGatherTimePerFrame.GetValueOnAnyThread() * 0.001f;
+	}
+
+	float GetUpdateWindowTime()
+	{
+		return FMath::Max(0.0f, CVarVTUpdateWindowMs.GetValueOnAnyThread()) * 0.001f;
 	}
 
 	float GetMaxSubmitTimePerFrame()

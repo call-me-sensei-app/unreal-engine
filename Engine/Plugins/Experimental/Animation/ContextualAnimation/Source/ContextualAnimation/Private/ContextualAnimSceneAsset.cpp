@@ -46,8 +46,7 @@ static void ExtractPoseIgnoringForceRootLock(UAnimSequenceBase* AnimSequenceBase
 
 	if (AnimSequence)
 	{
-		TGuardValue<bool> ForceRootLockGuard(AnimSequence->bForceRootLock, false);
-		UContextualAnimUtilities::ExtractComponentSpacePose(AnimSequenceBase, BoneContainer, Time, bExtractRootMotion, OutPose);
+		UContextualAnimUtilities::ExtractComponentSpacePose(AnimSequenceBase, BoneContainer, Time, bExtractRootMotion, OutPose, /*bIgnoreForceRootLock*/ true);
 	}
 }
 

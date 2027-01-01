@@ -567,6 +567,14 @@ void FVulkanDynamicRHI::RHISubmitCommandLists(FRHISubmitCommandListsArgs&& Args)
 	for (IRHIPlatformCommandList* CommandList : Args.CommandLists)
 	{
 		FVulkanPlatformCommandList* PlatformCmdList = ResourceCast(CommandList);
+		for (const FVulkanPayload* Payload : *PlatformCmdList)
+		{
+			// Wrap-around safe max; consumed by RHIEndFrame() on this same pipe.
+			if ((int32)(Payload->FrameNumber - LastSubmittedFrameNumber) > 0)
+			{
+				LastSubmittedFrameNumber = Payload->FrameNumber;
+			}
+		}
 		PendingPayloadsForSubmission.Enqueue(PlatformCmdList);
 	}
 

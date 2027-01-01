@@ -69,7 +69,14 @@ void UWorldPartitionRuntimeCell::PostDuplicate(bool bDuplicateForPIE)
 
 		for (auto& [ActorName, Actor] : UnsavedActorsContainer->Actors)
 		{
-			Actor->Rename(nullptr, UnsavedActorsContainer);
+			if (IsValid(Actor))
+			{
+				Actor->Rename(nullptr, UnsavedActorsContainer);
+			}
+			else
+			{
+				Actor = nullptr;
+			}
 		}
 	}
 }

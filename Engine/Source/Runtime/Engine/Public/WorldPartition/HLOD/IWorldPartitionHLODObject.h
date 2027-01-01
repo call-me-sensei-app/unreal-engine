@@ -31,6 +31,9 @@ public:
 	/** Changes the visibility of the HLOD object */
 	virtual void SetVisibility(bool bIsVisible) = 0;
 
+	/** Returns whether the HLOD object is visible */
+	virtual bool IsVisible() const = 0;
+
 	/** Returns the associated source cell guid of this HLOD object. */
 	virtual const FGuid& GetSourceCellGuid() const = 0;
 

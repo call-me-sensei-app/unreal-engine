@@ -232,12 +232,14 @@ void UComboBoxString::SetSelectedIndex(const int32 Index)
 		// Don't select item if its already selected
 		if (SelectedOption != *CurrentOptionPtr)
 		{
-			BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedOption);
 			SelectedOption = *CurrentOptionPtr;
 
-			if (ComboBoxContent.IsValid())
+			// HandleSelectionChanged broadcasts the field change, called by the Slate combo box when there is one.
+			if (MyComboBox.IsValid())
 			{
-				MyComboBox->SetSelectedItem(CurrentOptionPtr);
+				// Keep the combo box alive: a listener can release our Slate widget while the selection callback runs.
+				const TSharedRef<SComboBox<TSharedPtr<FString>>> ComboBox = MyComboBox.ToSharedRef();
+				ComboBox->SetSelectedItem(CurrentOptionPtr);
 				UpdateOrGenerateWidget(CurrentOptionPtr);
 			}		
 			else
@@ -454,8 +456,14 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 void UComboBoxString::HandleSelectionChanged(TSharedPtr<FString> Item, ESelectInfo::Type SelectionType)
 {
 	CurrentOptionPtr = Item;
-	BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedOption);
 	SelectedOption = CurrentOptionPtr.IsValid() ? CurrentOptionPtr.ToSharedRef().Get() : FString();
+	BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedOption);
+
+	// A field notification listener can select another option; that nested selection has already updated the content and broadcast its own change.
+	if (CurrentOptionPtr != Item)
+	{
+		return;
+	}
 
 	// When the selection changes we always generate another widget to represent the content area of the combobox.
 	if ( ComboBoxContent.IsValid() )

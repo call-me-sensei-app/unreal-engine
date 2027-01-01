@@ -1163,6 +1163,9 @@ void UNavigationSystemV1::PostInitProperties()
 			RegisterNavAreaClass(NavAreaClass);
 		}
 
+		// NavAreaClasses keeps its classes alive, which would prevent a merged library from unloading the modules defining them.
+		FCoreUObjectDelegates::CompiledInUObjectsRemovedDelegate.AddUObject(this, &UNavigationSystemV1::ForgetNavAreaClassesInPackages);
+
 		ApplySupportedAgentsFilter();
 		for (int32 AgentIndex = 0; AgentIndex < SupportedAgents.Num(); ++AgentIndex)
 		{
@@ -3165,6 +3168,41 @@ void UNavigationSystemV1::UnregisterNavAreaClass(UClass* NavAreaClass)
 		{
 			UNavigationSystemBase::OnNavAreaUnregisteredDelegate().Broadcast(*World, NavAreaClass);
 		}
+	}
+}
+
+static bool bForgetNavAreaClassesOfUnloadingModules = true;
+static FAutoConsoleVariableRef CVarRollbackNavigationForgetNavAreaClassesOfUnloadingModules(
+	TEXT("UE.Rollback.Navigation.ForgetNavAreaClassesOfUnloadingModules"), bForgetNavAreaClassesOfUnloadingModules,
+	TEXT("Navigation systems stop holding the nav area classes of modules being unloaded, so those modules can unload."
+		"\nCategory: [Navigation]"),
+	ECVF_Default);
+
+void UNavigationSystemV1::ForgetNavAreaClassesInPackages(TConstArrayView<UPackage*> Packages)
+{
+	if (!bForgetNavAreaClassesOfUnloadingModules)
+	{
+		return;
+	}
+
+	TArray<UClass*> UnloadingNavAreaClasses;
+	for (const UClass* NavAreaClass : NavAreaClasses)
+	{
+		// A Blueprint area lives in its asset package but keeps its native superclass alive.
+		for (const UClass* Class = NavAreaClass; Class; Class = Class->GetSuperClass())
+		{
+			if (Packages.Contains(Class->GetPackage()))
+			{
+				UnloadingNavAreaClasses.Add(const_cast<UClass*>(NavAreaClass));
+				break;
+			}
+		}
+	}
+
+	// Nav data keeps its areas: its polygons rely on the area ids. A registered nav data holds every area class it supports, so its module still cannot unload while that nav data exists.
+	for (UClass* NavAreaClass : UnloadingNavAreaClasses)
+	{
+		NavAreaClasses.Remove(NavAreaClass);
 	}
 }
 
@@ -5700,28 +5738,17 @@ void UNavigationSystemV1::CycleNavigationDataDrawn()
 
 bool UNavigationSystemV1::IsNavigationDirty() const
 {
-	if (!IsThereAnywhereToBuildNavigation())
-	{
-		// Nowhere to build navigation so it can't be dirty.
-		return false;
-	}
-	
+	// Test dirtiness first: IsThereAnywhereToBuildNavigation can walk all actors in the world.
+	bool bIsDirty = false;
 #if !UE_BUILD_SHIPPING
-	if (DefaultDirtyAreasController.HadDirtyAreasReportedWhileAccumulationLocked())
-	{
-		return true;
-	}
+	bIsDirty = DefaultDirtyAreasController.HadDirtyAreasReportedWhileAccumulationLocked();
 #endif // !UE_BUILD_SHIPPING
-
-	for (int32 NavDataIndex=0; NavDataIndex < NavDataSet.Num(); ++NavDataIndex)
+	for (int32 NavDataIndex = 0; !bIsDirty && NavDataIndex < NavDataSet.Num(); ++NavDataIndex)
 	{
-		if (NavDataSet[NavDataIndex] && NavDataSet[NavDataIndex]->NeedsRebuild())
-		{
-			return true;
-		}
+		bIsDirty = NavDataSet[NavDataIndex] && NavDataSet[NavDataIndex]->NeedsRebuild();
 	}
 
-	return false;
+	return bIsDirty && IsThereAnywhereToBuildNavigation();
 }
 
 bool UNavigationSystemV1::CanRebuildDirtyNavigation() const

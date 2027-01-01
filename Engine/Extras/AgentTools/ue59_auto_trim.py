@@ -984,6 +984,128 @@ FEATURE_RULES = {
         "asset_classes": ["/Script/ChaosCloth.ChaosClothingAsset", "/Script/ClothingSystemRuntimeCommon.ClothingAssetCommon"],
     },
 
+    # --- Open-World, Crowd & Stylized World Capabilities (UE 5.9 + UE6 Backports) ---
+    "FAST_GEO_STREAMING": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables FastGeoStreaming plugin (World Partition static geometry outside AActor overhead)",
+        "desc": "FastGeo Streaming — extracts World Partition static world geometry out of AActor/UObject overhead",
+        "modules": ["FastGeoStreaming"],
+        "plugins": ["FastGeoStreaming"],
+        "cpp_patterns": [
+            r'\bUFastGeoWorldSubsystem\b', r'\bFFastGeoContainer\b',
+            r'\bUFastGeoPrimitiveComponent\b', r'\bFFastGeoElementType\b', r'\bFastGeoStreaming\b',
+        ],
+        "ini_patterns": [
+            r'^(?:\+?CVars\s*=\s*)?(?:wp\.Runtime\.FastGeo|FastGeo)\.\w+\s*=\s*(?:True|[1-9])\b',
+            r'^bEnableFastGeoStreaming\s*=\s*(?:True|1)\b',
+        ],
+        "asset_classes": ["/Script/FastGeoStreaming"],
+        "asset_pairs": [("/Script/FastGeoStreaming", "FastGeo")],
+    },
+    "GAUSSIAN_SPLAT": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables GaussianSplat plugin (ES3.1+ 3D Gaussian Splatting vistas & backdrops)",
+        "desc": "3D Gaussian Splatting asset & ES3.1+ real-time rendering (skyline vistas & bespoke interiors)",
+        "modules": ["GaussianSplat", "GaussianSplatShader", "GaussianSplatSceneViewExtension", "GaussianSplatNiagara"],
+        "plugins": ["GaussianSplat"],
+        "cpp_patterns": [
+            r'\bUGaussianSplatComponent\b', r'\bUGaussianSplatAsset\b',
+            r'\bAGaussianSplatActor\b', r'\bFGaussianSplatSceneProxy\b',
+        ],
+        "ini_patterns": [r'^(?:\+?CVars\s*=\s*)?r\.GaussianSplat\.\w+\s*=\s*(?:True|[1-9])\b'],
+        "asset_classes": [
+            "/Script/GaussianSplat",
+            "/Script/GaussianSplat.GaussianSplatAsset",
+            "/Script/GaussianSplat.GaussianSplatComponent",
+        ],
+        "asset_pairs": [
+            ("/Script/GaussianSplat", "GaussianSplatComponent"),
+            ("/Script/GaussianSplat", "GaussianSplatAsset"),
+        ],
+    },
+    "MASS_CROWD": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables MassGameplay, MassCrowd & MassAI plugins (+ ZoneGraph/StateTree transitive deps)",
+        "desc": "Mass ECS crowds, dynamic ISM city pedestrians, ZoneGraph navigation & MassAI",
+        "modules": [
+            "MassEntity", "MassCommon", "MassSimulation", "MassActors", "MassSpawner",
+            "MassRepresentation", "MassLOD", "MassMovement", "MassCrowd",
+            "MassNavigation", "MassAIBehavior", "MassSmartObjects",
+        ],
+        "plugins": ["MassGameplay", "MassCrowd", "MassAI", "MassCharacters"],
+        "cpp_patterns": [
+            r'\bUMassEntitySubsystem\b', r'\bUMassAgentComponent\b', r'\bAMassSpawner\b',
+            r'\bUMassCrowdSubsystem\b', r'\bUMassRepresentationSubsystem\b',
+            r'\bFMassEntityHandle\b', r'\bUMassProcessor\b', r'\bUMassEntityConfigAsset\b',
+        ],
+        "ini_patterns": [r'^(?:\+?CVars\s*=\s*)?mass\.Crowd\.\w+\s*=\s*(?:True|[1-9])\b'],
+        "asset_classes": [
+            "/Script/MassEntity", "/Script/MassGameplay", "/Script/MassSpawner",
+            "/Script/MassSpawner.MassEntityConfigAsset", "/Script/MassCrowd",
+            "/Script/MassRepresentation", "/Script/MassActors", "/Script/MassAI",
+        ],
+        "asset_pairs": [
+            ("/Script/MassSpawner", "MassEntityConfigAsset"),
+            ("/Script/MassActors", "MassAgentComponent"),
+            ("/Script/MassCrowd", "MassCrowdSubsystem"),
+        ],
+    },
+    "MOVER": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables Mover plugin (+ NetworkPrediction/MotionWarping/PoseSearch transitive deps)",
+        "desc": "Mover 2.0 data-oriented character & companion locomotion framework",
+        "modules": ["Mover", "ChaosMover"],
+        "plugins": ["Mover", "ChaosMover"],
+        "cpp_patterns": [
+            r'\bUMoverComponent\b', r'\bUCharacterMoverComponent\b',
+            r'\bUChaosMoverSimulation\b', r'\bFMoverTickStartData\b',
+        ],
+        "asset_classes": [
+            "/Script/Mover", "/Script/Mover.MoverComponent",
+            "/Script/Mover.CharacterMoverComponent", "/Script/ChaosMover",
+        ],
+        "asset_pairs": [
+            ("/Script/Mover", "MoverComponent"),
+            ("/Script/Mover", "CharacterMoverComponent"),
+        ],
+    },
+    "DAY_SEQUENCE": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables DaySequence plugin (time-of-day sky/lighting cycles; preserves SEQUENCER)",
+        "desc": "DaySequence lightweight dynamic time-of-day sky, sun & urban lighting cycles",
+        "modules": ["DaySequence"],
+        "plugins": ["DaySequence"],
+        "cpp_patterns": [
+            r'\bADaySequenceActor\b', r'\bUDaySequence\b',
+            r'\bUDaySequenceComponent\b', r'\bUDaySequenceSubsystem\b', r'\bUDaySequenceCollectionAsset\b',
+        ],
+        "asset_classes": [
+            "/Script/DaySequence", "/Script/DaySequence.DaySequence",
+            "/Script/DaySequence.DaySequenceActor", "/Script/DaySequence.DaySequenceCollectionAsset",
+        ],
+        "asset_pairs": [
+            ("/Script/DaySequence", "DaySequenceActor"),
+            ("/Script/DaySequence", "DaySequence"),
+        ],
+    },
+    "DYNAMIC_WIND": {
+        "kind": "side_module",
+        "escalates_tier2": False,
+        "tier2_effect": "Enables/disables DynamicWind plugin (GPU-driven foliage & ambient wind simulation)",
+        "desc": "DynamicWind GPU-driven foliage & ambient environmental wind",
+        "modules": ["DynamicWind"],
+        "plugins": ["DynamicWind"],
+        "cpp_patterns": [r'\bUDynamicWindSubsystem\b', r'\bFDynamicWind\b', r'\bUDynamicWindComponent\b'],
+        "ini_patterns": [r'^(?:\+?CVars\s*=\s*)?r\.DynamicWind(?:\.Enable)?\s*=\s*(?:True|1)\b'],
+        "asset_classes": ["/Script/DynamicWind"],
+        "asset_pairs": [("/Script/DynamicWind", "DynamicWind")],
+    },
+
     # --- UBT Subsystem Compile Gates ---
     "UI_UMG": {
         "kind": "ubt_only",
@@ -1267,7 +1389,8 @@ FEATURE_RULES = {
 # Capabilities whose ForceInclude actually changes Tier 2 UBT output (used for honest verifier recommendations!)
 TIER2_EFFECTIVE_CAPABILITIES = {
     "SKINNING", "PLANAR_REFL", "EMBED_BRIDGE", "CHAOS_PHYSICS", "NIAGARA_VFX", "NETWORKING", "AUDIO",
-    "SECONDARY_MOTION", "UI_UMG", "SEQUENCER", "CINEMATIC_CAMERA", "NAVMESH", "LANDSCAPE", "MEDIA", "VR_XR", "I18N_ICU",
+    "SECONDARY_MOTION", "FAST_GEO_STREAMING", "GAUSSIAN_SPLAT", "MASS_CROWD", "MOVER", "DAY_SEQUENCE", "DYNAMIC_WIND",
+    "UI_UMG", "SEQUENCER", "CINEMATIC_CAMERA", "NAVMESH", "LANDSCAPE", "MEDIA", "VR_XR", "I18N_ICU",
     "NANITE", "VIRTUAL_SHADOW_MAPS", "VIRTUAL_TEXTURING", "HAIR_STRANDS",
     "MEGALIGHTS", "SUBSTRATE", "HETEROGENEOUS_VOLUMES",
     "ANIM_GRAPH_RUNTIME", "PNG_CODEC", "TYPED_ELEMENTS", "PHYSICS_SIMULATION",
@@ -1698,6 +1821,8 @@ def analyze_uproject(
     _base_removable_cap_plugins = {
         "ACLPlugin", "Niagara", "ChaosCloth", "OnlineSubsystem", "OnlineSubsystemUtils",
         "AndroidMedia", "AndroidMoviePlayer", "AvfMedia", "AppleMoviePlayer", "WmfMedia", "GameplayStateTree",
+        "FastGeoStreaming", "GaussianSplat", "MassGameplay", "MassCrowd", "MassAI",
+        "Mover", "ChaosMover", "DaySequence", "DynamicWind",
     }
     _uproj_scoped_any: Set[str] = set()
     _uproj_opt_all_orig: Set[str] = set(explicit_optional_plugins)
@@ -4817,6 +4942,7 @@ def analyze_uproject(
     supports_wasm_desktop_tier = False
     dynamic_gi_method: Optional[int] = None
     dp_nonzero_dynamic_gi = False
+    ini_mobile_lumen: Optional[bool] = None
     ini_nanite: Optional[bool] = None
     ini_vsm: Optional[bool] = None
     ini_vt: Optional[bool] = None
@@ -4943,6 +5069,7 @@ def analyze_uproject(
                 return bval
 
             ini_nanite = _record_cvar("NANITE", ini_nanite, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Nanite(?:\.ProjectEnabled)?\s*=\s*(True|False|1|0)\b'))
+            ini_mobile_lumen = _record_cvar("MOBILE_LUMEN", ini_mobile_lumen, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Mobile\.Lumen\s*=\s*(True|False|1|0)\b'))
             ini_vsm = _record_cvar("VIRTUAL_SHADOW_MAPS", ini_vsm, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.Shadow\.Virtual\.Enable\s*=\s*(True|False|1|0)\b'))
             ini_vt = _record_cvar("VIRTUAL_TEXTURING", ini_vt, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.VirtualTextures\s*=\s*(True|False|1|0)\b'))
             ini_hair = _record_cvar("HAIR_STRANDS", ini_hair, _match_bool_cvar(r'^(?:\+?CVars\s*=\s*)?r\.HairStrands\.Enable\s*=\s*(True|False|1|0)\b'))
@@ -5826,6 +5953,7 @@ def analyze_uproject(
         return None
 
     eff_nanite = _eff("NANITE", ini_nanite)
+    eff_mobile_lumen = _eff("MOBILE_LUMEN", ini_mobile_lumen)
     eff_vsm = _eff("VIRTUAL_SHADOW_MAPS", ini_vsm)
     # Deprecated r.Mobile.VirtualTextures=0 does NOT disable UE 5.9 r.VirtualTextures (default=1 at Texture.cpp:69)!
     eff_vt: Optional[bool] = _eff("VIRTUAL_TEXTURING", ini_vt)
@@ -6019,6 +6147,15 @@ def analyze_uproject(
             "AvfMedia": "MEDIA",
             "AppleMoviePlayer": "MEDIA",
             "WmfMedia": "MEDIA",
+            "FastGeoStreaming": "FAST_GEO_STREAMING",
+            "GaussianSplat": "GAUSSIAN_SPLAT",
+            "MassGameplay": "MASS_CROWD",
+            "MassCrowd": "MASS_CROWD",
+            "MassAI": "MASS_CROWD",
+            "Mover": "MOVER",
+            "ChaosMover": "MOVER",
+            "DaySequence": "DAY_SEQUENCE",
+            "DynamicWind": "DYNAMIC_WIND",
         }
         _force_inc_pl_set = {_canon_plugin(p) for p in cfg.get("ForceIncludePlugins", [])}
         _cfg_scoped_only_all = (config_scoped_enabled_any | _uproj_scoped_any) - required_plugins_set - optional_enabled_plugins - _force_inc_pl_set
@@ -6093,6 +6230,14 @@ def analyze_uproject(
         _add_cap_plugin_to_closure("ACLPlugin", "SKINNING")
         _add_cap_plugin_to_closure("Niagara", "NIAGARA_VFX")
         _add_cap_plugin_to_closure("ChaosCloth", "SECONDARY_MOTION")
+        _add_cap_plugin_to_closure("FastGeoStreaming", "FAST_GEO_STREAMING")
+        _add_cap_plugin_to_closure("GaussianSplat", "GAUSSIAN_SPLAT")
+        _add_cap_plugin_to_closure("MassGameplay", "MASS_CROWD")
+        _add_cap_plugin_to_closure("MassCrowd", "MASS_CROWD")
+        _add_cap_plugin_to_closure("MassAI", "MASS_CROWD")
+        _add_cap_plugin_to_closure("Mover", "MOVER")
+        _add_cap_plugin_to_closure("DaySequence", "DAY_SEQUENCE")
+        _add_cap_plugin_to_closure("DynamicWind", "DYNAMIC_WIND")
         _add_cap_plugin_to_closure("OnlineSubsystem", "NETWORKING")
         _add_cap_plugin_to_closure("OnlineSubsystemUtils", "NETWORKING")
         _plat_media = {
@@ -6158,19 +6303,33 @@ def analyze_uproject(
         blocked_dep_by_cfg=dep_blocked_by_cfg, promoted_plugins_by_cfg=cap_promoted_plugins_by_cfg,
         include_optional_deps=False,
     )
-    if mode != "off" and "UMG" in full_reachable:
-        umg_owner = full_origins["UMG"]
+    if mode != "off" and ("UMG" in full_reachable or "LevelSequence" in full_reachable):
+        umg_owner = full_origins.get("UMG") or full_origins.get("LevelSequence") or "UMG"
         if "UI_UMG" in cfg["ForceStrip"]:
             fail_config(
                 f"Cannot ForceStrip 'UI_UMG' while {umg_owner} is enabled: "
-                "it transitively depends on UMG (would create a UHT/C++ UE_WITH_UMG mismatch). "
+                "it transitively depends on UMG/LevelSequence (would create a UHT/C++ UE_WITH_UMG mismatch). "
                 "Disable/ForceStrip the dependent subsystem/plugin too or remove 'UI_UMG' from ForceStrip."
             )
         uses_umg_widgets = True
-        _umg_mand_cfgs = _mand_reached_cfgs_1.get("UMG", set())
-        _umg_all_cfgs = full_reached_cfgs.get("UMG", set())
+        _umg_mand_cfgs = _mand_reached_cfgs_1.get("UMG", set()) | _mand_reached_cfgs_1.get("LevelSequence", set())
+        _umg_all_cfgs = full_reached_cfgs.get("UMG", set()) | full_reached_cfgs.get("LevelSequence", set())
         _umg_opt_cfgs = _umg_all_cfgs - _umg_mand_cfgs
-        add_ev_cfgs("UI_UMG", umg_owner, "Transitive Build.cs dependency on UMG (keeps UHT/C++ UE_WITH_UMG in sync)", _umg_mand_cfgs, _umg_opt_cfgs)
+        add_ev_cfgs("UI_UMG", umg_owner, "Transitive Build.cs dependency on UMG/LevelSequence (keeps UHT/C++ UE_WITH_UMG in sync)", _umg_mand_cfgs, _umg_opt_cfgs)
+
+    if mode != "off" and "LevelSequence" in full_reachable:
+        seq_owner = full_origins.get("LevelSequence") or "LevelSequence"
+        if "SEQUENCER" in cfg["ForceStrip"]:
+            fail_config(
+                f"Cannot ForceStrip 'SEQUENCER' while {seq_owner} is enabled: "
+                "it transitively depends on LevelSequence/MovieScene (e.g. DaySequence). "
+                "ForceStrip the dependent subsystem/plugin too or remove 'SEQUENCER' from ForceStrip."
+            )
+        _seq_mand_cfgs = _mand_reached_cfgs_1.get("LevelSequence", set())
+        _seq_all_cfgs = full_reached_cfgs.get("LevelSequence", set())
+        _seq_opt_cfgs = _seq_all_cfgs - _seq_mand_cfgs
+        add_ev_cfgs("SEQUENCER", seq_owner, "Transitive Build.cs dependency on LevelSequence/MovieScene", _seq_mand_cfgs, _seq_opt_cfgs)
+        sequencer_will_be_on = True
 
     umg_module_will_compile = (
         mode != "off"
@@ -6314,6 +6473,7 @@ def analyze_uproject(
             "supportsWasmDesktopTier": supports_wasm_desktop_tier,
             "dynamicGlobalIlluminationMethod": dynamic_gi_method,
             "dynamicGlobalIlluminationEnabled": bool((dynamic_gi_method is not None and dynamic_gi_method > 0) or dp_nonzero_dynamic_gi),
+            "mobileLumenEnabled": bool(eff_mobile_lumen is True),
             "iniNanite": eff_nanite,
             "iniVirtualShadowMaps": eff_vsm,
             "iniVirtualTexturing": eff_vt,
@@ -6568,6 +6728,14 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         ensure_plugin("ACLPlugin", en["SKINNING"], cap_key="SKINNING")
         ensure_plugin("Niagara", en["NIAGARA_VFX"], cap_key="NIAGARA_VFX")
         ensure_plugin("ChaosCloth", en["SECONDARY_MOTION"], cap_key="SECONDARY_MOTION")
+        ensure_plugin("FastGeoStreaming", en["FAST_GEO_STREAMING"], cap_key="FAST_GEO_STREAMING")
+        ensure_plugin("GaussianSplat", en["GAUSSIAN_SPLAT"], cap_key="GAUSSIAN_SPLAT")
+        ensure_plugin("MassGameplay", en["MASS_CROWD"], cap_key="MASS_CROWD")
+        ensure_plugin("MassCrowd", en["MASS_CROWD"], cap_key="MASS_CROWD")
+        ensure_plugin("MassAI", en["MASS_CROWD"], cap_key="MASS_CROWD")
+        ensure_plugin("Mover", en["MOVER"], cap_key="MOVER")
+        ensure_plugin("DaySequence", en["DAY_SEQUENCE"], cap_key="DAY_SEQUENCE")
+        ensure_plugin("DynamicWind", en["DYNAMIC_WIND"], cap_key="DYNAMIC_WIND")
         # Note: UnrealEmbed is a core Engine Runtime module (Engine/Source/Runtime/UnrealEmbed),
         # NOT a .uplugin — never add it to EnablePlugins or UBT will fail with "Unable to find plugin 'UnrealEmbed'".
         ensure_plugin("OnlineSubsystem", en["NETWORKING"], cap_key="NETWORKING")
@@ -6623,6 +6791,22 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
             _remove_ci(p_plugins, "ACLPlugin")
         if not en["SECONDARY_MOTION"] and "ChaosCloth" not in _indep_required_here:
             _remove_ci(p_plugins, "ChaosCloth")
+        if not en["FAST_GEO_STREAMING"] and "FastGeoStreaming" not in _indep_required_here:
+            _remove_ci(p_plugins, "FastGeoStreaming")
+        if not en["GAUSSIAN_SPLAT"] and "GaussianSplat" not in _indep_required_here:
+            _remove_ci(p_plugins, "GaussianSplat")
+        if not en["MASS_CROWD"]:
+            for _mp_mass in ("MassGameplay", "MassCrowd", "MassAI", "MassCharacters"):
+                if _mp_mass not in _indep_required_here:
+                    _remove_ci(p_plugins, _mp_mass)
+        if not en["MOVER"]:
+            for _mp_mover in ("Mover", "ChaosMover"):
+                if _mp_mover not in _indep_required_here:
+                    _remove_ci(p_plugins, _mp_mover)
+        if not en["DAY_SEQUENCE"] and "DaySequence" not in _indep_required_here:
+            _remove_ci(p_plugins, "DaySequence")
+        if not en["DYNAMIC_WIND"] and "DynamicWind" not in _indep_required_here:
+            _remove_ci(p_plugins, "DynamicWind")
         if not en["NETWORKING"]:
             if "OnlineSubsystem" not in _indep_required_here:
                 _remove_ci(p_plugins, "OnlineSubsystem")
@@ -6872,24 +7056,28 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         if isinstance(wasm_plat, dict):
             wasm_plat["bICU"] = bool(en["I18N_ICU"])
 
-    # Mobile ES3.1 renderer: FMobileSceneRenderer handles BOTH r.Mobile.ShadingPath=0 (Forward) and =1 (Mobile Deferred).
-    # Only desktop SM5/SM6 paths (Vulkan SM5, Metal Mobile SM5/SM6, Wasm desktop tier, or non-zero Dynamic GI like Lumen/SSGI)
-    # require desktop FDeferredShadingSceneRenderer (bCompileMobileForwardOnlyRenderer=False).
+    # Mobile ES3.1 renderer: FMobileSceneRenderer handles BOTH r.Mobile.ShadingPath=0 (Forward), =1 (Mobile Deferred),
+    # and UE6 backported r.Mobile.Lumen=True (Mobile Deferred Irradiance Field Gather GI).
+    # Desktop FDeferredShadingSceneRenderer (bCompileMobileForwardOnlyRenderer=False) is required for Vulkan SM5,
+    # Metal Mobile SM5/SM6, Wasm desktop tier, or desktop Dynamic GI (non-zero GI without pure Mobile Deferred Lumen).
     if plat in ("Wasm", "Android", "IOS"):
         dgi_method = hints.get("dynamicGlobalIlluminationMethod")
         dynamic_gi_enabled = bool(hints.get("dynamicGlobalIlluminationEnabled")) or (dgi_method is not None and dgi_method > 0)
+        mobile_lumen_enabled = bool(hints.get("mobileLumenEnabled"))
+        mobile_deferred_lumen_only = (
+            mobile_lumen_enabled
+            and hints.get("mobileShadingPath") == 1
+        )
         if plat == "IOS":
-            requires_desktop_deferred = (
-                bool(hints.get("supportsMetalMobileSM5"))
-                or bool(hints.get("supportsMetalMobileSM6"))
-                or dynamic_gi_enabled
-            )
-            # On IOS, pure METAL_ES3_1_IOS (neither Metal Mobile SM5 nor SM6, and no Dynamic GI) runs exclusively
-            # through FMobileSceneRenderer, so drop FDeferredShadingSceneRenderer even when base_name == "MobileHighEnd".
+            has_sm5_sm6 = bool(hints.get("supportsMetalMobileSM5")) or bool(hints.get("supportsMetalMobileSM6"))
+            requires_desktop_deferred = has_sm5_sm6 or (dynamic_gi_enabled and not mobile_deferred_lumen_only)
+            # On IOS, pure METAL_ES3_1_IOS (including Mobile Deferred r.Mobile.Lumen=True without Metal Mobile SM5/SM6)
+            # runs exclusively through FMobileSceneRenderer, so drop FDeferredShadingSceneRenderer cleanly.
             profile["bCompileMobileForwardOnlyRenderer"] = not requires_desktop_deferred
         elif plat == "Android":
-            requires_desktop_deferred = bool(hints.get("supportsVulkanSM5")) or dynamic_gi_enabled
-            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3")
+            has_sm5 = bool(hints.get("supportsVulkanSM5"))
+            requires_desktop_deferred = has_sm5 or (dynamic_gi_enabled and not mobile_deferred_lumen_only)
+            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3", "OpenWorldStylizedMobile")
             is_mobile_es31_ini = (hints.get("mobileShadingPath") in (0, 1))
             profile["bCompileMobileForwardOnlyRenderer"] = (
                 not requires_desktop_deferred
@@ -6897,16 +7085,16 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
             )
         else:  # Wasm
             requires_desktop_deferred = bool(hints.get("supportsWasmDesktopTier")) or dynamic_gi_enabled
-            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3")
+            is_forward_base = base_name in ("WebLowSpecAndroid", "AndroidLowSpec2021", "MetaQuest3", "OpenWorldStylizedMobile")
             is_mobile_es31_ini = (hints.get("mobileShadingPath") in (0, 1))
             profile["bCompileMobileForwardOnlyRenderer"] = (
                 not requires_desktop_deferred
                 and (is_forward_base or (is_mobile_es31_ini and base_name != "MobileHighEnd"))
             )
-        # Always keep FMobileSceneRenderer compiled on Wasm (dual WebGL2/ES31 tiers) and whenever a mobile ES3.1/GLES
-        # path or bCompileMobileForwardOnlyRenderer=true is active so inherited desktop base profiles cannot fail UBT
-        # validation or crash on mobile RHI fallback.
-        if profile.get("bCompileMobileForwardOnlyRenderer", False) or plat == "Wasm":
+        # Always keep FMobileSceneRenderer compiled on Wasm (dual WebGL2/ES31 tiers), Mobile Deferred Lumen, and whenever
+        # a mobile ES3.1/GLES path or bCompileMobileForwardOnlyRenderer=true is active so inherited desktop base profiles
+        # cannot fail UBT validation or crash on mobile RHI fallback.
+        if profile.get("bCompileMobileForwardOnlyRenderer", False) or plat == "Wasm" or mobile_lumen_enabled:
             profile["bCompileMobileRenderer"] = True
         elif plat == "Android" and not bool(hints.get("supportsVulkanSM5")):
             profile["bCompileMobileRenderer"] = True
@@ -9802,7 +9990,7 @@ def main():
     ap.add_argument("uproject", nargs="?", help="Path to Game.uproject")
     ap.add_argument("--platform", default="Wasm", help="UBT platform: Wasm | Android | IOS | Mac | Win64 | Linux (default: Wasm)")
     ap.add_argument("--mode", choices=VALID_MODES, help="Override mode: standalone | shared-core | off")
-    ap.add_argument("--base-profile", help="Override base TrimProfile name (e.g. AndroidLowSpec2021, MobileHighEnd, DesktopMinimal, MetaQuest3, WebLowSpecAndroid)")
+    ap.add_argument("--base-profile", help="Override base TrimProfile name (e.g. AndroidLowSpec2021, MobileHighEnd, OpenWorldStylizedMobile, DesktopMinimal, MetaQuest3, WebLowSpecAndroid)")
     ap.add_argument("--force-include", help="Comma-separated capabilities to pin ON for this run (e.g. NIAGARA_VFX,AUDIO)")
     ap.add_argument("--force-strip", help="Comma-separated capabilities to force OFF for this run")
     ap.add_argument("--pin", action="append", help="Pin capability or plugin (e.g. --pin AUDIO or --pin plugin:ProceduralMeshComponent); add --save to persist to active config")

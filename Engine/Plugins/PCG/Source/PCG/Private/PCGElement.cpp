@@ -1316,6 +1316,26 @@ FPCGContext* IPCGElement::Initialize(const FPCGDataCollection& InputData, TWeakO
 	return nullptr;
 }
 
+FPCGInitializeElementParams FPCGInitializeElementParams::ForInputTransfer(
+	FPCGDataCollection& InInputData, TWeakInterfacePtr<IPCGGraphExecutionSource> InExecutionSource, const UPCGNode* InNode)
+{
+	FPCGInitializeElementParams Params(&InInputData, InExecutionSource, InNode);
+	Params.InputDataToMove = &InInputData;
+	return Params;
+}
+
+void FPCGInitializeElementParams::SetupInputData(FPCGDataCollection& OutInputData) const
+{
+	if (InputDataToMove && InputDataToMove == InputData)
+	{
+		OutInputData = MoveTemp(*InputDataToMove);
+	}
+	else
+	{
+		OutInputData = *InputData;
+	}
+}
+
 FPCGContext* IPCGElement::Initialize(const FPCGInitializeElementParams& InParams)
 {
 	check(InParams.InputData);

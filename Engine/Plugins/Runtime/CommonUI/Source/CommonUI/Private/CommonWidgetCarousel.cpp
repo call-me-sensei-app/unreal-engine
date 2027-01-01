@@ -72,12 +72,10 @@ void UCommonWidgetCarousel::PreviousPage()
 void UCommonWidgetCarousel::SetMoveSpeed(float InMoveSpeed)
 {
 	MoveSpeed = InMoveSpeed;
-	if (MoveSpeed != InMoveSpeed)
+	// Always forward: the live carousel ignores the speed during a transition, so asking again for the same speed must reach it
+	if (MyCommonWidgetCarousel.IsValid())
 	{
-		if (MyCommonWidgetCarousel.IsValid())
-		{
-			MyCommonWidgetCarousel->SetMoveSpeed(MoveSpeed);
-		}
+		MyCommonWidgetCarousel->SetMoveSpeed(MoveSpeed);
 	}
 }
 

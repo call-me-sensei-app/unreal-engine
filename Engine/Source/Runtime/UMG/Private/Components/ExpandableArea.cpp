@@ -153,7 +153,8 @@ void UExpandableArea::SetBorderBrush(const FSlateBrush& InBorderBrush)
 		BorderBrush = InBorderBrush;
 		if (MyExpandableArea.IsValid())
 		{
-			MyExpandableArea->SetBorderBrush(&InBorderBrush);
+			// Slate keeps the brush pointer, so it must point at our member and not at the (possibly temporary) argument.
+			MyExpandableArea->SetBorderBrush(&BorderBrush);
 			MyExpandableArea->InvalidateBorderBrush();
 		}
 	}
@@ -287,7 +288,7 @@ void UExpandableArea::OnDescendantSelectedByDesigner(UWidget* DescendantWidget)
 	// Temporarily sets the active child to the selected child to make
 	// dragging and dropping easier in the editor.
 	UWidget* SelectedChild = UWidget::FindChildContainingDescendant(BodyContent, DescendantWidget);
-	if ( SelectedChild )
+	if ( SelectedChild && MyExpandableArea.IsValid() )
 	{
 		MyExpandableArea->SetExpanded(true);
 	}

@@ -1353,6 +1353,16 @@ IFileHandle* FUnixPlatformFile::OpenRead(const TCHAR* Filename, bool bAllowWrite
 	return GFileRegistry.InitialOpenFile(*NormalizeFilename(Filename, false));
 }
 
+FFileOpenResult FUnixPlatformFile::OpenRead(const TCHAR* Filename, EOpenReadFlags Flags)
+{
+	IFileHandle* Handle = OpenRead(Filename, EnumHasAnyFlags(Flags, EOpenReadFlags::AllowWrite));
+	if (Handle == nullptr)
+	{
+		return MakeError(TEXT("Failed to open file for reading"));
+	}
+	return MakeValue(Handle);
+}
+
 IFileHandle* FUnixPlatformFile::OpenWrite(const TCHAR* Filename, bool bAppend, bool bAllowRead)
 {
 	int Flags = O_CREAT | O_CLOEXEC;	// prevent children from inheriting this

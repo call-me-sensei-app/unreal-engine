@@ -516,7 +516,12 @@ void UViewport::SetShowFlag(FString InShowFlagName, bool InValue)
 	{
 		int32 FlagIndex = ShowFlags.FindIndexByName(*InShowFlagName);
 		ShowFlags.SetSingleFlag(FlagIndex, InValue);
-		ViewportWidget->ViewportClient->SetEngineShowFlags(ShowFlags);
+		// The Slate viewport only exists once the widget has been built (never at design time).
+		// The flags are pushed to it in SynchronizeProperties otherwise.
+		if (ViewportWidget.IsValid() && ViewportWidget->ViewportClient.IsValid())
+		{
+			ViewportWidget->ViewportClient->SetEngineShowFlags(ShowFlags);
+		}
 	}
 }
 
@@ -533,32 +538,36 @@ FMatrix UViewport::GetViewProjectionMatrix() const
 
 void UViewport::SetEnableAdvancedFeatures(bool InEnableAdvancedFeatures)
 {
+	// Update the stored flags even when the Slate viewport does not exist yet, so SynchronizeProperties pushes the requested state.
 	ShowFlags.DisableAdvancedFeatures();
+	if (InEnableAdvancedFeatures)
+	{
+		ShowFlags.EnableAdvancedFeatures();
+	}
+
 	if (ViewportWidget.IsValid())
 	{
 		check(ViewportWidget->ViewportClient.IsValid());
-		if (InEnableAdvancedFeatures)
-		{
-			ShowFlags.EnableAdvancedFeatures();
-			ViewportWidget->ViewportClient->SetEngineShowFlags(ShowFlags);
-		}
-		else
-		{
-			ShowFlags.DisableAdvancedFeatures();
-			ViewportWidget->ViewportClient->SetEngineShowFlags(ShowFlags);
-		}
-
+		ViewportWidget->ViewportClient->SetEngineShowFlags(ShowFlags);
 	}
 }
 
 void UViewport::SetLightIntensity(float InLightIntensity)
 {
-	ViewportWidget->PreviewScene.Get()->SetLightBrightness(InLightIntensity);
+	// The preview scene only exists once the widget has been built (never at design time).
+	if (ViewportWidget.IsValid() && ViewportWidget->PreviewScene.IsValid())
+	{
+		ViewportWidget->PreviewScene->SetLightBrightness(InLightIntensity);
+	}
 }
 
 void UViewport::SetSkyIntensity(float InLightIntensity)
 {
-	ViewportWidget->PreviewScene.Get()->SetSkyBrightness(InLightIntensity);
+	// The preview scene only exists once the widget has been built (never at design time).
+	if (ViewportWidget.IsValid() && ViewportWidget->PreviewScene.IsValid())
+	{
+		ViewportWidget->PreviewScene->SetSkyBrightness(InLightIntensity);
+	}
 }
 
 PRAGMA_DISABLE_DEPRECATION_WARNINGS

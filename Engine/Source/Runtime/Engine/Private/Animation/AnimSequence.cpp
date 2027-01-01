@@ -1304,6 +1304,115 @@ bool UAnimSequence::IsReadyForFinishDestroy()
 }
 
 #if WITH_EDITOR
+namespace UE::Anim::Private
+{
+	// The properties that a compression in flight reads (see FCompressibleAnimData::FetchData)
+	static bool IsAdditiveSettingsProperty(const FName PropertyName)
+	{
+		return PropertyName == GET_MEMBER_NAME_CHECKED(UAnimSequence, AdditiveAnimType)
+			|| PropertyName == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefPoseType)
+			|| PropertyName == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefFrameIndex)
+			|| PropertyName == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefPoseSeq);
+	}
+
+	// Keeps the additive settings consistent with each other, the same way for an edit in the details panel and for
+	// UAnimSequence::SetAdditiveSettings. bInAdditiveSettingsChanged also clears the base pose animation when the settings
+	// do not use it, which only an edit of the additive settings does.
+	static void ApplyAdditiveSettingsRules(const EAdditiveAnimationType InAdditiveAnimType, TEnumAsByte<EAdditiveBasePoseType>& InOutRefPoseType, TObjectPtr<UAnimSequence>& InOutRefPoseSeq, const bool bInAdditiveSettingsChanged)
+	{
+		if (InAdditiveAnimType != AAT_None && InOutRefPoseType == ABPT_None)
+		{
+			// An additive sequence needs a base pose type, so use the reference pose
+			InOutRefPoseType = ABPT_RefPose;
+		}
+
+		if (bInAdditiveSettingsChanged && (InOutRefPoseType == ABPT_RefPose || InOutRefPoseType == ABPT_LocalAnimFrame || InAdditiveAnimType == AAT_None))
+		{
+			// clear RefPoseSeq when selecting settings which will hide the field
+			InOutRefPoseSeq = nullptr;
+		}
+	}
+}
+
+void UAnimSequence::PreEditChange(FProperty* PropertyAboutToChange)
+{
+	Super::PreEditChange(PropertyAboutToChange);
+
+	// A compression worker reads the additive settings while it builds the compression input (see
+	// FCompressibleAnimData::FetchData), but the request recorded the additive state when it was created. A write
+	// while a request is in flight gives the codec raw data that does not match the recorded state (UE-412814).
+	// A null property (undo, reimport) can change any property, the additive settings included.
+	if (PropertyAboutToChange == nullptr || UE::Anim::Private::IsAdditiveSettingsProperty(PropertyAboutToChange->GetFName()))
+	{
+		// PostEditChangeProperty requests compression with the new settings
+		FinishCompressionBeforeAdditiveSettingsChange();
+	}
+}
+
+void UAnimSequence::FinishCompressionBeforeAdditiveSettingsChange()
+{
+	if (!IsCompiling())
+	{
+		return;
+	}
+
+	check(IsInGameThread());
+
+	// The change makes the in-flight results stale, so cancel the requests rather than wait for their results.
+	// Requests whose data requires residency are left to complete, as in ClearAllCompressionData, because that
+	// data cannot be rebuilt once discarded.
+	const bool bHasResidencyHeldTask = CancelNonResidentAsyncTasks();
+
+	// An open bracket holds the data model lock. The worker of a task that was not canceled waits on that lock, so
+	// FinishCompilation would never return. Fire an ensure and skip the wait rather than hang the editor.
+	if (!ensureMsgf(!(bHasResidencyHeldTask && NotifyCollector.IsWithinBracket()), TEXT("%s changes its additive settings inside an open data model bracket while a compression that requires residency is in flight. That compression, and the canceled ones, are not waited for and can read the new settings."), *GetPathName()))
+	{
+		return;
+	}
+
+	UE::Anim::FAnimSequenceCompilingManager::Get().FinishCompilation({ this });
+}
+
+void UAnimSequence::SetAdditiveSettings(const EAdditiveAnimationType InAdditiveAnimType, const EAdditiveBasePoseType InRefPoseType, const int32 InRefFrameIndex, UAnimSequence* InRefPoseSeq)
+{
+	TEnumAsByte<EAdditiveBasePoseType> NewRefPoseType = InRefPoseType;
+	TObjectPtr<UAnimSequence> NewRefPoseSeq = InRefPoseSeq;
+	UE::Anim::Private::ApplyAdditiveSettingsRules(InAdditiveAnimType, NewRefPoseType, NewRefPoseSeq, true);
+
+	if (AdditiveAnimType == InAdditiveAnimType && RefPoseType == NewRefPoseType && RefFrameIndex == InRefFrameIndex && RefPoseSeq == NewRefPoseSeq)
+	{
+		// Nothing changes, so keep the compressed data and the package state
+		return;
+	}
+
+	FinishCompressionBeforeAdditiveSettingsChange();
+
+	AdditiveAnimType = InAdditiveAnimType;
+	RefPoseType = NewRefPoseType;
+	RefFrameIndex = InRefFrameIndex;
+	RefPoseSeq = NewRefPoseSeq;
+
+	if (!IsTemplate() && !FUObjectThreadContext::Get().IsRoutingPostLoad)
+	{
+		MarkPackageDirty();
+	}
+
+	ValidateModel();
+	if (IsDataModelValid())
+	{
+		ClearAllCompressionData();
+		if (NotifyCollector.IsWithinBracket())
+		{
+			// No compression can start inside an open bracket (see BeginCacheDerivedData), so the bracket close compresses
+			bCompressWhenBracketCloses = true;
+		}
+		else
+		{
+			BeginCacheDerivedDataForCurrentPlatform();
+		}
+	}
+}
+
 void UAnimSequence::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
 {
 	Super::PostEditChangeProperty(PropertyChangedEvent);
@@ -1312,15 +1421,6 @@ void UAnimSequence::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 	{
 		// Make sure package is marked dirty when doing stuff like adding/removing notifies
 		MarkPackageDirty();
-	}
-
-	if (AdditiveAnimType != AAT_None)
-	{
-		if (RefPoseType == ABPT_None)
-		{
-			// slate will take care of change
-			RefPoseType = ABPT_RefPose;
-		}
 	}
 
 	if (RefPoseSeq != nullptr)
@@ -1346,18 +1446,11 @@ void UAnimSequence::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 
 		const bool bChangedRefFrameIndex = PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefFrameIndex);
 
-		if ((bChangedRefFrameIndex && PropertyChangedEvent.ChangeType != EPropertyChangeType::Interactive) ||
-			PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, AdditiveAnimType) ||
-			PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefPoseSeq) ||
-			PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, RefPoseType))
+		// An interactive change of RefFrameIndex (a slider drag) is not a change of the additive settings until its final value
+		if (UE::Anim::Private::IsAdditiveSettingsProperty(PropertyChangedEvent.Property->GetFName()) &&
+			!(bChangedRefFrameIndex && PropertyChangedEvent.ChangeType == EPropertyChangeType::Interactive))
 		{
 			bAdditiveSettingsChanged = true;
-
-			if (RefPoseType == ABPT_RefPose || RefPoseType == ABPT_LocalAnimFrame || AdditiveAnimType == AAT_None)
-			{
-				// clear RefPoseSeq when selecting settings which will hide the field
-				RefPoseSeq = nullptr;
-			}
 		}
 		
 		bCompressionAffectingSettingsChanged =   PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, bAllowFrameStripping)
@@ -1367,6 +1460,24 @@ void UAnimSequence::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 											  || PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, VariableFrameStrippingSettings);
 
 		bShouldResample = PropertyChangedEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, PlatformTargetFrameRate) || bChangedRefFrameIndex;
+	}
+
+	UE::Anim::Private::ApplyAdditiveSettingsRules(AdditiveAnimType, RefPoseType, RefPoseSeq, bAdditiveSettingsChanged);
+
+	// After the rules, because they can change RefPoseType, and so the key
+	if (PropertyChangedEvent.Property == nullptr && IsDataModelValid() && IsCompressedDataValid())
+	{
+		// An event with no property does not tell what changed. An undo or a redo sends one (UObject::PostEditUndo): the
+		// transaction restores the settings, but not the cached key or the compressed data. The cached key then still finds
+		// valid data for the settings before the undo, so compare it with the key of the current settings (UE-421780).
+		const ITargetPlatform* RunningPlatform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
+		// Read the cached key first, because CreateDerivedDataKeyHash replaces it
+		const FIoHash CachedKeyHash = GetDerivedDataKeyHash(RunningPlatform);
+		const bool bKeyChanged = CachedKeyHash != CreateDerivedDataKeyHash(RunningPlatform);
+		bCompressionAffectingSettingsChanged = bKeyChanged;
+		// A direct write of PlatformTargetFrameRate before a bare PostEditChange also changes the key, and the sampled keys must
+		// follow it
+		bShouldResample = bKeyChanged;
 	}
 
 	if (bShouldResample)
@@ -1848,10 +1959,7 @@ void UAnimSequence::GetBonePose(FAnimationPoseData& OutAnimationPoseData, const 
 	FAnimExtractContext RootMotionContext = ExtractionContext;
 	RootMotionContext.CurrentTime = 0.0;
 	const FRootMotionReset RootMotionReset(bEnableRootMotion, RootMotionRootLock,
-#if WITH_EDITOR
-		!ExtractionContext.bIgnoreRootLock &&
-#endif // WITH_EDITOR
-		bForceRootLock,
+		!ExtractionContext.bIgnoreRootLock && bForceRootLock,
 		ExtractRootTrackTransform_Lockless(RootMotionContext, &RequiredBones), bTreatAnimAsAdditive);
 
 #if WITH_EDITOR
@@ -1942,7 +2050,12 @@ static void GetSequencePose(FAnimationPoseData& OutAnimationPoseData, const FAni
 
 void UAnimSequence::GetAdditiveBasePose(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext) const
 {
-	switch (RefPoseType)
+	GetAdditiveBasePoseWithSettings(OutAnimationPoseData, ExtractionContext, RefPoseType, RefFrameIndex, RefPoseSeq.Get());
+}
+
+void UAnimSequence::GetAdditiveBasePoseWithSettings(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext, const EAdditiveBasePoseType InRefPoseType, const int32 InRefFrameIndex, const UAnimSequence* InRefPoseSeq) const
+{
+	switch (InRefPoseType)
 	{
 		// use whole animation as a base pose. Need BasePoseSeq.
 		case ABPT_AnimScaled:
@@ -1950,24 +2063,24 @@ void UAnimSequence::GetAdditiveBasePose(FAnimationPoseData& OutAnimationPoseData
 			// normalize time to fit base seq
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			const double Fraction = (GetPlayLength() > 0.0)? FMath::Clamp<double>(ExtractionContext.CurrentTime / (double)GetPlayLength(), 0.0, 1.0) : 0.0;
-			const double BasePoseTime = (double)RefPoseSeq->GetPlayLength() * Fraction;
+			const double BasePoseTime = (double)InRefPoseSeq->GetPlayLength() * Fraction;
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 			FAnimExtractContext BasePoseExtractionContext(ExtractionContext);
 			BasePoseExtractionContext.CurrentTime = BasePoseTime;
-			RefPoseSeq->GetBonePose(OutAnimationPoseData, BasePoseExtractionContext, CanEvaluateRawAnimationData());
+			InRefPoseSeq->GetBonePose(OutAnimationPoseData, BasePoseExtractionContext, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use animation as a base pose. Need BasePoseSeq and RefFrameIndex (will clamp if outside).
 		case ABPT_AnimFrame:
 		{
-			GetSequencePose(OutAnimationPoseData, ExtractionContext, *RefPoseSeq, RefFrameIndex, CanEvaluateRawAnimationData());
+			GetSequencePose(OutAnimationPoseData, ExtractionContext, *InRefPoseSeq, InRefFrameIndex, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use this animation as a base pose. Need RefFrameIndex (will clamp if outside).
 		case ABPT_LocalAnimFrame:
 		{
-			GetSequencePose(OutAnimationPoseData, ExtractionContext, *this, RefFrameIndex, CanEvaluateRawAnimationData());
+			GetSequencePose(OutAnimationPoseData, ExtractionContext, *this, InRefFrameIndex, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use ref pose of Skeleton as base
@@ -4856,6 +4969,20 @@ void UAnimSequence::OnModelModified(const EAnimDataModelNotifyType& NotifyType, 
 					UpdateRawDataGuid(bWasModelReset ? GenerateNewGUID : RegenerateGUID);
 					ClearAllCompressionData();
 					HandleTrackDataChanged(bWasModelReset);
+					bCompressWhenBracketCloses = false;
+				}
+				else if (bCompressWhenBracketCloses)
+				{
+					// SetAdditiveSettings changed the additive settings inside the bracket and could not compress. The data model
+					// lock is still held here, and BeginCacheDerivedData waits for the tasks of this sequence and of its base pose
+					// animation, whose worker can wait on a lock that the game thread holds. So compress only when none of them is
+					// in flight, and otherwise keep the flag for a later bracket close.
+					const bool bTaskInFlight = IsCompiling() || (RefPoseSeq != nullptr && RefPoseSeq->IsCompiling());
+					if (!bTaskInFlight)
+					{
+						bCompressWhenBracketCloses = false;
+						BeginCacheDerivedDataForCurrentPlatform();
+					}
 				}
 			}
 
@@ -5563,8 +5690,9 @@ bool UAnimSequence::TryCancelAsyncTasks()
 	return CacheTasksByKeyHash.IsEmpty();
 }
 
-void UAnimSequence::CancelNonResidentAsyncTasks()
+bool UAnimSequence::CancelNonResidentAsyncTasks()
 {
+	bool bHasResidencyHeldTask = false;
 	UE::TScopeLock LockGuard(CacheTasksMutex);
 	for (auto It = CacheTasksByKeyHash.CreateIterator(); It; ++It)
 	{
@@ -5575,7 +5703,13 @@ void UAnimSequence::CancelNonResidentAsyncTasks()
 		{
 			It->Value->Cancel();
 		}
+		else
+		{
+			bHasResidencyHeldTask = true;
+		}
 	}
+
+	return bHasResidencyHeldTask;
 }
 
 bool UAnimSequence::WaitForAsyncTasks(float TimeLimitSeconds)

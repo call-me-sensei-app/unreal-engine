@@ -37,7 +37,12 @@ public:
 	static UE_API UCommonUIRichTextData* Get();
 
 	UE_API const FRichTextIconData* FindIcon(const FName& InKey);
-	const TMap<FName, uint8*>& GetIconMap() const { return InlineIconSet->GetRowMap(); }
+	const TMap<FName, uint8*>& GetIconMap() const
+	{
+		// InlineIconSet is content data and may be unset
+		static const TMap<FName, uint8*> EmptyIconMap;
+		return InlineIconSet ? InlineIconSet->GetRowMap() : EmptyIconMap;
+	}
 
 private:
 	UPROPERTY(EditDefaultsOnly, Category = "Inline Icons", meta = (RowType = "/Script/CommonUI.RichTextIconData"))

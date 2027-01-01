@@ -1101,6 +1101,9 @@ private:
 	/** Mapping unfinished signed distance field tasks to their cached atlas data */
 	TMap<FSdfGlyphTaskKey, TSharedRef<FSdfGlyphFontAtlasData>> SdfTaskToAtlasData;
 
+	/** Signed distance field glyphs that only have a placeholder because the generator was busy */
+	TArray<FSdfGlyphTaskKey> SdfGlyphsPendingRespawn;
+
 	/** Array of grayscale font atlas indices for use with AllFontTextures (cast the element to FSlateFontAtlas) */
 	TArray<uint8> GrayscaleFontAtlasIndices;
 

@@ -6,6 +6,7 @@
 #include "MovieScene.h"
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
+#include "UObject/UObjectGlobals.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MovieSceneLanguagePreviewDecoration)
 
@@ -39,6 +40,12 @@ UObject* UMovieSceneLanguagePreviewDecoration::FindLocalizedAsset(UObject* InUnl
 	// Handle custom language preview if necessary
 	if (InUnlocalizedAsset != nullptr && PreviewLanguage.Len() != 0)
 	{
+		// Loading is fatal inside a package save, and object lookups return nothing there either
+		if (UE::IsSavingPackage())
+		{
+			return InUnlocalizedAsset;
+		}
+
 		FString LocalizedPackageName = FPackageName::GetLocalizedPackagePath(InUnlocalizedAsset->GetOutermost()->GetPathName(), PreviewLanguage);
 		if (LocalizedPackageName.Len() != 0)
 		{

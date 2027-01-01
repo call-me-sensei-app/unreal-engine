@@ -85,6 +85,12 @@ namespace UnrealBuildTool
 
 		static string ExeSuffix => OperatingSystem.IsWindows() ? ".exe" : "";
 
+		/// <summary>Most threads wasm-opt gets at link time unless BINARYEN_CORES is set (see SetEnvironmentVariables).</summary>
+		const int MaxBinaryenCores = 32;
+
+		/// <summary>The BINARYEN_CORES the toolchain sets when the environment has none.</summary>
+		internal static string DefaultBinaryenCores => Math.Min(Environment.ProcessorCount, MaxBinaryenCores).ToString(System.Globalization.CultureInfo.InvariantCulture);
+
 		static FileReference GetEmxx()
 		{
 			FileReference Exe = FileReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "em++" + ExeSuffix);
@@ -182,6 +188,12 @@ namespace UnrealBuildTool
 			// A fresh emsdk's first run prints "shared:INFO: (Emscripten: Running sanity checks)" on stdout, which the --cflags query
 			// below would read as compiler inputs (and UBT would cache them in the makefile): the checks run once at install instead
 			Environment.SetEnvironmentVariable("EMCC_SKIP_SANITY_CHECK", "1");
+			// wasm-opt sizes its thread pool to the host, and on many-core hosts its parallel passes contend: a large link's
+			// wasm-opt step ran 794 s with 128 threads and 653 s with 32 (same output). A BINARYEN_CORES already set still wins.
+			if (String.IsNullOrEmpty(Environment.GetEnvironmentVariable("BINARYEN_CORES")))
+			{
+				Environment.SetEnvironmentVariable("BINARYEN_CORES", DefaultBinaryenCores);
+			}
 			List<string> PathAdds = [WasmPlatformSDK.GetEmscriptenDir().FullName, WasmPlatformSDK.GetLlvmBinDir().FullName];
 			DirectoryReference? Node = WasmPlatformSDK.GetBundledToolDir("node");
 			if (Node != null)

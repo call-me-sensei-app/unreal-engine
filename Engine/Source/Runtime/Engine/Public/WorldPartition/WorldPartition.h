@@ -504,6 +504,10 @@ public:
 	ENGINE_API bool IsMainWorldPartition() const;
 
 	ENGINE_API bool CanAddCellToWorld(const IWorldPartitionCell* InCell) const;
+	ENGINE_API bool IsCellPendingActivation(const UWorldPartitionRuntimeCell* InCell) const;
+	ENGINE_API bool IsTargetStateCurrent() const;
+	ENGINE_API uint32 GetUpdateStreamingStateCounter() const;
+	ENGINE_API bool IsTargetStateUpToDate(uint32 InUpdateCounter) const;
 	ENGINE_API bool IsStreamingCompleted(const TArray<FWorldPartitionStreamingSource>* InStreamingSources) const;
 	ENGINE_API bool IsStreamingCompleted(EWorldPartitionRuntimeCellState QueryState, const TArray<FWorldPartitionStreamingQuerySource>& QuerySources, bool bExactState) const;
 	ENGINE_API bool GetIntersectingCells(const TArray<FWorldPartitionStreamingQuerySource>& InSources, TArray<const IWorldPartitionCell*>& OutCells) const;

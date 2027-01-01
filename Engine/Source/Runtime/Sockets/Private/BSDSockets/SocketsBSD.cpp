@@ -7,6 +7,7 @@
 
 #include "BSDSockets/IPAddressBSD.h"
 #include "BSDSockets/SocketSubsystemBSD.h"
+#include <errno.h>
 //#include "Net/NetworkProfiler.h"
 
 /* FSocket overrides
@@ -756,7 +757,20 @@ ESocketBSDReturn FSocketBSD::HasState(ESocketBSDParam State, FTimespan WaitTime)
 		FDSet.events = POLLERR | POLLPRI;
 		break;
 	}
-	int Result = ::poll(&FDSet, 1, (int)WaitTime.GetTotalMilliseconds());
+	// A handled signal interrupts poll() even under SA_RESTART, which is not an error in the socket.
+	const bool bWaitForever = WaitTime < FTimespan::Zero();
+	const double EndTime = FPlatformTime::Seconds() + WaitTime.GetTotalSeconds();
+	int TimeoutMilliseconds = (int)WaitTime.GetTotalMilliseconds();
+	int Result = ::poll(&FDSet, 1, TimeoutMilliseconds);
+	while (Result < 0 && errno == EINTR)
+	{
+		if (!bWaitForever)
+		{
+			TimeoutMilliseconds = FMath::Max(0, FMath::CeilToInt32((EndTime - FPlatformTime::Seconds()) * 1000.0));
+		}
+		FDSet.revents = 0;
+		Result = ::poll(&FDSet, 1, TimeoutMilliseconds);
+	}
 	if (Result >= 0)
 	{
 		if ((FDSet.revents & FDSet.events) > 0)

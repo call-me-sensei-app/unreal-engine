@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "ChaosMover/ChaosMoverSimulation.h"
+#include "Blueprint/BlueprintExceptionInfo.h"
 
 #include "Chaos/ChaosEngineInterface.h"
 #include "Chaos/PBDRigidsEvolutionGBF.h"
@@ -35,6 +36,7 @@
 #include "MoveLibrary/WaterMovementUtils.h"
 #include "MovementModeStateMachine.h"
 #include "MoverSimulationTypes.h"
+#include "MoverWildcardThunkUtils.h"
 #include "PBDRigidsSolver.h"
 #include "Physics/NetworkPhysicsComponent.h"
 #include "Physics/Experimental/PhysScene_Chaos.h"
@@ -56,6 +58,8 @@
 #endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(ChaosMoverSimulation)
+
+#define LOCTEXT_NAMESPACE "ChaosMoverSimulation"
 
 UChaosMoverSimulation::UChaosMoverSimulation()
 {
@@ -1520,25 +1524,31 @@ void UChaosMoverSimulation::K2_QueueInstantMovementEffect(const int32& EffectAsR
 
 DEFINE_FUNCTION(UChaosMoverSimulation::execK2_QueueInstantMovementEffect)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* EffectPtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	if (!bHasValidStructProp || !EffectPtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverSimulation_QueueInstantMovementEffect_BadType", "Queue Instant Movement Effect: Effect must be a struct derived from FInstantMovementEffect. No movement effect will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
+	FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && EffectPtr), TEXT("An invalid type (%s) was sent to a QueueInstantMovementEffect node. A struct derived from FInstantMovementEffect is required. No Movement Effect will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
-		FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
-
-		P_THIS->QueueInstantMovementEffect_Internal(TSharedPtr<FInstantMovementEffect>(ClonedMove), /*bShouldRollBack =*/ true); // Worker Thread emitted effects can be rolled back because we expect resim to rerun all Worker Thread logic
-	}
+	P_THIS->QueueInstantMovementEffect_Internal(TSharedPtr<FInstantMovementEffect>(ClonedMove), /*bShouldRollBack =*/ true); // Worker Thread emitted effects can be rolled back because we expect resim to rerun all Worker Thread logic
 
 	P_NATIVE_END;
 }
@@ -1584,25 +1594,31 @@ void UChaosMoverSimulation::K2_QueueLayeredMove(const int32& MoveAsRawData)
 
 DEFINE_FUNCTION(UChaosMoverSimulation::execK2_QueueLayeredMove)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverSimulation_QueueLayeredMove_BadType", "Queue Layered Move: Move must be a struct derived from FLayeredMoveBase. No move will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FLayeredMoveBase* MoveAsBasePtr = reinterpret_cast<FLayeredMoveBase*>(MovePtr);
+	FLayeredMoveBase* ClonedMove = MoveAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && MovePtr), TEXT("An invalid type (%s) was sent to a QueueLayeredMove node. A struct derived from FLayeredMoveBase is required. No Move will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FLayeredMoveBase* MoveAsBasePtr = reinterpret_cast<FLayeredMoveBase*>(MovePtr);
-		FLayeredMoveBase* ClonedMove = MoveAsBasePtr->Clone();
-
-		P_THIS->QueueLayeredMove_Internal(TSharedPtr<FLayeredMoveBase>(ClonedMove), /*bShouldRollBack =*/ true); // Worker Thread moves can be rolled back because we expect resim to rerun all Worker Thread logic
-	}
+	P_THIS->QueueLayeredMove_Internal(TSharedPtr<FLayeredMoveBase>(ClonedMove), /*bShouldRollBack =*/ true); // Worker Thread moves can be rolled back because we expect resim to rerun all Worker Thread logic
 
 	P_NATIVE_END;
 }
@@ -1642,26 +1658,33 @@ void UChaosMoverSimulation::QueueLayeredMoveInstance_Internal(TSubclassOf<ULayer
 
 DEFINE_FUNCTION(UChaosMoverSimulation::execK2_QueueMovementModifier)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FMovementModifierBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverSimulation_QueueMovementModifier_BadType", "Queue Movement Modifier: Move must be a struct derived from FMovementModifierBase. No modifier will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = FMovementModifierHandle();
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FMovementModifierBase::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FMovementModifierBase* MoveAsBasePtr = reinterpret_cast<FMovementModifierBase*>(MovePtr);
+	FMovementModifierBase* ClonedMove = MoveAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && MovePtr), TEXT("An invalid type (%s) was sent to a QueueMovementModifier node. A struct derived from FMovementModifierBase is required. No modifier will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FMovementModifierBase* MoveAsBasePtr = reinterpret_cast<FMovementModifierBase*>(MovePtr);
-		FMovementModifierBase* ClonedMove = MoveAsBasePtr->Clone();
-
-		FMovementModifierHandle ModifierID = P_THIS->QueueMovementModifier(TSharedPtr<FMovementModifierBase>(ClonedMove));
-		*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = ModifierID;
-	}
+	FMovementModifierHandle ModifierID = P_THIS->QueueMovementModifier(TSharedPtr<FMovementModifierBase>(ClonedMove));
+	*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = ModifierID;
 
 	P_NATIVE_END;
 }
@@ -1805,3 +1828,5 @@ void UChaosMoverSimulation::ApplyAction_Internal(const TInstancedStruct<FNetwork
 		return;
 	}
 }
+
+#undef LOCTEXT_NAMESPACE

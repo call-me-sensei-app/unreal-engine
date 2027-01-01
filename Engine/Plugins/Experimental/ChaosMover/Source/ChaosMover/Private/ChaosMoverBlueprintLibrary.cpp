@@ -9,9 +9,13 @@
 #include "InstantMovementEffect.h"
 #include "LayeredMove.h"
 #include "MoverComponent.h"
+#include "MoverWildcardThunkUtils.h"
 #include "Physics/NetworkPhysicsComponent.h"
 #include "Physics/NetworkPhysicsSettingsComponent.h"
 #include "PhysicsEngine/PhysicsSettings.h"
+#include "Blueprint/BlueprintExceptionInfo.h"
+
+#define LOCTEXT_NAMESPACE "ChaosMoverBlueprintLibrary"
 
 namespace
 {
@@ -34,16 +38,8 @@ namespace
 	}
 
 	void EnqueueLayeredMoveAction_Authority(UMoverComponent* MoverComponent, void* MovePtr,
-		FStructProperty* StructProp, FProperty* MostRecentProp, float DelaySeconds, const TCHAR* CallerName)
+		FStructProperty* StructProp, float DelaySeconds)
 	{
-		const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
-		if (!ensureMsgf(bHasValidStructProp && MovePtr,
-			TEXT("An invalid type (%s) was sent to %s. A struct derived from FLayeredMoveBase is required."),
-			StructProp ? *GetNameSafe(StructProp->Struct) : *MostRecentProp->GetClass()->GetName(), CallerName))
-		{
-			return;
-		}
-
 		AActor* Owner = MoverComponent ? MoverComponent->GetOwner() : nullptr;
 		if (!MoverComponent || !Owner || !Owner->HasAuthority()) { return; }
 
@@ -79,16 +75,8 @@ namespace
 	}
 
 	void EnqueueInstantMovementEffectAction_Authority(UMoverComponent* MoverComponent, void* EffectPtr,
-		FStructProperty* StructProp, FProperty* MostRecentProp, float DelaySeconds, const TCHAR* CallerName)
+		FStructProperty* StructProp, float DelaySeconds)
 	{
-		const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
-		if (!ensureMsgf(bHasValidStructProp && EffectPtr,
-			TEXT("An invalid type (%s) was sent to %s. A struct derived from FInstantMovementEffect is required."),
-			StructProp ? *GetNameSafe(StructProp->Struct) : *MostRecentProp->GetClass()->GetName(), CallerName))
-		{
-			return;
-		}
-
 		AActor* Owner = MoverComponent ? MoverComponent->GetOwner() : nullptr;
 		if (!MoverComponent || !Owner || !Owner->HasAuthority()) { return; }
 
@@ -118,13 +106,25 @@ bool UChaosMoverBlueprintLibrary::IsNetworkingInstantMovementEffectsWithSimActio
 DEFINE_FUNCTION(UChaosMoverBlueprintLibrary::execK2_QueueLayeredMove_Authority)
 {
 	P_GET_OBJECT(UMoverComponent, MoverComponent);
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
-	FProperty* MostRecentProp = Stack.MostRecentProperty;
 	P_FINISH;
+
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverBlueprintLibrary_QueueLayeredMoveAuthority_BadType", "Queue Layered Move (Authority): Move must be a struct derived from FLayeredMoveBase.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
-	EnqueueLayeredMoveAction_Authority(MoverComponent, MovePtr, StructProp, MostRecentProp, 0.0f, TEXT("Queue Layered Move (Authority)"));
+	EnqueueLayeredMoveAction_Authority(MoverComponent, MovePtr, StructProp, 0.0f);
 	P_NATIVE_END;
 }
 
@@ -137,26 +137,50 @@ void UChaosMoverBlueprintLibrary::QueueLayeredMoveInstance_Authority(UMoverCompo
 DEFINE_FUNCTION(UChaosMoverBlueprintLibrary::execK2_QueueInstantMovementEffect_Authority)
 {
 	P_GET_OBJECT(UMoverComponent, MoverComponent);
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* EffectPtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
-	FProperty* MostRecentProp = Stack.MostRecentProperty;
 	P_FINISH;
+
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	if (!bHasValidStructProp || !EffectPtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverBlueprintLibrary_QueueInstantMovementEffectAuthority_BadType", "Queue Instant Movement Effect (Authority): Effect must be a struct derived from FInstantMovementEffect.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
-	EnqueueInstantMovementEffectAction_Authority(MoverComponent, EffectPtr, StructProp, MostRecentProp, 0.0f, TEXT("Queue Instant Movement Effect (Authority)"));
+	EnqueueInstantMovementEffectAction_Authority(MoverComponent, EffectPtr, StructProp, 0.0f);
 	P_NATIVE_END;
 }
 
 DEFINE_FUNCTION(UChaosMoverBlueprintLibrary::execK2_ScheduleLayeredMove_Authority)
 {
 	P_GET_OBJECT(UMoverComponent, MoverComponent);
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
-	FProperty* MostRecentProp = Stack.MostRecentProperty;
 	P_FINISH;
+
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverBlueprintLibrary_ScheduleLayeredMoveAuthority_BadType", "Schedule Layered Move (Authority): Move must be a struct derived from FLayeredMoveBase.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
-	EnqueueLayeredMoveAction_Authority(MoverComponent, MovePtr, StructProp, MostRecentProp, GetSchedulingDelaySeconds(MoverComponent), TEXT("Schedule Layered Move (Authority)"));
+	EnqueueLayeredMoveAction_Authority(MoverComponent, MovePtr, StructProp, GetSchedulingDelaySeconds(MoverComponent));
 	P_NATIVE_END;
 }
 
@@ -169,12 +193,26 @@ void UChaosMoverBlueprintLibrary::ScheduleLayeredMoveInstance_Authority(UMoverCo
 DEFINE_FUNCTION(UChaosMoverBlueprintLibrary::execK2_ScheduleInstantMovementEffect_Authority)
 {
 	P_GET_OBJECT(UMoverComponent, MoverComponent);
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* EffectPtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
-	FProperty* MostRecentProp = Stack.MostRecentProperty;
 	P_FINISH;
+
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	if (!bHasValidStructProp || !EffectPtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("ChaosMoverBlueprintLibrary_ScheduleInstantMovementEffectAuthority_BadType", "Schedule Instant Movement Effect (Authority): Effect must be a struct derived from FInstantMovementEffect.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
-	EnqueueInstantMovementEffectAction_Authority(MoverComponent, EffectPtr, StructProp, MostRecentProp, GetSchedulingDelaySeconds(MoverComponent), TEXT("Schedule Instant Movement Effect (Authority)"));
+	EnqueueInstantMovementEffectAction_Authority(MoverComponent, EffectPtr, StructProp, GetSchedulingDelaySeconds(MoverComponent));
 	P_NATIVE_END;
 }
+
+#undef LOCTEXT_NAMESPACE

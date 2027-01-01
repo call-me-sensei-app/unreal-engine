@@ -174,6 +174,7 @@ void FComputeGraphTaskWorker::SubmitWork(FComputeContext& Context)
 	// Reset our scratch memory arrays.
 	SubmitDescs.Reset();
 	Shaders.Reset();
+	ValidGraphIndices.Reset();
 
 	// Sync mesh deformer updater tasks so that calls to FSkeletalMeshDeformerHelpers can access data.
 	FSkeletalMeshUpdater::WaitForStage(GraphBuilder, ESkeletalMeshUpdateStage::MeshDeformer);
@@ -297,6 +298,24 @@ void FComputeGraphTaskWorker::SubmitWork(FComputeContext& Context)
 			if (DataProvider != nullptr)
 			{
 				DataProvider->AllocateResources(GraphBuilder, AllocationData);
+			}
+		}
+
+		ValidGraphIndices.Add(GraphIndex);
+	}
+
+	// Run post-allocation after every graph's AllocateResources so readers see the buffers writers allocated or flipped this frame.
+	for (const int32 GraphIndex : ValidGraphIndices)
+	{
+		FGraphInvocation const& GraphInvocation = GraphInvocations[GraphIndex];
+		const int32 NumKernels = GraphInvocation.GraphRenderProxy->KernelInvocations.Num();
+		FComputeDataProviderRenderProxy::FAllocationData AllocationData { NumKernels, ExternalAccessQueue };
+		for (int32 DataProviderIndex = 0; DataProviderIndex < GraphInvocation.DataProviderRenderProxies.Num(); ++DataProviderIndex)
+		{
+			FComputeDataProviderRenderProxy* DataProvider = GraphInvocation.DataProviderRenderProxies[DataProviderIndex];
+			if (DataProvider != nullptr)
+			{
+				DataProvider->PostAllocateResources(GraphBuilder, AllocationData);
 			}
 		}
 	}

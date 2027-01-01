@@ -40,15 +40,24 @@ void UCommonButtonGroupBase::DeselectAll()
 {
 	ensureMsgf(!bSelectionRequired, TEXT("BaseButton Groups that require selection should not deselect all."));
 
-	for (auto& Button : Buttons)
+	// Iterate a copy of the buttons selected now: deselection listeners may add or remove buttons, or select one, which then stays selected
+	TArray<TWeakObjectPtr<UCommonButtonBase>> ButtonsToDeselect = Buttons;
+	ButtonsToDeselect.RemoveAll([](const TWeakObjectPtr<UCommonButtonBase>& WeakButton)
 	{
-		if (Button.IsValid() && Button->GetSelected())
+		return !WeakButton.IsValid() || !WeakButton->GetSelected();
+	});
+	for (const TWeakObjectPtr<UCommonButtonBase>& WeakButton : ButtonsToDeselect)
+	{
+		UCommonButtonBase* Button = WeakButton.Get();
+		if (Button && Button->GetSelected() && Buttons.Contains(WeakButton))
 		{
 			Button->SetSelectedInternal(false);
 		}
 	}
 
-	if (SelectedButtonIndex != INDEX_NONE)
+	// A deselection callback may have selected another button; keep that selection
+	const UCommonButtonBase* SelectedButton = GetButtonBaseAtIndex(SelectedButtonIndex);
+	if (SelectedButtonIndex != INDEX_NONE && !(SelectedButton && SelectedButton->GetSelected()))
 	{
 		SelectedButtonIndex = INDEX_NONE;
 		OnSelectionCleared.Broadcast();
@@ -123,7 +132,7 @@ void UCommonButtonGroupBase::SelectPreviousButton(bool bAllowWrap /*= true*/, co
 		}
 		else
 		{
-			// We are at the last button and aren't wrapping, so there isn't a next button. Stop.
+			// We are at the first button and aren't wrapping, so there isn't a previous button. Stop.
 			return;
 		}
 
@@ -230,6 +239,10 @@ void UCommonButtonGroupBase::OnWidgetRemoved( UWidget* OldWidget )
 	{
 		const int32 ButtonIndex = FindButtonIndex(Button);
 
+		// Cache the selected/hovered buttons so their indices can be re-derived once the removal below shifts the array
+		UCommonButtonBase* PreviouslySelectedButton = GetButtonBaseAtIndex(SelectedButtonIndex);
+		UCommonButtonBase* PreviouslyHoveredButton = GetButtonBaseAtIndex(HoveredButtonIndex);
+
 		Button->OnSelectedChangedBase.RemoveDynamic(this, &UCommonButtonGroupBase::OnSelectionStateChangedBase);
 		Button->OnButtonBaseClicked.RemoveDynamic(this, &UCommonButtonGroupBase::OnHandleButtonBaseClicked);
 		Button->OnButtonBaseDoubleClicked.RemoveDynamic(this, &UCommonButtonGroupBase::OnHandleButtonBaseDoubleClicked);
@@ -240,16 +253,48 @@ void UCommonButtonGroupBase::OnWidgetRemoved( UWidget* OldWidget )
 
 		Buttons.RemoveAll( [Button]( TWeakObjectPtr<UCommonButtonBase> Entry ) { return Entry == Button || !Entry.IsValid(); } );
 
+		// Fix up the cached indices before deselecting: the deselection callbacks can observe them, change them, or remove more buttons
+		bool bRemovedHoveredButton = false;
+		if (HoveredButtonIndex != INDEX_NONE)
+		{
+			if (PreviouslyHoveredButton == Button)
+			{
+				HoveredButtonIndex = INDEX_NONE;
+				bRemovedHoveredButton = true;
+			}
+			else if (PreviouslyHoveredButton)
+			{
+				HoveredButtonIndex = FindButtonIndex(PreviouslyHoveredButton);
+			}
+		}
+
+		const bool bRemovedSelectedButton = ButtonIndex != INDEX_NONE && ButtonIndex == SelectedButtonIndex;
+		if (bRemovedSelectedButton)
+		{
+			// Clear it before deselecting, so a selection made by the deselection callbacks is kept below
+			SelectedButtonIndex = INDEX_NONE;
+		}
+		else if (PreviouslySelectedButton && PreviouslySelectedButton != Button)
+		{
+			SelectedButtonIndex = FindButtonIndex(PreviouslySelectedButton);
+		}
+
+		// The group no longer receives the removed button's unhover, so report the hover change here, once both indices are fixed up
+		if (bRemovedHoveredButton)
+		{
+			UCommonButtonBase* EmptyButton = nullptr;
+			NativeOnHoveredButtonBaseChanged.Broadcast(EmptyButton, HoveredButtonIndex);
+			OnHoveredButtonBaseChanged.Broadcast(EmptyButton, HoveredButtonIndex);
+		}
+
 		if (Button->GetSelected())
 		{
 			constexpr bool bAllowSound = false;
 			Button->SetSelectedInternal(false, bAllowSound);
 		}
 
-		if (ButtonIndex == SelectedButtonIndex)
+		if (bRemovedSelectedButton && SelectedButtonIndex == INDEX_NONE)
 		{
-			SelectedButtonIndex = INDEX_NONE;
-			
 			if (bSelectionRequired && Buttons.Num() > 0)
 			{
 				for (int32 NewButtonIndex = 0; NewButtonIndex < Buttons.Num(); NewButtonIndex++)
@@ -288,6 +333,14 @@ void UCommonButtonGroupBase::OnRemoveAll()
 				RemoveWidget(Button);
 			}
 		}
+	}
+	// Reset after the removal so an unhover from a removal callback still notifies listeners; if none arrived, report it here
+	if (HoveredButtonIndex != INDEX_NONE)
+	{
+		UCommonButtonBase* EmptyButton = nullptr;
+		HoveredButtonIndex = INDEX_NONE;
+		NativeOnHoveredButtonBaseChanged.Broadcast(EmptyButton, HoveredButtonIndex);
+		OnHoveredButtonBaseChanged.Broadcast(EmptyButton, HoveredButtonIndex);
 	}
 	
 	OnSelectionCleared.Broadcast();
@@ -344,6 +397,13 @@ void UCommonButtonGroupBase::OnSelectionStateChangedBase( UCommonButtonBase* Bas
 
 		PreviouslySelectedButton = GetButtonBaseAtIndex(SelectedButtonIndex);
 		OnSelectedButtonLostSelection.Broadcast(PreviouslySelectedButton);
+
+		// A lost-selection listener can select another button: keep that selection
+		const UCommonButtonBase* SelectedByListener = GetButtonBaseAtIndex(SelectedButtonIndex);
+		if (SelectedByListener && SelectedByListener != PreviouslySelectedButton && SelectedByListener->GetSelected())
+		{
+			return;
+		}
 
 		SelectedButtonIndex = INDEX_NONE;
 

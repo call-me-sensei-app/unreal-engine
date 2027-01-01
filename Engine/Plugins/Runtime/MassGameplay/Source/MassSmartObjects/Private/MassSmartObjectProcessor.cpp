@@ -463,7 +463,7 @@ namespace UE::Mass::SmartObject
 //----------------------------------------------------------------------//
 void UMRUSlotsProcessor::ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager)
 {
-	EntityQuery.AddRequirement<FMassSmartObjectUserFragment>(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FMassSmartObjectUserFragment>(EMassFragmentAccess::None);
 	EntityQuery.AddRequirement<FMRUSlotsFragment>(EMassFragmentAccess::ReadWrite);
 }
 

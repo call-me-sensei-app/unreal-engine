@@ -214,6 +214,33 @@ namespace UE::ShaderLibrary
 	 *
 	 *  Left unbound by default — if so skip the recreate and destroy directly. */
 	RENDERCORE_API extern TUniqueFunction<void(TFunctionRef<void()> DoUnload)> GUnloadShaderLibraryWithRenderStateRecreate;
+
+	enum class EShaderWorkAdmission : uint8
+	{
+		/** Refused from BeginShaderWorkMove until EndShaderWorkMove; the caller skips the work. Never blocks. */
+		Optional,
+		/** Admitted while FShaderLibraryInstance waits for admitted work; waits only while it moves shader map resources between library instances. */
+		Required,
+	};
+
+	/** Admission for work that reads shader map resource library bindings: while admitted, shader library teardown doesn't move them.
+	 *  Nested scopes on the same thread are always admitted and never block. Destroy it on the creating thread: nesting is tracked per thread. */
+	class FShaderWorkAdmissionScope
+	{
+	public:
+		[[nodiscard]] RENDERCORE_API explicit FShaderWorkAdmissionScope(EShaderWorkAdmission Mode);
+		RENDERCORE_API ~FShaderWorkAdmissionScope();
+
+		UE_NONCOPYABLE(FShaderWorkAdmissionScope);
+
+		bool IsAdmitted() const
+		{
+			return bAdmitted;
+		}
+
+	private:
+		bool bAdmitted = false;
+	};
 }
 
 using FSharedShaderCodeRequest = TTSMulticastDelegate<void(const FShaderHash&, FArchive*)>; // thread-safe because it's "broadcasted" concurrently

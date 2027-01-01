@@ -54,6 +54,16 @@ public:
 	virtual bool& GetAllowMultipleInstances() = 0;
 	virtual FRigElementKeyRedirector& GetElementKeyRedirector() = 0;
 	virtual TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& GetShapeLibraries() = 0;
+	/** Returns the cached shape names per shape library, populated at save/cook time for runtime Shape Exists queries. */
+	virtual const TArray<FControlRigCachedShapeLibraryNames>& GetCachedShapeLibraryNames() const
+	{
+		static const TArray<FControlRigCachedShapeLibraryNames> Empty;
+		return Empty;
+	}
+	/** Returns true if CachedShapeLibraryNames was populated during save/cook (false on legacy cooked data). */
+	virtual bool HasCachedShapeLibraryNames() const { return false; }
+	/** Updates the cached shape names stored on the runtime asset. */
+	virtual void SetCachedShapeLibraryNames(const TArray<FControlRigCachedShapeLibraryNames>& InCachedNames) {}
 	virtual TSoftObjectPtr<USkeletalMesh> GetPreviewSkeletalMesh() const = 0;
 	virtual void SetPreviewSkeletalMesh(TSoftObjectPtr<USkeletalMesh> InMesh) = 0;
 };
@@ -95,6 +105,13 @@ public:
 	virtual bool& GetAllowMultipleInstances() override { return bAllowMultipleInstances; }
 	virtual FRigElementKeyRedirector& GetElementKeyRedirector() override { return ElementKeyRedirector; }
 	virtual TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& GetShapeLibraries() override { return ShapeLibraries; }
+	virtual const TArray<FControlRigCachedShapeLibraryNames>& GetCachedShapeLibraryNames() const override { return CachedShapeLibraryNames; }
+	virtual bool HasCachedShapeLibraryNames() const override { return bHasCachedShapeLibraryNames; }
+	virtual void SetCachedShapeLibraryNames(const TArray<FControlRigCachedShapeLibraryNames>& InCachedNames) override
+	{
+		CachedShapeLibraryNames = InCachedNames;
+		bHasCachedShapeLibraryNames = true;
+	}
 	virtual TSoftObjectPtr<USkeletalMesh> GetPreviewSkeletalMesh() const override { return PreviewSkeletalMesh; }
 	virtual void SetPreviewSkeletalMesh(TSoftObjectPtr<USkeletalMesh> InMesh) override { PreviewSkeletalMesh = InMesh; }
 	UE_API virtual void UpdateSupportedEventNames() override;
@@ -193,6 +210,12 @@ protected:
 	
 	UPROPERTY(EditAnywhere, Category = Shapes)
 	TArray<TSoftObjectPtr<UControlRigShapeLibrary>> ShapeLibraries;
+
+	UPROPERTY()
+	TArray<FControlRigCachedShapeLibraryNames> CachedShapeLibraryNames;
+
+	UPROPERTY()
+	bool bHasCachedShapeLibraryNames = false;
 	
 	FRigElementKeyRedirector ElementKeyRedirector;
 	

@@ -681,6 +681,16 @@ IFileHandle* FApplePlatformFile::OpenRead(const TCHAR* Filename, bool bAllowWrit
 	return GFileRegistry.InitialOpenFile(*NormalizeFilename(Filename));
 }
 
+FFileOpenResult FApplePlatformFile::OpenRead(const TCHAR* Filename, EOpenReadFlags Flags)
+{
+	IFileHandle* Handle = OpenRead(Filename, EnumHasAnyFlags(Flags, EOpenReadFlags::AllowWrite));
+	if (Handle == nullptr)
+	{
+		return MakeError(TEXT("Failed to open file for reading"));
+	}
+	return MakeValue(Handle);
+}
+
 IFileHandle* FApplePlatformFile::OpenWrite(const TCHAR* Filename, bool bAppend, bool bAllowRead)
 {
 	int Flags = O_CREAT | O_CLOEXEC;
@@ -877,6 +887,33 @@ bool FApplePlatformFile::DirectoryExists(const TCHAR* Directory)
 	return false;
 }
 
+int32 FApplePlatformFile::ErrnoFromNSError(NSError* Error)
+{
+	// Foundation file errors normally carry the POSIX cause as an underlying error; walk down to it.
+	for (NSError* Current = Error; Current != nil; Current = Current.userInfo[NSUnderlyingErrorKey])
+	{
+		if ([Current.domain isEqualToString:NSPOSIXErrorDomain])
+		{
+			return (int32)Current.code;
+		}
+	}
+	// No POSIX cause attached: map the Cocoa file-write codes a directory or file operation can produce.
+	if (Error != nil && [Error.domain isEqualToString:NSCocoaErrorDomain])
+	{
+		switch (Error.code)
+		{
+		case NSFileNoSuchFileError:           return ENOENT;
+		case NSFileWriteNoPermissionError:    return EACCES;
+		case NSFileWriteOutOfSpaceError:      return ENOSPC;
+		case NSFileWriteVolumeReadOnlyError:  return EROFS;
+		case NSFileWriteFileExistsError:      return EEXIST;
+		case NSFileWriteInvalidFileNameError: return EINVAL;
+		default: break;
+		}
+	}
+	return EIO;
+}
+
 bool FApplePlatformFile::CreateDirectory(const TCHAR* Directory)
 {
 	SCOPED_AUTORELEASE_POOL;
@@ -888,8 +925,14 @@ bool FApplePlatformFile::CreateDirectory(const TCHAR* Directory)
 	return errno == EEXIST;
 #else
 	CFStringRef CFDirectory = FPlatformString::TCHARToCFString(*NormalizeFilename(Directory));
-	bool Result = [[NSFileManager defaultManager] createDirectoryAtPath:(NSString*)CFDirectory withIntermediateDirectories:true attributes:nil error:nil];
+	NSError* Error = nil;
+	bool Result = [[NSFileManager defaultManager] createDirectoryAtPath:(NSString*)CFDirectory withIntermediateDirectories:true attributes:nil error:&Error];
 	CFRelease(CFDirectory);
+	if (!Result)
+	{
+		// Foundation does not set errno; callers (IPlatformFile::CreateDirectoryTree, and whoever reads GetLastError after it) expect one.
+		errno = ErrnoFromNSError(Error);
+	}
 	return Result;
 #endif
 }

@@ -265,6 +265,8 @@ private:
 	TLockFreePointerListFIFO<FNonBufferingReadOnlyArchive, 0> ReadTaskLoaderFreeList;
 	/** Used to control how parallel background asset file reading can be. */
 	UE::Tasks::FTaskConcurrencyLimiter ReadConcurrencyLimiter;
+	/** Set when the scheduler is destroyed, so read tasks that still run skip their files as nobody will collect them. */
+	std::atomic<bool> bShuttingDown = false;
 	/**
 	* Tree of directories being gathered asynchronously. The FDirectoryReadTaskData is used to trigger and track the
 	* FTask performing file reads for that directory. We scheduled file reads by the directory they reside in to avoid

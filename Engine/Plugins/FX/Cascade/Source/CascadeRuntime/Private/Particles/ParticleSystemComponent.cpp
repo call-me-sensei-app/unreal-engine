@@ -2944,6 +2944,7 @@ void UParticleSystemComponent::SetTemplate(class UParticleSystem* NewTemplate)
 			bIsElligibleForAsyncTick = false;
 			bIsElligibleForAsyncTickComputed = false;
 			bResetInstances = true;
+			PSOPrecacheComponentData.Reset();
 		}
 		if (bIsTemplate == false)
 		{

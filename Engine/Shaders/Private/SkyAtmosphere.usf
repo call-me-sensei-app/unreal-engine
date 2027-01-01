@@ -1495,12 +1495,13 @@ void RenderDistantSkyLightLutCS(uint3 ThreadId : SV_DispatchThreadID)
 		GroupSkyLuminanceSamples[LinearIndex] += GroupSkyLuminanceSamples[LinearIndex + 4];
 	}
 	GroupMemoryBarrierWithGroupSync();
-	// The smallest wave size is 4 on Mali G-71 hardware. So now we can do simple math operations without group sync.
 
 	if (LinearIndex < 2)
 	{
 		GroupSkyLuminanceSamples[LinearIndex] += GroupSkyLuminanceSamples[LinearIndex + 2];
 	}
+	GroupMemoryBarrierWithGroupSync();
+
 	if (LinearIndex < 1)
 	{
 		const float3 AccumulatedLuminanceSamples = GroupSkyLuminanceSamples[LinearIndex] + GroupSkyLuminanceSamples[LinearIndex + 1];

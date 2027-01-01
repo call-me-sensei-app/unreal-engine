@@ -189,6 +189,7 @@ public:
 
 	// UWorldPartitionEditorHash interface begin
 	ENGINE_API virtual void Initialize() override;
+	ENGINE_API virtual bool IsInitialized() const override;
 	ENGINE_API virtual void SetDefaultValues() override;
 	ENGINE_API virtual FName GetWorldPartitionEditorName() const override;
 	ENGINE_API virtual FBox GetEditorWorldBounds() const override;

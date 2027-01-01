@@ -822,6 +822,10 @@ void UEditorEngine::TeardownPlaySession(FWorldContext& PieWorldContext)
 	ensureMsgf( EditorWorld == GWorld, TEXT("TearDownPlaySession current world: %s"), GWorld ? *GWorld->GetName() : TEXT("No World"));
 	GWorld = PlayWorld;
 	GIsPlayInEditorWorld = true;
+
+	// A seamless travel that is still pending can never complete once the session ends. Cancel it, so that a transition
+	// world it created is torn down here, like the play world, and not collected while still initialized.
+	PieWorldContext.SeamlessTravelHandler.CancelTravelForTeardown();
 	
 	// Remember Simulating flag so that we know if OnSimulateSessionFinished is required after everything has been cleaned up. 
 	bool bWasSimulatingInEditor = PlayInEditorSessionInfo.IsSet() ? PlayInEditorSessionInfo->OriginalRequestParams.WorldType == EPlaySessionWorldType::SimulateInEditor : false;
@@ -3211,6 +3215,13 @@ UGameInstance* UEditorEngine::CreateInnerProcessPIEGameInstance(FRequestPlaySess
 				TSharedPtr<IAssetViewport> LevelViewportRef = SlatePlayInEditorSession.DestinationSlateViewport.Pin();
 				LevelViewportRef->StartPlayInEditorSession(ViewportClient, InParams.WorldType == EPlaySessionWorldType::SimulateInEditor);
 
+				// The level editor window does not use global invalidation, so the game widgets get a root of their own.
+				const TSharedPtr<IGameLayerManager> GameLayerManager = ViewportClient->GetGameLayerManager();
+				if (GameLayerManager && InParams.EditorPlaySettings->bUseSlateGlobalInvalidation && InParams.WorldType == EPlaySessionWorldType::PlayInEditor)
+				{
+					GameLayerManager->ForceGlobalInvalidation();
+				}
+
 				// We count this as a viewport being created so that subsequent clients won't think they're the 'first' and use the wrong setting.
 				PlayInEditorSessionInfo->NumViewportInstancesCreated++;
 			}
@@ -3427,6 +3438,7 @@ TSharedRef<SPIEViewport> UEditorEngine::GeneratePIEViewportWindow(const FRequest
 			.AdjustInitialSizeAndPositionForDPIScale(false);
 
 		PieWindow->SetAllowFastUpdate(true);
+		PieWindow->SetForceGlobalInvalidation(InSessionParams.EditorPlaySettings->bUseSlateGlobalInvalidation);
 	}
 
 	// Setup a delegate for switching to the play world on slate input events, drawing and ticking

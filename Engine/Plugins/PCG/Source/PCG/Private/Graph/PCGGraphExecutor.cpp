@@ -23,6 +23,7 @@
 #include "Subsystems/PCGEngineSubsystem.h"
 #include "Utils/PCGGraphExecutionLogging.h"
 
+#include "Algo/AllOf.h"
 #include "Algo/AnyOf.h"
 #include "Algo/ForEach.h"
 #include "Engine/Engine.h"
@@ -586,6 +587,29 @@ TSet<IPCGGraphExecutionSource*> FPCGGraphExecutor::Cancel(TFunctionRef<bool(TWea
 		}
 	}
 
+	// Another thread can be moving a task from Tasks to ReadyTasks. The task is in neither while it moves, so wait for the move to finish before looking at ReadyTasks.
+	auto WaitForTasksBecomingReady = [this]()
+	{
+		while (NewReadyTaskCount > 0)
+		{
+			FPlatformProcess::YieldThread();
+		}
+	};
+
+	// Check tasks waiting on their inputs.
+	{
+		PCG::TScopeLock ScopeLock(TasksLock);
+		for (const TPair<FPCGTaskId, FPCGGraphTask>& WaitingTask : Tasks)
+		{
+			if (CancelFilter(WaitingTask.Value.ExecutionSource))
+			{
+				CancelledExecutionSources.Add(WaitingTask.Value.ExecutionSource.Get());
+			}
+		}
+	}
+
+	WaitForTasksBecomingReady();
+
 	{
 		// Visit ready tasks
 		PCG::TScopeLock ScopeLock(LiveTasksLock);
@@ -743,6 +767,38 @@ TSet<IPCGGraphExecutionSource*> FPCGGraphExecutor::Cancel(TFunctionRef<bool(TWea
 
 				bStableCancellationSet &= !CancelNextTasks(ActiveTask->NodeId, CancelledExecutionSources);
 			}
+		}
+
+		// Remove from tasks waiting on their inputs
+		{
+			TArray<FPCGGraphTask> CancelledWaitingTasks;
+			{
+				PCG::TScopeLock ScopeLock(TasksLock);
+				for (auto TaskIt = Tasks.CreateIterator(); TaskIt; ++TaskIt)
+				{
+					FPCGGraphTask& Task = TaskIt.Value();
+					IPCGGraphExecutionSource* TaskExecutionSource = Task.ExecutionSource.Get();
+
+					if (TaskExecutionSource && CancelledExecutionSources.Contains(TaskExecutionSource))
+					{
+						RemoveTaskFromInputSuccessorsNoLock(Task.NodeId, Task.Inputs);
+						CancelledWaitingTasks.Add(MoveTemp(Task));
+						TaskIt.RemoveCurrent();
+					}
+				}
+			}
+
+			for (FPCGGraphTask& CancelledWaitingTask : CancelledWaitingTasks)
+			{
+				if (CancelledWaitingTask.Element)
+				{
+					CancelledWaitingTask.Element->Abort(CancelledWaitingTask.Context);
+				}
+
+				bStableCancellationSet &= !CancelNextTasks(CancelledWaitingTask.NodeId, CancelledExecutionSources);
+			}
+
+			WaitForTasksBecomingReady();
 		}
 
 		// Remove from ready tasks
@@ -1655,7 +1711,7 @@ void FPCGGraphExecutor::PrepareForExecute(FPCGGraphTask& Task, FCachedResult*& O
 	check(!Task.Context);
 	
 	{
-		Task.Context = Task.Element->Initialize(FPCGInitializeElementParams(&Task.TaskInput, ExecutionSource, Task.Node));
+		Task.Context = Task.Element->Initialize(FPCGInitializeElementParams::ForInputTransfer(Task.TaskInput, ExecutionSource, Task.Node));
 		Task.Context->GraphExecutor = this->AsWeak();
 
 		// Skip PostLoad only when not on GameThread
@@ -1971,11 +2027,11 @@ bool FPCGGraphExecutor::ExecuteScheduling(double EndTime, TSharedPtr<FPCGGraphAc
 				ActiveTask.TaskIndex = ActiveTaskArray.Num() - 1;
 				ActiveTask.bIsGameThreadOnly = bIsGameThreadOnly;
 				ActiveTask.Inputs = MoveTemp(Task.Inputs);
-				ActiveTask.Element = Task.Element;
+				ActiveTask.Element = MoveTemp(Task.Element);
 				ActiveTask.NodeId = Task.NodeId;
 				ActiveTask.Context = TUniquePtr<FPCGContext>(Task.Context);
 				ActiveTask.StackIndex = Task.StackIndex;
-				ActiveTask.StackContext = Task.StackContext;
+				ActiveTask.StackContext = MoveTemp(Task.StackContext);
 #if WITH_EDITOR
 				ActiveTask.bIsBypassed = Task.bIsBypassed;
 #endif
@@ -2298,22 +2354,12 @@ void FPCGGraphExecutor::QueueNextTasksInternal(TConstArrayView<FPCGTaskId> Finis
 			{
 				for (FPCGTaskId Successor : Successors)
 				{
-					bool bAllPrerequisitesMet = true;
-
 					// When running multithreaded it is possible for the Successor to already have been moved to ReadyTask after the current task stored its results
 					if (FPCGGraphTask* SuccessorTaskPtr = Tasks.Find(Successor))
 					{
 						FPCGGraphTask& SuccessorTask = *SuccessorTaskPtr;
 
-						if (SuccessorTask.Inputs.Num() > 0)
-						{
-							for (const FPCGGraphTaskInput& Input : SuccessorTask.Inputs)
-							{
-								bAllPrerequisitesMet &= TaskOutputs.Contains(Input.TaskId);
-							}
-						}
-
-						if (bAllPrerequisitesMet)
+						if (Algo::AllOf(SuccessorTask.Inputs, [this](const FPCGGraphTaskInput& Input) { return TaskOutputs.Contains(Input.TaskId); }))
 						{
 							NewReadyTasks.Add(MoveTemp(SuccessorTask));
 							++NewReadyTaskCount;
@@ -2442,9 +2488,11 @@ bool FPCGGraphExecutor::CancelNextTasks(FPCGTaskId CancelledTask, TSet<IPCGGraph
 			{
 				if (FPCGGraphTask* Task = Tasks.Find(Successor))
 				{
-					if (!OutCancelledExecutionSources.Contains(Task->ExecutionSource.Get()))
+					// Never add a null source: it would cancel every task that has no execution source.
+					IPCGGraphExecutionSource* SuccessorExecutionSource = Task->ExecutionSource.Get();
+					if (SuccessorExecutionSource && !OutCancelledExecutionSources.Contains(SuccessorExecutionSource))
 					{
-						OutCancelledExecutionSources.Add(Task->ExecutionSource.Get());
+						OutCancelledExecutionSources.Add(SuccessorExecutionSource);
 						bNewCancellations = true;
 					}
 
@@ -2756,24 +2804,25 @@ void FPCGGraphExecutor::StoreResults(TConstArrayView<FTaskResult> InResults)
 	TRACE_CPUPROFILER_EVENT_SCOPE(FPCGGraphExecutor::StoreResults);
 
 	TArray<TPair<FPCGTaskId, FOutputDataInfo>, TInlineAllocator<16>> NewOutputs;
+	NewOutputs.Reserve(InResults.Num());
+	for (const FTaskResult& Result : InResults)
+	{
+		check(Result.TaskOutput);
+		FOutputDataInfo& OutputDataInfo = NewOutputs.Emplace_GetRef(Result.TaskId, FOutputDataInfo{}).Value;
+		OutputDataInfo.DataCollection = *Result.TaskOutput;
+		OutputDataInfo.bNeedsManualClear = Result.bNeedsManualClear;
+		OutputDataInfo.DataCollection.MarkUsage(EPCGDataUsage::GraphExecutorTaskOutput);
+	}
 
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FPCGGraphExecutor::StoreResults::Successors);
 		PCG::TScopeLock ScopeLock(TasksLock);
-		for (const FTaskResult& Result : InResults)
+		for (TPair<FPCGTaskId, FOutputDataInfo>& Output : NewOutputs)
 		{
-			FOutputDataInfo OutputDataInfo;
-			check(Result.TaskOutput);
-			OutputDataInfo.DataCollection = *Result.TaskOutput;
-			OutputDataInfo.bNeedsManualClear = Result.bNeedsManualClear;
-			OutputDataInfo.DataCollection.MarkUsage(EPCGDataUsage::GraphExecutorTaskOutput);
-
-			if (TSet<FPCGTaskId>* Successors = TaskSuccessors.Find(Result.TaskId))
+			if (const TSet<FPCGTaskId>* Successors = TaskSuccessors.Find(Output.Key))
 			{
-				OutputDataInfo.RemainingSuccessorCount = Successors->Num();
+				Output.Value.RemainingSuccessorCount = Successors->Num();
 			}
-
-			NewOutputs.Add({ Result.TaskId, MoveTemp(OutputDataInfo) });
 		}
 	}
 

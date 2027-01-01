@@ -26,8 +26,9 @@ THIRD_PARTY_INCLUDES_END
 
 #include "VulkanRayTracing.h"
 
-// This 'frame number' should only be used for the deletion queue
-uint32 GVulkanRHIDeletionFrameNumber = 0;
+// This 'frame number' should only be used for the deletion queue. Bumped by the immediate context (Vulkan BeginFrame
+// lambda) and read by every translate thread, parallel contexts included, hence atomic. Declared in VulkanRHIPrivate.h.
+std::atomic<uint32> GVulkanRHIDeletionFrameNumber{ 0 };
 
 
 int32 GVulkanNumFramesToWaitForResourceDelete = 0;
@@ -4847,7 +4848,7 @@ void FVulkanDeferredDeletionQueue::EnqueueGenericResource(EType Type, uint64 Han
 {
 	FEntry Entry;
 	Entry.StructureType = Type;
-	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber;
+	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
 	Entry.Handle = Handle;
 	{
 		FScopeLock ScopeLock(&CS);
@@ -4868,7 +4869,7 @@ void FVulkanDeferredDeletionQueue::EnqueueFunc(TUniqueFunction<void(FVulkanDevic
 {
 	FEntry Entry;
 	Entry.StructureType = EType::Func;
-	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber;
+	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
 	Entry.Func = new TUniqueFunction<void(FVulkanDevice&)>(MoveTemp(Func));
 	{
 		FScopeLock ScopeLock(&CS);
@@ -4882,7 +4883,7 @@ void FVulkanDeferredDeletionQueue::EnqueueDeviceAllocation(VulkanRHI::FDeviceMem
 
 	FEntry Entry;
 	Entry.StructureType = EType::DeviceMemoryAllocation;
-	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber;
+	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
 	Entry.DeviceMemoryAllocation = DeviceMemoryAllocation;
 	{
 		FScopeLock ScopeLock(&CS);
@@ -4900,7 +4901,7 @@ void FVulkanDeferredDeletionQueue::EnqueueResourceAllocation(VulkanRHI::FVulkanA
 
 	FEntry Entry;
 	Entry.StructureType = EType::ResourceAllocation;
-	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber;
+	Entry.FrameNumber = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
 	Entry.Allocation = Allocation;
 	{
 		FScopeLock ScopeLock(&CS);
@@ -4933,7 +4934,7 @@ void FVulkanDeferredDeletionQueue::ReleaseResources(bool bDeleteImmediately)
 				for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
 				{
 					FEntry& Entry = Entries[Index];
-					if (GVulkanRHIDeletionFrameNumber > Entry.FrameNumber + GVulkanNumFramesToWaitForResourceDelete)
+					if (GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed) > Entry.FrameNumber + GVulkanNumFramesToWaitForResourceDelete)
 					{
 						TempEntries.Add(Entry);
 						Entries.RemoveAtSwap(Index, EAllowShrinking::No);

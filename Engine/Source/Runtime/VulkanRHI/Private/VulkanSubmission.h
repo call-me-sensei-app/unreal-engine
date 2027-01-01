@@ -180,6 +180,11 @@ protected:
 	uint64 TimelineSemaphoreValue = 0;
 	FVulkanFence* Fence = nullptr;
 
+	// GVulkanRHIDeletionFrameNumber when the owning context created the payload (on its translate thread), i.e. the frame
+	// whose command buffers it carries. 0 for payloads created by the RHI itself (end-of-pipe markers, BlockUntilGPUIdle).
+	// Folded into FVulkanDynamicRHI::LastSubmittedFrameNumber on the submit pipe; see FVulkanDynamicRHI::RHIEndFrame().
+	uint32 FrameNumber = 0;
+
 	// Used to sync other CPU work to payload completion
 	TArray<FVulkanSyncPointRef> SyncPoints;
 

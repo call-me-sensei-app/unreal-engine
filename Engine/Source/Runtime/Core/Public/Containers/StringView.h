@@ -429,11 +429,23 @@ public:
 	[[nodiscard]] inline bool StartsWith(CharType Prefix) const { return Size >= 1 && DataPtr[0] == Prefix; }
 	/** Returns whether this view starts with the prefix with optional case sensitivity. */
 	[[nodiscard]] inline bool StartsWith(ViewType Prefix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const;
+	/**
+	 * Returns whether this view starts with the null-terminated prefix with optional case sensitivity.
+	 * Unlike the view overload, this compares as it goes instead of finding the length of the prefix first.
+	 */
+	template <UE::CCompatibleCharType<CharType> OtherCharType>
+	[[nodiscard]] inline bool StartsWith(const OtherCharType* Prefix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const;
 
 	/** Returns whether this view ends with the suffix character compared case-sensitively. */
 	[[nodiscard]] inline bool EndsWith(CharType Suffix) const { return Size >= 1 && DataPtr[Size-1] == Suffix; }
 	/** Returns whether this view ends with the suffix with optional case sensitivity. */
 	[[nodiscard]] inline bool EndsWith(ViewType Suffix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const;
+	/**
+	 * Returns whether this view ends with the null-terminated suffix with optional case sensitivity.
+	 * Unlike the view overload, this stops measuring the suffix once it is known to be longer than this view.
+	 */
+	template <UE::CCompatibleCharType<CharType> OtherCharType>
+	[[nodiscard]] inline bool EndsWith(const OtherCharType* Suffix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const;
 
 	// Searching/Finding
 
@@ -842,9 +854,25 @@ template <UE::CCharType CharType>
 }
 
 template <UE::CCharType CharType>
+template <UE::CCompatibleCharType<CharType> OtherCharType>
+[[nodiscard]] inline bool TStringView<CharType>::StartsWith(const OtherCharType* Prefix, ESearchCase::Type SearchCase) const
+{
+	// A null prefix is treated as empty, the same as a view constructed from it
+	return !Prefix || UE::Core::Private::MatchNullTerminatedPrefix(DataPtr, Size, (const CharType*)Prefix, SearchCase) != INDEX_NONE;
+}
+
+template <UE::CCharType CharType>
 [[nodiscard]] inline bool TStringView<CharType>::EndsWith(ViewType Suffix, ESearchCase::Type SearchCase) const
 {
 	return Suffix.Equals(Right(Suffix.Len()), SearchCase);
+}
+
+template <UE::CCharType CharType>
+template <UE::CCompatibleCharType<CharType> OtherCharType>
+[[nodiscard]] inline bool TStringView<CharType>::EndsWith(const OtherCharType* Suffix, ESearchCase::Type SearchCase) const
+{
+	// A null suffix is treated as empty, the same as a view constructed from it
+	return !Suffix || UE::Core::Private::MatchNullTerminatedSuffix(DataPtr, Size, (const CharType*)Suffix, SearchCase) != INDEX_NONE;
 }
 
 template <UE::CCharType CharType>

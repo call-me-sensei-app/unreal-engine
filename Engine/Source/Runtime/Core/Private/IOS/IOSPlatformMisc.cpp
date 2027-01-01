@@ -1545,6 +1545,10 @@ void FIOSPlatformMisc::RegisterForRemoteNotifications()
 											  [Application registerForRemoteNotifications];  
 										  });
                                       }
+									  if (IsEngineExitRequested())
+									  {
+										  return;
+									  }
 									  FFunctionGraphTask::CreateAndDispatchWhenReady([IsAllowed]()
 																					 {
 																						 FCoreDelegates::ApplicationRegisteredForUserNotificationsDelegate.Broadcast(IsAllowed);
@@ -2107,7 +2111,7 @@ static void PlatformCrashHandler(int32 Signal, siginfo_t* Info, void* Context)
 	check(FIOSApplicationInfo::CrashMalloc);
 	FIOSApplicationInfo::CrashMalloc->Enable(&TempCrashContext, FPlatformTLS::GetCurrentThreadId());
 	
-    FIOSCrashContext CrashContext(ECrashContextType::Crash, TEXT("Caught signal"));
+    FIOSCrashContext CrashContext(GIsGPUCrashed ? ECrashContextType::GPUCrash : ECrashContextType::Crash, TEXT("Caught signal"));
     CrashContext.InitFromSignal(Signal, Info, Context);
 	
 	// switch to the crash malloc to the new context now that we have everything

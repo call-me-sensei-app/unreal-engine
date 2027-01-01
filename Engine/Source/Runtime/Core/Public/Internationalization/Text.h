@@ -414,9 +414,10 @@ public:
 
 	CORE_API FText();
 	
-	FText(const FText&) = default;
-	FText& operator=(const FText&) = default;
-	
+	CORE_API FText(const FText& Other);
+	CORE_API FText& operator=(const FText& Other);
+	CORE_API ~FText();
+
 	CORE_API FText(FText&& Other);
 	CORE_API FText& operator=(FText&& Other);
 

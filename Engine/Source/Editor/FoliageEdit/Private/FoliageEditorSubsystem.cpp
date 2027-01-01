@@ -92,6 +92,13 @@ void UFoliageEditorSubsystem::OnActorMoved(AActor* InActor)
 		return;
 	}
 
+	// Re-partitioning spawns InstancedFoliageActors and moves instances, which would mutate source
+	// content during a cook and break determinism.
+	if (IsRunningCookCommandlet())
+	{
+		return;
+	}
+
 	// Both MoveInstancesForMovedComponent and MoveInstancesForMovedOwnedActors early-out when FLevelUtils::IsApplyingLevelTransform() returns true, doing no work.
 	// Add the same check here to avoid expensive TActorIterator operations.
 	if (FLevelUtils::IsApplyingLevelTransform())

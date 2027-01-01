@@ -3,6 +3,7 @@
 
 #include "ModelContextProtocol.h"
 
+#include "CoreGlobals.h"
 #include "HAL/IConsoleManager.h"
 
 DEFINE_LOG_CATEGORY(LogModelContextProtocol);
@@ -76,7 +77,11 @@ namespace UE::ModelContextProtocol
 	void SetToolSearchEnabledProvider(TFunction<bool()> Provider)
 	{
 		ToolSearchEnabledProvider = MoveTemp(Provider);
-		OnToolSearchEnabledChangedDelegate.Broadcast();
+		// Listeners would rebuild their tools from UObjects that the exit purge has already freed.
+		if (!IsEngineExitRequested())
+		{
+			OnToolSearchEnabledChangedDelegate.Broadcast();
+		}
 	}
 
 	bool IsToolSearchEnabled()

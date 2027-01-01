@@ -123,6 +123,7 @@ struct FMassEntityTemplateData
 	const FMassArchetypeSharedFragmentValues& GetSharedFragmentValues() const;
 	TConstArrayView<FInstancedStruct> GetInitialFragmentValues() const;
 
+	/** An initializer is kept by the entity template and can run after the trait that added it is destroyed, so it must not capture the trait. */
 	TArray<FMassEntityTemplateData::FObjectFragmentInitializerFunction>& GetMutableObjectFragmentInitializers();
 
 	void SetTemplateName(const FString& Name);

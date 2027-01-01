@@ -61,7 +61,7 @@ public:
 
 	/**
 	 * Enqueue a message from the native host into Unreal (safe to call from any thread).
-	 * Built-in "__embed" system messages ("ping", "getMetrics", "trimMemory", "setPause")
+	 * Built-in "__embed" system messages ("ping", "getMetrics", "trimMemory", "purgeForTransition", "setPause")
 	 * are handled automatically; all other messages are dispatched on the Game Thread to
 	 * FOnUnrealEmbedNativeMessage and every active UUnrealEmbedSubsystem.
 	 */
@@ -87,6 +87,14 @@ public:
 	 * backgrounds the embedded 3D view. Safe to call from any thread.
 	 */
 	static void TrimMemoryForBackground();
+
+	/**
+	 * Flush async loading and resource streaming, release unused GPU render targets, run GC,
+	 * and trim allocator caches during heavy world <-> mini-game or native-view transitions.
+	 * Safe to call from any thread. Emits "__embed.transitionPurged" with before/after memory
+	 * telemetry when a host message sender is registered.
+	 */
+	static void PurgeMemoryForTransition(const FString& TransitionTag = FString());
 
 	/**
 	 * Returns a JSON object string with live FPS, frame time, physical memory, and RHI metadata.

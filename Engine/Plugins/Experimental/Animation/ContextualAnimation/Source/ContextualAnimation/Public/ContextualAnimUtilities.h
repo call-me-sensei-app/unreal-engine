@@ -35,15 +35,17 @@ public:
 	 * Helper function to extract local space pose from an animation at a given time.
 	 * If the supplied animation is a montage it will extract the pose from the first track
 	 * IMPORTANT: This function expects you to add a MemMark (FMemMark Mark(FMemStack::Get());) at the correct scope if you are using it from outside world's tick
+	 * @param bIgnoreForceRootLock	Extract the pose as though the animation's bForceRootLock were false
 	 */
-	static UE_API void ExtractLocalSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCompactPose& OutPose);
+	static UE_API void ExtractLocalSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCompactPose& OutPose, bool bIgnoreForceRootLock = false);
 
 	/**
 	 * Helper function to extract component space pose from an animation at a given time
      * If the supplied animation is a montage it will extract the pose from the first track
 	 * IMPORTANT: This function expects you to add a MemMark (FMemMark Mark(FMemStack::Get());) at the correct scope if you are using it from outside world's tick
+	 * @param bIgnoreForceRootLock	Extract the pose as though the animation's bForceRootLock were false
 	 */
-	static UE_API void ExtractComponentSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCSPose<FCompactPose>& OutPose);
+	static UE_API void ExtractComponentSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCSPose<FCompactPose>& OutPose, bool bIgnoreForceRootLock = false);
 
 	/** Extract Root Motion transform from a contiguous position range */
 	static UE_API FTransform ExtractRootMotionFromAnimation(const UAnimSequenceBase* Animation, float StartTime, float EndTime);

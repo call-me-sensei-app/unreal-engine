@@ -64,6 +64,7 @@ struct FAndroidMisc : public FGenericPlatformMisc
 	static CORE_API FString GetEnvironmentVariable(const TCHAR* VariableName);
 	static CORE_API const TCHAR* GetSystemErrorMessage(TCHAR* OutBuffer, int32 BufferCount, int32 Error);
 	static CORE_API uint32 GetLastError();
+	static CORE_API void SetLastError(uint32 ErrorCode);
 	static CORE_API EAppReturnType::Type MessageBoxExt( EAppMsgType::Type MsgType, const TCHAR* Text, const TCHAR* Caption );
 	static CORE_API bool UseRenderThread();
 	static CORE_API bool HasPlatformFeature(const TCHAR* FeatureName);

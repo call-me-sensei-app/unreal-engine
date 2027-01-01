@@ -1232,7 +1232,8 @@ namespace Chaos
 			return BoundaryVerts.Array();
 		}
 
-		inline TArray<TArray<int32>> ComputeIncidentElements(const TArray<TArray<int32>>& Constraints, TArray<TArray<int32>>* LocalIndex = nullptr)
+		/** Same as the returning overload, but refills OutIncidentElements (and LocalIndex) in place, keeping the row allocations of a previous call. */
+		inline void ComputeIncidentElements(const TArray<TArray<int32>>& Constraints, TArray<TArray<int32>>& OutIncidentElements, TArray<TArray<int32>>* LocalIndex = nullptr)
 		{
 			int32 MaxIdx = 0;
 			for (int32 i = 0; i < Constraints.Num(); i++)
@@ -1244,11 +1245,18 @@ namespace Chaos
 				}
 			}
 
-			TArray<TArray<int>> IncidentElements;
-			IncidentElements.SetNum(MaxIdx + 1);
+			OutIncidentElements.SetNum(MaxIdx + 1);
+			for (TArray<int32>& Row : OutIncidentElements)
+			{
+				Row.Reset();
+			}
 			if (LocalIndex)
 			{
 				LocalIndex->SetNum(MaxIdx + 1);
+				for (TArray<int32>& Row : *LocalIndex)
+				{
+					Row.Reset();
+				}
 			}
 			for (int32 i = 0; i < Constraints.Num(); i++)
 			{
@@ -1257,13 +1265,18 @@ namespace Chaos
 					const int32 NodeIdx = Constraints[i][j];
 					if (NodeIdx >= 0)
 					{
-						IncidentElements[NodeIdx].Add(i);
+						OutIncidentElements[NodeIdx].Add(i);
 						if (LocalIndex)
 							(*LocalIndex)[NodeIdx].Add(j);
 					}
 				}
 			}
+		}
 
+		inline TArray<TArray<int32>> ComputeIncidentElements(const TArray<TArray<int32>>& Constraints, TArray<TArray<int32>>* LocalIndex = nullptr)
+		{
+			TArray<TArray<int32>> IncidentElements;
+			ComputeIncidentElements(Constraints, IncidentElements, LocalIndex);
 			return IncidentElements;
 		}
 

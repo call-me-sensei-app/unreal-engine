@@ -1215,6 +1215,23 @@ FProcHandle FUnixPlatformProcess::CreateProcInternal(const TCHAR* URL, const TCH
 	return FProcHandle(new FProcState(ChildPid, bLaunchDetached));
 }
 
+// Read the record as bytes because the task name can contain newlines.
+static bool ReadProcStat(pid_t Pid, char* Buffer, size_t BufferSize)
+{
+	char Path[32];
+	snprintf(Path, sizeof(Path), "/proc/%d/stat", Pid);
+	FILE* File = fopen(Path, "re");
+	if (!File)
+	{
+		return false;
+	}
+
+	const size_t Length = fread(Buffer, 1, BufferSize - 1, File);
+	fclose(File);
+	Buffer[Length] = '\0';
+	return Length > 0;
+}
+
 /**
  * Read the start time of a process from /proc/<pid>/stat field 22 (starttime).
  * Returns clock ticks since boot, or 0 on failure. PID + starttime uniquely
@@ -1222,22 +1239,8 @@ FProcHandle FUnixPlatformProcess::CreateProcInternal(const TCHAR* URL, const TCH
  */
 static uint64 ReadProcessStartTime(pid_t Pid)
 {
-	// "/proc/" (6) + max PID digits (7) + "/stat" (5) + '\0' (1) = 19; 32 is generous
-	char StatPath[32];
-	FCStringAnsi::Sprintf(StatPath, "/proc/%d/stat", static_cast<int>(Pid));
-
-	FILE* StatFile = fopen(StatPath, "r");
-	if (StatFile == nullptr)
-	{
-		return 0;
-	}
-
-	// /proc/<pid>/stat is a single line; 1024 is generous for any process name
 	char Line[1024];
-	bool bReadOk = (fgets(Line, sizeof(Line), StatFile) != nullptr);
-	fclose(StatFile);
-
-	if (!bReadOk)
+	if (!ReadProcStat(Pid, Line, sizeof(Line)))
 	{
 		return 0;
 	}
@@ -1323,6 +1326,12 @@ static bool ValidateOpenProcessHandle(const FProcHandle& Handle, pid_t& OutPid)
 	}
 
 	return true;
+}
+
+bool FUnixPlatformProcess::TryGetMemoryUsage(FProcHandle& ProcessHandle, FPlatformProcessMemoryStats& OutStats)
+{
+	pid_t Pid;
+	return ValidateOpenProcessHandle(ProcessHandle, Pid) && QueryMemoryUsage(Pid, OutStats) == EProcessMemoryQueryResult::Success;
 }
 
 FProcHandle FUnixPlatformProcess::OpenProcess(uint32 ProcessID)
@@ -2567,27 +2576,38 @@ uint32 FUnixPlatformProcess::FProcEnumInfo::GetPID() const
 	return PID;
 }
 
+static uint32 ParseParentPidFromProcStat(const char* Stat)
+{
+	// Field 2 (comm) can contain whitespace, newlines and closing parentheses.
+	uint32 ParentPid = 1;
+	if (const char* NameEnd = strrchr(Stat, ')'))
+	{
+		sscanf(NameEnd + 1, " %*c %u", &ParentPid);
+	}
+	return ParentPid;
+}
+
+#if WITH_LOW_LEVEL_TESTS
+#include "TestHarness.h"
+
+TEST_CASE("Core::UnixPlatformProcess::ParseParentPidFromProcStat", "[Core][Unix]")
+{
+	CHECK(ParseParentPidFromProcStat("123 (ShaderWorker) S 42 123") == 42);
+	CHECK(ParseParentPidFromProcStat("123 (SCW )\n helper) R 17 123") == 17);
+	CHECK(ParseParentPidFromProcStat("1 (init) S 0 1") == 0);
+	CHECK(ParseParentPidFromProcStat("123 (truncated") == 1);
+	CHECK(ParseParentPidFromProcStat("123 (worker) S") == 1);
+}
+#endif
+
 uint32 FUnixPlatformProcess::FProcEnumInfo::GetParentPID() const
 {
-	char Buf[256];
-	uint32 DummyNumber;
-	char DummyChar;
-	uint32 ParentPID;
-	
-	sprintf(Buf, "/proc/%d/stat", GetPID());
-	
-	FILE* FilePtr = fopen(Buf, "r");
-	if (FilePtr == nullptr)
+	char Fields[256];
+	if (!ReadProcStat(GetPID(), Fields, sizeof(Fields)))
 	{
 		return 1;
 	}
-	if (fscanf(FilePtr, "%d %s %c %d", &DummyNumber, Buf, &DummyChar, &ParentPID) != 4)
-	{
-		ParentPID = 1;
-	}
-	fclose(FilePtr);
-
-	return ParentPID;
+	return ParseParentPidFromProcStat(Fields);
 }
 
 FString FUnixPlatformProcess::FProcEnumInfo::GetFullPath() const

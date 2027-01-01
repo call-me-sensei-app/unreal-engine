@@ -44,6 +44,17 @@ static const TAutoConsoleVariable<bool> CVarShouldRouteOffscreenMouseButton(
 	false,
 	TEXT("Controls if we should directly route mouse events to offscreen widgets."));
 
+static const TAutoConsoleVariable<bool> CVarShouldAnalogScrollUseUpdatePeriod(
+	TEXT("CommonUI.ShouldAnalogScrollUseUpdatePeriod"),
+	false,
+	TEXT("When false (default, legacy behavior), right stick analog scrolling of the scroll recipients registered with the action router ")
+	TEXT("generates a mouse wheel event every tick ")
+	TEXT("once the stick is past the built-in 0.2 dead zone, so the scroll speed depends on the frame rate.\n")
+	TEXT("When true, scroll events are generated at most once per FCommonAnalogCursorSettings::ScrollUpdatePeriod, ")
+	TEXT("and the configurable FCommonAnalogCursorSettings::ScrollDeadZone gates scrolling, ")
+	TEXT("which makes the scroll speed frame-rate independent (ScrollMultiplier usually needs retuning).\n")
+	TEXT("Widgets that scroll on raw analog input themselves (e.g. SScrollBox with an AnalogMouseWheelKey) are not affected."));
+
 #if !UE_BUILD_SHIPPING
 static const TAutoConsoleVariable<bool> CVarToggleAnalogMovementEnabledOnFourShoulderButtonPress(
 	TEXT("CommonUI.ToggleAnalogMovementEnabledOnFourShoulderButtonPress"),
@@ -303,14 +314,28 @@ void FCommonAnalogCursor::Tick(const float DeltaTime, FSlateApplication& SlateAp
 
 		if (bShouldHandleRightAnalog)
 		{
-			TimeUntilScrollUpdate -= DeltaTime;
-			if (TimeUntilScrollUpdate <= 0.0f && GetAnalogValues(EAnalogStick::Right).SizeSquared() > FMath::Square(ScrollDeadZone))
+			const FCommonAnalogCursorSettings& CursorSettings = UCommonUIInputSettings::Get().GetAnalogCursorSettings();
+
+			// CVar on: at most one scroll per ScrollUpdatePeriod, gated by the configured ScrollDeadZone; the timer only runs while it is on
+			const bool bUseScrollUpdatePeriod = CVarShouldAnalogScrollUseUpdatePeriod.GetValueOnGameThread();
+			const float ScrollGateDeadZone = bUseScrollUpdatePeriod ? CursorSettings.ScrollDeadZone : ScrollDeadZone;
+			if (bUseScrollUpdatePeriod)
 			{
+				TimeUntilScrollUpdate -= DeltaTime;
+			}
+
+			if ((!bUseScrollUpdatePeriod || TimeUntilScrollUpdate <= 0.0f)
+				&& GetAnalogValues(EAnalogStick::Right).SizeSquared() > FMath::Square(ScrollGateDeadZone))
+			{
+				if (bUseScrollUpdatePeriod)
+				{
+					TimeUntilScrollUpdate = FMath::Max(CursorSettings.ScrollUpdatePeriod, 0.f);
+				}
+
 				// Generate mouse wheel events over all widgets currently registered as scroll recipients
 				const TArray<const UWidget*>& AnalogScrollRecipients = ActionRouter.GatherActiveAnalogScrollRecipients();
 				if (AnalogScrollRecipients.Num() > 0)
 				{
-					const FCommonAnalogCursorSettings& CursorSettings = UCommonUIInputSettings::Get().GetAnalogCursorSettings();
 					const auto GetScrollAmountFunc = [&CursorSettings](float AnalogValue)
 					{
 						const float AmountBeyondDeadZone = FMath::Abs(AnalogValue) - CursorSettings.ScrollDeadZone;

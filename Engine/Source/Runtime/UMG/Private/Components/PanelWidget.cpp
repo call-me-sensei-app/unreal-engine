@@ -60,7 +60,8 @@ TArray<UWidget*> UPanelWidget::GetAllChildren() const
 
 	for(UPanelSlot* ChildSlot : Slots)
 	{
-		Result.Add(ChildSlot->Content);
+		// Slots can transiently be null (see GetChildAt), keep the indices aligned with GetChildAt.
+		Result.Add(ChildSlot ? ChildSlot->Content.Get() : nullptr);
 	}
 
 	return Result;
@@ -250,7 +251,7 @@ void UPanelWidget::SetDesignerFlags(EWidgetDesignFlags NewFlags)
 	int32 Children = GetChildrenCount();
 	for ( int32 SlotIndex = 0; SlotIndex < Children; SlotIndex++ )
 	{
-		if ( Slots[SlotIndex]->Content != nullptr )
+		if ( Slots[SlotIndex] && Slots[SlotIndex]->Content != nullptr )
 		{
 			Slots[SlotIndex]->Content->SetDesignerFlags(NewFlags);
 		}

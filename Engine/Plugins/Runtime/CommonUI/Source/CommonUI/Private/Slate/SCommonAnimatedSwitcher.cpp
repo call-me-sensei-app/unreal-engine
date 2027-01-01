@@ -175,7 +175,7 @@ void SCommonAnimatedSwitcher::OnSlotRemoved(int32 RemovedIndex, TSharedRef<SWidg
 			// Our PendingActiveWidget has been removed, attempt a fallback if enabled
 			TryTransitionFallbackOfPendingWidget();
 		}
-		else if (PendingActiveWidgetIndex < RemovedIndex)
+		else if (PendingActiveWidgetIndex > RemovedIndex)
 		{
 			// A slot has been removed before our PendingActiveWidget
 			--PendingActiveWidgetIndex;

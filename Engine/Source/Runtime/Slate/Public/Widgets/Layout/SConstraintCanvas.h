@@ -57,7 +57,12 @@ public:
 
 		void SetOffset( const TAttribute<FMargin>& InOffset )
 		{
+			const bool bWasBound = OffsetAttr.IsBound();
 			SetAttribute(OffsetAttr, InOffset, EInvalidateWidgetReason::Layout);
+			if (OffsetAttr.IsBound() != bWasBound)
+			{
+				UpdateOwnerVolatilePrepass();
+			}
 		}
 
 		FMargin GetOffset() const
@@ -67,7 +72,12 @@ public:
 
 		void SetAnchors( const TAttribute<FAnchors>& InAnchors )
 		{
+			const bool bWasBound = AnchorsAttr.IsBound();
 			SetAttribute(AnchorsAttr, InAnchors, EInvalidateWidgetReason::Layout);
+			if (AnchorsAttr.IsBound() != bWasBound)
+			{
+				UpdateOwnerVolatilePrepass();
+			}
 		}
 
 		FAnchors GetAnchors() const
@@ -77,7 +87,12 @@ public:
 
 		void SetAlignment(const TAttribute<FVector2D>& InAlignment)
 		{
+			const bool bWasBound = AlignmentAttr.IsBound();
 			SetAttribute(AlignmentAttr, InAlignment, EInvalidateWidgetReason::Layout);
+			if (AlignmentAttr.IsBound() != bWasBound)
+			{
+				UpdateOwnerVolatilePrepass();
+			}
 		}
 
 		FVector2D GetAlignment() const
@@ -87,7 +102,12 @@ public:
 
 		void SetAutoSize(const TAttribute<bool>& InAutoSize)
 		{
+			const bool bWasBound = AutoSizeAttr.IsBound();
 			SetAttribute(AutoSizeAttr, InAutoSize, EInvalidateWidgetReason::Layout);
+			if (AutoSizeAttr.IsBound() != bWasBound)
+			{
+				UpdateOwnerVolatilePrepass();
+			}
 		}
 
 		bool GetAutoSize() const
@@ -96,6 +116,16 @@ public:
 		}
 
 		UE_API void SetZOrder(float InZOrder);
+
+		bool HasBoundAttribute() const
+		{
+			return OffsetAttr.IsBound() || AnchorsAttr.IsBound() || AlignmentAttr.IsBound() || AutoSizeAttr.IsBound();
+		}
+
+	private:
+		UE_API void UpdateOwnerVolatilePrepass();
+
+	public:
 
 		float GetZOrder() const
 		{
@@ -177,6 +207,8 @@ private:
 
 	/** Like ArrangeChildren but also generates an array of layering information (see FArrangedChildLayers). */
 	void ArrangeLayeredChildren(const FGeometry& AllottedGeometry, FArrangedChildren& ArrangedChildren, FArrangedChildLayers& ArrangedChildLayers) const;
+
+	void UpdateVolatilePrepass();
 
 protected:
 

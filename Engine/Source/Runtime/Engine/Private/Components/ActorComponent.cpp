@@ -24,9 +24,11 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "EngineStats.h"
 #include "GameFramework/InputSettings.h"
+#include "HAL/CriticalSection.h"
 #include "HAL/LowLevelMemStats.h"
 #include "Logging/MessageLog.h"
 #include "Misc/MapErrors.h"
+#include "Misc/ScopeLock.h"
 #include "Misc/ScopeRWLock.h"
 #include "Misc/TransactionallySafeRWLock.h"
 #include "Misc/UObjectToken.h"
@@ -108,6 +110,20 @@ FGlobalComponentReregisterContext::FOnGlobalComponentReregisterContextDestroyed 
 
 /** Static var indicating activity of reregister context */
 int32 FGlobalComponentReregisterContext::ActiveGlobalReregisterContextCount = 0;
+#if WITH_EDITOR
+std::atomic<int32> FGlobalComponentReregisterContext::ActiveSceneRecreateContextCount = 0;
+
+// Components that asked for render state while a scene was being replaced. The last context creates it for them.
+static FCriticalSection GSceneRecreateDeferredLock;
+static TSet<TWeakObjectPtr<UActorComponent>> GSceneRecreateDeferredComponents;
+
+static bool GSceneRecreateKeepComponentsRegistered = true;
+static FAutoConsoleVariableRef CVarSceneRecreateKeepComponentsRegistered(
+	TEXT("r.SceneRecreate.KeepComponentsRegistered"),
+	GSceneRecreateKeepComponentsRegistered,
+	TEXT("When a world's scene is replaced in the editor, for example on a preview platform change, components that support it stay registered and only get new render state. Set to 0 to fully re-register every component.")
+);
+#endif
 
 /** Static var indicating activity of recreate render state context */
 int32 FGlobalComponentRecreateRenderStateContext::ActiveGlobalRecreateRenderStateContextCount = 0;
@@ -380,9 +396,129 @@ FGlobalComponentReregisterContext::FGlobalComponentReregisterContext(const TArra
 	}
 }
 
+#if WITH_EDITOR
+bool FGlobalComponentReregisterContext::IsWaitingForSceneRecreate(const UActorComponent* Component)
+{
+	return ActiveSceneRecreateContextCount > 0 && GSceneRecreateKeepComponentsRegistered && !Component->IsRenderStateCreated() && Component->CanFollowSceneRecreateWithRenderStateOnly();
+}
+
+bool FGlobalComponentReregisterContext::DeferRenderStateToSceneRecreate(UActorComponent* Component)
+{
+	if (!IsWaitingForSceneRecreate(Component))
+	{
+		return false;
+	}
+
+	// Check the count again under the lock, so the last context cannot empty the list between the check and the add.
+	FScopeLock Lock(&GSceneRecreateDeferredLock);
+	if (ActiveSceneRecreateContextCount == 0)
+	{
+		return false;
+	}
+	GSceneRecreateDeferredComponents.Add(Component);
+	return true;
+}
+
+FGlobalComponentReregisterContext::FGlobalComponentReregisterContext(ESceneRecreate)
+	: bSceneRecreate(true)
+{
+	ActiveGlobalReregisterContextCount++;
+	ActiveSceneRecreateContextCount++;
+
+	// wait until resources are released
+	FlushRenderingCommands();
+
+	// Decide who stays registered before unregistering anything. Unregistering a parent detaches its children's physics bodies, which would make them look safe to keep.
+	TArray<UActorComponent*> RenderStateOnlyComponents;
+	TArray<UActorComponent*> ReregisterComponents;
+	for (UActorComponent* Component : TObjectRange<UActorComponent>())
+	{
+		if (Component->IsRegistered())
+		{
+			const bool bKeepRegistered = GSceneRecreateKeepComponentsRegistered && Component->CanFollowSceneRecreateWithRenderStateOnly();
+			TArray<UActorComponent*>& Components = bKeepRegistered ? RenderStateOnlyComponents : ReregisterComponents;
+			Components.Add(Component);
+		}
+	}
+
+	RenderStateComponents.Reserve(RenderStateOnlyComponents.Num());
+	for (UActorComponent* Component : RenderStateOnlyComponents)
+	{
+		if (Component->IsRenderStateCreated())
+		{
+			Component->DestroyRenderState_Concurrent();
+			UpdateAllPrimitiveSceneInfosForSingleComponent(Component, &ScenesToUpdateAllPrimitiveSceneInfos);
+			RenderStateComponents.Add(Component);
+
+			// The old scene still holds data for this component. Normally unregistering frees it, so free it by hand.
+			UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component);
+			if (FSceneInterface* PrimitiveScene = Primitive ? Primitive->GetScene() : nullptr)
+			{
+				PrimitiveScene->ReleasePrimitive(Primitive);
+			}
+		}
+	}
+
+	for (UActorComponent* Component : ReregisterComponents)
+	{
+		// Unregistering one component can unregister others too, so check again.
+		if (Component->IsRegistered())
+		{
+			ComponentContexts.Add(new FComponentReregisterContext(Component, &ScenesToUpdateAllPrimitiveSceneInfos));
+		}
+	}
+
+	if (ActiveGlobalReregisterContextCount == 1)
+	{
+		GlobalComponentReregisterContextCreatedEvent.Broadcast();
+	}
+
+	UpdateAllPrimitiveSceneInfos();
+}
+#endif // WITH_EDITOR
+
 FGlobalComponentReregisterContext::~FGlobalComponentReregisterContext()
 {
 	check(ActiveGlobalReregisterContextCount > 0);
+
+#if WITH_EDITOR
+	const bool bUpdateSceneInfosWhenNested = bSceneRecreate;
+	if (bSceneRecreate)
+	{
+		// Do this after everything else is registered again, so each component finds its neighbours as it left them.
+		ComponentContexts.Empty();
+
+		{
+			// Some components asked for render state while the scene was being replaced, for example a mesh that finished compiling. Create it for them too.
+			FScopeLock Lock(&GSceneRecreateDeferredLock);
+			if (--ActiveSceneRecreateContextCount == 0)
+			{
+				RenderStateComponents.Append(GSceneRecreateDeferredComponents.Array());
+				GSceneRecreateDeferredComponents.Reset();
+			}
+		}
+
+		for (const TWeakObjectPtr<UActorComponent>& WeakComponent : RenderStateComponents)
+		{
+			UActorComponent* Component = WeakComponent.Get();
+
+			// Ask the component again, the same way registering does. A mesh that started compiling gets its render state when the compile ends.
+			if (Component && Component->IsRegistered() && !Component->IsRenderStateCreated() && Component->GetScene() && Component->ShouldCreateRenderState())
+			{
+				if (GPrecachePSOsOnComponentRecreateRenderContext)
+				{
+					Component->PrecachePSOs();
+				}
+				Component->CreateRenderState_Concurrent(nullptr);
+
+				UpdateAllPrimitiveSceneInfosForSingleComponent(Component, &ScenesToUpdateAllPrimitiveSceneInfos);
+			}
+		}
+		RenderStateComponents.Empty();
+	}
+#else
+	const bool bUpdateSceneInfosWhenNested = false;
+#endif // WITH_EDITOR
 
 	// Check if this is the last active context
 	if (--ActiveGlobalReregisterContextCount == 0)
@@ -390,7 +526,12 @@ FGlobalComponentReregisterContext::~FGlobalComponentReregisterContext()
 		ComponentContexts.Empty();
 
 		GlobalComponentReregisterContextDestroyedEvent.Broadcast();
-		
+
+		UpdateAllPrimitiveSceneInfos();
+	}
+	else if (bUpdateSceneInfosWhenNested)
+	{
+		// When this ran inside another context its components are already back, so push them to their scenes now.
 		UpdateAllPrimitiveSceneInfos();
 	}
 }
@@ -2575,6 +2716,14 @@ void UActorComponent::ReregisterComponent()
 
 void UActorComponent::RecreateRenderState_Concurrent()
 {
+#if WITH_EDITOR
+	// This component is waiting for its world's new scene. Creating render state now would put it in the old scene that is about to be thrown away.
+	if (FGlobalComponentReregisterContext::DeferRenderStateToSceneRecreate(this))
+	{
+		return;
+	}
+#endif // WITH_EDITOR
+
 	bool bCanRecreate = IsRegistered() && WorldPrivate->Scene;
 
 	if(bRenderStateCreated)

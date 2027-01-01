@@ -100,6 +100,13 @@ namespace UE::MassNavigation
 		}
 
 		const FZoneGraphStorage* ZoneGraphStorage = ZoneGraphSubsystem.GetZoneGraphStorage(LaneLocation.LaneHandle.DataHandle);
+		if (ZoneGraphStorage == nullptr)
+		{
+			UE_VLOG(Requester, LogMassNavigation, Error, TEXT("Entity [%s] stand request failed: missing ZoneGraph Storage for current lane %s."),
+				*Entity.DebugGetDescription(),
+				*LaneLocation.LaneHandle.ToString());
+			return false;
+		}
 
 		MoveTarget.IntentAtGoal = EMassMovementAction::Stand;
 		MoveTarget.DesiredSpeed.Set(DesiredSpeed);

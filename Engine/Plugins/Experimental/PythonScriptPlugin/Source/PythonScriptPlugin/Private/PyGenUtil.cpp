@@ -2887,7 +2887,7 @@ FParsedTooltip ParseTooltip(FStringView InTooltip)
 	// TODO: Can we parse BasicTooltipText as multiple FTokenString blocks? It's mostly a contiguous blob...
 	while (SourceTooltipParseIndex < SourceTooltip.Len())
 	{
-		if (SourceTooltip[SourceTooltipParseIndex] == TEXT('@'))
+		if (SourceTooltip[SourceTooltipParseIndex] == TEXT('@') && SourceTooltipParseIndex + 1 < SourceTooltip.Len())
 		{
 			++SourceTooltipParseIndex; // Walk over the @
 			if (SourceTooltip[SourceTooltipParseIndex] == TEXT('@'))

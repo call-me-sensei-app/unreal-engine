@@ -460,7 +460,8 @@ public:
 
 	/**
 	 * Captures the current Game or PIE viewport as Slate draws it, with UMG and any other UI over the viewport, such as the recording border.
-	 * In PIE it redraws the window that holds the viewport; if that fails, the image shows the scene only, with a warning.
+	 * In PIE it redraws the viewport, including its debug canvas (showdebug, stat text), and the window that holds it.
+	 * If the window redraw fails, the image shows the scene only, without UI or debug text, with a warning.
 	 * Metadata records the world and request time, not the originating GPU frame, camera, mode or internal resolution.
 	 * Use this function for PIE gameplay captures instead of CaptureEditorViewport.
 	 * Output is an opaque 8-bit PNG, not a raw or HDR buffer export.

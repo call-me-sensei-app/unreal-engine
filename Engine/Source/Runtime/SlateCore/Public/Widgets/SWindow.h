@@ -947,6 +947,7 @@ public:
 	virtual bool Advanced_IsWindow() const override { return true; }
 	SLATECORE_API virtual bool Advanced_IsInvalidationRoot() const override;
 	SLATECORE_API virtual const FSlateInvalidationRoot* Advanced_AsInvalidationRoot() const override;
+	SLATECORE_API virtual bool IsForcingGlobalInvalidation() const override;
 
 #if WITH_ACCESSIBILITY
 	SLATECORE_API virtual TSharedRef<FSlateAccessibleWidget> CreateAccessibleWidget() override;
@@ -1093,6 +1094,9 @@ public:
 	SLATECORE_API void SetSizeLimits(const FWindowSizeLimits& InSizeLimits);
 
 	SLATECORE_API void SetAllowFastUpdate(bool bInAllowFastUpdate);
+
+	/** Makes this window a global invalidation root while Slate.EnableGlobalInvalidation is off. It also needs SetAllowFastUpdate(true). Does nothing when UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION is 0. */
+	SLATECORE_API void SetForceGlobalInvalidation(bool bInForceGlobalInvalidation);
 public:
 
 	//~ SWidget overrides
@@ -1199,6 +1203,9 @@ protected:
 
 	/** True if this window allows global invalidation of its contents */
 	bool bAllowFastUpdate : 1;
+
+	/** True if this window uses global invalidation while Slate.EnableGlobalInvalidation is off */
+	bool bForceGlobalInvalidation : 1;
 
 	/** If true, window will accept user inputs */
 	bool bAcceptsInput: 1;

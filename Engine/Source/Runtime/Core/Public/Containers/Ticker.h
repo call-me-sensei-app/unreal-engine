@@ -43,17 +43,17 @@ public:
 	 * @param InDelegate Delegate to fire after the delay
 	 * @param InDelay Delay until next fire; 0 means "next frame"
 	 */
-	CORE_API FDelegateHandle AddTicker(const FTickerDelegate & InDelegate, float InDelay = 0.0f);
+	CORE_API FDelegateHandle AddTicker(const FTickerDelegate& InDelegate, float InDelay = 0.0f);
 
 	/**
-	* Add a new ticker with a given delay / interval.
-	* 
-	* Can be called concurrently.
-	*
-	* @param InName Name of this ticker for profiling
-	* @param InDelay Delay until next fire; 0 means "next frame"
-	* @param Function Function to execute. Should return true to fire after another InDelay time
-	*/
+	 * Add a new ticker with a given delay / interval.
+	 *
+	 * Can be called concurrently.
+	 *
+	 * @param InName Name of this ticker for profiling
+	 * @param InDelay Delay until next fire; 0 means "next frame"
+	 * @param InFunction Function to execute. Should return true to fire after another InDelay time
+	 */
 	CORE_API FDelegateHandle AddTicker(const TCHAR* InName, float InDelay, TUniqueFunction<bool(float)>&& InFunction);
 
 	/**
@@ -64,7 +64,7 @@ public:
 	 *
 	 * @param Handle The handle of the ticker to remove.
 	 */
-	static CORE_API void RemoveTicker(FDelegateHandle Handle);
+	static CORE_API void RemoveTicker(const FDelegateHandle& Handle);
 
 	/**
 	 * Fire all tickers who have passed their delay and reschedule the ones that return true
@@ -100,12 +100,12 @@ private:
 		static constexpr uint64 DefaultState = 0;
 		static constexpr uint64 RemovedState = 1;
 		// The element can be in 4 states: "idle", "executing", "idle and removed" and "executing and removed"
-		// Often right after `RemoveTicket()` call resources that are used by the delegate are destroyed. We must ensure that 
-		// these resources are not accessed by the delegate after `RemoveTicket()` returns.
-		// `State` is used to remove the element safely, if removal happens in the middle of the delegate execution, removal will not return
+		// Often right after `RemoveTicker()` call resources that are used by the delegate are destroyed. We must ensure that
+		// these resources are not accessed by the delegate after `RemoveTicker()` returns.
+		// `State` is used to remove the element safely, if removal happens in the middle of the delegate execution on another thread, `RemoveTicker()` will not return
 		// until the execution is finished.
-		// `State` constists of two 32 bits parts: lower part is 1 if the delegate is removed, otherwise it's 0. the higher part contains thread id if the
-		// delegate being executed, otherwise it's 0
+		// `State` consists of two 32 bits parts: lower part is 1 if the delegate is removed, otherwise it's 0. the higher part contains thread id if the
+		// element is being processed by `Tick()`, otherwise it's 0
 		std::atomic<uint64> State{ DefaultState };
 
 		/** Default ctor is only required to implement CurrentElement handling without making it a pointer. */

@@ -605,6 +605,9 @@ protected:
 	ENGINE_API virtual void OnAsyncDestroyPhysicsStateEnd_GameThread() override;
 	ENGINE_API virtual bool ShouldCreatePhysicsState() const override;
 	ENGINE_API virtual bool ShouldCreateRenderState() const override;
+#if WITH_EDITOR
+	ENGINE_API virtual bool CanFollowSceneRecreateWithRenderStateOnly() const override;
+#endif
 	ENGINE_API virtual bool ShouldIncrementalPreRegister(UWorld* WorldContext) const override;
 
 	

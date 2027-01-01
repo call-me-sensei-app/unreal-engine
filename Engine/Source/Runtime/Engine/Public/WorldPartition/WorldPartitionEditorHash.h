@@ -17,6 +17,9 @@ class UWorldPartitionEditorHash : public UObject
 public:
 #if WITH_EDITOR
 	virtual void Initialize() PURE_VIRTUAL(UWorldPartitionEditorHash::Initialize, return;);
+
+	/** Returns whether Initialize has run. False on a hash deserialized from a map that was never initialized, such as during a cook. */
+	virtual bool IsInitialized() const PURE_VIRTUAL(UWorldPartitionEditorHash::IsInitialized, return false;);
 	virtual void SetDefaultValues() PURE_VIRTUAL(UWorldPartitionEditorHash::SetDefaultValues, return;);
 	virtual FName GetWorldPartitionEditorName() const PURE_VIRTUAL(UWorldPartitionEditorHash::GetWorldPartitionEditorName, return FName(NAME_None););
 	virtual FBox GetEditorWorldBounds() const  PURE_VIRTUAL(UWorldPartitionEditorHash::GetEditorWorldBounds, return FBox(ForceInit););

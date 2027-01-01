@@ -544,16 +544,17 @@ bool UIKRetargetBatchOperation::PrepareDuplicatesForRetarget(
 			FString AssetName = AnimSequenceToRetarget->GetName();
 			Progress.EnterProgressFrame(1.f, FText::Format(LOCTEXT("PreparingAsset", "Preparing asset: {0}"), FText::FromString(AssetName)));
 
+			// reset all additive animation properties to ensure WYSIWYG playback of additive anims between retargeter and sequence
+			// (before the bracket below, because the reset compresses the sequence again and must not read a partly edited model)
+			FAdditiveRetargetSettings SequenceSettings;
+			SequenceSettings.PrepareForRetarget(AnimSequenceToRetarget);
+			OutSettingsToRestore.Add(SequenceSettings);
+
 			// clear transform curves since those curves won't work in new skeleton
 			IAnimationDataController& Controller = AnimSequenceToRetarget->GetController();
 			constexpr bool bShouldTransact = false;
 			Controller.OpenBracket(FText::FromString("Preparing for retargeted animation."), bShouldTransact);
 			Controller.RemoveAllCurvesOfType(ERawCurveTrackTypes::RCT_Transform, bShouldTransact);
-
-			// reset all additive animation properties to ensure WYSIWYG playback of additive anims between retargeter and sequence
-			FAdditiveRetargetSettings SequenceSettings;
-			SequenceSettings.PrepareForRetarget(AnimSequenceToRetarget);
-			OutSettingsToRestore.Add(SequenceSettings);
 			
 			// set the retarget source to the target skeletal mesh
 			AnimSequenceToRetarget->RetargetSource = NAME_None;
@@ -1199,10 +1200,8 @@ void FAdditiveRetargetSettings::PrepareForRetarget(UAnimSequence* InSequenceAsse
 	RefPoseSeq = SequenceAsset->RefPoseSeq;
 
 	// remove all additive settings so that retarget happens on base motion
-	SequenceAsset->AdditiveAnimType = EAdditiveAnimationType::AAT_None;
-	SequenceAsset->RefPoseType = EAdditiveBasePoseType::ABPT_None;
-	SequenceAsset->RefFrameIndex = 0;
-	SequenceAsset->RefPoseSeq = nullptr;
+	// (the setter waits for the compression in flight, which reads the additive settings)
+	SequenceAsset->SetAdditiveSettings(AAT_None, ABPT_None, 0, nullptr);
 }
 
 void FAdditiveRetargetSettings::RestoreOnAsset() const
@@ -1212,10 +1211,8 @@ void FAdditiveRetargetSettings::RestoreOnAsset() const
 		return;
 	}
 		
-	SequenceAsset->AdditiveAnimType = AdditiveAnimType;
-	SequenceAsset->RefPoseType = RefPoseType;
-	SequenceAsset->RefFrameIndex = RefFrameIndex;
-	SequenceAsset->RefPoseSeq = RefPoseSeq;
+	// the setter waits for the compression in flight, which reads the additive settings
+	SequenceAsset->SetAdditiveSettings(AdditiveAnimType, RefPoseType, RefFrameIndex, RefPoseSeq);
 }
 
 TArray<FAssetData> UIKRetargetBatchOperation::RunBatchRetarget(const FIKRetargetBatchOperationInputs& Inputs)

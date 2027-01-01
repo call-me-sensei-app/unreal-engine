@@ -167,11 +167,59 @@ namespace Chaos::SpatialPartition
 
 	FStaticAabbTree::FStats FStaticAabbTree::ComputeStats() const
 	{
+		FStats Stats;
 		if (RootIndex == INDEX_NONE)
 		{
-			return FStats();
+			return Stats;
 		}
-		return ComputeStats(RootIndex);
+
+		// An explicit stack is used instead of recursion so the depth isn't bounded by the call stack.
+		struct FStackEntry
+		{
+			int32 NodeIndex;
+			int32 Depth;
+		};
+		constexpr int32 MaxNodeStackNumOnSystemStack = 255;
+		TArray<FStackEntry, TSizedInlineAllocator<MaxNodeStackNumOnSystemStack, 32>> NodeStack;
+
+		// The tree has at least one leaf, so these are always overwritten.
+		Stats.MinDepth = MAX_int32;
+		Stats.MinElementsPerLeaf = MAX_int32;
+
+		NodeStack.Push(FStackEntry{ RootIndex, 0 });
+		while (!NodeStack.IsEmpty())
+		{
+			const FStackEntry Entry = NodeStack.Pop(EAllowShrinking::No);
+			const FAabbTreeNode& Node = Nodes[Entry.NodeIndex];
+			const FReal NodeSurfaceArea = Node.Aabb.GetArea();
+			Stats.TotalSurfaceArea += NodeSurfaceArea;
+			if (AabbTreeAlgorithm::IsLeaf(Node))
+			{
+				const int32 NumElements = Leaves[Node.UserData].Elements.Num();
+				Stats.MinDepth = FMath::Min(Stats.MinDepth, Entry.Depth);
+				Stats.MaxDepth = FMath::Max(Stats.MaxDepth, Entry.Depth);
+				++Stats.LeafNodeCount;
+				Stats.ElementCount += NumElements;
+				Stats.MinElementsPerLeaf = FMath::Min(Stats.MinElementsPerLeaf, NumElements);
+				Stats.MaxElementsPerLeaf = FMath::Max(Stats.MaxElementsPerLeaf, NumElements);
+				Stats.LeafNodeSurfaceArea += NodeSurfaceArea;
+				Stats.LeafNodeWeightedSurfaceArea += NodeSurfaceArea * NumElements;
+			}
+			else
+			{
+				const FAABB3& LeftAabb = Nodes[Node.Left].Aabb;
+				const FAABB3& RightAabb = Nodes[Node.Right].Aabb;
+				// GetIntersection returns an inverted box when they don't overlap.
+				if (LeftAabb.Intersects(RightAabb))
+				{
+					Stats.SiblingOverlapSurfaceArea += LeftAabb.GetIntersection(RightAabb).GetArea();
+				}
+
+				NodeStack.Push(FStackEntry{ Node.Right, Entry.Depth + 1 });
+				NodeStack.Push(FStackEntry{ Node.Left, Entry.Depth + 1 });
+			}
+		}
+		return Stats;
 	}
 
 	void FStaticAabbTree::Dump(TArray<FAabbTreeNode>& OutNodes, int32& OutRootNodeIndex, TArray<FAabbTreeLeaf>& OutLeaves) const
@@ -258,37 +306,6 @@ namespace Chaos::SpatialPartition
 		Leaves[LeafIndex].NodeIndex = LeavesFreeListHead;
 		Leaves[LeafIndex].Aabb = FAABB3::EmptyAABB();
 		LeavesFreeListHead = LeafIndex;
-	}
-
-	FStaticAabbTree::FStats FStaticAabbTree::ComputeStats(const int32 NodeIndex) const
-	{
-		FStats Stats;
-
-		const FAabbTreeNode& Node = Nodes[NodeIndex];
-		if (AabbTreeAlgorithm::IsLeaf(Node))
-		{
-			const FAabbTreeLeaf& Leaf = Leaves[Node.UserData];
-			Stats.MinElementsPerLeaf = Stats.MaxElementsPerLeaf = Leaf.Elements.Num();
-			Stats.MinHeight = Stats.MaxHeight = 0;
-			// Note: Skipping the leaf's surface area since it's currently just a tight fitting aabb around the elements.
-			Stats.TotalSurfaceArea = Stats.NodeSurfaceArea = Node.Aabb.GetArea();
-			for (const FAabbTreeLeafElement& Element : Leaf.Elements)
-			{
-				Stats.TotalSurfaceArea += Element.Aabb.GetArea();
-			}
-		}
-		else
-		{
-			const FStats LeftStats = ComputeStats(Node.Left);
-			const FStats RightStats = ComputeStats(Node.Right);
-			Stats.MinHeight = FMath::Min(LeftStats.MinHeight, RightStats.MinHeight) + 1;
-			Stats.MaxHeight = FMath::Max(LeftStats.MaxHeight, RightStats.MaxHeight) + 1;
-			Stats.MinElementsPerLeaf = FMath::Min(LeftStats.MinElementsPerLeaf, RightStats.MinElementsPerLeaf);
-			Stats.MaxElementsPerLeaf = FMath::Max(LeftStats.MaxElementsPerLeaf, RightStats.MaxElementsPerLeaf);
-			Stats.NodeSurfaceArea += LeftStats.NodeSurfaceArea + RightStats.NodeSurfaceArea;
-			Stats.TotalSurfaceArea += LeftStats.TotalSurfaceArea + RightStats.TotalSurfaceArea;
-		}
-		return Stats;
 	}
 
 	void FStaticAabbTree::GatherUsedElements(TArray<FAabbTreeLeafElement>& Elements) const

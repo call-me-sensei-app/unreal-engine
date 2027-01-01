@@ -684,7 +684,9 @@ bool ULevelStreaming::UpdateTargetState()
 	case ELevelStreamingState::Unloaded:
 		return NewTarget != ELevelStreamingTargetState::Unloaded;
 	case ELevelStreamingState::LoadedNotVisible:
-		return NewTarget != ELevelStreamingTargetState::LoadedNotVisible || !IsDesiredLevelLoaded();
+		return NetVisibilityState.bPendingServerNotVisibleUpdate
+			|| NewTarget != ELevelStreamingTargetState::LoadedNotVisible
+			|| !IsDesiredLevelLoaded();
 	case ELevelStreamingState::LoadedVisible:
 		return NewTarget != ELevelStreamingTargetState::LoadedVisible || !IsDesiredLevelLoaded();
 	case ELevelStreamingState::FailedToLoad:
@@ -817,14 +819,14 @@ bool ULevelStreaming::IsWaitingForNetVisibilityTransactionAck(ENetLevelVisibilit
 	return false;
 }
 
-void ULevelStreaming::ServerUpdateLevelVisibility(bool bIsVisible, bool bTryMakeVisible, FNetLevelVisibilityTransactionId TransactionId)
+bool ULevelStreaming::ServerUpdateLevelVisibility(bool bIsVisible, bool bTryMakeVisible, FNetLevelVisibilityTransactionId TransactionId)
 {
 	if (IsConcernedByNetVisibilityTransactionAck())
 	{
 		UWorld* World = GetWorld();
 		for (FConstPlayerControllerIterator Iterator = World->GetPlayerControllerIterator(); Iterator; ++Iterator)
 		{
-			APlayerController* PlayerController = Iterator->Get(); 
+			APlayerController* PlayerController = Iterator->Get();
 			UNetConnection* NetConnection = IsValid(PlayerController) && !PlayerController->IsPendingKillPending() ? PlayerController->GetNetConnection() : nullptr;
 			if (NetConnection && NetConnection->GetUChildConnection() == nullptr && NetConnection->GetConnectionState() == USOCK_Open)
 			{
@@ -833,10 +835,14 @@ void ULevelStreaming::ServerUpdateLevelVisibility(bool bIsVisible, bool bTryMake
 				LevelVisibility.VisibilityRequestId = TransactionId;
 				PlayerController->ServerUpdateLevelVisibility(LevelVisibility);
 				// No need to loop on all player controllers as ServerUpdateLevelVisibility only needs to be done once per connection
-				break;
+				return true;
 			}
 		}
+
+		return false;
 	}
+
+	return true;
 }
 
 bool ULevelStreaming::ShouldWaitForServerAckBeforeChangingVisibilityState(ENetLevelVisibilityRequest InRequestType)
@@ -849,14 +855,21 @@ bool ULevelStreaming::ShouldWaitForServerAckBeforeChangingVisibilityState(ENetLe
 			FNetLevelVisibilityTransactionId TransactionId;
 			TransactionId.SetIsClientInstigator(true);
 			TransactionId.SetTransactionIndex(NetVisibilityState.ClientPendingRequestIndex);
-			NetVisibilityState.ClientAckedRequestIndex = NetVisibilityState.ClientPendingRequestIndex;
-			NetVisibilityState.ClientPendingRequestIndex = TransactionId.IncrementTransactionIndex();
-			NetVisibilityState.ClientAckedRequestCanMakeVisible.Reset();
-			NetVisibilityState.bHasClientPendingRequest = false;
+			const uint32 PreviousPendingRequestIndex = NetVisibilityState.ClientPendingRequestIndex;
+			const uint32 NextPendingRequestIndex = TransactionId.IncrementTransactionIndex();
 
 			const bool bIsVisible = false;
 			const bool bTryMakeVisible = (InRequestType == ENetLevelVisibilityRequest::MakingVisible);
-			ServerUpdateLevelVisibility(bIsVisible, bTryMakeVisible, TransactionId);
+
+			// Only advance the transaction state once the request has actually been dispatched.
+			if (ServerUpdateLevelVisibility(bIsVisible, bTryMakeVisible, TransactionId))
+			{
+				NetVisibilityState.ClientAckedRequestIndex = PreviousPendingRequestIndex;
+				NetVisibilityState.ClientPendingRequestIndex = NextPendingRequestIndex;
+				NetVisibilityState.ClientAckedRequestCanMakeVisible.Reset();
+				NetVisibilityState.bHasClientPendingRequest = false;
+			}
+
 			return true;
 		}
 		else if (NetVisibilityState.ClientPendingRequestIndex != NetVisibilityState.ClientAckedRequestIndex)
@@ -1070,7 +1083,9 @@ void ULevelStreaming::UpdateStreamingState(bool& bOutUpdateAgain, bool& bOutRede
 				// Make sure to update level visibility state (in case the server already acknowledged a Making Visible request)
 				if (ShouldClientUseMakingVisibleTransactionRequest())
 				{
-					ServerUpdateLevelVisibility(false);
+					// Retried from the LoadedNotVisible state if it cannot be dispatched, otherwise the server would keep
+					// believing this level is visible for this connection.
+					NetVisibilityState.bPendingServerNotVisibleUpdate = !ServerUpdateLevelVisibility(false);
 				}
 			}
 			else
@@ -1203,11 +1218,20 @@ void ULevelStreaming::UpdateStreamingState(bool& bOutUpdateAgain, bool& bOutRede
 			SetCurrentState(ELevelStreamingState::MakingVisible);
 			// Make sure client pending visibility request (if any) matches current state
 			NetVisibilityState.InvalidateClientPendingRequest();
+			// Superseded by the request below.
+			NetVisibilityState.bPendingServerNotVisibleUpdate = false;
 			BeginClientNetVisibilityRequest(true);
 			bOutUpdateAgain = true;
 			break;
 
 		case ELevelStreamingTargetState::Unloaded:
+			if (NetVisibilityState.bPendingServerNotVisibleUpdate)
+			{
+				// Last chance to correct the server, as clearing the loaded level below makes the update undispatchable.
+				(void)ServerUpdateLevelVisibility(false);
+				NetVisibilityState.bPendingServerNotVisibleUpdate = false;
+			}
+
 			DiscardPendingUnloadLevel(World);
 			ClearLoadedLevel();
 			DiscardPendingUnloadLevel(World);
@@ -1217,6 +1241,11 @@ void ULevelStreaming::UpdateStreamingState(bool& bOutUpdateAgain, bool& bOutRede
 			break;
 
 		case ELevelStreamingTargetState::LoadedNotVisible:
+			if (NetVisibilityState.bPendingServerNotVisibleUpdate)
+			{
+				NetVisibilityState.bPendingServerNotVisibleUpdate = !ServerUpdateLevelVisibility(false);
+			}
+
 			if (LoadedLevel && !IsDesiredLevelLoaded())
 			{
 				// Process PendingUnloadLevel to unblock level streaming state machine (no new request will start while there's a pending level to unload) 

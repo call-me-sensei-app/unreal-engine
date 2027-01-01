@@ -589,6 +589,11 @@ uint32 FUnixPlatformMisc::GetLastError()
 	return (uint32)errno;
 }
 
+void FUnixPlatformMisc::SetLastError(uint32 ErrorCode)
+{
+	errno = (int)ErrorCode;
+}
+
 CORE_API TFunction<EAppReturnType::Type(EAppMsgType::Type MsgType, const TCHAR* Text, const TCHAR* Caption)> MessageBoxExtCallback;
 
 EAppReturnType::Type FUnixPlatformMisc::MessageBoxExt(EAppMsgType::Type MsgType, const TCHAR* Text, const TCHAR* Caption)

@@ -390,6 +390,12 @@ void FHttpManager::Flush(EHttpFlushReason FlushReason)
 	// The smaller the value, the more quickly we may find out that all requests have completed, but the more work may be done in the meantime.
 	float SecondsToSleepForOutstandingThreadedRequests = 0.5f;
 	GConfig->GetFloat(TEXT("HTTP"), TEXT("RequestCleanupDelaySec"), SecondsToSleepForOutstandingThreadedRequests, GEngineIni);
+	if (FlushReason == EHttpFlushReason::Shutdown)
+	{
+		// Poll more often during shutdown
+		SecondsToSleepForOutstandingThreadedRequests = 0.05f;
+		GConfig->GetFloat(TEXT("HTTP"), TEXT("RequestCleanupDelaySecShutdown"), SecondsToSleepForOutstandingThreadedRequests, GEngineIni);
+	}
 
 	UE_CLOGF(!IsRunningCommandlet(), LogHttp, Verbose, "[FHttpManager::Flush] FlushReason [%ls] FlushTimeSoftLimitSeconds [%.3fs] FlushTimeHardLimitSeconds [%.3fs] SecondsToSleepForOutstandingThreadedRequests [%.3fs]", LexToString(FlushReason), FlushTimeSoftLimitSeconds, FlushTimeHardLimitSeconds, SecondsToSleepForOutstandingThreadedRequests);
 

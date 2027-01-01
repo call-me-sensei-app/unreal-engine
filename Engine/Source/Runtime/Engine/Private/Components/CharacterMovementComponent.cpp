@@ -187,6 +187,14 @@ namespace CharacterMovementCVars
 		TEXT("0: Disable, 1: Enable"),
 		ECVF_Default);
 
+	static int32 NetMoveCombiningCompareBaseDataByValue = 1;
+	FAutoConsoleVariableRef CVarNetMoveCombiningCompareBaseDataByValue(
+		TEXT("p.NetMoveCombiningCompareBaseDataByValue"),
+		NetMoveCombiningCompareBaseDataByValue,
+		TEXT("Fallback only. It will be removed when the fix has had time to settle. Move combining compares the start movement bases of two moves by value. Their addresses never match, so with address compare, moves on dynamic bases never combine.\n")
+		TEXT("0: Compare addresses (fallback), 1: Compare values"),
+		ECVF_Default);
+
 	static float NetMoveCombiningAttachedLocationTolerance = 0.01f;
 	FAutoConsoleVariableRef CVarNetMoveCombiningAttachedLocationTolerance(
 		TEXT("p.NetMoveCombiningAttachedLocationTolerance"),
@@ -1641,19 +1649,27 @@ void UCharacterMovementComponent::AddReferencedObjects(UObject* InThis, FReferen
 
 	UCharacterMovementComponent* This = CastChecked<UCharacterMovementComponent>(InThis);
 
-	if (This->HasPredictionData_Client())
+	// Both can exist (listen server), and they outlive HasValidData(), so don't use HasPredictionData_*() here.
+	if (const FNetworkPredictionData_Client* ClientData = This->ClientPredictionData)
 	{
-		if (const FNetworkPredictionData_Client* ClientData = This->GetPredictionData_Client())
-		{
-			ClientData->AddStructReferencedObjects(Collector);
-		}
+		ClientData->AddStructReferencedObjects(Collector);
 	}
-	else if (This->HasPredictionData_Server())
+
+	if (const FNetworkPredictionData_Server* ServerData = This->ServerPredictionData)
 	{
-		if (const FNetworkPredictionData_Server* ServerData = This->GetPredictionData_Server())
-		{
-			ServerData->AddStructReferencedObjects(Collector);
-		}
+		ServerData->AddStructReferencedObjects(Collector);
+	}
+
+	This->DefaultNetworkMoveDataContainer.AddStructReferencedObjects(Collector);
+	if (This->NetworkMoveDataContainerPtr && This->NetworkMoveDataContainerPtr != &This->DefaultNetworkMoveDataContainer)
+	{
+		This->NetworkMoveDataContainerPtr->AddStructReferencedObjects(Collector);
+	}
+
+	This->DefaultMoveResponseDataContainer.AddStructReferencedObjects(Collector);
+	if (This->MoveResponseDataContainerPtr && This->MoveResponseDataContainerPtr != &This->DefaultMoveResponseDataContainer)
+	{
+		This->MoveResponseDataContainerPtr->AddStructReferencedObjects(Collector);
 	}
 }
 
@@ -9813,6 +9829,28 @@ bool FCharacterNetworkMoveDataContainer::Serialize(UCharacterMovementComponent& 
 }
 
 
+void FCharacterNetworkMoveDataContainer::AddStructReferencedObjects(FReferenceCollector& Collector)
+{
+	for (FCharacterNetworkMoveData* MoveData : { NewMoveData, PendingMoveData, OldMoveData })
+	{
+		if (MoveData)
+		{
+			MoveData->AddStructReferencedObjects(Collector);
+		}
+	}
+}
+
+
+void FCharacterNetworkMoveData::AddStructReferencedObjects(FReferenceCollector& Collector)
+{
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	TObjectPtr<UPrimitiveComponent>& DeprecatedMovementBase = MovementBase;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+	Collector.AddReferencedObject(DeprecatedMovementBase);
+	Collector.AddReferencedObject(MovementBasePhysicsObjectOwner);
+}
+
+
 void FCharacterNetworkMoveData::ClientFillNetworkMoveData(const FSavedMove_Character& ClientMove, FCharacterNetworkMoveData::ENetworkMoveType MoveType)
 {
 	NetworkMoveType = MoveType;
@@ -10921,6 +10959,20 @@ void FCharacterMoveResponseDataContainer::ServerFillResponseData(const UCharacte
 	}
 }
 
+void FClientAdjustment::AddStructReferencedObjects(FReferenceCollector& Collector)
+{
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	TObjectPtr<UPrimitiveComponent>& DeprecatedNewBase = NewBase;
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+	Collector.AddReferencedObject(DeprecatedNewBase);
+	Collector.AddReferencedObject(NewMovementBasePhysicsObjectOwner);
+}
+
+void FCharacterMoveResponseDataContainer::AddStructReferencedObjects(FReferenceCollector& Collector)
+{
+	ClientAdjustment.AddStructReferencedObjects(Collector);
+}
+
 bool FCharacterMoveResponseDataContainer::Serialize(UCharacterMovementComponent& CharacterMovement, FArchive& Ar, UPackageMap* PackageMap)
 {
 	bool bLocalSuccess = true;
@@ -11708,10 +11760,15 @@ void UCharacterMovementComponent::CapsuleTouched(UPrimitiveComponent* Overlapped
 		ImpulseDir = (ImpulseDir.GetSafeNormal() + ProjectToGravityFloor(Velocity).GetSafeNormal()) * 0.5f;
 		ImpulseDir.Normalize();
 
+		// OtherBodyIndex is only a bone index for skinned meshes. Other components can report a body index too
+		// (e.g. a Geometry Collection reports a particle index), so they get NAME_None.
 		FName BoneName = NAME_None;
 		if (OtherBodyIndex != INDEX_NONE)
 		{
-			BoneName = ((USkinnedMeshComponent*)OtherComp)->GetBoneName(OtherBodyIndex);
+			if (const USkinnedMeshComponent* OtherSkinnedMesh = Cast<USkinnedMeshComponent>(OtherComp))
+			{
+				BoneName = OtherSkinnedMesh->GetBoneName(OtherBodyIndex);
+			}
 		}
 
 		float TouchForceFactorModified = TouchForceFactor;
@@ -12641,6 +12698,14 @@ FNetworkPredictionData_Server_Character::~FNetworkPredictionData_Server_Characte
 {
 }
 
+void FNetworkPredictionData_Server_Character::AddStructReferencedObjects(FReferenceCollector& Collector) const
+{
+	Super::AddStructReferencedObjects(Collector);
+
+	// The collector may null references to garbage, hence the const_cast.
+	const_cast<FClientAdjustment&>(PendingAdjustment).AddStructReferencedObjects(Collector);
+}
+
 
 float FNetworkPredictionData_Server_Character::GetServerMoveDeltaTime(float ClientTimeStamp, float ActorTimeDilation) const
 {
@@ -13200,7 +13265,14 @@ bool FSavedMove_Character::CanCombineWith(const FSavedMovePtr& NewMovePtr, AChar
 	const bool bPreventOnStaticBaseChange = (CharacterMovementCVars::NetEnableMoveCombiningOnStaticBaseChange == 0);
 	if (bPreventOnStaticBaseChange || (bDynamicBaseOld || bDynamicBaseNew))
 	{
-		if (OldMovementBaseInterfaceData != NewMovementBaseInterfaceData)
+		if (CharacterMovementCVars::NetMoveCombiningCompareBaseDataByValue != 0)
+		{
+			if (!MovementBaseUtility::DoesMovementBaseDataMatch(OldMovementBaseInterfaceData, NewMovementBaseInterfaceData))
+			{
+				return false;
+			}
+		}
+		else if (OldMovementBaseInterfaceData != NewMovementBaseInterfaceData)
 		{
 			return false;
 		}

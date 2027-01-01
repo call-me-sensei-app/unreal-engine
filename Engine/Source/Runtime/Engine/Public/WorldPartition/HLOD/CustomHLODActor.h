@@ -23,6 +23,7 @@ public:
 	virtual bool DoesRequireWarmup() const override;
 	ENGINE_API virtual TSet<UObject*> GetAssetsToWarmup() const override;
 	ENGINE_API virtual void SetVisibility(bool bIsVisible) override;
+	ENGINE_API virtual bool IsVisible() const override;
 	ENGINE_API virtual const FGuid& GetSourceCellGuid() const override;
 	ENGINE_API virtual bool IsStandalone() const override;
 	ENGINE_API virtual const FGuid& GetStandaloneHLODGuid() const override;

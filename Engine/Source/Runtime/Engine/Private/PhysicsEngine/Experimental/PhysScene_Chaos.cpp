@@ -822,6 +822,9 @@ void FPhysScene_Chaos::RemoveObject(FGeometryCollectionPhysicsProxy* InObject)
 			RemoveActorFromAccelerationStructureImp(GTParticle);
 			if (Solver)
 			{
+				// Same lock as FPBDRigidsSolver::(Un)RegisterObject(FSingleParticlePhysicsProxy*), which can run on task
+				// workers with p.Chaos.EnableAsyncInitBody and writes to the same pending spatial queue.get
+				UE_CHAOS_ASYNC_INITBODY_WRITESCOPELOCK(Solver->GetExternalDataLock_External());
 				Solver->UpdateParticleInAccelerationStructure_External(GTParticle,Chaos::EPendingSpatialDataOperation::Delete); // ensures deletion will be applied to structures passed from physics thread.
 			}
 		}
@@ -843,7 +846,12 @@ void FPhysScene_Chaos::RemoveObject(Chaos::FClusterUnionPhysicsProxy* InObject)
 
 	if (Solver)
 	{
-		Solver->UpdateParticleInAccelerationStructure_External(InObject->GetParticle_External(), Chaos::EPendingSpatialDataOperation::Delete);
+		{
+			// Same lock as FPBDRigidsSolver::(Un)RegisterObject(FSingleParticlePhysicsProxy*), which can run on task
+			// workers with p.Chaos.EnableAsyncInitBody and writes to the same pending spatial queue.
+			UE_CHAOS_ASYNC_INITBODY_WRITESCOPELOCK(Solver->GetExternalDataLock_External());
+			Solver->UpdateParticleInAccelerationStructure_External(InObject->GetParticle_External(), Chaos::EPendingSpatialDataOperation::Delete);
+		}
 		Solver->UnregisterObject(InObject);
 	}
 

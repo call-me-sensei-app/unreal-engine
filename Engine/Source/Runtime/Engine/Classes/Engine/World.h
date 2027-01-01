@@ -274,6 +274,13 @@ public:
 	/** cancels transition in progress */
 	void CancelTravel();
 
+	/**
+	 * Cancels a transition that can no longer complete because the world it started from is being torn down.
+	 * Unlike CancelTravel, this also cleans up a transition world the handler created itself, so only call it from a
+	 * point where cleaning up a world is safe, such as the end of a play session or engine exit.
+	 */
+	ENGINE_API void CancelTravelForTeardown();
+
 	/** turns on/off pausing after loading the transition map
 	 * only valid during travel, before we've started loading the final destination
 	 * @param bNowPaused - whether the transition should now be paused

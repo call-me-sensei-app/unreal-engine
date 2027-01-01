@@ -137,6 +137,9 @@ bool UBlackboardComponent::InitializeBlackboard(UBlackboardData& NewAsset)
 	BlackboardAsset = &NewAsset;
 	ValueMemory.Reset();
 	ValueOffsets.Reset();
+#if WITH_EDITORONLY_DATA
+	InitializedKeyTypes.Reset();
+#endif // WITH_EDITORONLY_DATA
 	bBlackboardMemoryInitialized = false;
 	bSynchronizedKeyPopulated = false;
 
@@ -148,6 +151,9 @@ bool UBlackboardComponent::InitializeBlackboard(UBlackboardData& NewAsset)
 		const int32 NumKeys = BlackboardAsset->GetNumKeys();
 		InitList.Reserve(NumKeys);
 		ValueOffsets.AddZeroed(NumKeys);
+#if WITH_EDITORONLY_DATA
+		InitializedKeyTypes.AddZeroed(NumKeys);
+#endif // WITH_EDITORONLY_DATA
 
 		for (UBlackboardData* It = BlackboardAsset; It; It = It->Parent)
 		{
@@ -188,6 +194,9 @@ bool UBlackboardComponent::InitializeBlackboard(UBlackboardData& NewAsset)
 			if (ensureMsgf(KeyData && KeyData->KeyType, TEXT("Too many elements in blackboard %s (%u)"),*GetNameSafe(BlackboardAsset), InitList.Num()))
 			{
 				KeyData->KeyType->InitializeKey(*this, InitList[Index].KeyID);
+#if WITH_EDITORONLY_DATA
+				InitializedKeyTypes[InitList[Index].KeyID] = KeyData->KeyType;
+#endif // WITH_EDITORONLY_DATA
 			}
 		}
 
@@ -215,6 +224,39 @@ void UBlackboardComponent::DestroyValues()
 		return;
 	}
 	
+#if WITH_EDITORONLY_DATA
+	// the asset's keys may have been added, removed or reordered since InitializeBlackboard, so its current key IDs can point at other keys' memory
+	for (int32 KeyID = 0; KeyID < InitializedKeyTypes.Num(); KeyID++)
+	{
+		if (UBlackboardKeyType* KeyType = InitializedKeyTypes[KeyID])
+		{
+			uint8* KeyMemory = GetKeyRawData(FBlackboard::FKey(KeyID));
+			// writes through shifted key IDs can overwrite the instance index stored in KeyMemory, so take the instance by key ID
+			if (!KeyType->HasInstance())
+			{
+				KeyType->FreeMemory(*this, KeyMemory);
+			}
+			else if (UBlackboardKeyType* KeyInstance = KeyInstances.IsValidIndex(KeyID) ? ToRawPtr(KeyInstances[KeyID]) : nullptr)
+			{
+				KeyInstance->FreeMemory(*this, KeyMemory + sizeof(FBlackboardInstancedKeyMemory));
+			}
+		}
+	}
+
+	for (UBlackboardData* It = BlackboardAsset; It; It = It->Parent)
+	{
+		for (int32 KeyIndex = 0; KeyIndex < It->Keys.Num(); KeyIndex++)
+		{
+			if (KeyIndex + static_cast<int32>(It->GetFirstKeyID()) >= InitializedKeyTypes.Num())
+			{
+				UE_LOGF(LogBlackboard, Warning,
+					   "DestroyValues skipping key '%ls' - no memory allocated for its key ID. Blackboard asset (%ls) changed after initialization.",
+					   *It->Keys[KeyIndex].EntryName.ToString(), *GetNameSafe(BlackboardAsset));
+			}
+		}
+	}
+	InitializedKeyTypes.Reset();
+#else
 	for (UBlackboardData* It = BlackboardAsset; It; It = It->Parent)
 	{
 		for (int32 KeyIndex = 0; KeyIndex < It->Keys.Num(); KeyIndex++)
@@ -238,6 +280,7 @@ void UBlackboardComponent::DestroyValues()
 			}
 		}
 	}
+#endif // WITH_EDITORONLY_DATA
 
 	ValueOffsets.Reset();
 	ValueMemory.Reset();

@@ -64,7 +64,8 @@
 #include "WorldPartition/WorldPartitionActorDescInstance.h"
 #include "WorldPartition/ActorDescContainerInstance.h"
 #include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationLogErrorHandler.h"
-#include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationMapCheckErrorHandler.h"
+#include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationTokenizedMessageErrorHandler.h"
+#include "Logging/MessageLog.h"
 #include "Modules/ModuleManager.h"
 #include "GameDelegates.h"
 
@@ -482,8 +483,9 @@ void UWorldPartition::PrepareEditorGameWorld()
 		OnPrepareEditorGameWorldForPIE.Broadcast(this);
 	}
 
-	// In PIE, we always want to populate the map check dialog
-	FStreamingGenerationMapCheckErrorHandler MapCheckErrorHandler;
+	// In PIE, we always want to populate the map check dialog. The messages are collected and sent to it in a single
+	// flush, since each flush refreshes the whole Map Check listing.
+	FTokenizedMessageAccumulatorErrorHandler MapCheckErrorHandler;
 	FStreamingGenerationLogErrorHandler LogErrorHandler;
 	
 	FGenerateStreamingParams Params = FGenerateStreamingParams()
@@ -494,6 +496,12 @@ void UWorldPartition::PrepareEditorGameWorld()
 		.SetLevelPackagesToGenerate((bIsPIE || IsRunningGame()) ? &OutGeneratedLevelStreamingPackageNames : nullptr);
 
 	GenerateStreaming(Params, Context);
+
+	if (bIsPIE && MapCheckErrorHandler.GetErrorMessages().Num())
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(UWorldPartition::PrepareEditorGameWorld_FlushMapCheck);
+		FMessageLog("MapCheck").AddMessages(MapCheckErrorHandler.GetErrorMessages());
+	}
 
 	// Prepare GeneratedStreamingPackages
 	check(GeneratedLevelStreamingPackageNames.IsEmpty());
@@ -2116,6 +2124,26 @@ bool UWorldPartition::CanAddCellToWorld(const IWorldPartitionCell* InCell) const
 	return true;
 }
 
+bool UWorldPartition::IsCellPendingActivation(const UWorldPartitionRuntimeCell* InCell) const
+{
+	return StreamingPolicy && StreamingPolicy->IsCellPendingActivation(InCell);
+}
+
+bool UWorldPartition::IsTargetStateCurrent() const
+{
+	return !StreamingPolicy || StreamingPolicy->IsTargetStateCurrent();
+}
+
+uint32 UWorldPartition::GetUpdateStreamingStateCounter() const
+{
+	return StreamingPolicy ? StreamingPolicy->GetUpdateStreamingStateCounter() : 0;
+}
+
+bool UWorldPartition::IsTargetStateUpToDate(uint32 InUpdateCounter) const
+{
+	return !StreamingPolicy || StreamingPolicy->IsTargetStateUpToDate(InUpdateCounter);
+}
+
 bool UWorldPartition::IsStreamingCompleted(const TArray<FWorldPartitionStreamingSource>* InStreamingSources) const
 {
 	if (GetWorld()->IsGameWorld() && StreamingPolicy)
@@ -2337,8 +2365,9 @@ void UWorldPartition::AppendAssetRegistryTags(FAssetRegistryTagsContext Context)
 		Context.AddTag(FAssetRegistryTag(NAME_LevelHasStreamingDisabled, TEXT("1"), FAssetRegistryTag::TT_Hidden));
 	}
 
-	// Append world references so we can perform changelists validations without loading it
-	if (WorldExternalActorReferences.Num())
+	// Append world references so we can perform changelists validations without loading it.
+	// Only for the save that gathered them in PreSave: any other read would empty the list before the save writes the tag, or use actors that may be gone.
+	if (Context.IsSaving() && WorldExternalActorReferences.Num())
 	{
 		TStringBuilder<256> StringBuilder;
 		for (const ActorsReferencesUtils::FActorReference& ActorReference : WorldExternalActorReferences)

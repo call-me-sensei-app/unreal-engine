@@ -146,6 +146,8 @@ public:
 
 	SLATE_API virtual void Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime) override;
 
+	SLATE_API virtual bool ComputeVolatility() const override;
+
 	SLATE_API virtual bool SupportsKeyboardFocus() const override;
 
 protected:
@@ -165,7 +167,10 @@ protected:
 	/** 
 	 * Return the target opacity to lerp to given the current state
 	 */
-	inline float GetBaseOpacity();
+	inline float GetBaseOpacity() const;
+
+	/** True while the joystick is visible and a control is touched or the controls are still fading. */
+	bool IsAnimating() const;
 
 	/**
 	 * TArray specialization for controls. In the game only few joysticks presented

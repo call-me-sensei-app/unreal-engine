@@ -5392,6 +5392,8 @@ void PrecacheComputePipelineStatesForGlobalShaders(ERHIFeatureLevel::Type Featur
 
 			auto PrecacheComputePipelineState = [GlobalComputePSOPrecacheData, PSOPrecacheSettings](TShaderRef<FShader>& GlobalShader)
 			{
+				// Required: an Optional refusal while GShaderWorkGate has RefuseOptional set would drop this PSO, and the global precache never retries.
+				const UE::ShaderLibrary::FShaderWorkAdmissionScope AdmissionScope(UE::ShaderLibrary::EShaderWorkAdmission::Required);
 				// PSO precache shaders are not required to all load correctly
 				constexpr bool bRequired = false;
 				FRHIComputeShader* RHIComputeShader = static_cast<FRHIComputeShader*>(GlobalShader.GetRHIShaderBase(SF_Compute, bRequired));

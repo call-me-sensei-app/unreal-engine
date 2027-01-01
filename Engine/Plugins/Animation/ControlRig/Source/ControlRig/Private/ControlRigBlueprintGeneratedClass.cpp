@@ -132,6 +132,34 @@ TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& UControlRigBlueprintGeneratedCl
 	return Empty;
 }
 
+const TArray<FControlRigCachedShapeLibraryNames>& UControlRigBlueprintGeneratedClass::GetCachedShapeLibraryNames() const
+{
+	if (const UControlRig* CDO = GetCDO())
+	{
+		return CDO->CachedShapeLibraryNames;
+	}
+	static const TArray<FControlRigCachedShapeLibraryNames> Empty;
+	return Empty;
+}
+
+bool UControlRigBlueprintGeneratedClass::HasCachedShapeLibraryNames() const
+{
+	if (const UControlRig* CDO = GetCDO())
+	{
+		return CDO->bHasCachedShapeLibraryNames;
+	}
+	return false;
+}
+
+void UControlRigBlueprintGeneratedClass::SetCachedShapeLibraryNames(const TArray<FControlRigCachedShapeLibraryNames>& InCachedNames)
+{
+	if (UControlRig* CDO = GetCDO())
+	{
+		CDO->CachedShapeLibraryNames = InCachedNames;
+		CDO->bHasCachedShapeLibraryNames = true;
+	}
+}
+
 TMap<FRigElementKey, FRigElementKeyCollection>& UControlRigBlueprintGeneratedClass::GetArrayConnectionMap()
 {
 	static TMap<FRigElementKey, FRigElementKeyCollection> Empty;

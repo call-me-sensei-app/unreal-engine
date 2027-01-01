@@ -8,8 +8,11 @@ ImageUtils.h: Image/Textures utility functions
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Async/Future.h"
 #include "Misc/Guid.h"
+#include "RHIAccess.h"
 #include "ImageCore.h"
+#include "Templates/ValueOrError.h"
 #include "Engine/Texture.h"
 
 /*
@@ -25,6 +28,7 @@ Typically let the user's filename choose the image format, don't hard-code them 
 
 */
 
+class FRHITexture;
 class UTexture2D;
 class UTexture2DArray;
 class UTextureCube;
@@ -485,4 +489,38 @@ public:
 	ENGINE_API static bool GetRenderTargetImage(UTextureRenderTarget* TexRT, FImage & OutImage);
 	ENGINE_API static bool GetRenderTargetImage(UTextureRenderTarget* TexRT, FImage & OutImage, const FIntRect & Rect);
 
+	/** An image read back. It holds its share of r.RenderTargetReadback.MaxMemoryMB until it is destroyed. */
+	struct FLeasedImage
+	{
+		FLeasedImage(FImage&& InImage, TSharedPtr<void, ESPMode::ThreadSafe>&& InLease = nullptr)
+			: Lease(MoveTemp(InLease)), Image(MoveTemp(InImage))
+		{
+		}
+		FLeasedImage(FLeasedImage&&) = default;
+		// The old image is freed before its lease is given back.
+		FLeasedImage& operator=(FLeasedImage&& Other)
+		{
+			Image = MoveTemp(Other.Image);
+			Lease = MoveTemp(Other.Lease);
+			return *this;
+		}
+
+		// Declared first, so the image is destroyed before the lease is given back.
+		TSharedPtr<void, ESPMode::ThreadSafe> Lease;
+		FImage Image;
+	};
+
+	using FReadbackResult = TValueOrError<FLeasedImage, FString>;
+
+	/**
+	 * Reads back a 2D render target, or the part of it in Rect (empty is all of it), without blocking. The future holds the image or why it failed.
+	 * It may be fulfilled on any thread, so continuations should hand heavy work to a task.
+	 */
+	ENGINE_API static TFuture<FReadbackResult> GetRenderTargetImageAsync(UTextureRenderTarget2D* TexRT, const FIntRect& Rect = FIntRect(0, 0, 0, 0));
+
+	/**
+	 * Reads back the 2D texture that ResolveTexture returns when it runs on the rendering thread, or the part of it in Rect (empty is all of it), without blocking.
+	 * The future holds the image or why it failed, and may be fulfilled on any thread. The texture is left in FinalAccess.
+	 */
+	ENGINE_API static TFuture<FReadbackResult> GetTextureImageAsync(TUniqueFunction<FRHITexture*()>&& ResolveTexture, EGammaSpace GammaSpace, const FIntRect& Rect = FIntRect(0, 0, 0, 0), ERHIAccess FinalAccess = ERHIAccess::SRVMask);
 };

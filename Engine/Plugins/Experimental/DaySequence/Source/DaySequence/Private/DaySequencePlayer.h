@@ -313,6 +313,9 @@ public:
 	/** Update the sequence for the current time, if playing, asynchronously */
 	UE_API void UpdateAsync(const float DeltaSeconds);
 
+	/** Drop queued playback requests and synchronously finish any budgeted evaluation that is still in progress, before Stop and TearDown */
+	UE_API void FlushEvaluation();
+
 	/** Perform any tear-down work when this player is no longer (and will never) be needed */
 	UE_API void TearDown();
 

@@ -62,6 +62,9 @@ public:
 
 	SLATE_API void SetCanCache(bool InCanCache);
 
+	/** Makes the panel a global invalidation root for its content: the widgets in it behave as under global invalidation, while the panel itself still caches. Does nothing when UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION is 0. */
+	SLATE_API void SetGlobalInvalidationRoot(bool bInGlobalInvalidationRoot);
+
 #if UE_SLATE_WITH_DYNAMIC_INVALIDATION
 	/**
 	 * Returns true when the invalidation panel should use Dynamic Invalidation.
@@ -98,6 +101,7 @@ protected:
 	SLATE_API virtual bool CustomPrepass(float LayoutScaleMultiplier) override;
 	SLATE_API virtual bool Advanced_IsInvalidationRoot() const override;
 	SLATE_API virtual const FSlateInvalidationRoot* Advanced_AsInvalidationRoot() const override;
+	SLATE_API virtual bool IsForcingGlobalInvalidation() const override;
 	SLATE_API virtual TSharedRef<SWidget> GetRootWidget() override;
 	SLATE_API virtual int32 PaintSlowPath(const FSlateInvalidationContext& Context) override;
 
@@ -126,4 +130,9 @@ private:
 	FString DebugPaintName;
 #endif
 	mutable bool bWasCachable;
+	/** True while the panel is under a window or panel that turned on global invalidation while Slate.EnableGlobalInvalidation is off. */
+	mutable uint8 bUnderForcedGlobalInvalidation : 1;
+	/** The same, as seen by the last paint. The next prepass applies it. */
+	mutable uint8 bPaintedUnderForcedGlobalInvalidation : 1;
+	uint8 bGlobalInvalidationRoot : 1;
 };

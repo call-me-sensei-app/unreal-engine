@@ -1365,6 +1365,10 @@ void UGameEngine::PreExit()
 		UWorld* const World = WorldList[WorldIndex].World();
 		if ( World != NULL )
 		{
+			// A seamless travel that is still pending can never complete once the engine exits. Cancel it, so that a
+			// transition world it created is torn down here and not collected while still initialized.
+			WorldList[WorldIndex].SeamlessTravelHandler.CancelTravelForTeardown();
+
 			World->BeginTearingDown();
 
 			// Cancel any pending connection to a server

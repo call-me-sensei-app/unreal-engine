@@ -110,6 +110,12 @@ void UNavLinkCustomComponent::ApplyComponentInstanceData(FNavLinkCustomInstanceD
 {
 	check(NavLinkData);
 
+	// Instance data cached after PostEditImport (duplicate, paste) has an invalid id; keep this component's own ids instead.
+	if (!NavLinkData->CustomLinkId.IsValid())
+	{
+		return;
+	}
+
 	if (CustomLinkId != NavLinkData->CustomLinkId
 		|| AuxiliaryCustomLinkId != NavLinkData->AuxiliaryCustomLinkId)
 	{

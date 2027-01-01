@@ -1443,42 +1443,50 @@ self.accessibilityElements = @[Window.accessibilityContainer];
  */
 - (BOOL)prefersHomeIndicatorAutoHidden
 {
+	if (![IOSAppDelegate GetDelegate].bEngineInit)
+	{
+		return NO;
+	}
+
 	bool bAutoHide = false;
 	GConfig->GetBool(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("bPrefersHomeIndicatorAutoHidden"), bAutoHide, GEngineIni);
 	return bAutoHide ? YES : NO;
 }
 
-/*
-* Set the preferred landscape orientation 
-*/
+#if !PLATFORM_TVOS
 - (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation
 {
-	FString PreferredLandscapeOrientation;
-	bool bSupportsLandscapeLeft = false;
-	bool bSupportsLandscapeRight = false;
-
-	GConfig->GetBool(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("bSupportsLandscapeLeftOrientation"), bSupportsLandscapeLeft, GEngineIni);
-	GConfig->GetBool(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("bSupportsLandscapeRightOrientation"), bSupportsLandscapeRight, GEngineIni);
-	GConfig->GetString(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("PreferredLandscapeOrientation"), PreferredLandscapeOrientation, GEngineIni);
-
-	if(bSupportsLandscapeLeft && bSupportsLandscapeRight)
+	// UIKit requires the preferred orientation to be in the controller's current mask.
+	const UIInterfaceOrientationMask Mask = [self supportedInterfaceOrientations];
+	if ((Mask & UIInterfaceOrientationMaskLandscape) == UIInterfaceOrientationMaskLandscape)
 	{
-		if (PreferredLandscapeOrientation.Equals("LandscapeRight"))
+		if (![IOSAppDelegate GetDelegate].bPlatformInit)
 		{
-			return UIInterfaceOrientationLandscapeRight;
+			// UEDeployIOS writes the preferred landscape orientation into the launch plist.
+			NSString* Orientation = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIInterfaceOrientation"];
+			return [Orientation isEqualToString:@"UIInterfaceOrientationLandscapeRight"] ? UIInterfaceOrientationLandscapeRight : UIInterfaceOrientationLandscapeLeft;
 		}
-		return UIInterfaceOrientationLandscapeLeft;
+
+		FString PreferredLandscapeOrientation;
+		GConfig->GetString(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("PreferredLandscapeOrientation"), PreferredLandscapeOrientation, GEngineIni);
+		return PreferredLandscapeOrientation.Equals("LandscapeRight") ? UIInterfaceOrientationLandscapeRight : UIInterfaceOrientationLandscapeLeft;
 	}
 
-	return UIInterfaceOrientationPortrait;
+	if (Mask & UIInterfaceOrientationMaskPortrait) return UIInterfaceOrientationPortrait;
+	if (Mask & UIInterfaceOrientationMaskLandscapeLeft) return UIInterfaceOrientationLandscapeLeft;
+	if (Mask == UIInterfaceOrientationMaskPortraitUpsideDown) return UIInterfaceOrientationPortraitUpsideDown;
+	return UIInterfaceOrientationLandscapeRight;
 }
+#endif
 
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures
 {
 	// Default to all edges
 	// From IOSRuntimeSettings.h: (EIOSScreenEdge::Top | EIOSScreenEdge::Left | EIOSScreenEdge::Bottom | EIOSScreenEdge::Right)
 	int32 EdgeMask = 0xF;
-	if (!GConfig->GetInt(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("ScreenEdgesDeferredGestures"), EdgeMask, GEngineIni))
+	// MainAppThread asks UIKit to refresh this and the home indicator after engine init.
+	if ([IOSAppDelegate GetDelegate].bEngineInit &&
+		!GConfig->GetInt(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("ScreenEdgesDeferredGestures"), EdgeMask, GEngineIni))
 	{
 		UE_LOGF(LogIOS, Log, "MISSING SCREENEDGE VALUE");
 	}

@@ -671,12 +671,10 @@ void UMassLODSubsystem::DebugUnregisterActorViewer()
 //-----------------------------------------------------------------------------
 void FViewerInfo::Reset()
 {
-	Handle.Invalidate();
-	ActorViewer = nullptr;
-#if WITH_EDITOR
-	EditorViewportClientIndex = INDEX_NONE;
-#endif // WITH_EDITOR
-	HashValue = 0;
+	// the copy assignment touches the deprecated PlayerController
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	*this = FViewerInfo();
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
 }
 
 bool FViewerInfo::IsLocal() const

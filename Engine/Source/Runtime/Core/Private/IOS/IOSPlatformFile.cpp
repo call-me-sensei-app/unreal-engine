@@ -602,17 +602,27 @@ bool FIOSPlatformFile::DeleteFile(const TCHAR* Filename)
 {
 	// only delete from write path
 
-	struct stat FileInfo;
-	FileInfo.st_size = -1;
 	FString NormalizedFilename = NormalizeFilename(Filename);
 	FString IOSPrivateWriteFilename = ConvertToPlatformPath(NormalizedFilename, true, false);
 	FString IOSPublicWriteFilename = ConvertToPlatformPath(NormalizedFilename, true, true);
 
-	// Try to delete the file from both the public and private write paths
-	bool bDeletedPrivate = unlink(TCHAR_TO_UTF8(*IOSPrivateWriteFilename)) == 0;
-	bool bDeletedPublic = unlink(TCHAR_TO_UTF8(*IOSPublicWriteFilename)) == 0;
-	
-	return bDeletedPrivate || bDeletedPublic;
+	// Try to delete the file from both the public and private write paths. Each unlink overwrites errno, so when both fail the
+	// caller would be left with whichever ran last - usually the "not there" error of a path the file was never at, hiding the
+	// EACCES / EPERM / EBUSY of the one that found the file and could not remove it. Keep that error; when neither path had the
+	// file, report the public path's.
+	const bool bDeletedPrivate = unlink(TCHAR_TO_UTF8(*IOSPrivateWriteFilename)) == 0;
+	const int PrivateErrno = errno;
+	const bool bDeletedPublic = unlink(TCHAR_TO_UTF8(*IOSPublicWriteFilename)) == 0;
+	const int PublicErrno = errno;
+
+	const bool bDeleted = bDeletedPrivate || bDeletedPublic;
+	if (!bDeleted)
+	{
+		// ENOENT: no such file; ENOTDIR: a component of the path is not a directory. Either way the file is not at that path.
+		const bool bPrivateNotThere = (PrivateErrno == ENOENT) || (PrivateErrno == ENOTDIR);
+		errno = bPrivateNotThere ? PublicErrno : PrivateErrno;
+	}
+	return bDeleted;
 }
 
 bool FIOSPlatformFile::IsReadOnly(const TCHAR* Filename)
@@ -864,8 +874,14 @@ bool FIOSPlatformFile::CreateDirectory(const TCHAR* Directory)
 {
 	FString IOSDirectory = ConvertToPlatformPath(NormalizeFilename(Directory), true, bCreatePublicFiles);
 	CFStringRef CFDirectory = FPlatformString::TCHARToCFString(*IOSDirectory);
-	bool Result = [[NSFileManager defaultManager] createDirectoryAtPath:(NSString*)CFDirectory withIntermediateDirectories:true attributes:nil error:nil];
+	NSError* Error = nil;
+	bool Result = [[NSFileManager defaultManager] createDirectoryAtPath:(NSString*)CFDirectory withIntermediateDirectories:true attributes:nil error:&Error];
 	CFRelease(CFDirectory);
+	if (!Result)
+	{
+		// Foundation does not set errno; callers (IPlatformFile::CreateDirectoryTree, and whoever reads GetLastError after it) expect one.
+		errno = ErrnoFromNSError(Error);
+	}
 	return Result;
 }
 

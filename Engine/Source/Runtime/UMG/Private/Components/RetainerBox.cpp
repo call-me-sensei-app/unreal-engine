@@ -37,10 +37,12 @@ void URetainerBox::SetRenderingPhase(int32 PhaseToRenderOn, int32 TotalRendering
 {
 	Phase = PhaseToRenderOn;
 	PhaseCount = TotalRenderingPhases;
-	
+
 	if ( PhaseCount < 1 )
 	{
+		// A single phase only ever renders on phase 0 (same as InitPhaseCount and SRetainerWidget).
 		PhaseCount = 1;
+		Phase = 0;
 	}
 
 	if (MyRetainerWidget.IsValid())
@@ -251,7 +253,17 @@ void URetainerBox::InitPhase(int32 InPhase)
 void URetainerBox::InitPhaseCount(int32 InPhaseCount)
 {
 	ensureMsgf(!MyRetainerWidget.IsValid(), TEXT("The widget is already created."));
-	PhaseCount = InPhaseCount;
+	// SRetainerWidget computes GFrameCounter % PhaseCount, so keep at least 1 phase (same as SetRenderingPhase).
+	// A single phase only ever renders on phase 0, as SRetainerWidget does when it gets an invalid count itself.
+	if (InPhaseCount < 1)
+	{
+		PhaseCount = 1;
+		Phase = 0;
+	}
+	else
+	{
+		PhaseCount = InPhaseCount;
+	}
 }
 PRAGMA_ENABLE_DEPRECATION_WARNINGS
 

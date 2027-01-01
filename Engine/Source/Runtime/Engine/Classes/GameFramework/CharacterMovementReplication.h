@@ -15,6 +15,7 @@
 #include "CharacterMovementReplication.generated.h"
 
 class UPackageMap;
+class FReferenceCollector;
 class FSavedMove_Character;
 class UCharacterMovementComponent;
 struct FRootMotionSourceGroup;
@@ -140,6 +141,8 @@ public:
 	 */
 	ENGINE_API virtual bool Serialize(UCharacterMovementComponent& CharacterMovement, FArchive& Ar, UPackageMap* PackageMap, ENetworkMoveType MoveType);
 
+	ENGINE_API virtual void AddStructReferencedObjects(FReferenceCollector& Collector);
+
 	// Indicates whether this was the latest new move, a pending/dual move, or old important move.
 	ENetworkMoveType NetworkMoveType;
 
@@ -155,7 +158,7 @@ public:
 	uint8 MovementMode;
 
 	UE_DEPRECATED(5.8, "This property has been deprecated. Please use MovementBasePhysicsObjectOwner instead and use that to create a FMovementBaseInterfaceData. See UCharacterMovementComponent::ServerMove_PerformMovement for an example of this.")
-	class UPrimitiveComponent* MovementBase;
+	TObjectPtr<class UPrimitiveComponent> MovementBase;
 
 	TObjectPtr<UObject> MovementBasePhysicsObjectOwner;
 	FName MovementBaseBoneName;
@@ -201,6 +204,8 @@ public:
 	 * Serialize movement data. Passes Serialize calls to each FCharacterNetworkMoveData as applicable, based on bHasPendingMove and bHasOldMove.
 	 */
 	ENGINE_API virtual bool Serialize(UCharacterMovementComponent& CharacterMovement, FArchive& Ar, UPackageMap* PackageMap);
+
+	ENGINE_API virtual void AddStructReferencedObjects(FReferenceCollector& Collector);
 
 	//------------------------------------------------------------------------
 	// Basic movement data. NewMoveData is the most recent move, PendingMoveData is a move right before it (dual move). OldMoveData is an "important" move not yet acknowledged.
@@ -295,16 +300,15 @@ public:
 	FRotator NewRot;
 	FVector GravityDirection;
 
-#if UE_WITH_REMOTE_OBJECT_HANDLE
 	UE_DEPRECATED(5.8, "This property has been deprecated. Please use NewMovementBasePhysicsObjectOwner instead and use that to create a FMovementBaseInterfaceData. See UCharacterMovementComponent::ClientHandleMoveResponse for an example of this.")
 	TObjectPtr<UPrimitiveComponent> NewBase;
-#else
-	UE_DEPRECATED(5.8, "This property has been deprecated. Please use NewMovementBasePhysicsObjectOwner instead and use that to create a FMovementBaseInterfaceData. See UCharacterMovementComponent::ClientHandleMoveResponse for an example of this.")
-	UPrimitiveComponent* NewBase;
-#endif
 	
 	TObjectPtr<UObject> NewMovementBasePhysicsObjectOwner;
 	FName NewBaseBoneName;
+
+	// Not a USTRUCT: owners of an instance that outlives a frame must call this from their own reference reporting.
+	ENGINE_API void AddStructReferencedObjects(FReferenceCollector& Collector);
+
 	bool bAckGoodMove;
 	bool bBaseRelativePosition;
 	bool bBaseRelativeVelocity;
@@ -365,6 +369,8 @@ public:
 	 * Serialize the FClientAdjustment data and other internal flags.
 	 */
 	ENGINE_API virtual bool Serialize(UCharacterMovementComponent& CharacterMovement, FArchive& Ar, UPackageMap* PackageMap);
+
+	ENGINE_API virtual void AddStructReferencedObjects(FReferenceCollector& Collector);
 
 	bool IsGoodMove() const		{ return ClientAdjustment.bAckGoodMove;}
 	bool IsCorrection() const	{ return !IsGoodMove(); }

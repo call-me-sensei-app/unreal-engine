@@ -55,6 +55,18 @@ private:
 	CONTROLRIG_API UObject* GetShapeProxyObject(const bool bLoadPending = true) const;
 };
 
+USTRUCT()
+struct FControlRigCachedShapeLibraryNames
+{
+	GENERATED_BODY()
+
+	UPROPERTY()
+	FSoftObjectPath LibraryPath;
+
+	UPROPERTY()
+	TArray<FName> ShapeNames;
+};
+
 UCLASS(MinimalAPI, BlueprintType, meta = (DisplayName = "Control Rig Shape Library"))
 class UControlRigShapeLibrary : public UObject
 {
@@ -88,6 +100,10 @@ public:
 	CONTROLRIG_API const FControlRigShapeDefinition* GetShapeByName(const FName& InName, bool bUseDefaultIfNotFound = false) const;
 	static CONTROLRIG_API const FControlRigShapeDefinition* GetShapeByName(const FName& InName, const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& InShapeLibraries, const TMap<FString, FString>& InLibraryNameMap, bool bUseDefaultIfNotFound = true);
 	static CONTROLRIG_API const FString GetShapeName(const UControlRigShapeLibrary* InShapeLibrary, bool bUseNameSpace, const TMap<FString, FString>& InLibraryNameMap, const FControlRigShapeDefinition& InShape);
+	/** Populate InOutCachedNames from InShapeLibraries; preserves prior entries if a library cannot be loaded. */
+	static CONTROLRIG_API void BuildCachedShapeLibraryNames(const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& InShapeLibraries, TArray<FControlRigCachedShapeLibraryNames>& InOutCachedNames, bool bAllowLoad = false, const TCHAR* InOwnerContext = nullptr);
+	/** Check whether InName exists in InShapeLibraries using loaded libraries or InCachedLibraryNames without triggering loads. */
+	static CONTROLRIG_API bool DoesShapeExist(const FName& InName, const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& InShapeLibraries, const TMap<FString, FString>& InLibraryNameMap, const TArray<FControlRigCachedShapeLibraryNames>& InCachedLibraryNames);
 
 	/**
 	 * Combines the transform of a shape with the transform of the element the shape is placed under.

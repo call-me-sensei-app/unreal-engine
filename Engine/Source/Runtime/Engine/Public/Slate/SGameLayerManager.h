@@ -20,6 +20,7 @@
 class FPaintArgs;
 class FSceneViewport;
 class FSlateWindowElementList;
+class SInvalidationPanel;
 class SOverlay;
 class STooltipPresenter;
 class UGameViewportClient;
@@ -84,6 +85,9 @@ public:
 	virtual void RestorePreviousWindowTitleBarState() = 0;
 	virtual void SetWindowTitleBarVisibility(bool bIsVisible) = 0;
 	virtual TSharedRef<SWidget> AsWidget() = 0;
+
+	/** From now on, runs the game widgets on global invalidation inside a window that does not use it, such as the level editor window in in-viewport PIE. Does nothing when UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION is 0. */
+	virtual void ForceGlobalInvalidation() {}
 };
 
 /**
@@ -153,6 +157,7 @@ public:
 	ENGINE_API virtual void RestorePreviousWindowTitleBarState();
 	ENGINE_API virtual void SetWindowTitleBarVisibility(bool bIsVisible);
 	ENGINE_API virtual TSharedRef<SWidget> AsWidget() override;
+	ENGINE_API virtual void ForceGlobalInvalidation() override;
 	// End IGameLayerManager
 
 	//~ Begin SWidget overrides
@@ -218,6 +223,9 @@ private:
 	TSharedPtr<SVerticalBox> WidgetHost;
 	TSharedPtr<SCanvas> PlayerCanvas;
 	TSharedPtr<SDebugCanvas> DebugCanvas;
+#if UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION
+	TSharedPtr<SInvalidationPanel> GlobalInvalidationPanel;
+#endif
 	TSharedPtr<SBox> ViewportSlotContainer;
 	TSharedPtr<STooltipPresenter> TooltipPresenter;
 

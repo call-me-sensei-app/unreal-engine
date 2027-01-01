@@ -8,6 +8,7 @@
 #pragma once
 
 #include "Shader.h"
+#include <atomic>
 
 class FShaderMapResource_SharedCode final : public FShaderMapResource
 {
@@ -44,7 +45,18 @@ public:
 	// Assigns this resource to the new shader library with its new shadermap index. See FShaderLibrariesCollection::MoveShaderMapResourceOwnership().
 	void AssignToNewShaderLibrary(FShaderLibraryInstance* NewLibraryInstance, int32 NewShaderMapIndex);
 
+	/** Drops library and preload references and clears the library binding while Moving is set, so a later render-thread ReleaseRHI doesn't race woken Required shader work.
+	 *  Doesn't clear the RHI shader slots: that ReleaseRHI does. */
+	void DetachFromShaderLibrary();
+
 	class FShaderLibraryInstance* LibraryInstance;
 	int32 ShaderMapIndex;
 	bool bEntireShaderMapPreloaded;
+	/** Claimed once with exchange by TryRemoveResource (under ResourceLock) or by TryRelease when unbound.
+	    A resurrection lets refs hit zero more than once, so only one release attempt may win. */
+	std::atomic<bool> bReleaseClaimed{ false };
+
+private:
+	/** Copied at creation, because GetShaderMapHash may be called after ReleaseRHI cleared LibraryInstance. A move keeps the same hash. */
+	const FShaderHash ShaderMapHash;
 };

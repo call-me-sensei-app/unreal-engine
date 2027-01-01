@@ -1287,6 +1287,13 @@ bool TMovieSceneCurveChannelImpl<ChannelType>::Serialize(ChannelType* InChannel,
 			{
 				InChannel->Values.AddUninitialized(NewArrayNum);
 				Ar.Serialize(InChannel->Values.GetData(), NewArrayNum * SerializedElementSize);
+
+				// Older assets saved the padding uninitialized, zero it so that saving writes deterministic bytes again
+				for (ChannelValueType& Value : InChannel->Values)
+				{
+					FMemory::Memzero(Value.UnserializedPaddingBytes);
+					FMemory::Memzero(Value.Tangent.UnserializedPaddingBytes);
+				}
 			}
 		}
 	}

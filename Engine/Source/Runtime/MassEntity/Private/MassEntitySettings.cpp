@@ -146,7 +146,7 @@ void UMassEntitySettings::BuildProcessorList()
 
 		UMassProcessor* ProcessorCDO = GetMutableDefault<UMassProcessor>(SubClasses[i]);
 		// we explicitly restrict adding UMassCompositeProcessor. If needed by specific project a derived class can be added
-		if (ProcessorCDO && SubClasses[i] != UMassCompositeProcessor::StaticClass()
+		if (SubClasses[i] != UMassCompositeProcessor::StaticClass()
 #if WITH_EDITOR
 			&& ProcessorCDO->ShouldShowUpInSettings()
 #endif // WITH_EDITOR

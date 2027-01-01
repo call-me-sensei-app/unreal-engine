@@ -10,6 +10,7 @@
 #include "Compute/Data/PCGRawBufferData.h"
 #include "Compute/Elements/PCGCustomHLSL.h"
 #include "Compute/PCGPinPropertiesGPU.h"
+#include "Elements/PCGFilterByTag.h"
 #include "Elements/PCGGather.h"
 
 namespace PCGCustomHLSLRawBufferTestHelpers
@@ -285,6 +286,66 @@ bool FPCGCustomHLSLRawBufferInputStoreErrorTest::RunTest(const FString& Paramete
 	Runner.Execute({ .Test = this, .CollectOutputDataForNodes = { GatherNode } }, /*OutNodeData=*/OutNodeData);
 
 	return true;
+}
+
+/**
+ * GPU test: a raw buffer input pin that receives no data reports zero elements and reads as zero.
+ *
+ *   CustomHLSL_A (Store) -> FilterByTag (no data passes) -> CustomHLSL_B (Store(GetNumElements + 10), Store(Load(0) + 20)) -> Gather
+ *
+ * Node A's data does not have the filtered tag, so node B's input pin is connected but empty.
+ * Verifies readback from node B contains [10, 20].
+ */
+IMPLEMENT_CUSTOM_SIMPLE_AUTOMATION_TEST(
+	FPCGCustomHLSLRawBufferEmptyInputTest,
+	FPCGTestBaseClass,
+	"Plugins.PCG.Compute.CustomHLSL.RawBuffer.EmptyInput",
+	PCGTestsCommon::TestFlags | EAutomationTestFlags::NonNullRHI)
+
+bool FPCGCustomHLSLRawBufferEmptyInputTest::RunTest(const FString& Parameters)
+{
+	FPCGGPUGraphTestRunner Runner;
+
+	constexpr int32 NumElements = 2;
+
+	// Node A: produce raw buffer data for the filter to reject.
+	UPCGCustomHLSLSettings* SettingsA = nullptr;
+	UPCGNode* NodeA = Runner.Graph->AddNodeOfType<UPCGCustomHLSLSettings>(SettingsA);
+	PCGCustomHLSLRawBufferTestHelpers::SetupRawBufferOutputNode(SettingsA, NumElements);
+	SettingsA->SetSourceText(
+		TEXT("Out_Store(ThreadIndex, 5u);\n")
+	);
+
+	UPCGFilterByTagSettings* FilterSettings = nullptr;
+	UPCGNode* FilterNode = Runner.Graph->AddNodeOfType<UPCGFilterByTagSettings>(FilterSettings);
+	FilterSettings->SelectedTags = TEXT("TagThatNoDataHas");
+
+	// Node B: report what it sees of its empty input.
+	UPCGCustomHLSLSettings* SettingsB = nullptr;
+	UPCGNode* NodeB = Runner.Graph->AddNodeOfType<UPCGCustomHLSLSettings>(SettingsB);
+	PCGCustomHLSLRawBufferTestHelpers::SetupRawBufferOutputNode(SettingsB, NumElements);
+	SettingsB->FixedThreadCount = 1;
+	SettingsB->InputPins = { FPCGPinProperties(PCGPinConstants::DefaultInputLabel, FPCGDataTypeInfoRawBuffer::AsId()) };
+	SettingsB->SetSourceText(
+		TEXT("Out_Store(0u, In_GetNumElements() + 10u);\n")
+		TEXT("Out_Store(1u, In_Load(0u) + 20u);\n")
+	);
+
+	UPCGGatherSettings* GatherSettings = nullptr;
+	UPCGNode* GatherNode = Runner.Graph->AddNodeOfType<UPCGGatherSettings>(GatherSettings);
+
+	Runner.Graph->AddEdge(NodeA, PCGPinConstants::DefaultOutputLabel, FilterNode, PCGPinConstants::DefaultInputLabel);
+	Runner.Graph->AddEdge(FilterNode, PCGPinConstants::DefaultInFilterLabel, NodeB, PCGPinConstants::DefaultInputLabel);
+	Runner.Graph->AddEdge(NodeB, PCGPinConstants::DefaultOutputLabel, GatherNode, PCGPinConstants::DefaultInputLabel);
+
+	TArray<FPCGDataCollection> OutNodeData;
+	if (!Runner.Execute({ .Test = this, .CollectOutputDataForNodes = { GatherNode } }, /*OutNodeData=*/OutNodeData))
+	{
+		return false;
+	}
+
+	const TArray<uint32> ExpectedValues = { 10, 20 };
+	return PCGCustomHLSLRawBufferTestHelpers::ValidateRawBufferReadback(this, OutNodeData[0], ExpectedValues);
 }
 
 #endif // WITH_EDITOR

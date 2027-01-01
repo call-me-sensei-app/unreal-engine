@@ -204,8 +204,9 @@ void SRetainerWidget::Construct(const FArguments& InArgs)
 	RenderOnPhase = InArgs._RenderOnPhase;
 	RenderOnInvalidation = InArgs._RenderOnInvalidation;
 
-	Phase = InArgs._Phase;
-	PhaseCount = InArgs._PhaseCount;
+	// PhaseCount is used as a modulus in PaintRetainedContentImpl, it must be at least 1; a single phase renders on phase 0.
+	PhaseCount = FMath::Max(1, InArgs._PhaseCount);
+	Phase = (InArgs._PhaseCount >= 1) ? InArgs._Phase : 0;
 
 	LastDrawTime = FApp::GetCurrentTime();
 	LastTickedFrame = 0;
@@ -377,8 +378,9 @@ FChildren* SRetainerWidget::Debug_GetChildrenForReflector()
 
 void SRetainerWidget::SetRenderingPhase(int32 InPhase, int32 InPhaseCount)
 {
-	Phase = InPhase;
-	PhaseCount = InPhaseCount;
+	// PhaseCount is used as a modulus in PaintRetainedContentImpl, it must be at least 1; a single phase renders on phase 0.
+	PhaseCount = FMath::Max(1, InPhaseCount);
+	Phase = (InPhaseCount >= 1) ? InPhase : 0;
 }
 
 void SRetainerWidget::RequestRender()

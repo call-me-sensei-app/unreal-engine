@@ -109,7 +109,7 @@ void FVirtualTextureFeedbackBufferResource::Begin(FRDGBuilder& GraphBuilder, uin
 	FRDGBufferUAVDesc UAVDesc{};
 	UAV = PooledBuffer->GetOrCreateUAV(GraphBuilder.RHICmdList, UAVDesc);
 
-	AddPass(GraphBuilder, RDG_EVENT_NAME("VirtualTextureClear"), [UAV = UAV](FRDGAsyncTask, FRHICommandList& RHICmdList)
+	GraphBuilder.AddPass(RDG_EVENT_NAME("VirtualTextureClear"), ERDGPassFlags::NeverMerge, [UAV = UAV](FRDGAsyncTask, FRHICommandList& RHICmdList)
 	{
 		// Clear virtual texture feedback to default value
 		RHICmdList.Transition(FRHITransitionInfo(UAV, ERHIAccess::Unknown, ERHIAccess::UAVCompute));
@@ -136,7 +136,7 @@ void FVirtualTextureFeedbackBufferResource::End(FRDGBuilder& GraphBuilder)
 
 	const bool bCompact = CVarVirtualTextureFeedbackCompaction.GetValueOnRenderThread() != 0;
 
-	AddPass(GraphBuilder, RDG_EVENT_NAME("VirtualTextureFeedbackTransition"), [UAV = UAV, bCompact](FRHICommandListImmediate& RHICmdList)
+	GraphBuilder.AddPass(RDG_EVENT_NAME("VirtualTextureFeedbackTransition"), ERDGPassFlags::NeverMerge, [UAV = UAV, bCompact](FRHICommandListImmediate& RHICmdList)
 	{
 		RHICmdList.EndUAVOverlap(UAV);
 		RHICmdList.Transition(FRHITransitionInfo(UAV, ERHIAccess::UAVMask, bCompact ? ERHIAccess::SRVCompute : ERHIAccess::CopySrc));

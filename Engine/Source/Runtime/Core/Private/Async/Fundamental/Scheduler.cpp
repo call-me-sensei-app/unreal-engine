@@ -219,14 +219,26 @@ namespace LowLevelTasks
 			}
 			GroupWorkerId -= CpusInGroup;
 		}
-		
+
+		FThreadAffinity ThreadAffinity{ ThreadAffinityMask & ProcessorGroups.ThreadAffinities[CpuGroup], CpuGroup };
+	#if PLATFORM_WINDOWS
+		// A worker with no mask does not need a group where Windows lets a thread run in every group by default.
+		// Binding it to one keeps it off idle processors in the others, and the groups are filled in order,
+		// which leaves a process with few workers using only the first one.
+		static const bool bThreadsSpanGroups = FPlatformMisc::VerifyWindowsVersion(10, 0, 20348);
+		if (bThreadsSpanGroups && CpuGroupCount > 1 && ThreadAffinityMask == FPlatformAffinity::GetNoAffinityMask())
+		{
+			ThreadAffinity = FThreadAffinity();
+		}
+	#endif
+
 		return MakeUnique<FThread>
 		(
 			Name,
 			[this, ExternalWorkerEvent, ExternalWorkerLocalQueue, WaitTime, bPermitBackgroundWork]
 			{ 
 				WorkerMain(ExternalWorkerEvent, ExternalWorkerLocalQueue, WaitTime, bPermitBackgroundWork);
-			}, StackSize, Priority, FThreadAffinity{ ThreadAffinityMask & ProcessorGroups.ThreadAffinities[CpuGroup], CpuGroup }, IsForkable
+			}, StackSize, Priority, ThreadAffinity, IsForkable
 		);
 	}
 

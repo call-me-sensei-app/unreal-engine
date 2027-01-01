@@ -13,6 +13,14 @@
 #include "Widgets/Accessibility/SlateAccessibleWidgets.h"
 #endif
 
+SLATE_IMPLEMENT_WIDGET(SRadialSlider)
+void SRadialSlider::PrivateRegisterAttributes(FSlateAttributeInitializer& AttributeInitializer)
+{
+	// The thumb image depends on the hover and enabled state.
+	AttributeInitializer.OverrideInvalidationReason("EnabledState", FSlateAttributeDescriptor::FInvalidateWidgetReasonAttribute{EInvalidateWidgetReason::Paint});
+	AttributeInitializer.OverrideInvalidationReason("Hovered", FSlateAttributeDescriptor::FInvalidateWidgetReasonAttribute{EInvalidateWidgetReason::Paint});
+}
+
 SRadialSlider::SRadialSlider()
 {
 #if WITH_ACCESSIBILITY
@@ -75,7 +83,8 @@ int32 SRadialSlider::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedG
 	const float SliderRadius = FMath::Min(AllottedWidth, AllottedHeight) * 0.5f - HalfHandleSize.Y;
 	const FVector2D StartPoint(0.0f, SliderRadius);
 
-	const float MidPointAngle = FMath::Lerp(SliderHandleStartAngle, SliderHandleEndAngle, GetNormalizedSliderHandlePosition());
+	const float NormalizedHandlePosition = GetNormalizedSliderHandlePosition();
+	const float MidPointAngle = FMath::Lerp(SliderHandleStartAngle, SliderHandleEndAngle, NormalizedHandlePosition);
 
 	const FVector2D HandleLocation = StartPoint.GetRotated(MidPointAngle + AngularOffset);
 
@@ -83,12 +92,12 @@ int32 SRadialSlider::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedG
 	TArray<FVector2D> ProgressBarPoints;
 	
 	const float NormalizedCustomDefaultValue = bUseCustomDefaultValue.Get() ? GetNormalizedValue(CustomDefaultValue.Get()) : GetMinValue();
-	const bool bIsCCW = GetNormalizedSliderHandlePosition() < NormalizedCustomDefaultValue;
+	const bool bProgressCounterClockwise = NormalizedHandlePosition < NormalizedCustomDefaultValue;
 
 	const float CustomDefaultValueAngle = FMath::Lerp(SliderHandleStartAngle, SliderHandleEndAngle, NormalizedCustomDefaultValue);
 	const FVector2D CustomDefaultValueLocation = StartPoint.GetRotated(CustomDefaultValueAngle + AngularOffset);
 	   	  
-	ProgressBarPoints.Emplace(bIsCCW ? HandleLocation : CustomDefaultValueLocation);
+	ProgressBarPoints.Emplace(bProgressCounterClockwise ? HandleLocation : CustomDefaultValueLocation);
 
 	static const int32 CircleResolution = 100;
 	for (int32 i = 0; i <= CircleResolution; i++)
@@ -103,8 +112,8 @@ int32 SRadialSlider::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedG
 
 		// draw completed progress bar, given directionality
 		const bool bShouldDrawProgressbar = (
-			(bIsCCW && CircleAnglePercent >= GetNormalizedSliderHandlePosition() && CircleAnglePercent <= NormalizedCustomDefaultValue) ||
-			(!bIsCCW && CircleAnglePercent <= GetNormalizedSliderHandlePosition() && CircleAnglePercent >= NormalizedCustomDefaultValue)
+			(bProgressCounterClockwise && CircleAnglePercent >= NormalizedHandlePosition && CircleAnglePercent <= NormalizedCustomDefaultValue) ||
+			(!bProgressCounterClockwise && CircleAnglePercent <= NormalizedHandlePosition && CircleAnglePercent >= NormalizedCustomDefaultValue)
 		);
 		
 		if (bShouldDrawProgressbar)
@@ -113,7 +122,7 @@ int32 SRadialSlider::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedG
 		}
 	}
 
-	ProgressBarPoints.AddUnique(bIsCCW ? CustomDefaultValueLocation : HandleLocation);
+	ProgressBarPoints.AddUnique(bProgressCounterClockwise ? CustomDefaultValueLocation : HandleLocation);
 
 	const FVector2D SliderMidPoint(AllottedGeometry.GetLocalSize() * 0.5f);
 	const FVector2D SliderDiameter(SliderRadius * 2.0f);
@@ -236,8 +245,8 @@ int32 SRadialSlider::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedG
 		TagLinePoints.Emplace(LineEndLocation);
 
 		const bool bIsTagLineInProgressBarRange = (
-			(bIsCCW && NormalizedCandidateTagPosition >= GetNormalizedSliderHandlePosition() && NormalizedCandidateTagPosition <= NormalizedCustomDefaultValue) ||
-			(!bIsCCW && NormalizedCandidateTagPosition <= GetNormalizedSliderHandlePosition() && NormalizedCandidateTagPosition >= NormalizedCustomDefaultValue)
+			(bProgressCounterClockwise && NormalizedCandidateTagPosition >= NormalizedHandlePosition && NormalizedCandidateTagPosition <= NormalizedCustomDefaultValue) ||
+			(!bProgressCounterClockwise && NormalizedCandidateTagPosition <= NormalizedHandlePosition && NormalizedCandidateTagPosition >= NormalizedCustomDefaultValue)
 			);
 
 		FLinearColor TagLineColor = bIsTagLineInProgressBarRange ? ProgressBarColorWithAlpha : SliderBarColorWithAlpha;
@@ -310,6 +319,14 @@ void SRadialSlider::AddSliderPointToArray(TArray<FVector2D>& SliderPoints, const
 	{
 		SliderPoints.Emplace(SliderPoint);
 	}
+}
+
+bool SRadialSlider::ComputeVolatility() const
+{
+	// These are not TSlateAttributes, so a bound one has to be read every frame.
+	return SLeafWidget::ComputeVolatility()
+		|| ValueAttribute.IsBound() || bUseCustomDefaultValue.IsBound() || CustomDefaultValue.IsBound() || LockedAttribute.IsBound()
+		|| SliderBarColor.IsBound() || SliderProgressColor.IsBound() || SliderHandleColor.IsBound() || CenterBackgroundColor.IsBound() || Thickness.IsBound();
 }
 
 FVector2D SRadialSlider::ComputeDesiredSize( float ) const
@@ -557,8 +574,10 @@ FReply SRadialSlider::OnTouchEnded(const FGeometry& MyGeometry, const FPointerEv
 
 void SRadialSlider::CommitValue(float NewValue)
 {
+	// Set removes a bound getter, so volatility can change.
+	const bool bWasBound = ValueAttribute.IsBound();
 	ValueAttribute.Set(NewValue);
-	Invalidate(EInvalidateWidgetReason::Paint);
+	Invalidate(bWasBound ? EInvalidateWidgetReason::PaintAndVolatility : EInvalidateWidgetReason::Paint);
 	OnValueChanged.ExecuteIfBound(FMath::Clamp(NewValue, GetMinValue(), GetMaxValue()));
 }
 
@@ -744,27 +763,54 @@ void SRadialSlider::SetCustomDefaultValue(const TAttribute<float>& InValueAttrib
 	SetAttribute(CustomDefaultValue, InValueAttribute, EInvalidateWidgetReason::Paint);
 }
 
+void SRadialSlider::SetSliderRange(const FRuntimeFloatCurve& InSliderRange)
+{
+	SliderRange = InSliderRange;
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
 void SRadialSlider::SetSliderHandleStartAngleAndSliderHandleEndAngle(float InSliderHandleStartAngle, float InSliderHandleEndAngle)
 {
-	SliderHandleStartAngle = InSliderHandleStartAngle;
-	SliderHandleEndAngle = InSliderHandleEndAngle;
-	if (SliderHandleStartAngle > SliderHandleEndAngle)
+	const float NewEndAngle = FMath::Max(InSliderHandleStartAngle, InSliderHandleEndAngle);
+	if (SliderHandleStartAngle == InSliderHandleStartAngle && SliderHandleEndAngle == NewEndAngle)
 	{
-		SliderHandleEndAngle = SliderHandleStartAngle;
+		return;
 	}
+	SliderHandleStartAngle = InSliderHandleStartAngle;
+	SliderHandleEndAngle = NewEndAngle;
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+void SRadialSlider::SetAngularOffset(float InAngularOffset)
+{
+	if (AngularOffset == InAngularOffset)
+	{
+		return;
+	}
+	AngularOffset = InAngularOffset;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SRadialSlider::SetHandStartEndRatio(FVector2D InHandStartEndRatio)
 {
 	const FVector2D ClampedRatio = InHandStartEndRatio.ClampAxes(0.0f, 1.0f);
-	if (ClampedRatio.X > ClampedRatio.Y)
+	const FVector2D NewRatio = ClampedRatio.X > ClampedRatio.Y ? FVector2D(ClampedRatio.X) : ClampedRatio;
+	if (HandStartEndRatio == NewRatio)
 	{
-		HandStartEndRatio = FVector2D(ClampedRatio.X);
+		return;
 	}
-	else
+	HandStartEndRatio = NewRatio;
+	Invalidate(EInvalidateWidgetReason::Paint);
+}
+
+void SRadialSlider::SetValueTags(const TArray<float>& InValueTags)
+{
+	if (ValueTags == InValueTags)
 	{
-		HandStartEndRatio = ClampedRatio;
+		return;
 	}
+	ValueTags = InValueTags;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SRadialSlider::SetLocked(const TAttribute<bool>& InLocked)
@@ -819,12 +865,22 @@ void SRadialSlider::SetUseVerticalDrag(bool UseVerticalDrag)
 
 void SRadialSlider::SetShowSliderHandle(bool ShowSliderHandle)
 {
+	if (bShowSliderHandle == ShowSliderHandle)
+	{
+		return;
+	}
 	bShowSliderHandle = ShowSliderHandle;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SRadialSlider::SetShowSliderHand(bool ShowSliderHand)
 {
+	if (bShowSliderHand == ShowSliderHand)
+	{
+		return;
+	}
 	bShowSliderHand = ShowSliderHand;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SRadialSlider::SetThickness(const float InThickness)

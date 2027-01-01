@@ -31,7 +31,9 @@ FVulkanContextCommon::~FVulkanContextCommon()
 void FVulkanContextCommon::NewPayload()
 {
 	EndPayload();
-	Payloads.Add(new FVulkanPayload(Queue));
+	FVulkanPayload* Payload = Payloads.Add_GetRef(new FVulkanPayload(Queue));
+	// Read on this (translate) thread: the same value FVulkanDescriptorSetCache stamps on the pools used by this payload.
+	Payload->FrameNumber = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
 	CurrentPhase = EPhase::Wait;
 }
 

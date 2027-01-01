@@ -60,7 +60,7 @@ namespace UE::Mover::Test
 		{
 			UFunction* Function = Component->FindFunctionChecked(FunctionName);
 			TArray<uint8> Params;
-			Params.SetNumZeroed(Function->ParmsSize);
+			Params.SetNumZeroed(Function->GetStructureSize());
 			Function->InitializeStruct(Params.GetData());
 
 			if (const FClassProperty* LogicClassProperty = CastField<FClassProperty>(Function->FindPropertyByName(TEXT("LogicClass"))))
@@ -203,6 +203,41 @@ TEST_CASE("Mover::InstancedModifierBlueprintApi::QueueWithDataUsesACopyOfTheData
 	Fixture.Liaison->Tick(0.1f);
 	CHECK(Fixture.FindActive(Handle) == nullptr);
 	CHECK(Fixture.LastVelocity().IsNearlyZero());
+}
+
+TEST_CASE("Mover::BlueprintApi::WildcardNodesRejectNonStructDataWithScriptError", "[Mover][Blueprint]")
+{
+	FBlueprintApiTestFixture Fixture;
+	REQUIRE(Fixture.Simulation != nullptr);
+
+	const FName WildcardNodes[] =
+	{
+		GET_FUNCTION_NAME_CHECKED(UMoverComponent, K2_QueueLayeredMove),
+		GET_FUNCTION_NAME_CHECKED(UMoverComponent, K2_QueueMovementModifier),
+		GET_FUNCTION_NAME_CHECKED(UMoverComponent, K2_QueueInstantMovementEffect),
+		GET_FUNCTION_NAME_CHECKED(UMoverComponent, K2_ScheduleInstantMovementEffect),
+	};
+
+	for (const FName FunctionName : WildcardNodes)
+	{
+		INFO(TCHAR_TO_UTF8(*FunctionName.ToString()));
+
+		// Only Blueprint bytecode can feed a struct to the wildcard pin, so this call passes the placeholder int32 the
+		// reflected signature declares. The node must reject it with a script error rather than an ensure.
+		UFunction* Function = Fixture.Component->FindFunctionChecked(FunctionName);
+		TArray<uint8> Params;
+		Params.SetNumZeroed(Function->GetStructureSize());
+		Function->InitializeStruct(Params.GetData());
+
+		{
+			LOG_SCOPE_VERBOSITY_OVERRIDE(LogScript, ELogVerbosity::Fatal);
+			FScopedScriptExceptionCounter ScriptExceptions;
+			Fixture.Component->ProcessEvent(Function, Params.GetData());
+			CHECK(ScriptExceptions.Count == 1);
+		}
+
+		Function->DestroyStruct(Params.GetData());
+	}
 }
 
 TEST_CASE("Mover::InstancedModifierBlueprintApi::InvalidRequestsReturnInvalidHandles", "[Mover][InstancedMovementModifier][Blueprint]")

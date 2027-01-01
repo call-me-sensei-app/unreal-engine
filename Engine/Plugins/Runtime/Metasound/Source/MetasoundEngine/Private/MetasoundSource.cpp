@@ -88,6 +88,7 @@ namespace Metasound
 	{
 		bool bEnableExperimentalRuntimePresetGraphInflation = false;
 		bool bSyncMetaSoundBuildOnDeterministicDevices = true;
+		int32 ParameterRouterPruneExpiredChannels = 0;
 	}
 
 	namespace SourcePrivate
@@ -199,12 +200,64 @@ namespace Metasound
 					NewState.bWriterAvailable = false;
 				}
 
+				if (ConsoleVariables::ParameterRouterPruneExpiredChannels != 0)
+				{
+					PruneExpiredDataChannels();
+				}
+
 				DataChannels.Add(Key, NewState);
 				return NewChannel;
 			}
 
+			// Once the map has reached PruneThreshold, drops entries whose data channel has expired and sets the next threshold.
+			// Requires DataChannelMapCS to be held.
+			void PruneExpiredDataChannels()
+			{
+				const int32 NumBefore = DataChannels.Num();
+				if (NumBefore < PruneThreshold)
+				{
+					return;
+				}
+
+				// An expired weak pointer can never be pinned again, so dropping its entry is unobservable.
+				bool bHasExpiredEntry = false;
+				for (const TPair<FAudioDeviceIDAndInstanceID, FQueueState>& Pair : DataChannels)
+				{
+					if (!Pair.Value.DataChannel.IsValid())
+					{
+						bHasExpiredEntry = true;
+						break;
+					}
+				}
+
+				if (bHasExpiredEntry)
+				{
+					// Rebuild rather than remove one by one: each removal from the sorted pair array shifts the tail.
+					// Not reserved: reserving NumBefore would keep the slack this rebuild exists to free.
+					TSortedMap<FAudioDeviceIDAndInstanceID, FQueueState> LiveChannels;
+					for (TPair<FAudioDeviceIDAndInstanceID, FQueueState>& Pair : DataChannels)
+					{
+						if (Pair.Value.DataChannel.IsValid())
+						{
+							LiveChannels.Add(Pair.Key, MoveTemp(Pair.Value));
+						}
+					}
+					DataChannels = MoveTemp(LiveChannels);
+				}
+
+				// Waiting for as many inserts as survivors keeps the total scan cost proportional to inserts.
+				const int32 NumAfter = DataChannels.Num();
+				PruneThreshold = NumAfter + FMath::Max(NumAfter, MinInsertsBetweenPrunes);
+			}
+
 			FCriticalSection DataChannelMapCS;
 			TSortedMap<FAudioDeviceIDAndInstanceID, FQueueState> DataChannels;
+
+			// Fewest inserts between two prunes, so a near-empty map (nothing playing) is not rescanned on every insert.
+			static constexpr int32 MinInsertsBetweenPrunes = 64;
+
+			// Map size at which PruneExpiredDataChannels next prunes.
+			int32 PruneThreshold = MinInsertsBetweenPrunes;
 		};
 
 		void CreateUObjectProxies(const Frontend::IDataTypeRegistry& InRegistry, FName InVertexTypeName, bool bClearUObjectPointers, FAudioParameter& InOutParamToInit)
@@ -377,6 +430,14 @@ FAutoConsoleVariableRef CVarDeterministicSyncMetaSoundBuild(
 	TEXT("so the MetaSound starts in the audio block it was played in. When false, those devices build asynchronously like any other ")
 	TEXT("device, and the MetaSound plays silence until the build finishes.\n")
 	TEXT("Default: true"),
+	ECVF_Default);
+
+FAutoConsoleVariableRef CVarMetaSoundParameterRouterPruneExpiredChannels(
+	TEXT("au.MetaSound.ParameterRouter.PruneExpiredChannels"),
+	Metasound::ConsoleVariables::ParameterRouterPruneExpiredChannels,
+	TEXT("When non-zero, the MetaSound parameter router periodically drops data channels that are no longer referenced,\n")
+	TEXT("bounding its memory growth. 0: never prune (default).\n")
+	TEXT("Default: 0"),
 	ECVF_Default);
 
 // FAudioParameterCollector is used during preset graph inflation to collect audio parameters

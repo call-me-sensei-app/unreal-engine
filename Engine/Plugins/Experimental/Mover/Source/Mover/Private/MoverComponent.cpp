@@ -1947,25 +1947,31 @@ void UMoverComponent::K2_QueueLayeredMove(const int32& MoveAsRawData)
 
 DEFINE_FUNCTION(UMoverComponent::execK2_QueueLayeredMove)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("MoverComponent_QueueLayeredMove_BadType", "Queue Layered Move: Move must be a struct derived from FLayeredMoveBase. No layered move will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FLayeredMoveBase::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FLayeredMoveBase* MoveAsBasePtr = reinterpret_cast<FLayeredMoveBase*>(MovePtr);
+	FLayeredMoveBase* ClonedMove = MoveAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && MovePtr), TEXT("An invalid type (%s) was sent to a QueueLayeredMove node. A struct derived from FLayeredMoveBase is required. No layered move will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FLayeredMoveBase* MoveAsBasePtr = reinterpret_cast<FLayeredMoveBase*>(MovePtr);
-		FLayeredMoveBase* ClonedMove = MoveAsBasePtr->Clone();
-
-		P_THIS->QueueLayeredMove(FQueueLayeredMoveParams(TSharedPtr<FLayeredMoveBase>(ClonedMove)));
-	}
+	P_THIS->QueueLayeredMove(FQueueLayeredMoveParams(TSharedPtr<FLayeredMoveBase>(ClonedMove)));
 
 	P_NATIVE_END;
 }
@@ -2032,26 +2038,33 @@ FMovementModifierHandle UMoverComponent::K2_QueueMovementModifier(const int32& M
 
 DEFINE_FUNCTION(UMoverComponent::execK2_QueueMovementModifier)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* MovePtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FMovementModifierBase::StaticStruct());
+	if (!bHasValidStructProp || !MovePtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("MoverComponent_QueueMovementModifier_BadType", "Queue Movement Modifier: Move must be a struct derived from FMovementModifierBase. No modifier will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = FMovementModifierHandle();
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FMovementModifierBase::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FMovementModifierBase* MoveAsBasePtr = reinterpret_cast<FMovementModifierBase*>(MovePtr);
+	FMovementModifierBase* ClonedMove = MoveAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && MovePtr), TEXT("An invalid type (%s) was sent to a QueueMovementModifier node. A struct derived from FMovementModifierBase is required. No modifier will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FMovementModifierBase* MoveAsBasePtr = reinterpret_cast<FMovementModifierBase*>(MovePtr);
-		FMovementModifierBase* ClonedMove = MoveAsBasePtr->Clone();
-
-		FMovementModifierHandle ModifierID = P_THIS->QueueModifier(FQueueModifierParams(TSharedPtr<FMovementModifierBase>(ClonedMove)));
-		*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = ModifierID;
-	}
+	FMovementModifierHandle ModifierID = P_THIS->QueueModifier(FQueueModifierParams(TSharedPtr<FMovementModifierBase>(ClonedMove)));
+	*static_cast<FMovementModifierHandle*>(RESULT_PARAM) = ModifierID;
 
 	P_NATIVE_END;
 }
@@ -2215,25 +2228,31 @@ void UMoverComponent::K2_QueueInstantMovementEffect(const int32& EffectAsRawData
 
 DEFINE_FUNCTION(UMoverComponent::execK2_QueueInstantMovementEffect)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* EffectPtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	if (!bHasValidStructProp || !EffectPtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("MoverComponent_QueueInstantMovementEffect_BadType", "Queue Instant Movement Effect: Effect must be a struct derived from FInstantMovementEffect. No movement effect will be queued.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
+	FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && EffectPtr), TEXT("An invalid type (%s) was sent to a QueueInstantMovementEffect node. A struct derived from FInstantMovementEffect is required. No Movement Effect will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
-		FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
-
-		P_THIS->QueueInstantMovementEffect(FQueueInstantMovementEffectParams(TSharedPtr<FInstantMovementEffect>(ClonedMove)));
-	}
+	P_THIS->QueueInstantMovementEffect(FQueueInstantMovementEffectParams(TSharedPtr<FInstantMovementEffect>(ClonedMove)));
 
 	P_NATIVE_END;
 }
@@ -2246,25 +2265,31 @@ void UMoverComponent::K2_ScheduleInstantMovementEffect(const int32& EffectAsRawD
 
 DEFINE_FUNCTION(UMoverComponent::execK2_ScheduleInstantMovementEffect)
 {
-	Stack.StepCompiledIn<FStructProperty>(nullptr);
+	UE::Mover::Private::StepWildcardParameter(Stack);
 	void* EffectPtr = Stack.MostRecentPropertyAddress;
 	FStructProperty* StructProp = CastField<FStructProperty>(Stack.MostRecentProperty);
 
 	P_FINISH;
 
+	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	if (!bHasValidStructProp || !EffectPtr)
+	{
+		FBlueprintExceptionInfo ExceptionInfo(
+			EBlueprintExceptionType::AbortExecution,
+			LOCTEXT("MoverComponent_ScheduleInstantMovementEffect_BadType", "Schedule Instant Movement Effect: Effect must be a struct derived from FInstantMovementEffect. No movement effect will be scheduled.")
+		);
+
+		FBlueprintCoreDelegates::ThrowScriptException(P_THIS, Stack, ExceptionInfo);
+		return;
+	}
+
 	P_NATIVE_BEGIN;
 
-	const bool bHasValidStructProp = StructProp && StructProp->Struct && StructProp->Struct->IsChildOf(FInstantMovementEffect::StaticStruct());
+	// Could we steal this instead of cloning? (move semantics)
+	FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
+	FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
 
-	if (ensureMsgf((bHasValidStructProp && EffectPtr), TEXT("An invalid type (%s) was sent to a QueueInstantMovementEffect node. A struct derived from FInstantMovementEffect is required. No Movement Effect will be queued."),
-		StructProp ? *GetNameSafe(StructProp->Struct) : *Stack.MostRecentProperty->GetClass()->GetName()))
-	{
-		// Could we steal this instead of cloning? (move semantics)
-		FInstantMovementEffect* EffectAsBasePtr = reinterpret_cast<FInstantMovementEffect*>(EffectPtr);
-		FInstantMovementEffect* ClonedMove = EffectAsBasePtr->Clone();
-
-		P_THIS->ScheduleInstantMovementEffect(TSharedPtr<FInstantMovementEffect>(ClonedMove));
-	}
+	P_THIS->ScheduleInstantMovementEffect(TSharedPtr<FInstantMovementEffect>(ClonedMove));
 
 	P_NATIVE_END;
 }

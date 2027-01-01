@@ -48,6 +48,9 @@ struct FGLTFMeshUtilities
 	static FGLTFIndexArray GetSectionIndices(const FStaticMeshLODResources& RenderData, int32 MaterialIndex);
 	static FGLTFIndexArray GetSectionIndices(const FSkeletalMeshLODRenderData& RenderData, int32 MaterialIndex);
 
+	/** Returns true if a section of the LOD (in the imported model) refers to a material slot that does not exist. */
+	static bool HasSectionWithMissingMaterialSlot(const USkeletalMesh* SkeletalMesh, int32 LODIndex);
+
 	static int32 GetLOD(const UStaticMesh* StaticMesh, const UStaticMeshComponent* StaticMeshComponent, int32 DefaultLOD);
 	static int32 GetLOD(const USkeletalMesh* SkeletalMesh, const USkeletalMeshComponent* SkeletalMeshComponent, int32 DefaultLOD);
 	static int32 GetLOD(const UStaticMesh* StaticMesh, const USplineMeshComponent* SplineMeshComponent, int32 DefaultLOD);

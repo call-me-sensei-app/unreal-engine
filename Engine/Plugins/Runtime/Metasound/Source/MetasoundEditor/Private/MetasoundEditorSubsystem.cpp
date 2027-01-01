@@ -694,6 +694,7 @@ void UMetaSoundEditorSubsystem::SetSoundWaveSettingsFromTemplate(USoundWave& New
 	NewMetaSoundWave.SourceEffectChain = TemplateSoundWave.SourceEffectChain;
 	NewMetaSoundWave.BusSends = TemplateSoundWave.BusSends;
 	NewMetaSoundWave.PreEffectBusSends = TemplateSoundWave.PreEffectBusSends;
+	NewMetaSoundWave.PostAttenuationBusSends = TemplateSoundWave.PostAttenuationBusSends;
 
 	NewMetaSoundWave.bEnableBaseSubmix = TemplateSoundWave.bEnableBaseSubmix;
 	NewMetaSoundWave.SoundSubmixObject = TemplateSoundWave.SoundSubmixObject;
@@ -711,6 +712,20 @@ void UMetaSoundEditorSubsystem::SetSoundWaveSettingsFromTemplate(USoundWave& New
 
 	NewMetaSoundWave.bBypassVolumeScaleForPriority = TemplateSoundWave.bBypassVolumeScaleForPriority;
 	NewMetaSoundWave.Priority = TemplateSoundWave.Priority;
+
+	UMetaSoundSource* NewMetaSoundSource = Cast<UMetaSoundSource>(&NewMetaSoundWave);
+	const UMetaSoundSource* TemplateMetaSoundSource = Cast<UMetaSoundSource>(&TemplateSoundWave);
+	if (NewMetaSoundSource && TemplateMetaSoundSource)
+	{
+		NewMetaSoundSource->QualitySetting = TemplateMetaSoundSource->QualitySetting;
+		NewMetaSoundSource->QualitySettingGuid = TemplateMetaSoundSource->QualitySettingGuid;
+		NewMetaSoundSource->BlockRateOverride = TemplateMetaSoundSource->BlockRateOverride;
+		NewMetaSoundSource->SampleRateOverride = TemplateMetaSoundSource->SampleRateOverride;
+		NewMetaSoundSource->ChannelAgnosticFormatChooser = TemplateMetaSoundSource->ChannelAgnosticFormatChooser;
+		NewMetaSoundSource->ChannelAgnosticCustomFormat = TemplateMetaSoundSource->ChannelAgnosticCustomFormat;
+		NewMetaSoundSource->NumChannels = TemplateMetaSoundSource->NumChannels;
+		NewMetaSoundSource->SetSampleRate(static_cast<uint32>(TemplateMetaSoundSource->GetSampleRateForCurrentPlatform()));
+	}
 
 	//Property Sheets - keep this last so that properties in the sheet will be applied
 	NewMetaSoundWave.AudioPropertiesSheet = TemplateSoundWave.AudioPropertiesSheet;

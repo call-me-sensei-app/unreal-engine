@@ -86,16 +86,21 @@ namespace Chaos::SpatialPartition
 
 		struct FStats
 		{
-			int32 MinHeight = 0;
-			int32 MaxHeight = 0;
+			int32 MinDepth = 0;
+			int32 MaxDepth = 0;
+			int32 LeafNodeCount = 0;
+			int32 ElementCount = 0;
 			int32 MinElementsPerLeaf = 0;
 			int32 MaxElementsPerLeaf = 0;
-			// Surface area of all the nodes
-			FReal NodeSurfaceArea = 0;
-			// Surface area of everything (nodes + leaf elements)
+			// Surface area of every node, internal and leaf. The internal node surface area is TotalSurfaceArea - LeafNodeSurfaceArea.
 			FReal TotalSurfaceArea = 0;
+			FReal LeafNodeSurfaceArea = 0;
+			// Leaf node surface area weighted by each leaf's element count: the element testing cost in the surface area heuristic.
+			FReal LeafNodeWeightedSurfaceArea = 0;
+			// Surface area where each internal node's two children overlap. A query in that region visits both children.
+			FReal SiblingOverlapSurfaceArea = 0;
 		};
-		UE_INTERNAL FStats ComputeStats() const;
+		UE_INTERNAL CHAOSSPATIALPARTITIONS_API FStats ComputeStats() const;
 
 		// Returns the structure of the tree, mostly for tests. The leaf elements will have the user data in the Index field.
 		UE_INTERNAL CHAOSSPATIALPARTITIONS_API void Dump(TArray<FAabbTreeNode>& OutNodes, int32& OutRootNodeIndex, TArray<FAabbTreeLeaf>& OutLeaves) const;
@@ -115,8 +120,6 @@ namespace Chaos::SpatialPartition
 		void FreeNode(const int32 NodeIndex);
 		int32 AllocateLeaf();
 		void FreeLeaf(const int32 LeafIndex);
-
-		FStats ComputeStats(const int32 NodeIndex) const;
 
 		void GatherUsedElements(TArray<FAabbTreeLeafElement>& Elements) const;
 		void RecomputeElementLeafIndices();

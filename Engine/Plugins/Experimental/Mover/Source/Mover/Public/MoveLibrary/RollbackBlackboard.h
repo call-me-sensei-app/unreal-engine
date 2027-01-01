@@ -185,6 +185,13 @@ public:
 		TArray<FSnapshotSlot> Slots;
 	};
 
+	/** When an entry's value was written: the simulation time and server frame of the step that wrote it. */
+	struct FEntryWriteTime
+	{
+		double TimeMs = -1.0;
+		uint32 Frame = 0;
+	};
+
 private:
 
 	struct EntryTimeStamp
@@ -303,6 +310,15 @@ private:
 		UE_API static uint32 ComputeBufferSize(EBlackboardSizingPolicy InSizingPolicy, uint32 FixedBufferSize = -1);
 
 	protected:
+		static void CopyWriteTime(const EntryTimeStamp& TimeStamp, FEntryWriteTime* OutWriteTime)
+		{
+			if (OutWriteTime)
+			{
+				OutWriteTime->TimeMs = TimeStamp.TimeMs;
+				OutWriteTime->Frame = TimeStamp.Frame;
+			}
+		}
+
 		UE_API bool CanReadEntryAtTime(const EntryTimeStamp& ReaderTimeStamp, EEntryIndexType IndexType) const;
 		UE_API bool CanReadEntryAtTime(const EntryTimeStamp& ReaderTimeStamp, const EntryTimeStamp& EntryTimeStamp) const;
 
@@ -376,11 +392,15 @@ private:
 			Timestamps[CommittedIdx] = TimeStamp;
 		}
 
-		bool TryGetValueAtTime_External(const EntryTimeStamp& CurrentExternalTime, EntryT& ValueOut) const
+		bool TryGetValueAtTime_External(const EntryTimeStamp& CurrentExternalTime, EntryT& ValueOut, FEntryWriteTime* OutWriteTime = nullptr) const
 		{
 			if (CanReadEntryAtTime(CurrentExternalTime, EEntryIndexType::External))
 			{
-				ValueOut = EntryBuffer[GetExternalIdx()];
+				// One load of the index, so the value and its write time are read from the same slot. External reads are not
+				// synchronized with the simulation thread: a rollback on that thread can overwrite the slot during the copy.
+				const uint32 ExternalIdxSnapshot = GetExternalIdx();
+				ValueOut = EntryBuffer[ExternalIdxSnapshot];
+				CopyWriteTime(Timestamps[ExternalIdxSnapshot], OutWriteTime);
 				return true;
 			}
 
@@ -398,11 +418,12 @@ private:
 			return nullptr;
 		}
 
-		bool TryGetValueAtTime_Internal(const EntryTimeStamp& InternalTime, EntryT& ValueOut) const
+		bool TryGetValueAtTime_Internal(const EntryTimeStamp& InternalTime, EntryT& ValueOut, FEntryWriteTime* OutWriteTime = nullptr) const
 		{
 			if (CanReadEntryAtTime(InternalTime, EEntryIndexType::Internal))
 			{
 				ValueOut = EntryBuffer[GetInternalIdx()];
+				CopyWriteTime(Timestamps[GetInternalIdx()], OutWriteTime);
 				return true;
 			}
 
@@ -428,7 +449,7 @@ private:
 			Timestamps[InProgressIdx] = TimeStamp;
 		}
 
-		bool TryGetValueAtTime_Predictive(const EntryTimeStamp& PredictiveReaderTime, EntryT& ValueOut) const
+		bool TryGetValueAtTime_Predictive(const EntryTimeStamp& PredictiveReaderTime, EntryT& ValueOut, FEntryWriteTime* OutWriteTime = nullptr) const
 		{
 			// For predictive reading, we can either be reading the current External entry
 			// OR the Predictive entry if it's been written to during this Predictive window.
@@ -439,13 +460,14 @@ private:
 				if (CanReadEntryAtTime(PredictiveReaderTime, EEntryIndexType::Predictive))
 				{
 					ValueOut = EntryBuffer.GetPredictiveElement();
+					CopyWriteTime(Timestamps.GetPredictiveElement(), OutWriteTime);
 					return true;
 				}
 			}
 			else
 			{
 				// No prediction writes have occurred yet, so we'll try to read the external value
-				return TryGetValueAtTime_External(PredictiveReaderTime, ValueOut);
+				return TryGetValueAtTime_External(PredictiveReaderTime, ValueOut, OutWriteTime);
 			}
 
 			return false;
@@ -557,6 +579,12 @@ public:
 	/** Returns true if a simulation frame or rollback is underway, meaning the in-progress slot may be written at any moment. */
 	UE_API bool IsSimulationInProgress() const;
 
+	/** Returns true if the calling thread holds the open prediction series, so it may use the prediction view. */
+	UE_API bool IsPredictionInProgressOnThisThread() const;
+
+	/** Returns true if the calling thread opened the current simulation frame or rollback, so it may use the simulation view. */
+	UE_API bool IsSimulationInProgressOnThisThread() const;
+
 	/** Fetches info about all entries in this blackboard */
 	UE_API void GetEntryDebugInfo(TArray<FEntryDebugInfo>& OutEntries) const;
 
@@ -596,11 +624,11 @@ private:
 
 	/** Attempt to retrieve an object from the blackboard. If found, OutFoundValue will be set. Returns true/false to indicate whether it was found. */
 	template<typename EntryT>
-	bool TryGet_External(FName ObjName, EntryT& OutFoundValue) const
+	bool TryGet_External(FName ObjName, EntryT& OutFoundValue, FEntryWriteTime* OutWriteTime = nullptr) const
 	{
 		if (BlackboardEntry<EntryT>* Entry = FindTypedEntry<EntryT>(ObjName))
 		{
-			return Entry->TryGetValueAtTime_External(CurrentSimTimeStamp, OutFoundValue);
+			return Entry->TryGetValueAtTime_External(CurrentSimTimeStamp, OutFoundValue, OutWriteTime);
 		}
 
 		return false;
@@ -638,14 +666,14 @@ private:
 	}
 
 	template<typename EntryT>
-	bool TryGet_Internal(FName ObjName, EntryT& OutFoundValue) const
+	bool TryGet_Internal(FName ObjName, EntryT& OutFoundValue, FEntryWriteTime* OutWriteTime = nullptr) const
 	{
 		check((bIsSimulationInProgress && (InProgressSimFrameThreadId == FPlatformTLS::GetCurrentThreadId())) ||
 			  (bIsRollbackInProgress && (InRollbackThreadId == FPlatformTLS::GetCurrentThreadId())));
 
 		if (BlackboardEntry<EntryT>* Entry = FindTypedEntry<EntryT>(ObjName))
 		{
-			return Entry->TryGetValueAtTime_Internal(InProgressSimTimeStamp, OutFoundValue);
+			return Entry->TryGetValueAtTime_Internal(InProgressSimTimeStamp, OutFoundValue, OutWriteTime);
 		}
 
 		return false;
@@ -674,7 +702,7 @@ private:
 
 		if (BlackboardEntry<EntryT>* Entry = FindTypedEntry<EntryT>(ObjName))
 		{
-			Entry->SetValueAtTime_Predictive(Obj, InProgressSimTimeStamp);
+			Entry->SetValueAtTime_Predictive(Obj, InProgressPredictionTimeStamp);
 			return true;
 		}
 
@@ -682,13 +710,13 @@ private:
 	}
 
 	template<typename EntryT>
-	bool TryGet_Predictive(FName ObjName, EntryT& OutFoundValue) const
+	bool TryGet_Predictive(FName ObjName, EntryT& OutFoundValue, FEntryWriteTime* OutWriteTime = nullptr) const
 	{
 		check(InPredictionThreadId == FPlatformTLS::GetCurrentThreadId());
 
 		if (BlackboardEntry<EntryT>* Entry = FindTypedEntry<EntryT>(ObjName))
 		{
-			return Entry->TryGetValueAtTime_Predictive(InProgressSimTimeStamp, OutFoundValue);
+			return Entry->TryGetValueAtTime_Predictive(InProgressPredictionTimeStamp, OutFoundValue, OutWriteTime);
 		}
 
 		return false;
@@ -701,7 +729,7 @@ private:
 
 		if (BlackboardEntry<EntryT>* Entry = FindTypedEntry<EntryT>(ObjName))
 		{
-			return Entry->TryGetRefAtTime_Predictive(InProgressSimTimeStamp);
+			return Entry->TryGetRefAtTime_Predictive(InProgressPredictionTimeStamp);
 		}
 
 		return nullptr;
@@ -779,6 +807,7 @@ private:
 
 	EntryTimeStamp CurrentSimTimeStamp;	// this is the "committed" simulation time, and will lag behind InProgressSimTimeStamp while in the middle of a simulation frame
 	EntryTimeStamp InProgressSimTimeStamp;	// this is the sim time that's actively being used mid-simulation. It is only valid during a simulation step.
+	EntryTimeStamp InProgressPredictionTimeStamp;	// the sim time of the predicted frame being run. Only valid during a prediction.
 
 	// we expose user API through these wrapper types
 	friend struct FRollbackBlackboardSimWrapper;

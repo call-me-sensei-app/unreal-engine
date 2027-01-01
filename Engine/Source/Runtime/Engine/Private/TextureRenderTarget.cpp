@@ -16,6 +16,7 @@
 #include "Hash/xxhash.h"
 #include "ImageCoreUtils.h"
 #include "RendererInterface.h"
+#include "RenderingThread.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(TextureRenderTarget)
 
@@ -194,6 +195,9 @@ bool UTextureRenderTarget::UpdateTexture(UTexture* InTexture, EConstructTextureF
 		return false;
 	}
 
+	// Apply pending render commands (e.g. a resize queued by ResizeTarget this frame) so the resource size matches the surface before reading.
+	FlushRenderingCommands();
+
 	TextureCompressionSettings CompressionSettingsForTexture = IsHDR(PixelFormat) ? TC_HDR : TC_Default;
 	if ( PixelFormat == PF_R16F || PixelFormat == PF_R32_FLOAT )
 	{
@@ -260,6 +264,16 @@ bool UTextureRenderTarget::UpdateTexture(UTexture* InTexture, EConstructTextureF
 	TArray<uint8> NewData;
 	NewData.SetNumUninitialized(DestinationSize);
 
+	// The read returns the wrong number of pixels, or none, when the render target resource no longer matches the surface size.
+	auto ReportReadFailure = [this, OutErrorMessage, NumPixelsPerSurface](int32 NumPixelsRead)
+	{
+		if (OutErrorMessage != nullptr)
+		{
+			*OutErrorMessage = FText::Format(NSLOCTEXT("TextureRenderTarget", "ReadPixelsFailedForUpdate", "Cannot update texture : reading render target {0} returned {1} of {2} pixels. If its size was changed, call UpdateResource first."), FText::FromString(GetPathNameSafe(this)), FText::AsNumber(NumPixelsRead), FText::AsNumber(NumPixelsPerSurface));
+		}
+		return false;
+	};
+
 	// Read the data surface by surface (i.e. for a 2D array or a volume: slice by slice, for a cubemap: face by face and for a cubemap array: face by face, slice by slice
 	for (int32 SurfaceIndex = 0; SurfaceIndex < NumSurfaces; ++SurfaceIndex)
 	{
@@ -273,8 +287,10 @@ bool UTextureRenderTarget::UpdateTexture(UTexture* InTexture, EConstructTextureF
 		case ERawImageFormat::BGRA8: // FColor
 		{
 			TArray<FColor> NewDataColor;
-			RenderTarget->ReadPixels(NewDataColor, ReadSurfaceDataFlags);
-			check(NewDataColor.Num() == NumPixelsPerSurface);
+			if (!RenderTarget->ReadPixels(NewDataColor, ReadSurfaceDataFlags) || NewDataColor.Num() != NumPixelsPerSurface)
+			{
+				return ReportReadFailure(NewDataColor.Num());
+			}
 
 			const int32 NumBytes = NewDataColor.Num() * NewDataColor.GetTypeSize();
 			check(NumBytes == DestinationSurfaceMipSize);
@@ -311,8 +327,10 @@ bool UTextureRenderTarget::UpdateTexture(UTexture* InTexture, EConstructTextureF
 		case ERawImageFormat::RGBA32F: // FLinearColor
 		{
 			TArray<FLinearColor> NewDataColor;
-			RenderTarget->ReadLinearColorPixels(NewDataColor, ReadSurfaceDataFlags);
-			check(NewDataColor.Num() == NumPixelsPerSurface);
+			if (!RenderTarget->ReadLinearColorPixels(NewDataColor, ReadSurfaceDataFlags) || NewDataColor.Num() != NumPixelsPerSurface)
+			{
+				return ReportReadFailure(NewDataColor.Num());
+			}
 
 			const int32 NumBytes = NewDataColor.Num() * NewDataColor.GetTypeSize();
 			check(NumBytes == DestinationSurfaceMipSize);
@@ -352,9 +370,11 @@ bool UTextureRenderTarget::UpdateTexture(UTexture* InTexture, EConstructTextureF
 			check(NumBytesPerPixel == sizeof(FFloat16Color));
 
 			// ReadFloat16Pixels is only allowed if PF is exactly FloatRGBA
-			RenderTarget->ReadFloat16Pixels(NewDataFloat16Color, ReadSurfaceDataFlags);
+			if (!RenderTarget->ReadFloat16Pixels(NewDataFloat16Color, ReadSurfaceDataFlags) || NewDataFloat16Color.Num() != NumPixelsPerSurface)
+			{
+				return ReportReadFailure(NewDataFloat16Color.Num());
+			}
 
-			check(NewDataFloat16Color.Num() == NumPixelsPerSurface);
 			const int32 NumBytes = NewDataFloat16Color.Num() * NewDataFloat16Color.GetTypeSize();
 			check(NumBytes == DestinationSurfaceMipSize);
 			FMemory::Memcpy(ReadIntoSlice, NewDataFloat16Color.GetData(), NumBytes);
@@ -464,7 +484,13 @@ UTexture* UTextureRenderTarget::ConstructTexture(UObject* InOuter, const FString
 
 	// Do not start an async texture build until all construction settings have been applied.
 	// The caller may also need to change settings before issuing its own PostEditChange.
-	verify(UpdateTexture(Result, static_cast<EConstructTextureFlags>(InFlags | CTF_SkipPostEdit), InAlphaOverride, /*InOnTextureChangingDelegate = */[](UTexture*) {}, OutErrorMessage));
+	if (!UpdateTexture(Result, static_cast<EConstructTextureFlags>(InFlags | CTF_SkipPostEdit), InAlphaOverride, /*InOnTextureChangingDelegate = */[](UTexture*) {}, OutErrorMessage))
+	{
+		Result->RemoveFromRoot();
+		Result->ClearFlags(RF_Standalone | RF_Public);
+		Result->MarkAsGarbage();
+		return nullptr;
+	}
 
 	// if render target gamma used was 1.0 then disable SRGB for the static texture
 	// note: UTextureRenderTarget2D also has an explicit SRGB flag in the UTexture parent class

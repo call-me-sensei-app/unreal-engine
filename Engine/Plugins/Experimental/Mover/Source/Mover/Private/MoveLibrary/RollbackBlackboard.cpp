@@ -174,6 +174,18 @@ bool URollbackBlackboard::IsSimulationInProgress() const
 	return bIsSimulationInProgress.load(std::memory_order_acquire) || bIsRollbackInProgress.load(std::memory_order_acquire);
 }
 
+bool URollbackBlackboard::IsPredictionInProgressOnThisThread() const
+{
+	return IsPredictionInProgress() && IsInPredictionThread();
+}
+
+bool URollbackBlackboard::IsSimulationInProgressOnThisThread() const
+{
+	const uint32 CurrentThreadId = FPlatformTLS::GetCurrentThreadId();
+	return (bIsSimulationInProgress && (InProgressSimFrameThreadId == CurrentThreadId)) ||
+		(bIsRollbackInProgress && (InRollbackThreadId == CurrentThreadId));
+}
+
 void URollbackBlackboard::GetEntryDebugInfo(TArray<FEntryDebugInfo>& OutEntries) const
 {
 	OutEntries.Reset(EntryMap.Num());
@@ -483,6 +495,9 @@ void URollbackBlackboard::BeginPrediction()
 	PredictionSeriesLock.WriteLock();
 
 	InPredictionThreadId = FPlatformTLS::GetCurrentThreadId();
+
+	// Until the first predicted frame begins, the prediction reads and writes at the time of the step it starts from
+	InProgressPredictionTimeStamp = InProgressSimTimeStamp;
 }
 
 void URollbackBlackboard::BeginPredictionFrame(const FMoverTimeStep& PendingTimeStep)
@@ -492,8 +507,9 @@ void URollbackBlackboard::BeginPredictionFrame(const FMoverTimeStep& PendingTime
 		return;
 	}
 
-	// NOTE: This function does nothing now, but exists as a placeholder for any future functionality 
-	// we might need for parity with the non-predictive flow
+	// Predictive reads and writes use the predicted frame's time, so their persistence checks and write times match
+	// what a step at that time would see
+	InProgressPredictionTimeStamp = EntryTimeStamp(PendingTimeStep.BaseSimTimeMs, PendingTimeStep.ServerFrame);
 }
 
 void URollbackBlackboard::EndPrediction()

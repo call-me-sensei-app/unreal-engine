@@ -486,6 +486,11 @@ namespace UE::KismetCompiler::Private
 				if (const UK2Node_MacroInstance* MacroInstanceNode = Cast<const UK2Node_MacroInstance>(ChildNode))
 				{
 					UEdGraph* InnerMacroGraph = MacroInstanceNode->GetMacroGraph();
+					if (!InnerMacroGraph)
+					{
+						continue;
+					}
+
 					if (VisitedMacroGraphs.Contains(InnerMacroGraph->GraphGuid))
 					{
 						return true;

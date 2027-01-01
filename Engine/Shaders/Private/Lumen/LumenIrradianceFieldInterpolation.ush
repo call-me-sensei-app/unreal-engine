@@ -35,7 +35,7 @@ float3 SampleIrradianceCacheProbe(float2 ProbeAtlasBaseUV, float2 FinalProbeUV)
 
 float2 SampleProbeRelativeOcclusion(float2 ProbeAtlasBaseUV, float3 NormalizedWorldDirection)
 {
-	float2 ProbeUV = InverseEquiAreaSphericalMapping(NormalizedWorldDirection, false /*bNormalize*/);
+	float2 ProbeUV = InverseEquiAreaSphericalMapping(NormalizedWorldDirection);
 	float2 FinalProbeUV = ProbeUV * OcclusionProbeUVToFinalUVScaleBias.x + OcclusionProbeUVToFinalUVScaleBias.y;
 	float2 ProbeAtlasUV = FinalProbeUV * InvProbeAtlasResolutionInProbes + ProbeAtlasBaseUV;
 	return RadianceCacheProbeOcclusionAtlas.SampleLevel(GlobalBilinearClampedSampler, ProbeAtlasUV, 0.0f);
@@ -203,7 +203,7 @@ float3 SampleIrradianceCacheInterpolated(
 	out FIrradianceCacheInterpolation OutInterpolation,
 	inout FShaderPrintContext DebugContext)
 {
-	float2 IrradianceProbeUV = InverseEquiAreaSphericalMapping(WorldSpaceNormal, false /*bNormalize*/) * IrradianceProbeUVToFinalUVScaleBias.x + IrradianceProbeUVToFinalUVScaleBias.y;
+	float2 IrradianceProbeUV = InverseEquiAreaSphericalMapping(WorldSpaceNormal) * IrradianceProbeUVToFinalUVScaleBias.x + IrradianceProbeUVToFinalUVScaleBias.y;
 	float MinWeight = .0001f;
 
 	float3 Irradiance = 0;
@@ -401,7 +401,7 @@ void GetIrradianceFieldInterpolatedLighting(
 	float ClipmapDither = InterleavedGradientNoise(PixelPos, View.StateFrameIndexMod8);
 	uint ClipmapIndex = GetRadianceProbeClipmap(TranslatedWorldPosition, ClipmapDither);
 	float3 ReflectionVector = reflect(-V, WorldNormalForReflection);
-	float2 ReflectionProbeUV = InverseEquiAreaSphericalMapping(ReflectionVector, false /*bNormalize*/) * RadianceProbeUVToFinalUVScaleBias.x + RadianceProbeUVToFinalUVScaleBias.y;
+	float2 ReflectionProbeUV = InverseEquiAreaSphericalMapping(ReflectionVector) * RadianceProbeUVToFinalUVScaleBias.x + RadianceProbeUVToFinalUVScaleBias.y;
 	float ConeHalfAngle = saturate(MaterialRoughness * .8f);
 	float DiffuseLerp = RoughReflectionsDiffuseLerp(MaterialRoughness, bHasBackfaceDiffuse, 0.1f /*FadeLength*/, MaxRoughnessToEvaluateRoughSpecular, 0.0f /*MaxRoughnessToEvaluateRoughSpecularForFoliage*/);
 

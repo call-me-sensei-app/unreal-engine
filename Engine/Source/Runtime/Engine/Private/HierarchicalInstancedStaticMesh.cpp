@@ -798,11 +798,33 @@ FHierarchicalStaticMeshSceneProxy::FHierarchicalStaticMeshSceneProxy(UHierarchic
 , ViewRelevance(InComponent->GetViewRelevanceType())
 , bDitheredLODTransitions(InComponent->SupportsDitheredLODTransitions(GetScene().GetShaderPlatform()))
 , SceneProxyCreatedFrameNumberRenderThread(UINT32_MAX)
+, PolicyMinLOD(0)
 #if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 , CaptureTag(0)
 #endif
 {
 	SetupOcclusion(InComponent);
+
+#if PLATFORM_DESKTOP
+	extern ENGINE_API int32 GUseMobileLODBiasOnDesktopES31;
+	const UStaticMesh* StaticMeshLocal = InComponent->GetStaticMesh();
+	if (GUseMobileLODBiasOnDesktopES31 != 0 && InFeatureLevel == ERHIFeatureLevel::ES3_1)
+	{
+		// Matches the Low-quality cap in ClampedMinLOD without the component MinLOD, which forced LODs ignore.
+		if (StaticMeshLocal && StaticMeshLocal->IsMinLodQualityLevelEnable())
+		{
+			PolicyMinLOD = StaticMeshLocal->GetQualityLevelMinLOD().GetValue(static_cast<int32>(EPerQualityLevels::Low));
+		}
+		PolicyMinLOD += RenderData->LODBiasModifier;
+
+		int32 FirstAvailableLOD = 0;
+		while (FirstAvailableLOD < RenderData->LODResources.Num() - 1 && RenderData->LODResources[FirstAvailableLOD].GetNumVertices() == 0)
+		{
+			++FirstAvailableLOD;
+		}
+		PolicyMinLOD = FMath::Max(PolicyMinLOD, FirstAvailableLOD);
+	}
+#endif
 
 	// Dynamic draw path without Nanite isn't supported by Lumen
 	bVisibleInLumenScene = false;
@@ -1639,8 +1661,9 @@ void FHierarchicalStaticMeshSceneProxy::GetDynamicMeshElements(const TArray<cons
 					int32 Force = CVarForceLOD.GetValueOnRenderThread() >= 0 ? CVarForceLOD.GetValueOnRenderThread() : (ForcedLodModel > 0 ? ForcedLodModel : -1); 
 					if (Force >= 0)
 					{
-						UseMinLOD = FMath::Clamp(Force, 0, InstanceParams.LODs - 1);
-						UseMaxLOD = FMath::Clamp(Force, 0, InstanceParams.LODs - 1);
+						Force = FMath::Clamp(Force, FMath::Min<int32>(PolicyMinLOD, InstanceParams.LODs - 1), InstanceParams.LODs - 1);
+						UseMinLOD = Force;
+						UseMaxLOD = Force;
 					}
 
 					// Clamp the min LOD to available LOD taking mesh streaming into account as well
@@ -1717,7 +1740,9 @@ void FHierarchicalStaticMeshSceneProxy::GetDynamicMeshElements(const TArray<cons
 					int32 Force = CVarForceLOD.GetValueOnRenderThread() >= 0 ? CVarForceLOD.GetValueOnRenderThread() : (ForcedLodModel > 0 ? ForcedLodModel : -1);
 					if (Force >= 0)
 					{
-						Force = FMath::Clamp(Force, 0, NumLODs - 1);
+						// FillDynamicMeshElements skips runs below the first resident LOD.
+						const int32 MinForcedLOD = FMath::Max<int32>(PolicyMinLOD, GetCurrentFirstLODIdx_RenderThread());
+						Force = FMath::Clamp(Force, FMath::Min(MinForcedLOD, NumLODs - 1), NumLODs - 1);
 						int32 LastInstanceIndex = FirstUnbuiltIndex + UnbuiltInstanceCount - 1;
 						InstanceParams.AddRun(Force, Force, FirstUnbuiltIndex, LastInstanceIndex);
 					}

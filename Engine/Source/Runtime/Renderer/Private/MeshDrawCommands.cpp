@@ -1641,17 +1641,14 @@ public:
 			SCOPED_DRAW_EVENTF(RHICmdList, ParallelDraw, TEXT("ParallelDraw (Index: %d, Num: %d)"), TaskIndex, TaskNum);
 
 			// Recompute draw range.
-			const int32 DrawNum = VisibleMeshDrawCommands.Num();
-			const int32 NumDrawsPerTask = TaskIndex < DrawNum ? FMath::DivideAndRoundUp(DrawNum, TaskNum) : 0;
-			const int32 StartIndex = TaskIndex * NumDrawsPerTask;
-			const int32 NumDraws = FMath::Min(NumDrawsPerTask, DrawNum - StartIndex);
+			const FParallelTaskRanges TaskRanges(VisibleMeshDrawCommands.Num(), TaskNum);
 
 			InstanceCullingContext.SubmitDrawCommands(
 				VisibleMeshDrawCommands,
 				GraphicsMinimalPipelineStateSet,
 				OverrideArgs,
-				StartIndex,
-				NumDraws,
+				TaskRanges.GetFirstItem(TaskIndex),
+				TaskRanges.GetNumItems(TaskIndex),
 				InstanceFactor,
 				RHICmdList);
 		}
@@ -1786,8 +1783,6 @@ void FParallelMeshDrawCommandPass::Dispatch(FRDGDispatchPassBuilder& DispatchPas
 
 void FParallelMeshDrawCommandPass::Dispatch(FRDGDispatchPassBuilder& DispatchPassBuilder, const FInstanceCullingDrawParams* InstanceCullingDrawParams, TFunctionRef<void(FRHICommandList&)> SetupCommandListFunction) const
 {
-	extern TAutoConsoleVariable<int32> CVarRHICmdMinDrawsPerParallelCmdList;
-
 	TRACE_CPUPROFILER_EVENT_SCOPE(ParallelMdcDispatchDraw);
 	if (MaxNumDraws <= 0)
 	{
@@ -1808,18 +1803,11 @@ void FParallelMeshDrawCommandPass::Dispatch(FRDGDispatchPassBuilder& DispatchPas
 		Prereqs.Add(TaskEventRef);
 	}
 
-	// Distribute work evenly to the available task graph workers based on NumEstimatedDraws.
-	// Every task will then adjust it's working range based on FVisibleMeshDrawCommandProcessTask results.
-	const int32 NumThreads = FMath::Min<int32>(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
-	const int32 NumTasks = FMath::Min<int32>(NumThreads, FMath::DivideAndRoundUp(MaxNumDraws, CVarRHICmdMinDrawsPerParallelCmdList.GetValueOnRenderThread()));
-	const int32 NumDrawsPerTask = FMath::DivideAndRoundUp(MaxNumDraws, NumTasks);
+	// Every task adjusts its range to the draw count that FVisibleMeshDrawCommandProcessTask produces.
+	const int32 NumTasks = GetParallelCommandListTaskRanges(MaxNumDraws).NumTasks;
 
 	for (int32 TaskIndex = 0; TaskIndex < NumTasks; TaskIndex++)
 	{
-		const int32 StartIndex = TaskIndex * NumDrawsPerTask;
-		const int32 NumDraws = FMath::Min(NumDrawsPerTask, MaxNumDraws - StartIndex);
-		checkSlow(NumDraws > 0);
-
 		FRHICommandList* RHICmdList = DispatchPassBuilder.CreateCommandList();
 		SetupCommandListFunction(*RHICmdList);
 

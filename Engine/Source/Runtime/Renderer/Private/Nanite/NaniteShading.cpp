@@ -103,7 +103,6 @@
 #include "PSOPrecacheValidation.h"
 
 extern TAutoConsoleVariable<int32> CVarNaniteShowDrawEvents;
-extern TAutoConsoleVariable<int32> CVarRHICmdMinDrawsPerParallelCmdList;
 
 extern int32 GSkipDrawOnPSOPrecaching;
 extern int32 GNaniteShowStats;
@@ -2074,17 +2073,12 @@ void DispatchBasePass(
 			}
 			else
 			{
-				// Distribute work evenly to the available task graph workers based on NumPassCommands.
-				const int32 NumPassCommands = ShadingCommands.Commands.Num();
-				const int32 NumThreads = FMath::Min<int32>(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
-				const int32 NumTasks = FMath::Min<int32>(NumThreads, FMath::DivideAndRoundUp(NumPassCommands, CVarRHICmdMinDrawsPerParallelCmdList.GetValueOnRenderThread()));
-				const int32 NumCommandsPerTask = FMath::DivideAndRoundUp(NumPassCommands, NumTasks);
+				const FParallelTaskRanges TaskRanges = GetParallelCommandListTaskRanges(ShadingCommands.Commands.Num());
 
-				for (int32 TaskIndex = 0; TaskIndex < NumTasks; TaskIndex++)
+				for (int32 TaskIndex = 0; TaskIndex < TaskRanges.NumTasks; TaskIndex++)
 				{
-					const int32 StartIndex = TaskIndex * NumCommandsPerTask;
-					const int32 NumCommands = FMath::Min(NumCommandsPerTask, NumPassCommands - StartIndex);
-					checkSlow(NumCommands > 0);
+					const int32 StartIndex = TaskRanges.GetFirstItem(TaskIndex);
+					const int32 NumCommands = TaskRanges.GetNumItems(TaskIndex);
 
 					FRHICommandList* RHICmdListTask = DispatchPassBuilder.CreateCommandList();
 

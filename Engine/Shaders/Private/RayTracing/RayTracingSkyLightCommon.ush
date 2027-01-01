@@ -31,8 +31,7 @@ float SkyLight_Estimate()
 // Returns: Radiance and Pdf for the specified direction
 float4 SkyLight_EvalLight(float3 Dir)
 {
-	// NOTE: assumes direction is normalized
-	float2 UV = InverseEquiAreaSphericalMapping(Dir.yzx);
+	float2 UV = InverseEquiAreaSphericalMapping(normalize(Dir.yzx));
 	float4 Result = SkylightTexture.SampleLevel(SkylightTextureSampler, UV, 0);
 	float3 Radiance = Result.xyz;
 #if USE_HIERARCHICAL_IMPORTANCE_SAMPLING

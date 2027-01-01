@@ -7,6 +7,7 @@
 #include "RenderAssetUpdate.h"
 #include "Rendering/NaniteCoarseMeshStreamingManager.h"
 #include "RenderingThread.h"
+#include "RenderUtils.h"
 #include "Streaming/SimpleStreamableAssetManager.h"
 #include "AutoRTFM.h"
 #include "UObject/Package.h"
@@ -51,6 +52,38 @@ UStreamableRenderAsset::UStreamableRenderAsset(const FObjectInitializer& ObjectI
 
 UStreamableRenderAsset::~UStreamableRenderAsset() = default;
 
+#if PLATFORM_DESKTOP
+static int32 GetEngineStreamingCVarValue(IConsoleVariable*& CachedCVar, const TCHAR* Name)
+{
+	if (!CachedCVar)
+	{
+		CachedCVar = IConsoleManager::Get().FindConsoleVariable(Name);
+	}
+	return CachedCVar ? CachedCVar->GetInt() : 0;
+}
+#endif
+
+int32 UStreamableRenderAsset::GetPolicyMinLODIdx() const
+{
+	int32 PolicyBias = 0;
+#if PLATFORM_DESKTOP
+	static IConsoleVariable* UseMobileLODBiasCVar = nullptr;
+	static IConsoleVariable* UseAllMipsCVar = nullptr;
+	// Mirrors the streamer, which skips dynamic biases for all-mips streaming and never drops the non-streaming LODs.
+	const bool bAllowAllMips = GetEngineStreamingCVarValue(UseAllMipsCVar, TEXT("r.Streaming.UseAllMips")) != 0 || bIgnoreStreamingMipBias;
+	if (!bAllowAllMips && GetEngineStreamingCVarValue(UseMobileLODBiasCVar, TEXT("r.Streaming.UseMobileLODBiasOnDesktopES31")) != 0 && GetRuntimeSwitchedFeatureLevel() == ERHIFeatureLevel::ES3_1)
+	{
+		PolicyBias = FMath::Clamp<int32>(CachedSRRState.LODBiasModifier, 0, CachedSRRState.MaxNumLODs - CachedSRRState.NumNonStreamingLODs);
+	}
+#endif
+	return CachedSRRState.AssetLODBias + PolicyBias;
+}
+
+int32 UStreamableRenderAsset::GetNumPolicyAllowedLODs() const
+{
+	return CachedSRRState.MaxNumLODs - (GetPolicyMinLODIdx() - CachedSRRState.AssetLODBias);
+}
+
 void UStreamableRenderAsset::RegisterMipLevelChangeCallback(IPrimitiveComponent* Component, int32 LODIndex, float TimeoutSecs, bool bOnStreamIn, FLODStreamingCallback&& Callback)
 {
 	check(IsInGameThread());
@@ -64,7 +97,28 @@ void UStreamableRenderAsset::RegisterMipLevelChangeCallback(IPrimitiveComponent*
 			return;
 		}
 
-		new (MipChangeCallbacks) FLODStreamingCallbackPayload(Component, FApp::GetCurrentTime() + TimeoutSecs, ExpectedResidentMips, bOnStreamIn, MoveTemp(Callback));
+		new (MipChangeCallbacks) FLODStreamingCallbackPayload(Component, FApp::GetCurrentTime() + TimeoutSecs, ExpectedResidentMips, bOnStreamIn, false, MoveTemp(Callback));
+	}
+	else
+	{
+		Callback(Component, this, ELODStreamingCallbackResult::StreamingDisabled);
+	}
+}
+
+void UStreamableRenderAsset::RegisterPolicyMinLODStreamInCallback(IPrimitiveComponent* Component, float TimeoutSecs, FLODStreamingCallback&& Callback)
+{
+	check(IsInGameThread());
+
+	if (StreamingIndex != INDEX_NONE)
+	{
+		const int32 ExpectedResidentMips = GetNumPolicyAllowedLODs();
+		if (CachedSRRState.NumResidentLODs >= ExpectedResidentMips)
+		{
+			Callback(Component, this, ELODStreamingCallbackResult::Success);
+			return;
+		}
+
+		new (MipChangeCallbacks) FLODStreamingCallbackPayload(Component, FApp::GetCurrentTime() + TimeoutSecs, ExpectedResidentMips, true, true, MoveTemp(Callback));
 	}
 	else
 	{
@@ -78,7 +132,9 @@ void UStreamableRenderAsset::RegisterMipLevelChangeCallback(IPrimitiveComponent*
 
 	if (StreamingIndex != INDEX_NONE)
 	{
-		if (CachedSRRState.NumRequestedLODs > CachedSRRState.NumNonStreamingLODs && CachedSRRState.NumResidentLODs >= CachedSRRState.NumRequestedLODs)
+		// Streaming never starts when the LOD policy allows only the non-streaming LODs.
+		if (CachedSRRState.NumResidentLODs >= CachedSRRState.NumRequestedLODs
+			&& (CachedSRRState.NumRequestedLODs > CachedSRRState.NumNonStreamingLODs || (CachedSRRState.IsValid() && GetNumPolicyAllowedLODs() <= CachedSRRState.NumNonStreamingLODs)))
 		{
 			CallbackStreamingDone(Component, this, ELODStreamingCallbackResult::Success);
 			return;
@@ -147,6 +203,10 @@ void UStreamableRenderAsset::TickMipLevelChangeCallbacks(TArray<UStreamableRende
 			}
 			if (Payload.bIsExpectedResidentMipPayload)
 			{
+				if (Payload.bTracksPolicyMinLOD && CachedSRRState.IsValid())
+				{
+					Payload.ExpectedResidentMips = GetNumPolicyAllowedLODs();
+				}
 				if (Payload.bOnStreamIn == (ResidentMips >= Payload.ExpectedResidentMips))
 				{
 					Payload.CallbackDone(Payload.Component, this, ELODStreamingCallbackResult::Success);
@@ -154,10 +214,12 @@ void UStreamableRenderAsset::TickMipLevelChangeCallbacks(TArray<UStreamableRende
 					continue;
 				}
 			}
-			else if (CachedSRRState.NumRequestedLODs != CachedSRRState.NumNonStreamingLODs && ResidentMips >= CachedSRRState.NumRequestedLODs)
+			else if (ResidentMips >= CachedSRRState.NumRequestedLODs
+				&& (CachedSRRState.NumRequestedLODs != CachedSRRState.NumNonStreamingLODs || (CachedSRRState.IsValid() && GetNumPolicyAllowedLODs() <= CachedSRRState.NumNonStreamingLODs)))
 			{
 				/* this can happen if the streaming was started & done in the same frame. */
-				if (Payload.CallbackStart)
+				// Streaming never starts when the LOD policy allows only the non-streaming LODs.
+				if (Payload.CallbackStart && CachedSRRState.NumRequestedLODs != CachedSRRState.NumNonStreamingLODs)
 				{
 					Payload.CallbackStart(Payload.Component, this, ELODStreamingCallbackResult::Success);
 				}

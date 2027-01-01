@@ -50,6 +50,8 @@ class FHierarchicalStaticMeshSceneProxy final : public FInstancedStaticMeshScene
 	EHISMViewRelevanceType ViewRelevance;
 	bool bDitheredLODTransitions;
 	uint32 SceneProxyCreatedFrameNumberRenderThread;
+	/** Finest LOD that forced LOD selections may draw under the desktop ES3.1 Low-quality cap. */
+	int32 PolicyMinLOD;
 
 #if !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 	mutable TArray<uint32> SingleDebugRuns[MAX_STATIC_MESH_LODS];

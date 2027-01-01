@@ -3179,11 +3179,19 @@ void UStaticMeshComponent::RegisterLODStreamingCallback(FLODStreamingCallback&& 
 {
 	if (UStaticMesh* Mesh = GetStaticMesh())
 	{
-		if (LODIdx < 0)
+		if (LODIdx < 0 && bOnStreamIn)
 		{
-			LODIdx = Mesh->GetMinLODIdx(true);
+			Mesh->RegisterPolicyMinLODStreamInCallback(GetPrimitiveComponentInterface(), TimeoutSecs, MoveTemp(Callback));
 		}
-		Mesh->RegisterMipLevelChangeCallback(GetPrimitiveComponentInterface(), LODIdx, TimeoutSecs, bOnStreamIn, MoveTemp(Callback));
+		else
+		{
+			if (LODIdx < 0)
+			{
+				// Stream-out waits ignore the LOD policy, whose minimum may be a non-streaming LOD.
+				LODIdx = Mesh->GetMinLODIdx(true);
+			}
+			Mesh->RegisterMipLevelChangeCallback(GetPrimitiveComponentInterface(), LODIdx, TimeoutSecs, bOnStreamIn, MoveTemp(Callback));
+		}
 		bMipLevelCallbackRegistered = true;
 	}
 }

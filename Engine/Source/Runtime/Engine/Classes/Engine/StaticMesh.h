@@ -652,6 +652,9 @@ private:
 	UE_DEPRECATED(5.0, "This must be protected for async build, always use the accessors even internally.")
 	TUniquePtr<class FStaticMeshRenderData> RenderData;
 
+	/** Recompute the streaming LOD bias modifier against the cached resource LOD baseline. */
+	void UpdateStreamingLODBiasModifier();
+
 public:
 #if WITH_EDITOR
 	bool IsCompiling() const override { return AsyncTask != nullptr || LockedProperties.load(std::memory_order_relaxed) != 0; }
@@ -929,10 +932,7 @@ public:
 		return MinQualityLevelLOD;
 	}
 
-	void SetQualityLevelMinLOD(FPerQualityLevelInt InMinLOD)
-	{
-		MinQualityLevelLOD = MoveTemp(InMinLOD);
-	}
+	ENGINE_API void SetQualityLevelMinLOD(FPerQualityLevelInt InMinLOD);
 
 	UFUNCTION(BlueprintPure, Category = StaticMesh)
 	void GetMinimumLODForQualityLevels(TMap<FName, int32>& QualityLevelMinimumLODs) const
@@ -987,6 +987,9 @@ public:
 	ENGINE_API static float ComputeLODScreenSize(int32 LODIndex, float PreviousLODScreenSize = -1.0f);
 	
 	ENGINE_API static void OnLodStrippingQualityLevelChanged(IConsoleVariable* Variable);
+
+	/** Recreate render state for meshes whose scene proxy minimum LOD depends on the mobile LOD bias on desktop ES3.1. */
+	ENGINE_API static void OnMobileLODBiasOnDesktopChanged();
 
 	/** Minimum LOD to use for rendering.  This is the default setting for the mesh and can be overridden by component settings. */
 	UE_DEPRECATED(4.27, "Please do not access this member directly; use UStaticMesh::GetMinLOD() or UStaticMesh::SetMinLOD().")

@@ -239,7 +239,7 @@ void VisualizeRadianceCachePS(
 	#elif VISUALIZE_MODE == VISUALIZE_MODE_IRRADIANCE
 	{
 		float Albedo = .3f;
-		float2 ProbeUV = InverseEquiAreaSphericalMapping(SphereNormal, false /*bNormalize*/);
+		float2 ProbeUV = InverseEquiAreaSphericalMapping(SphereNormal);
 		float2 FinalIrradianceProbeUV = ProbeUV * IrradianceProbeUVToFinalUVScaleBias.x + IrradianceProbeUVToFinalUVScaleBias.y;
 		float2 ProbeAtlasCoord = float2(ProbeIndex & ProbeAtlasResolutionModuloMask, ProbeIndex >> ProbeAtlasResolutionDivideShift);
 		float2 ProbeAtlasBaseUV = ProbeAtlasCoord * InvProbeAtlasResolutionInProbes;

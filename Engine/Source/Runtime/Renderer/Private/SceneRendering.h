@@ -3645,3 +3645,20 @@ bool SceneCaptureRequiresAlphaChannel(const FSceneView& View);
 
 /** Checks whether the material and scene proxy combination will modify the mesh position. Useful for determining whether the material can be substituted with a default material for depth rendering etc. */
 bool DoMaterialAndPrimitiveModifyMeshPosition(const FMaterial& Material, const FPrimitiveSceneProxy* PrimitiveSceneProxy, const FMeshBatch& MeshBatch);
+
+/** Splits NumItems into at most MaxTasks contiguous, non-empty ranges of equal size, except for a shorter last one. */
+struct FParallelTaskRanges
+{
+	FParallelTaskRanges(int32 InNumItems, int32 MaxTasks);
+
+	// A TaskIndex >= NumTasks gets an empty range at the end.
+	int32 GetFirstItem(int32 TaskIndex) const;
+	int32 GetNumItems(int32 TaskIndex) const;
+
+	int32 NumItems;
+	int32 NumItemsPerTask;
+	int32 NumTasks;
+};
+
+/** Ranges for recording NumDraws into parallel command lists, limited by r.RHICmdWidth and r.RHICmdMinDrawsPerParallelCmdList. */
+FParallelTaskRanges GetParallelCommandListTaskRanges(int32 NumDraws);

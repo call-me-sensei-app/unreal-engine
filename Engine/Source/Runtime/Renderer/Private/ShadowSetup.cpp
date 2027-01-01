@@ -7035,36 +7035,29 @@ struct FGatherShadowPrimitivesPrepareTask
 		FGraphEventArray Prereqs;
 		Prereqs.Reserve(TaskData.Packets.Num());
 
-		if (const int32 NumPackets = TaskData.Packets.Num(); NumPackets > 0)
+		const FParallelTaskRanges TaskRanges(TaskData.Packets.Num(), FTaskGraphInterface::Get().GetNumWorkerThreads());
+
+		for (int32 TaskIndex = 0; TaskIndex < TaskRanges.NumTasks; TaskIndex++)
 		{
-			const int32 NumTasks = FMath::Min<int32>(FTaskGraphInterface::Get().GetNumWorkerThreads(), NumPackets);
-			const int32 PacketsPerTask = FMath::DivideAndRoundUp(NumPackets, NumTasks);
+			const int32 FirstPacketToProcess = TaskRanges.GetFirstItem(TaskIndex);
+			const int32 NumPacketsToProcess = TaskRanges.GetNumItems(TaskIndex);
 
-			for (int32 TaskIndex = 0; TaskIndex < NumTasks; TaskIndex++)
-			{
-				const int32 FirstPacketToProcess = TaskIndex * PacketsPerTask;
-				const int32 NumPacketsToProcess = FMath::Min(PacketsPerTask, FMath::Max(0, NumPackets - FirstPacketToProcess));
-
-				if (NumPacketsToProcess > 0)
+			Prereqs.Emplace(FFunctionGraphTask::CreateAndDispatchWhenReady([TaskData = &TaskData, FirstPacketToProcess, NumPacketsToProcess]()
 				{
-					Prereqs.Emplace(FFunctionGraphTask::CreateAndDispatchWhenReady([TaskData = &TaskData, FirstPacketToProcess, NumPacketsToProcess]()
+					SCOPED_NAMED_EVENT_TEXT("FGatherShadowPrimitivesTask", FColor::Green);
+					for (int32 PacketIndex = 0; PacketIndex < NumPacketsToProcess; PacketIndex++)
+					{
+						if (int32 PacketToProcess = FirstPacketToProcess + PacketIndex; PacketToProcess < TaskData->Packets.Num())
 						{
-							SCOPED_NAMED_EVENT_TEXT("FGatherShadowPrimitivesTask", FColor::Green);
-							for (int32 PacketIndex = 0; PacketIndex < NumPacketsToProcess; PacketIndex++)
-							{
-								if (int32 PacketToProcess = FirstPacketToProcess + PacketIndex; PacketToProcess < TaskData->Packets.Num())
-								{
-									TaskData->Packets[PacketToProcess]->AnyThreadTask(*TaskData);
-								}
-							}
-						},
-						TStatId(),
-						nullptr,
-						CPrio_GatherShadowPrimitives.Get()));
+							TaskData->Packets[PacketToProcess]->AnyThreadTask(*TaskData);
+						}
+					}
+				},
+				TStatId(),
+				nullptr,
+				CPrio_GatherShadowPrimitives.Get()));
 
-					MyCompletionGraphEvent->DontCompleteUntil(Prereqs.Last());
-				}
-			}
+			MyCompletionGraphEvent->DontCompleteUntil(Prereqs.Last());
 		}
 
 		if (TaskData.bMultithreadedCreateAndFilterShadows)

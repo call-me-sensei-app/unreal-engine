@@ -145,6 +145,15 @@ public:
 	ENGINE_API void RegisterMipLevelChangeCallback(IPrimitiveComponent* Component, int32 LODIdx, float TimeoutSecs, bool bOnStreamIn, FLODStreamingCallback&& Callback);
 
 	/**
+	* Register a callback to get notified when every LOD allowed by the LOD policy is resident.
+	* Unlike passing GetPolicyMinLODIdx() to RegisterMipLevelChangeCallback, the target follows LOD policy changes while the callback is pending.
+	* @param Component The context component
+	* @param TimeoutSecs Timeout in seconds
+	* @param Callback The callback to call
+	*/
+	ENGINE_API void RegisterPolicyMinLODStreamInCallback(IPrimitiveComponent* Component, float TimeoutSecs, FLODStreamingCallback&& Callback);
+
+	/**
 	* Register a set of callbacks to get notified when new mips/LODs start streaming in and when streaming is complete.
 	* If the target mips/LODs are already streamed in, CallbackStreamingDone is called immediately and CallbackStreamingStart is not called.
 	* @param Component The context component
@@ -196,6 +205,12 @@ public:
 	{ 
 		return CachedSRRState; 
 	}
+
+	/**
+	 * Return the finest LOD index allowed by the LOD policy: the asset minimum, plus the mobile LOD bias when the streamer applies it on desktop ES3.1.
+	 * Budget, no-ref and component biases can still keep finer LODs from being resident.
+	 */
+	ENGINE_API int32 GetPolicyMinLODIdx() const;
 
 	/** Whether the current asset render resource is streamable from a gamethread timeline.*/
 	inline bool RenderResourceSupportsStreaming() const { return CachedSRRState.bSupportsStreaming && CachedSRRState.MaxNumLODs > CachedSRRState.NumNonStreamingLODs; }
@@ -303,16 +318,19 @@ protected:
 		int32 ExpectedResidentMips;
 		bool bOnStreamIn;
 		bool bIsExpectedResidentMipPayload;
+		/** Whether ExpectedResidentMips follows the LOD policy instead of a fixed LOD. */
+		bool bTracksPolicyMinLOD;
 		FLODStreamingCallback CallbackStart;
 		FLODStreamingCallback CallbackDone;
 
-		FLODStreamingCallbackPayload(IPrimitiveComponent* InComponent, double InDeadlineDone, int32 ExpectedResidentMips, bool bInOnStreamIn, FLODStreamingCallback&& InCallbackStreamingDone)
+		FLODStreamingCallbackPayload(IPrimitiveComponent* InComponent, double InDeadlineDone, int32 ExpectedResidentMips, bool bInOnStreamIn, bool bInTracksPolicyMinLOD, FLODStreamingCallback&& InCallbackStreamingDone)
 			: Component(InComponent)
 			, DeadlineStart(InDeadlineDone)
 			, DeadlineDone(InDeadlineDone)
 			, ExpectedResidentMips(ExpectedResidentMips)
 			, bOnStreamIn(bInOnStreamIn)
 			, bIsExpectedResidentMipPayload(true)
+			, bTracksPolicyMinLOD(bInTracksPolicyMinLOD)
 			, CallbackStart()
 			, CallbackDone(MoveTemp(InCallbackStreamingDone))
 		{}
@@ -324,12 +342,16 @@ protected:
 			, ExpectedResidentMips()
 			, bOnStreamIn()
 			, bIsExpectedResidentMipPayload(false)
+			, bTracksPolicyMinLOD(false)
 			, CallbackStart(MoveTemp(InCallbackStreamingStart))
 			, CallbackDone(MoveTemp(InCallbackStreamingDone))
 		{}
 	};
 
 	TArray<FLODStreamingCallbackPayload> MipChangeCallbacks;
+
+	/** Return the number of resource LODs the LOD policy allows to be resident; see GetPolicyMinLODIdx(). */
+	ENGINE_API int32 GetNumPolicyAllowedLODs() const;
 
 	/** An update structure used to handle streaming strategy. */
 	TRefCountPtr<class FRenderAssetUpdate> PendingUpdate;

@@ -519,10 +519,34 @@ static TAutoConsoleVariable<float> CVarLensDistortionAffectScreenPercentage(
 	FParallelCommandListSet
 -----------------------------------------------------------------------------*/
 
-TAutoConsoleVariable<int32> CVarRHICmdMinDrawsPerParallelCmdList(
+static TAutoConsoleVariable<int32> CVarRHICmdMinDrawsPerParallelCmdList(
 	TEXT("r.RHICmdMinDrawsPerParallelCmdList"),
 	64,
-	TEXT("The minimum number of draws per cmdlist. If the total number of draws is less than this, then no parallel work will be done at all. This can't always be honored or done correctly."));
+	TEXT("The minimum number of draws per cmdlist. If the total number of draws is less than this, then no parallel work will be done at all. This can't always be honored or done correctly."),
+	ECVF_RenderThreadSafe);
+
+FParallelTaskRanges::FParallelTaskRanges(int32 InNumItems, int32 MaxTasks)
+	: NumItems(InNumItems)
+	, NumItemsPerTask(FMath::Max(1, FMath::DivideAndRoundUp(InNumItems, FMath::Max(1, MaxTasks))))
+	, NumTasks(FMath::DivideAndRoundUp(InNumItems, NumItemsPerTask))
+{
+}
+
+int32 FParallelTaskRanges::GetFirstItem(int32 TaskIndex) const
+{
+	return FMath::Min(TaskIndex * NumItemsPerTask, NumItems);
+}
+
+int32 FParallelTaskRanges::GetNumItems(int32 TaskIndex) const
+{
+	return FMath::Min(NumItemsPerTask, NumItems - GetFirstItem(TaskIndex));
+}
+
+FParallelTaskRanges GetParallelCommandListTaskRanges(int32 NumDraws)
+{
+	const int32 NumThreads = FMath::Min<int32>(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
+	return FParallelTaskRanges(NumDraws, FMath::Min(NumThreads, FMath::DivideAndRoundUp(NumDraws, FMath::Max(1, CVarRHICmdMinDrawsPerParallelCmdList.GetValueOnRenderThread()))));
+}
 
 static TAutoConsoleVariable<int32> CVarWideCustomResolve(
 	TEXT("r.WideCustomResolve"),

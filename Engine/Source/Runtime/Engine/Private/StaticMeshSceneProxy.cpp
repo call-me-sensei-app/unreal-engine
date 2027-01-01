@@ -279,6 +279,12 @@ FStaticMeshSceneProxy::FStaticMeshSceneProxy(const FStaticMeshSceneProxyDesc& In
 	extern ENGINE_API int32 GUseMobileLODBiasOnDesktopES31;
 	if (GUseMobileLODBiasOnDesktopES31 != 0 && FeatureLevel == ERHIFeatureLevel::ES3_1)
 	{
+		// Keep forced LODs and component overrides within the Low-quality cap.
+		if (InProxyDesc.GetStaticMesh()->IsMinLodQualityLevelEnable())
+		{
+			const int32 LowQualityMinLOD = InProxyDesc.GetStaticMesh()->GetQualityLevelMinLOD().GetValue(static_cast<int32>(EPerQualityLevels::Low));
+			EffectiveMinLOD = FMath::Max(EffectiveMinLOD, LowQualityMinLOD);
+		}
 		EffectiveMinLOD += InProxyDesc.GetStaticMesh()->GetRenderData()->LODBiasModifier;
 	}
 #endif
@@ -2436,7 +2442,8 @@ void FStaticMeshSceneProxy::GetLightRelevance(const FLightSceneProxy* LightScene
 
 	if (LODs.Num() > 0)
 	{
-		for (int32 LODIndex = 0; LODIndex < LODs.Num(); LODIndex++)
+		// LODs below ClampedMinLOD never render.
+		for (int32 LODIndex = FMath::Min(ClampedMinLOD, LODs.Num() - 1); LODIndex < LODs.Num(); LODIndex++)
 		{
 			const FLODInfo& LCI = LODs[LODIndex];
 

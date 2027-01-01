@@ -365,10 +365,12 @@ FRadianceCacheSample SampleRadianceCacheProbeWithParallaxCorrection(uint3 ProbeC
 	float ReprojectionRadius = ReprojectionRadiusScale * ProbeTMin;
 	float T = RayIntersectSphere(TranslatedWorldSpacePosition, WorldSpaceDirection, float4(ProbeTranslatedWorldPosition, ReprojectionRadius)).y;
 	float3 TranslatedIntersectionPosition = TranslatedWorldSpacePosition + WorldSpaceDirection * T;
-	ReprojectedDirection = TranslatedIntersectionPosition - ProbeTranslatedWorldPosition;
 	// Cancel out the attenuation effect when moving towards/away from a probe texel to mitigate the grid like pattern
 	// CorrectionFactor = T^2 / R^2 / dot(normalize(ReprojectedDirection), WorldSpaceDirection)
-	CorrectionFactor = T * T / (ReprojectionRadius * dot(ReprojectedDirection, WorldSpaceDirection));
+	// The intersection lies on the sphere, so scaling by 1 / ReprojectionRadius normalizes the direction
+	float InvReprojectionRadius = rcp(ReprojectionRadius);
+	ReprojectedDirection = (TranslatedIntersectionPosition - ProbeTranslatedWorldPosition) * InvReprojectionRadius;
+	CorrectionFactor = T * T * Square(InvReprojectionRadius) / dot(ReprojectedDirection, WorldSpaceDirection);
 
 	// Depth test the parallax corrected direction, if it's distant lighting then we can skip the parallax correction and the bias that comes with it without leaking
 	// Currently disabled, needs more work
@@ -401,14 +403,14 @@ FRadianceCacheSample SampleRadianceCacheProbeWithParallaxCorrection(uint3 ProbeC
 	{
 		float3 StepPosition = ProbeTraceStart + StepIndex / (NumSamples - 1) * ProbeTraceDirection;
 		float3 ProbeToStepPosition = StepPosition - ProbeWorldPosition;
-		float2 ProbeUV = InverseEquiAreaSphericalMapping(ProbeToStepPosition);
+		float2 ProbeUV = InverseEquiAreaSphericalMapping(normalize(ProbeToStepPosition));
 		float2 ProbeAtlasUV = (ProbeAtlasCoord + ProbeUV * RadianceProbeResolution) * InvProbeDepthAtlasResolution;
 		float StepHitDistanceFromProbe = DecodeProbeDepth(RadianceCacheDepthAtlas.SampleLevel(GlobalPointClampedSampler, ProbeAtlasUV, MipLevel).x);
 		float StepRayDistanceFromProbeSq = dot(ProbeToStepPosition, ProbeToStepPosition);
 
 		if (StepHitDistanceFromProbe * StepHitDistanceFromProbe < StepRayDistanceFromProbeSq)
 		{
-			ReprojectedDirection = ProbeToStepPosition;
+			ReprojectedDirection = normalize(ProbeToStepPosition);
 			break;
 		}
 	}

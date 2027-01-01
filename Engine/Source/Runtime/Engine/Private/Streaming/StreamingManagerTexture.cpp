@@ -550,9 +550,11 @@ void FRenderAssetStreamingManager::TickFastResponseAssets()
 
 		Asset.UpdateStreamingStatus();
 
-		if (Asset.ResidentMips == Asset.RequestedMips && Asset.ResidentMips < Asset.MaxAllowedMips)
+		// MaxAllowedMips can predate a policy change until the next per-asset update.
+		const int32 NumRequestedMips = FMath::Min<int32>(Asset.MaxAllowedMips, RenderAsset->GetNumPolicyAllowedLODs());
+		if (Asset.ResidentMips == Asset.RequestedMips && Asset.ResidentMips < NumRequestedMips)
 		{
-			RenderAsset->StreamIn(Asset.MaxAllowedMips, true);
+			RenderAsset->StreamIn(NumRequestedMips, true);
 			RenderAsset->bHasStreamingUpdatePending = true;
 			Asset.SetFlag(FStreamingRenderAssetFlags::HasUpdatePending, true);
 			VisibleFastResponseRenderAssetIndices.Add(StreamingIdx);
@@ -1745,7 +1747,9 @@ void FRenderAssetStreamingManager::StreamRenderAssets( bool bProcessEverything )
 			// If optional mips is available but not counted, they will be counted later in UpdateDynamicData
 			if (Asset.RenderAsset)
 			{
-				Asset.MaxAllowedMips = FMath::Max<int32>(Asset.MaxAllowedMips, Asset.RenderAsset->GetStreamableResourceState().NumNonOptionalLODs);
+				// Ignoring the budget bias must not lift the LOD policy cap.
+				const int32 NumPolicyAllowedLODs = Asset.RenderAsset->GetNumPolicyAllowedLODs();
+				Asset.MaxAllowedMips = FMath::Min<int32>(FMath::Max<int32>(Asset.MaxAllowedMips, Asset.RenderAsset->GetStreamableResourceState().NumNonOptionalLODs), NumPolicyAllowedLODs);
 			}
 		}
 	}

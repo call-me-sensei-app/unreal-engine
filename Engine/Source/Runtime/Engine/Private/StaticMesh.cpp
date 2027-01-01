@@ -103,6 +103,7 @@
 #include "Misc/UObjectToken.h"
 #include "Streaming/StaticMeshUpdate.h"
 #include "Streaming/TextureStreamingHelpers.h"
+#include "Streaming/StreamingManagerTexture.h"
 #include "ProfilingDebugging/IoStoreTrace.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(StaticMesh)
@@ -5357,7 +5358,7 @@ void UStaticMesh::InitResources()
 			// Limit the number of LODs based on MinLOD value.
 			CachedSRRState.MaxNumLODs = FMath::Clamp<int32>(NumLODs - MinFirstLOD, RenderDataLocal->NumInlinedLODs, NumLODs);
 			CachedSRRState.AssetLODBias = MinFirstLOD;
-			CachedSRRState.LODBiasModifier = RenderDataLocal->LODBiasModifier;
+			UpdateStreamingLODBiasModifier();
 			// The optional LOD might be culled now.
 			CachedSRRState.NumNonOptionalLODs = FMath::Min(CachedSRRState.NumNonOptionalLODs, CachedSRRState.MaxNumLODs);
 			// Set LOD count to fit the current state.
@@ -11176,6 +11177,67 @@ ENGINE_API void UStaticMesh::SetMinLODIdx(int32 InMinLOD)
 bool UStaticMesh::IsMinLodQualityLevelEnable() const
 {
 	return (GEngine && GEngine->UseStaticMeshMinLODPerQualityLevels);
+}
+
+void UStaticMesh::SetQualityLevelMinLOD(FPerQualityLevelInt InMinLOD)
+{
+	MinQualityLevelLOD = MoveTemp(InMinLOD);
+	// Live edits recreate component render state without reinitializing resources.
+	if (CachedSRRState.IsValid())
+	{
+		if (IsStreamable())
+		{
+			// The overlapped streaming update reads the cached state off the game thread.
+			static_cast<FRenderAssetStreamingManager&>(IStreamingManager::Get().GetRenderAssetStreamingManager()).FlushAsyncStreamingWork();
+		}
+		UpdateStreamingLODBiasModifier();
+	}
+}
+
+void UStaticMesh::UpdateStreamingLODBiasModifier()
+{
+	if (const FStaticMeshRenderData* RenderDataLocal = GetRenderData())
+	{
+		CachedSRRState.LODBiasModifier = RenderDataLocal->LODBiasModifier;
+#if PLATFORM_DESKTOP
+		if (IsMinLodQualityLevelEnable())
+		{
+			// Apply the Low-quality streaming cap even when components override MinLOD to request finer detail.
+			const int32 LowQualityMinLOD = GetQualityLevelMinLOD().GetValue(static_cast<int32>(EPerQualityLevels::Low));
+			CachedSRRState.LODBiasModifier = FMath::Clamp<int32>(RenderDataLocal->LODBiasModifier + LowQualityMinLOD - CachedSRRState.AssetLODBias, 0, MAX_uint8);
+		}
+#endif
+	}
+}
+
+void UStaticMesh::OnMobileLODBiasOnDesktopChanged()
+{
+#if PLATFORM_DESKTOP
+	TArray<UStaticMesh*> StaticMeshes;
+	for (TObjectIterator<UStaticMesh> It; It; ++It)
+	{
+		UStaticMesh* StaticMesh = *It;
+		if (!StaticMesh || StaticMesh->IsCompiling())
+		{
+			continue;
+		}
+
+		// While the setting is enabled, scene proxies select and cap at the Low-quality minimum and apply the render data LOD bias.
+		const FStaticMeshRenderData* RenderDataLocal = StaticMesh->GetRenderData();
+		const FPerQualityLevelInt& QualityLevelMinLOD = StaticMesh->GetQualityLevelMinLOD();
+		const bool bDependsOnQualityLevelMinLOD = StaticMesh->IsMinLodQualityLevelEnable()
+			&& (!QualityLevelMinLOD.PerQuality.IsEmpty() || QualityLevelMinLOD.GetValue(static_cast<int32>(EPerQualityLevels::Low)) > 0);
+		if (RenderDataLocal && (RenderDataLocal->LODBiasModifier > 0 || bDependsOnQualityLevelMinLOD))
+		{
+			StaticMeshes.Add(StaticMesh);
+		}
+	}
+
+	if (!StaticMeshes.IsEmpty())
+	{
+		FStaticMeshComponentRecreateRenderStateContext Context(StaticMeshes, false);
+	}
+#endif
 }
 
 void UStaticMesh::OnLodStrippingQualityLevelChanged(IConsoleVariable* Variable){

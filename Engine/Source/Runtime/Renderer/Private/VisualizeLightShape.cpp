@@ -535,17 +535,12 @@ static void RenderLightShapeVisualizationView(
 		ERDGPassFlags::Raster,
 		[ViewRect, VertexShaders, PixelShaders, PassParameters, SortedLights](FRDGDispatchPassBuilder& DispatchPassBuilder)
 		{
-			extern TAutoConsoleVariable<int32> CVarRHICmdMinDrawsPerParallelCmdList;
+			const FParallelTaskRanges TaskRanges = GetParallelCommandListTaskRanges(SortedLights.Num());
 
-			const int32 NumLights = SortedLights.Num();
-			const int32 NumThreads = FMath::Min(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
-			const int32 NumTasks = FMath::Min(NumThreads, FMath::DivideAndRoundUp(NumLights, CVarRHICmdMinDrawsPerParallelCmdList.GetValueOnRenderThread()));
-			const int32 NumDrawsPerTask = FMath::DivideAndRoundUp(NumLights, NumTasks);
-
-			for (int32 TaskIndex = 0; TaskIndex < NumTasks; ++TaskIndex)
+			for (int32 TaskIndex = 0; TaskIndex < TaskRanges.NumTasks; ++TaskIndex)
 			{
-				const int32 StartIndex = TaskIndex * NumDrawsPerTask;
-				const int32 NumDraws = FMath::Min(NumDrawsPerTask, NumLights - StartIndex);
+				const int32 StartIndex = TaskRanges.GetFirstItem(TaskIndex);
+				const int32 NumDraws = TaskRanges.GetNumItems(TaskIndex);
 
 				FRHICommandList* RHICmdList = DispatchPassBuilder.CreateCommandList();
 

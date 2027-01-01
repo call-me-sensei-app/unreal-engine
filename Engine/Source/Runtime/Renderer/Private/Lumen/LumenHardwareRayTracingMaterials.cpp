@@ -68,22 +68,19 @@ FRDGBufferRef FDeferredShadingSceneRenderer::SetupLumenHardwareRayTracingHitGrou
 	FRDGUploadData<Lumen::FHitGroupRootConstants> HitGroupData(GraphBuilder, NumTotalSegments);
 
 	// if buffer is persistent then dirty bindings could be used to perform partial update
-	const uint32 NumTotalShaderBindings = VisibleRayTracingShaderBindings.Num();
+	const int32 NumTotalShaderBindings = VisibleRayTracingShaderBindings.Num();
 
 	if(NumTotalShaderBindings > 0)
 	{
-		const uint32 TargetBindingsPerTask = 512;
+		const int32 TargetBindingsPerTask = 512;
 
-		// Distribute work evenly to the available task graph workers based on NumTotalShaderBindings.
-		const uint32 NumThreads = FMath::Min(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
-		const uint32 NumTasks = FMath::Min(NumThreads, FMath::DivideAndRoundUp(NumTotalShaderBindings, TargetBindingsPerTask));
-		const uint32 NumBindingsPerTask = FMath::DivideAndRoundUp(NumTotalShaderBindings, NumTasks);
+		const int32 NumThreads = FMath::Min<int32>(FTaskGraphInterface::Get().GetNumWorkerThreads(), CVarRHICmdWidth.GetValueOnRenderThread());
+		const FParallelTaskRanges TaskRanges(NumTotalShaderBindings, FMath::Min(NumThreads, FMath::DivideAndRoundUp(NumTotalShaderBindings, TargetBindingsPerTask)));
 
-		for (uint32 TaskIndex = 0; TaskIndex < NumTasks; ++TaskIndex)
+		for (int32 TaskIndex = 0; TaskIndex < TaskRanges.NumTasks; ++TaskIndex)
 		{
-			const uint32 FirstTaskBindingIndex = TaskIndex * NumBindingsPerTask;
-			const FRayTracingShaderBindingData* RTShaderBindings = VisibleRayTracingShaderBindings.GetData() + FirstTaskBindingIndex;
-			const uint32 NumBindings = FMath::Min(NumBindingsPerTask, NumTotalShaderBindings - FirstTaskBindingIndex);
+			const FRayTracingShaderBindingData* RTShaderBindings = VisibleRayTracingShaderBindings.GetData() + TaskRanges.GetFirstItem(TaskIndex);
+			const uint32 NumBindings = TaskRanges.GetNumItems(TaskIndex);
 
 			GraphBuilder.AddSetupTask([RTShaderBindings, NumBindings, HitGroupData, &RayTracingMeshCommands = Scene->CachedRayTracingMeshCommands]()
 				{

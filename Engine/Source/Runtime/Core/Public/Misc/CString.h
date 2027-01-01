@@ -1084,6 +1084,91 @@ int32 TCString<T>::Strnicmp( const CharType* String1, const CharType* String2, S
 namespace UE::Core::Private
 {
 	CORE_API int32 Strlen32(const UTF32CHAR* String);
+
+	/**
+	 * Tests whether a string starts with a null-terminated prefix, without first walking the prefix to find its length.
+	 * The comparison stops at the first mismatch, at the end of String or at the prefix's terminator, whichever is first.
+	 * Case-insensitive comparisons only fold ASCII letters, matching TCString::Strnicmp.
+	 *
+	 * @param String        The string to test, which need not be null-terminated.
+	 * @param StringLen     The number of characters in String.
+	 * @param Prefix        The null-terminated prefix to look for, which must not be null.
+	 * @param SearchCase    Whether the comparison should ignore case.
+	 * @return The length of Prefix if String starts with it, otherwise INDEX_NONE.
+	 */
+	template <typename CharType>
+	[[nodiscard]] int32 MatchNullTerminatedPrefix(const CharType* String, int32 StringLen, const CharType* Prefix, ESearchCase::Type SearchCase)
+	{
+		int32 Result = 0;
+		if (SearchCase == ESearchCase::CaseSensitive)
+		{
+			for (; Prefix[Result]; ++Result)
+			{
+				if (Result == StringLen || String[Result] != Prefix[Result])
+				{
+					return INDEX_NONE;
+				}
+			}
+		}
+		else
+		{
+			for (; Prefix[Result]; ++Result)
+			{
+				if (Result == StringLen || TChar<CharType>::ToLower(String[Result]) != TChar<CharType>::ToLower(Prefix[Result]))
+				{
+					return INDEX_NONE;
+				}
+			}
+		}
+		return Result;
+	}
+
+	/**
+	 * Tests whether a string ends with a null-terminated suffix. The suffix's length is needed to know where to start
+	 * comparing, but finding it stops as soon as the suffix is known to be longer than String.
+	 * Case-insensitive comparisons only fold ASCII letters, matching TCString::Stricmp.
+	 *
+	 * @param String        The string to test, which need not be null-terminated.
+	 * @param StringLen     The number of characters in String.
+	 * @param Suffix        The null-terminated suffix to look for, which must not be null.
+	 * @param SearchCase    Whether the comparison should ignore case.
+	 * @return The length of Suffix if String ends with it, otherwise INDEX_NONE.
+	 */
+	template <typename CharType>
+	[[nodiscard]] int32 MatchNullTerminatedSuffix(const CharType* String, int32 StringLen, const CharType* Suffix, ESearchCase::Type SearchCase)
+	{
+		int32 Result = 0;
+		for (; Suffix[Result]; ++Result)
+		{
+			if (Result == StringLen)
+			{
+				return INDEX_NONE;
+			}
+		}
+
+		const CharType* StringSuffix = String + (StringLen - Result);
+		if (SearchCase == ESearchCase::CaseSensitive)
+		{
+			for (int32 Index = 0; Index != Result; ++Index)
+			{
+				if (StringSuffix[Index] != Suffix[Index])
+				{
+					return INDEX_NONE;
+				}
+			}
+		}
+		else
+		{
+			for (int32 Index = 0; Index != Result; ++Index)
+			{
+				if (TChar<CharType>::ToLower(StringSuffix[Index]) != TChar<CharType>::ToLower(Suffix[Index]))
+				{
+					return INDEX_NONE;
+				}
+			}
+		}
+		return Result;
+	}
 }
 
 template <typename T>

@@ -238,6 +238,9 @@ namespace UE::Core::Private
 	}
 } // namespace UE::Core::Private
 
+FORCENOINLINE UE_STRING_CLASS::UE_STRING_CLASS(const UE_STRING_CLASS& Other) = default;
+FORCENOINLINE UE_STRING_CLASS& UE_STRING_CLASS::operator=(const UE_STRING_CLASS& Other) = default;
+
 UE_STRING_CLASS::UE_STRING_CLASS(const ANSICHAR* Str)								{ if (Str) { UE::Core::Private::ConstructFromCString(Data, Str, 0); } }
 UE_STRING_CLASS::UE_STRING_CLASS(const WIDECHAR* Str)								{ if (Str) { UE::Core::Private::ConstructFromCString(Data, Str, 0); } }
 UE_STRING_CLASS::UE_STRING_CLASS(const UTF8CHAR* Str)								{ if (Str) { UE::Core::Private::ConstructFromCString(Data, Str, 0); } }

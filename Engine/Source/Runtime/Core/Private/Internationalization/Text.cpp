@@ -255,7 +255,7 @@ FText::FText()
 {
 }
 
-const FText& FText::GetEmpty()
+FORCENOINLINE const FText& FText::GetEmpty()
 {
 	static const FText StaticEmptyText = FText(MakeRefCount<FTextHistory_Base>());
 	return StaticEmptyText;
@@ -286,6 +286,11 @@ FText::FText( FString&& InSourceString, const FTextKey& InNamespace, const FText
 {
 }
 #endif
+
+// Never inlined so the ITextData refcount code isn't duplicated into every caller.
+FORCENOINLINE FText::FText(const FText& Other) = default;
+FORCENOINLINE FText& FText::operator=(const FText& Other) = default;
+FORCENOINLINE FText::~FText() = default;
 
 FText::FText(FText&& Other)
 	: TextData(MoveTemp(Other.TextData))
@@ -1326,7 +1331,7 @@ FText FText::AsLocalizable_Advanced(const FTextKey& Namespace, const FTextKey& K
 		: FTextCache::Get().FindOrCache(MoveTemp(String), FTextId(Namespace, Key));
 }
 
-FText FText::AsLocalizable_Advanced_LocText(const TCHAR* Namespace, const TCHAR* Key, const TCHAR* String)
+FORCENOINLINE FText FText::AsLocalizable_Advanced_LocText(const TCHAR* Namespace, const TCHAR* Key, const TCHAR* String)
 {
 	return FText::AsLocalizable_Advanced(Namespace, Key, FStringView(String));
 }

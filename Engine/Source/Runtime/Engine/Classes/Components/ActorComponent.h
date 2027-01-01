@@ -847,6 +847,17 @@ protected:
 		return false;
 	}
 
+#if WITH_EDITOR
+	/**
+	 * Return true if this component only needs its render state rebuilt when its world gets a new scene, for example when the preview platform changes.
+	 * Return false if it keeps anything else tied to the old scene, or if the platform decides whether it renders at all. It is then fully re-registered.
+	 */
+	virtual bool CanFollowSceneRecreateWithRenderStateOnly() const
+	{
+		return false;
+	}
+#endif // WITH_EDITOR
+
 	/** 
 	 * Used to create any rendering thread information for this component
 	 * @warning This is called concurrently on multiple threads (but never the same component concurrently)
@@ -1457,6 +1468,7 @@ private:
 	friend class FActorComponentDetails;
 	friend class FComponentReregisterContextBase;
 	friend class FComponentRecreateRenderStateContext;
+	friend class FGlobalComponentReregisterContext;
 	friend struct FActorComponentTickFunction;
 #if WITH_EDITOR
 	friend struct SkeletalMeshUCSModifiedDataCleanupHelper;

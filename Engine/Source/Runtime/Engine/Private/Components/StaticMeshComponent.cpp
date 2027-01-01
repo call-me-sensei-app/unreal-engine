@@ -901,6 +901,15 @@ void UStaticMeshComponent::OnUnregister()
 	ReleaseMaterialCacheTextures();
 }
 
+#if WITH_EDITOR
+bool UStaticMeshComponent::CanFollowSceneRecreateWithRenderStateOnly() const
+{
+	// Material cache textures are tied to the scene they were made for, and only unregistering lets go of them.
+	// Welded means the physics body is merged into the parent's so both move as one. Re-registering the parent undoes that, and only re-registering this component redoes it.
+	return MaterialCacheTextures.IsEmpty() && BodyInstance.WeldParent == nullptr;
+}
+#endif // WITH_EDITOR
+
 void UStaticMeshComponent::PrecachePSOs()
 {
 	Super::PrecachePSOs();

@@ -10,6 +10,9 @@
 #include "Internationalization/TextChar.h"
 #include "Serialization/MemoryReader.h"
 #include "Serialization/MemoryWriter.h"
+#if WITH_TESTS
+#include "Tests/TestHarnessAdapter.h"
+#endif
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -942,3 +945,389 @@ bool FStringConstructFromPtrSizeWithSlackTest::RunTest(const FString& Parameters
 }
 
 #endif // WITH_DEV_AUTOMATION_TESTS
+
+#if WITH_TESTS
+
+template <typename StringType>
+static void TestStringStartsWith()
+{
+	using CharType = typename StringType::ElementType;
+
+	const StringType String(CHARTEXT(CharType, "String to test"));
+	const StringType Empty;
+
+	// Literals, with the default of IgnoreCase
+	CHECK(String.StartsWith(CHARTEXT(CharType, "S")));
+	CHECK(String.StartsWith(CHARTEXT(CharType, "String")));
+	CHECK(String.StartsWith(CHARTEXT(CharType, "sTrInG")));
+	CHECK(String.StartsWith(CHARTEXT(CharType, "String to test")));
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "test")));
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "Strinx")));
+
+	// Case sensitivity
+	CHECK(String.StartsWith(CHARTEXT(CharType, "String"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "sTrInG"), ESearchCase::CaseSensitive));
+	CHECK(String.StartsWith(CHARTEXT(CharType, "sTrInG"), ESearchCase::IgnoreCase));
+
+	// Only letters are folded, not the characters 32 below or above them
+	const StringType Symbols(CHARTEXT(CharType, "@[\\]^_"));
+	CHECK(Symbols.StartsWith(CHARTEXT(CharType, "@[\\]^_"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.StartsWith(CHARTEXT(CharType, "`"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.StartsWith(CHARTEXT(CharType, "@{"), ESearchCase::IgnoreCase));
+
+	// A prefix longer than the string
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "String to test!")));
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "String to test!"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.StartsWith(CHARTEXT(CharType, "S")));
+
+	// An empty or null prefix never matches
+	const CharType* NullPrefix = nullptr;
+	CHECK_FALSE(String.StartsWith(CHARTEXT(CharType, "")));
+	CHECK_FALSE(String.StartsWith(NullPrefix));
+	CHECK_FALSE(String.StartsWith(NullPrefix, ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.StartsWith(CHARTEXT(CharType, "")));
+	CHECK_FALSE(Empty.StartsWith(NullPrefix));
+
+	// Pointers, const and non-const
+	const CharType* ConstPrefix = CHARTEXT(CharType, "STRING");
+	CharType Buffer[32] = {};
+	FMemory::Memcpy(Buffer, ConstPrefix, sizeof(CharType) * 6);
+	CharType* MutablePrefix = Buffer;
+	CHECK(String.StartsWith(ConstPrefix));
+	CHECK_FALSE(String.StartsWith(ConstPrefix, ESearchCase::CaseSensitive));
+	CHECK(String.StartsWith(MutablePrefix));
+	CHECK_FALSE(String.StartsWith(MutablePrefix, ESearchCase::CaseSensitive));
+
+	// A buffer is compared up to its terminator, not its extent
+	CHECK(String.StartsWith(Buffer));
+	CHECK_FALSE(String.StartsWith(Buffer, ESearchCase::CaseSensitive));
+
+	// Types which already know their length
+	CHECK(String.StartsWith(StringType(CHARTEXT(CharType, "string"))));
+	CHECK_FALSE(String.StartsWith(StringType(CHARTEXT(CharType, "string")), ESearchCase::CaseSensitive));
+	CHECK(String.StartsWith(TStringView<CharType>(CHARTEXT(CharType, "String to"))));
+	CHECK_FALSE(String.StartsWith(TStringView<CharType>(CHARTEXT(CharType, "String to test!"))));
+	TStringBuilderWithBuffer<CharType, 32> Builder;
+	Builder << CHARTEXT(CharType, "String");
+	CHECK(String.StartsWith(Builder, ESearchCase::CaseSensitive));
+}
+
+template <typename StringType>
+static void TestStringRemoveFromStart()
+{
+	using CharType = typename StringType::ElementType;
+
+	const StringType Original(CHARTEXT(CharType, "String to test"));
+	const CharType* NullPrefix = nullptr;
+
+	// Literals, with the default of IgnoreCase
+	{
+		StringType String = Original;
+		CHECK(String.RemoveFromStart(CHARTEXT(CharType, "sTrInG ")));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "to test")), ESearchCase::CaseSensitive));
+	}
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromStart(CHARTEXT(CharType, "Strinx")));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+	}
+
+	// Case sensitivity
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromStart(CHARTEXT(CharType, "sTrInG"), ESearchCase::CaseSensitive));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+		CHECK(String.RemoveFromStart(CHARTEXT(CharType, "String"), ESearchCase::CaseSensitive));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, " to test")), ESearchCase::CaseSensitive));
+	}
+
+	// The whole string, and a prefix longer than the string
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromStart(CHARTEXT(CharType, "String to test!")));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+		CHECK(String.RemoveFromStart(CHARTEXT(CharType, "String to test")));
+		CHECK(String.IsEmpty());
+		CHECK_FALSE(String.RemoveFromStart(CHARTEXT(CharType, "S")));
+	}
+
+	// An empty or null prefix is never removed
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromStart(CHARTEXT(CharType, "")));
+		CHECK_FALSE(String.RemoveFromStart(NullPrefix));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+
+		StringType Empty;
+		CHECK_FALSE(Empty.RemoveFromStart(CHARTEXT(CharType, "")));
+		CHECK_FALSE(Empty.RemoveFromStart(NullPrefix));
+	}
+
+	// Pointers, const and non-const, and buffers
+	{
+		const CharType* ConstPrefix = CHARTEXT(CharType, "String ");
+		CharType Buffer[32] = {};
+		FMemory::Memcpy(Buffer, ConstPrefix, sizeof(CharType) * 7);
+		CharType* MutablePrefix = Buffer;
+
+		StringType String = Original;
+		CHECK(String.RemoveFromStart(ConstPrefix));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "to test")), ESearchCase::CaseSensitive));
+
+		String = Original;
+		CHECK(String.RemoveFromStart(MutablePrefix));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "to test")), ESearchCase::CaseSensitive));
+
+		String = Original;
+		CHECK(String.RemoveFromStart(Buffer));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "to test")), ESearchCase::CaseSensitive));
+	}
+
+	// Types which already know their length
+	{
+		StringType String = Original;
+		CHECK(String.RemoveFromStart(StringType(CHARTEXT(CharType, "STRING"))));
+		CHECK(String.RemoveFromStart(TStringView<CharType>(CHARTEXT(CharType, " to"))));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, " test")), ESearchCase::CaseSensitive));
+	}
+}
+
+template <typename StringType>
+static void TestStringEndsWith()
+{
+	using CharType = typename StringType::ElementType;
+
+	const StringType String(CHARTEXT(CharType, "String to test"));
+	const StringType Empty;
+
+	// Literals, with the default of IgnoreCase
+	CHECK(String.EndsWith(CHARTEXT(CharType, "t")));
+	CHECK(String.EndsWith(CHARTEXT(CharType, "test")));
+	CHECK(String.EndsWith(CHARTEXT(CharType, "tEsT")));
+	CHECK(String.EndsWith(CHARTEXT(CharType, "String to test")));
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "String")));
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "xest")));
+
+	// Case sensitivity
+	CHECK(String.EndsWith(CHARTEXT(CharType, "test"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "tEsT"), ESearchCase::CaseSensitive));
+	CHECK(String.EndsWith(CHARTEXT(CharType, "tEsT"), ESearchCase::IgnoreCase));
+
+	// Only letters are folded, not the characters 32 below or above them
+	const StringType Symbols(CHARTEXT(CharType, "@[]^"));
+	CHECK(Symbols.EndsWith(CHARTEXT(CharType, "@[]^"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.EndsWith(CHARTEXT(CharType, "`{}~"), ESearchCase::IgnoreCase));
+	CHECK_FALSE(Symbols.EndsWith(CHARTEXT(CharType, "~"), ESearchCase::IgnoreCase));
+
+	// A suffix longer than the string
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "!String to test")));
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "!String to test"), ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.EndsWith(CHARTEXT(CharType, "t")));
+
+	// An empty or null suffix never matches
+	const CharType* NullSuffix = nullptr;
+	CHECK_FALSE(String.EndsWith(CHARTEXT(CharType, "")));
+	CHECK_FALSE(String.EndsWith(NullSuffix));
+	CHECK_FALSE(String.EndsWith(NullSuffix, ESearchCase::CaseSensitive));
+	CHECK_FALSE(Empty.EndsWith(CHARTEXT(CharType, "")));
+	CHECK_FALSE(Empty.EndsWith(NullSuffix));
+
+	// Pointers, const and non-const
+	const CharType* ConstSuffix = CHARTEXT(CharType, "TEST");
+	CharType Buffer[32] = {};
+	FMemory::Memcpy(Buffer, ConstSuffix, sizeof(CharType) * 4);
+	CharType* MutableSuffix = Buffer;
+	CHECK(String.EndsWith(ConstSuffix));
+	CHECK_FALSE(String.EndsWith(ConstSuffix, ESearchCase::CaseSensitive));
+	CHECK(String.EndsWith(MutableSuffix));
+	CHECK_FALSE(String.EndsWith(MutableSuffix, ESearchCase::CaseSensitive));
+
+	// A buffer is compared up to its terminator, not its extent
+	CHECK(String.EndsWith(Buffer));
+	CHECK_FALSE(String.EndsWith(Buffer, ESearchCase::CaseSensitive));
+
+	// Types which already know their length
+	CHECK(String.EndsWith(StringType(CHARTEXT(CharType, "TEST"))));
+	CHECK_FALSE(String.EndsWith(StringType(CHARTEXT(CharType, "TEST")), ESearchCase::CaseSensitive));
+	CHECK(String.EndsWith(TStringView<CharType>(CHARTEXT(CharType, "to test"))));
+	CHECK_FALSE(String.EndsWith(TStringView<CharType>(CHARTEXT(CharType, "!String to test"))));
+	TStringBuilderWithBuffer<CharType, 32> Builder;
+	Builder << CHARTEXT(CharType, "test");
+	CHECK(String.EndsWith(Builder, ESearchCase::CaseSensitive));
+}
+
+template <typename StringType>
+static void TestStringRemoveFromEnd()
+{
+	using CharType = typename StringType::ElementType;
+
+	const StringType Original(CHARTEXT(CharType, "String to test"));
+	const CharType* NullSuffix = nullptr;
+
+	// Literals, with the default of IgnoreCase
+	{
+		StringType String = Original;
+		CHECK(String.RemoveFromEnd(CHARTEXT(CharType, " tO tEsT")));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String")), ESearchCase::CaseSensitive));
+	}
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromEnd(CHARTEXT(CharType, "xest")));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+	}
+
+	// Case sensitivity
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromEnd(CHARTEXT(CharType, "tEsT"), ESearchCase::CaseSensitive));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+		CHECK(String.RemoveFromEnd(CHARTEXT(CharType, "test"), ESearchCase::CaseSensitive));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String to ")), ESearchCase::CaseSensitive));
+	}
+
+	// The whole string, and a suffix longer than the string
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromEnd(CHARTEXT(CharType, "!String to test")));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+		CHECK(String.RemoveFromEnd(CHARTEXT(CharType, "String to test")));
+		CHECK(String.IsEmpty());
+		CHECK_FALSE(String.RemoveFromEnd(CHARTEXT(CharType, "t")));
+	}
+
+	// An empty or null suffix is never removed
+	{
+		StringType String = Original;
+		CHECK_FALSE(String.RemoveFromEnd(CHARTEXT(CharType, "")));
+		CHECK_FALSE(String.RemoveFromEnd(NullSuffix));
+		CHECK(String.Equals(Original, ESearchCase::CaseSensitive));
+
+		StringType Empty;
+		CHECK_FALSE(Empty.RemoveFromEnd(CHARTEXT(CharType, "")));
+		CHECK_FALSE(Empty.RemoveFromEnd(NullSuffix));
+	}
+
+	// Pointers, const and non-const, and buffers
+	{
+		const CharType* ConstSuffix = CHARTEXT(CharType, " test");
+		CharType Buffer[32] = {};
+		FMemory::Memcpy(Buffer, ConstSuffix, sizeof(CharType) * 5);
+		CharType* MutableSuffix = Buffer;
+
+		StringType String = Original;
+		CHECK(String.RemoveFromEnd(ConstSuffix));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String to")), ESearchCase::CaseSensitive));
+
+		String = Original;
+		CHECK(String.RemoveFromEnd(MutableSuffix));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String to")), ESearchCase::CaseSensitive));
+
+		String = Original;
+		CHECK(String.RemoveFromEnd(Buffer));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String to")), ESearchCase::CaseSensitive));
+	}
+
+	// Types which already know their length
+	{
+		StringType String = Original;
+		CHECK(String.RemoveFromEnd(StringType(CHARTEXT(CharType, "TEST"))));
+		CHECK(String.RemoveFromEnd(TStringView<CharType>(CHARTEXT(CharType, "to "))));
+		CHECK(String.Equals(StringType(CHARTEXT(CharType, "String ")), ESearchCase::CaseSensitive));
+	}
+}
+
+TEST_CASE_NAMED(FStringStartsWithTest, "System::Core::String::FString::StartsWith", "[Core][String][SmokeFilter]")
+{
+	SECTION("FString")
+	{
+		TestStringStartsWith<FString>();
+
+		// Non-ASCII characters are not folded
+		const FString String(TEXT("\x00C9" "cole"));
+		CHECK(String.StartsWith(TEXT("\x00C9"), ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.StartsWith(TEXT("\x00E9"), ESearchCase::IgnoreCase));
+	}
+
+	SECTION("FUtf8String")
+	{
+		TestStringStartsWith<FUtf8String>();
+	}
+
+	SECTION("FAnsiString")
+	{
+		TestStringStartsWith<FAnsiString>();
+
+		// High-bit characters are not folded, including where char is signed
+		const FAnsiString String("\xC9" "cole");
+		CHECK(String.StartsWith("\xC9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.StartsWith("\xE9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.StartsWith("\xC9" "x", ESearchCase::IgnoreCase));
+	}
+}
+
+TEST_CASE_NAMED(FStringRemoveFromStartTest, "System::Core::String::FString::RemoveFromStart", "[Core][String][SmokeFilter]")
+{
+	SECTION("FString")
+	{
+		TestStringRemoveFromStart<FString>();
+	}
+
+	SECTION("FUtf8String")
+	{
+		TestStringRemoveFromStart<FUtf8String>();
+	}
+
+	SECTION("FAnsiString")
+	{
+		TestStringRemoveFromStart<FAnsiString>();
+	}
+}
+
+TEST_CASE_NAMED(FStringEndsWithTest, "System::Core::String::FString::EndsWith", "[Core][String][SmokeFilter]")
+{
+	SECTION("FString")
+	{
+		TestStringEndsWith<FString>();
+
+		// Non-ASCII characters are not folded
+		const FString String(TEXT("Ecol") TEXT("\x00C9"));
+		CHECK(String.EndsWith(TEXT("\x00C9"), ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.EndsWith(TEXT("\x00E9"), ESearchCase::IgnoreCase));
+	}
+
+	SECTION("FUtf8String")
+	{
+		TestStringEndsWith<FUtf8String>();
+	}
+
+	SECTION("FAnsiString")
+	{
+		TestStringEndsWith<FAnsiString>();
+
+		// High-bit characters are not folded, including where char is signed
+		const FAnsiString String("Ecol" "\xC9");
+		CHECK(String.EndsWith("\xC9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.EndsWith("\xE9", ESearchCase::IgnoreCase));
+		CHECK_FALSE(String.EndsWith("x" "\xC9", ESearchCase::IgnoreCase));
+	}
+}
+
+TEST_CASE_NAMED(FStringRemoveFromEndTest, "System::Core::String::FString::RemoveFromEnd", "[Core][String][SmokeFilter]")
+{
+	SECTION("FString")
+	{
+		TestStringRemoveFromEnd<FString>();
+	}
+
+	SECTION("FUtf8String")
+	{
+		TestStringRemoveFromEnd<FUtf8String>();
+	}
+
+	SECTION("FAnsiString")
+	{
+		TestStringRemoveFromEnd<FAnsiString>();
+	}
+}
+
+#endif // WITH_TESTS

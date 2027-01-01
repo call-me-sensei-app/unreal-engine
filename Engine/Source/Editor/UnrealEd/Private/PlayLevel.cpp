@@ -822,6 +822,10 @@ void UEditorEngine::TeardownPlaySession(FWorldContext& PieWorldContext)
 	ensureMsgf( EditorWorld == GWorld, TEXT("TearDownPlaySession current world: %s"), GWorld ? *GWorld->GetName() : TEXT("No World"));
 	GWorld = PlayWorld;
 	GIsPlayInEditorWorld = true;
+
+	// A seamless travel that is still pending can never complete once the session ends. Cancel it, so that a transition
+	// world it created is torn down here, like the play world, and not collected while still initialized.
+	PieWorldContext.SeamlessTravelHandler.CancelTravelForTeardown();
 	
 	// Remember Simulating flag so that we know if OnSimulateSessionFinished is required after everything has been cleaned up. 
 	bool bWasSimulatingInEditor = PlayInEditorSessionInfo.IsSet() ? PlayInEditorSessionInfo->OriginalRequestParams.WorldType == EPlaySessionWorldType::SimulateInEditor : false;

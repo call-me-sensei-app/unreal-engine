@@ -79,7 +79,6 @@ private:
 	using typename Super::SizeType;
 	using typename Super::HashCountType;
 	using typename Super::AllocatorType;
-	using USizeType = std::make_unsigned_t<SizeType>;
 	using KeyInitType = typename KeyFuncs::KeyInitType;
 	using ElementInitType = typename KeyFuncs::ElementInitType;
 
@@ -513,14 +512,7 @@ public:
 	void Empty(int32 ExpectedNumElements = 0)
 	{
 		DestructItems(GetData(), this->NumElements);
-		this->NumElements = 0;
-
-		ResizeAllocation(ExpectedNumElements);
-
-		if (this->MaxElements > 0)
-		{
-			GetHashTableView().Reset();
-		}
+		Super::EmptyImpl(ExpectedNumElements, GetSetLayout());
 	}
 
 	/** Efficiently empties out the set but preserves all allocations and capacities */
@@ -528,36 +520,7 @@ public:
 	{
 		if (this->NumElements > 0)
 		{
-			FCompactHashTableView HashTable = GetHashTableView();
-
-			#if UE_ENABLE_COMPACTHASHTABLE_KEYSTORAGE
-			if (this->NumElements < (SizeType)(HashTable.GetHashCount() / UE_SET_UNHASH_THRESHOLD_STORED_KEY))
-			{
-				for (int32 Index = 0; Index < this->NumElements; ++Index)
-				{
-					HashTable.RemoveHashElement(HashTable.GetStoredKey(Index, this->NumElements));
-				}
-			}
-			#else
-			if (this->NumElements < (SizeType)(HashTable.GetHashCount() / UE_SET_UNHASH_THRESHOLD_CALCULATE_KEY))
-			{
-				// if we've only used a portion of the full allocated size then it can be faster
-				// to only clear out the used hash elements instead of memsetting the whole of the memory
-				// The exact number can be hard to determine since we have to recalculate the hash value to clear it
-
-				for (const ElementType& Element : *this)
-				{
-					const KeyInitType Key = KeyFuncs::GetSetKey(Element);
-					const uint32 KeyHash = KeyFuncs::GetKeyHash(Key);
-
-					HashTable.RemoveHashElement(KeyHash);
-				}
-			}
-			#endif
-			else
-			{
-				HashTable.Reset();
-			}
+			Super::ResetHashImpl(GetSetLayout(), &GetElementKeyHash);
 
 			DestructItems(GetData(), this->NumElements);
 			this->NumElements = 0;
@@ -567,33 +530,13 @@ public:
 	/** Shrinks the set's element storage to avoid slack. */
 	void Shrink()
 	{
-		if (this->NumElements != this->MaxElements)
-		{
-			if (ResizeAllocationPreserveData(this->NumElements))
-			{
-				Rehash();
-			}
-		}
+		Super::ShrinkImpl(GetSetLayout(), &GetElementKeyHash);
 	}
 
 	/** Preallocates enough memory to contain Number elements */
 	void Reserve(int32 Number)
 	{
-		// makes sense only when Number > Elements.Num() since TSparseArray::Reserve 
-		// does any work only if that's the case
-		if ((USizeType)Number > (USizeType)this->MaxElements)
-		{
-			// Trap negative reserves
-			if (Number < 0)
-			{
-				UE::Core::Private::OnInvalidSetNum((unsigned long long)Number);
-			}
-
-			if (ResizeAllocationPreserveData(Number))
-			{
-				Rehash();
-			}
-		}
+		Super::ReserveImpl(Number, GetSetLayout(), &GetElementKeyHash);
 	}
 
 	/** Deprecated */
@@ -1494,38 +1437,41 @@ private:
 		(void)Super::ResizeAllocationPreserveData(NewMaxElements, GetSetLayout(), false);
 	}
 
-	// Use this if you'll be keeping the element data
-	[[nodiscard]] bool ResizeAllocationPreserveData(SizeType NewMaxElements, bool bPreserveHashData = true)
+	/** Key hash thunk for the shared TCompactSetBase cold paths */
+	static uint32 GetElementKeyHash(const void* Element)
 	{
-		return Super::ResizeAllocationPreserveData(NewMaxElements, GetSetLayout(), bPreserveHashData);
+		return KeyFuncs::GetKeyHash(KeyFuncs::GetSetKey(*(const ElementType*)Element));
 	}
-	
+
+	/** Destructor thunk for the shared TCompactSetBase cold paths */
+	static void DestroyElement(void* Element)
+	{
+		static_cast<ElementType*>(Element)->~ElementType();
+	}
+
+	/** Null for element types without a destructor to run, so the shared cold paths skip the call */
+	[[nodiscard]] static constexpr typename Super::FDestroyElement GetDestroyElement()
+	{
+		if constexpr (std::is_trivially_destructible_v<ElementType>)
+		{
+			return nullptr;
+		}
+		else
+		{
+			return &DestroyElement;
+		}
+	}
+
 	/** Recalculate the lookup table, used after bulk operations are performed */
 	void Rehash()
 	{
-		if (this->MaxElements > 0)
-		{
-			const ElementType* ElementData = GetData();
-			FCompactHashTableView HashTable = GetHashTableView();
-
-			HashTable.Reset();
-
-			for (int32 Index = 0; Index < this->NumElements; ++Index)
-			{
-				HashTable.Add(Index, KeyFuncs::GetKeyHash(KeyFuncs::GetSetKey(ElementData[Index])));
-			}
-		}
+		Super::RehashImpl(GetSetLayout(), &GetElementKeyHash);
 	}
 
 	[[nodiscard]] ElementType& AddUninitialized(uint32 KeyHash)
 	{
-		checkSlow(this->MaxElements >= 0);
-		if (this->NumElements == this->MaxElements)
-		{
-			Reserve(this->AllocatorCalculateSlackGrow(this->NumElements + 1, GetSetLayout()));
-		}
-		GetHashTableView().Add(this->NumElements, KeyHash);
-		return GetData()[this->NumElements++];
+		const SizeType NewIndex = Super::AddUninitializedImpl(KeyHash, GetSetLayout(), &GetElementKeyHash);
+		return GetData()[NewIndex];
 	}
 
 	/**
@@ -1583,38 +1529,7 @@ private:
 	template <bool IsStable = false>
 	SizeType RemoveByIndexAndHash(const SizeType ElementIndex, const uint32 KeyHash, ElementType* ElementsData, FCompactHashTableView& HashTable)
 	{
-		const SizeType LastElementIndex = this->NumElements - 1;
-		SizeType NextIndex; 
-		
-		// Note: Destructing/moving elements for better debugability
-		if (ElementIndex == LastElementIndex)
-		{
-			NextIndex = HashTable.Remove(ElementIndex, KeyHash, ElementIndex, KeyHash);
-			
-			ElementsData[LastElementIndex].~ElementType();
-		}
-		else if constexpr (IsStable)
-		{
-			NextIndex = HashTable.RemoveStable(ElementIndex, KeyHash);
-
-			ElementsData[ElementIndex].~ElementType();
-			RelocateConstructItems<ElementType>(ElementsData + ElementIndex, ElementsData + ElementIndex + 1, LastElementIndex - ElementIndex);
-		}
-		else
-		{
-			#if UE_ENABLE_COMPACTHASHTABLE_KEYSTORAGE
-			const uint32 LastElementHash = HashTable.GetStoredKey(LastElementIndex, this->NumElements);
-			#else
-			const uint32 LastElementHash = KeyFuncs::GetKeyHash(KeyFuncs::GetSetKey(ElementsData[LastElementIndex]));
-			#endif
-			NextIndex = HashTable.Remove(ElementIndex, KeyHash, LastElementIndex, LastElementHash);
-			
-			MoveByRelocate(ElementsData[ElementIndex], ElementsData[LastElementIndex]);
-		}
-
-		--this->NumElements;
-
-		return NextIndex;
+		return Super::RemoveSlotImpl(ElementIndex, KeyHash, IsStable, GetSetLayout(), &GetElementKeyHash, GetDestroyElement());
 	}
 
 	template<typename ComparableKey, bool IsStable = false>

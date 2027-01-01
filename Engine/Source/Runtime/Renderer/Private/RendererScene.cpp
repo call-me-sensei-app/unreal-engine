@@ -21,6 +21,7 @@
 #include "EngineDefines.h"
 #include "EngineGlobals.h"
 #include "Components/ActorComponent.h"
+#include "ComponentReregisterContext.h"
 #include "RHI.h"
 #include "RenderingThread.h"
 #include "RenderResource.h"
@@ -4454,7 +4455,13 @@ void FScene::Release()
 	{
 		for (auto* ActorComponent : TObjectRange<UActorComponent>())
 		{
-			if ( !ensureMsgf(!ActorComponent->IsRegistered() || ActorComponent->GetScene() != this,
+#if WITH_EDITOR
+			// While a scene is being replaced, some components stay registered with nothing in the scene. That is expected, so do not flag them.
+			const bool bFollowsSceneRecreate = FGlobalComponentReregisterContext::IsWaitingForSceneRecreate(ActorComponent);
+#else
+			const bool bFollowsSceneRecreate = false;
+#endif
+			if ( !ensureMsgf(!ActorComponent->IsRegistered() || bFollowsSceneRecreate || ActorComponent->GetScene() != this,
 					TEXT("Component Name: %s World Name: %s Component Asset: %s"),
 										*ActorComponent->GetFullName(),
 										*GetWorld()->GetFullName(),

@@ -288,25 +288,25 @@ private:
 	{
 		check(Slot.GetUnderlyingArchive().IsObjectReferenceCollector());
 
-		UObject* StringTableAsset = FStringTableRegistry::Get().FindStringTableAsset(InOutTableId);
-
 		FSoftObjectPath StringTableAssetReference = GetAssetReference(InOutTableId);
 		if (StringTableAssetReference.IsValid())
 		{
 			FStructuredArchiveRecord Record = Slot.EnterRecord();
-
-			// Save a hard-reference so that dependent tables are loaded correctly
-			Record << SA_VALUE(TEXT("Ptr"), StringTableAsset);
 
 			// Save a weak-reference so that redirector fix-up during rename works
 			Record << SA_VALUE(TEXT("Ref"), StringTableAssetReference);
 
 			// This may have redirected our weak-reference
 			InOutTableId = *StringTableAssetReference.ToString();
+
+			// Save a hard-reference so that dependent tables are loaded correctly. Looked up after the weak-reference, which may have redirected the id.
+			UObject* StringTableAsset = FStringTableRegistry::Get().FindStringTableAsset(InOutTableId);
+			Record << SA_VALUE(TEXT("Ptr"), StringTableAsset);
 		}
 		else
 		{
 			// We have to write something to the slot...
+			UObject* StringTableAsset = FStringTableRegistry::Get().FindStringTableAsset(InOutTableId);
 			Slot << StringTableAsset;
 		}
 	}

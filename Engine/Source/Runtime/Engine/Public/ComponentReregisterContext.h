@@ -8,6 +8,7 @@
 #include "RenderingThread.h"
 #include "UObject/UObjectIterator.h"
 #include "Engine/World.h"
+#include <atomic>
 
 ENGINE_API DECLARE_LOG_CATEGORY_EXTERN(LogActorComponent, Log, All);
 
@@ -126,7 +127,7 @@ public:
 	}
 };
 
-/** Removes all components from their scenes for the lifetime of the class. */
+/** Removes all components from their scenes for the lifetime of the class. In the editor the ESceneRecreate constructor keeps some of them registered. */
 class FGlobalComponentReregisterContext
 {
 public:
@@ -142,11 +143,33 @@ public:
 	*/
 	FGlobalComponentReregisterContext(const TArray<UClass*>& ExcludeComponents);
 
+#if WITH_EDITOR
+	/** Pass this to pick the constructor used when a world's scene is being replaced. */
+	enum class ESceneRecreate { Tag };
+
+	/**
+	 * Use around replacing a world's scene and FX system.
+	 * Components that return true from CanFollowSceneRecreateWithRenderStateOnly stay registered and only get new render state. All others are re-registered.
+	 */
+	ENGINE_API explicit FGlobalComponentReregisterContext(ESceneRecreate);
+#endif // WITH_EDITOR
+
 	/** Destructor */
 	ENGINE_API ~FGlobalComponentReregisterContext();
 
 	/** Indicates that a FGlobalComponentReregisterContext is currently active */
 	static int32 ActiveGlobalReregisterContextCount;
+
+#if WITH_EDITOR
+	/** How many scene replacements are in progress. Atomic because worker threads read it while recreating render state. */
+	static std::atomic<int32> ActiveSceneRecreateContextCount;
+
+	/** True while a scene is being replaced and this component stayed registered, waiting to be added to the new scene. */
+	ENGINE_API static bool IsWaitingForSceneRecreate(const UActorComponent* Component);
+
+	/** Returns true if the caller must not create render state now. The last context creates it once the new scene is in place. */
+	static bool DeferRenderStateToSceneRecreate(UActorComponent* Component);
+#endif
 
 	DECLARE_EVENT(FGlobalComponentReregisterContext, FOnGlobalComponentReregisterContextCreated);
 	static FOnGlobalComponentReregisterContextCreated& OnGlobalComponentReregisterContextCreated() { return GlobalComponentReregisterContextCreatedEvent; }
@@ -157,6 +180,14 @@ public:
 private:
 	/** The recreate contexts for the individual components. */
 	TIndirectArray<FComponentReregisterContext> ComponentContexts;
+
+#if WITH_EDITOR
+	/** The components that stay registered and only get new render state. Held weakly, because other code can destroy one while the scene is being replaced. */
+	TArray<TWeakObjectPtr<UActorComponent>> RenderStateComponents;
+
+	/** True for a context made with the ESceneRecreate constructor. */
+	bool bSceneRecreate = false;
+#endif // WITH_EDITOR
 
 	TSet<FSceneInterface*> ScenesToUpdateAllPrimitiveSceneInfos;
 

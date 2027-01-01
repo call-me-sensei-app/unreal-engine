@@ -84,9 +84,9 @@ public:
 	{
 	}
 	[[nodiscard]] UE_STRING_CLASS(UE_STRING_CLASS&&) = default;
-	[[nodiscard]] UE_STRING_CLASS(const UE_STRING_CLASS&) = default;
+	[[nodiscard]] CORE_API UE_STRING_CLASS(const UE_STRING_CLASS& Other);
 	UE_STRING_CLASS& operator=(UE_STRING_CLASS&&) = default;
-	UE_STRING_CLASS& operator=(const UE_STRING_CLASS&) = default;
+	CORE_API UE_STRING_CLASS& operator=(const UE_STRING_CLASS& Other);
 
 	/**
 	 * Create a copy of the Other string with extra space for characters at the end of the string
@@ -511,7 +511,15 @@ public:
 	 */
 	bool RemoveFromStart(const ElementType* InPrefix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase)
 	{
-		return RemoveFromStart(InPrefix, InPrefix ? TCString<ElementType>::Strlen(InPrefix) : 0, SearchCase);
+		// Compare as we go rather than calling Strlen on InPrefix first, so a mismatch can fail early
+		const int32 PrefixLen = InPrefix ? UE::Core::Private::MatchNullTerminatedPrefix(Data.GetData(), Len(), InPrefix, SearchCase) : INDEX_NONE;
+		if (PrefixLen <= 0)
+		{
+			return false;
+		}
+
+		RemoveAt(0, PrefixLen);
+		return true;
 	}
 
 	/**
@@ -567,7 +575,15 @@ public:
 	 */
 	bool RemoveFromEnd(const ElementType* InSuffix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase)
 	{
-		return RemoveFromEnd(InSuffix, InSuffix ? TCString<ElementType>::Strlen(InSuffix) : 0, SearchCase);
+		// Stop measuring InSuffix once it is known to be longer than this string, rather than calling Strlen on it
+		const int32 SuffixLen = InSuffix ? UE::Core::Private::MatchNullTerminatedSuffix(Data.GetData(), Len(), InSuffix, SearchCase) : INDEX_NONE;
+		if (SuffixLen <= 0)
+		{
+			return false;
+		}
+
+		RemoveAt(Len() - SuffixLen, SuffixLen);
+		return true;
 	}
 
 	/**
@@ -1505,7 +1521,8 @@ public:
 	 */
 	[[nodiscard]] bool StartsWith(const ElementType* InPrefix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const
 	{
-		return StartsWith(InPrefix, InPrefix ? TCString<ElementType>::Strlen(InPrefix) : 0, SearchCase);
+		// Compare as we go rather than calling Strlen on InPrefix first, so a mismatch can fail early
+		return InPrefix && UE::Core::Private::MatchNullTerminatedPrefix(Data.GetData(), Len(), InPrefix, SearchCase) > 0;
 	}
 
 	/**
@@ -1561,7 +1578,8 @@ public:
 	 */
 	[[nodiscard]] bool EndsWith(const ElementType* InSuffix, ESearchCase::Type SearchCase = ESearchCase::IgnoreCase) const
 	{
-		return EndsWith(InSuffix, InSuffix ? TCString<ElementType>::Strlen(InSuffix) : 0, SearchCase);
+		// Stop measuring InSuffix once it is known to be longer than this string, rather than calling Strlen on it
+		return InSuffix && UE::Core::Private::MatchNullTerminatedSuffix(Data.GetData(), Len(), InSuffix, SearchCase) > 0;
 	}
 
 	/**

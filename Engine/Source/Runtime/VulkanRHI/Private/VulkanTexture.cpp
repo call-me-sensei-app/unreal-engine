@@ -394,7 +394,7 @@ void FVulkanTexture::DecodeBufferToVolume(VkCommandBuffer CommandBuffer, VkBuffe
 	VulkanRHI::vkGetImageMemoryRequirements(Device->GetHandle(), SourceImage, &SourceMemoryRequirements);
 
 	VulkanRHI::FVulkanAllocation SourceAllocation;
-	if (!Device->GetMemoryManager().AllocateImageMemory(SourceAllocation, SourceMemoryRequirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VulkanRHI::EVulkanAllocationMetaImageOther, false, __FILE__, __LINE__))
+	if (!Device->GetMemoryManager().AllocateImageMemory(SourceAllocation, nullptr, SourceMemoryRequirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VulkanRHI::EVulkanAllocationMetaImageOther, false, __FILE__, __LINE__))
 	{
 		checkNoEntry();
 	}

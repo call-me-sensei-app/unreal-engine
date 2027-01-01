@@ -1335,7 +1335,7 @@ void FVulkanDevice::SetupVolumeDecodeFormats()
 	{
 		constexpr VkImageUsageFlags Usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 		VkImageFormatProperties Properties = {};
-		return VulkanRHI::vkGetPhysicalDeviceImageFormatProperties(PhysicalDevice, Format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, Usage,
+		return VulkanRHI::vkGetPhysicalDeviceImageFormatProperties(GetPhysicalHandle(), Format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, Usage,
 			VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | ExtraFlags, &Properties) == VK_SUCCESS;
 	};
 

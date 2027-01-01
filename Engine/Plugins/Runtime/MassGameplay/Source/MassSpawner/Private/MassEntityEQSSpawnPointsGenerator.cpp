@@ -31,6 +31,7 @@ void UMassEntityEQSSpawnPointsGenerator::Generate(UObject& QueryOwner, TConstArr
 		EQSRequestInstanced.InitForOwnerAndBlackboard(QueryOwner, /*BBAsset=*/nullptr);
 		if (!ensureMsgf(EQSRequestInstanced.IsValid(), TEXT("Query request initialization can fail due to missing parameters. See the runtime log for details")))
 		{
+			FinishedGeneratingSpawnPointsDelegate.Execute(TArray<FMassEntitySpawnDataGeneratorResult>());
 			return;
 		}
 	}
@@ -41,7 +42,12 @@ void UMassEntityEQSSpawnPointsGenerator::Generate(UObject& QueryOwner, TConstArr
 	BuildResultsFromEntityTypes(Count, EntityTypes, Results);
 
 	FQueryFinishedSignature Delegate = FQueryFinishedSignature::CreateUObject(this, &UMassEntityEQSSpawnPointsGenerator::OnEQSQueryFinished, Results, FinishedGeneratingSpawnPointsDelegate);
-	EQSRequestInstanced.Execute(QueryOwner, /*BlackboardComponent=*/nullptr, Delegate);
+	if (EQSRequestInstanced.Execute(QueryOwner, /*BlackboardComponent=*/nullptr, Delegate) == INDEX_NONE)
+	{
+		// a query that did not start never calls Delegate
+		UE_VLOG_UELOG(&QueryOwner, LogMassSpawner, Error, TEXT("EQS query could not be started"));
+		FinishedGeneratingSpawnPointsDelegate.Execute(TArray<FMassEntitySpawnDataGeneratorResult>());
+	}
 }
 
 void UMassEntityEQSSpawnPointsGenerator::OnEQSQueryFinished(TSharedPtr<FEnvQueryResult> EQSResult, TArray<FMassEntitySpawnDataGeneratorResult> Results,

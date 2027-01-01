@@ -200,8 +200,9 @@ public:
 	MASSREPRESENTATION_API FSkinnedMeshInstanceVisualizationDescHandle FindOrAddSkinnedMeshVisualizationDesc(const FSkinnedMeshInstanceVisualizationDesc& Desc);
 
 	/**
-	 * Removes all data associated with a given skinned mesh VisualizationHandle. Note that this is safe to do only if there are no
-	 * entities relying on this handle. No entity data patching will take place.
+	 * Removes the bookkeeping associated with a given skinned mesh VisualizationHandle. Safe only when no entities rely on this
+	 * handle, since no entity data patching will take place. A component's shared data and map entry stay while another desc
+	 * references it, and components themselves stay registered.
 	 */
 	MASSREPRESENTATION_API void RemoveSkinnedMeshVisualizationDesc(const FSkinnedMeshInstanceVisualizationDescHandle VisualizationHandle);
 

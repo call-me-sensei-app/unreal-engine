@@ -36,6 +36,7 @@ UAndroidRuntimeSettings::UAndroidRuntimeSettings(const FObjectInitializer& Objec
 	, AudioSampleRate(44100)
 	, AudioCallbackBufferFrameSize(1024)
 	, AudioNumBuffersToEnqueue(4)
+	, bReacquireAudioFocusOnResume(false)
 	, CacheSizeKB(65536)
 	, MaxSampleRate(48000)
 	, HighSampleRate(32000)

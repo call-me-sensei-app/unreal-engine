@@ -1322,8 +1322,7 @@ void FVulkanDynamicRHI::RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICm
 
 		check(Context.IsImmediate());
 
-		extern uint32 GVulkanRHIDeletionFrameNumber;
-		++GVulkanRHIDeletionFrameNumber;
+		GVulkanRHIDeletionFrameNumber.fetch_add(1, std::memory_order_relaxed);
 
 		if (GRHISupportsRayTracing)
 		{
@@ -1339,9 +1338,19 @@ void FVulkanDynamicRHI::RHIEndFrame(const FRHIEndFrameArgs& Args)
 		GetDevice()->DeviceMemoryManager.UpdateMemoryProperties();
 	}
 
+	// Frame being closed: the highest FVulkanPayload::FrameNumber handed to RHISubmitCommandLists(), which runs on this
+	// same (submit) pipe ahead of us. The number travels with the payloads from the translate thread that recorded them,
+	// so it does not depend on the ordering between the translate pipe (where the Vulkan BeginFrame lambda bumps
+	// GVulkanRHIDeletionFrameNumber) and the submit pipe.
+	extern std::atomic<uint32> GVulkanGPUCompletedFrameNumber;
+
 	// Close the previous frame's timing and start a new one
-	auto Lambda = [this, OldTiming = MoveTemp(CurrentTimingPerQueue)]()
+	auto Lambda = [this, OldTiming = MoveTemp(CurrentTimingPerQueue), CompletedFrame = LastSubmittedFrameNumber]()
 	{
+		// Runs once every queue has passed the end-of-pipe marker submitted after this frame's payloads: the GPU is
+		// done with every payload of frame CompletedFrame. Consumed by FVulkanDescriptorSetCache::FCachedPool::CanGC().
+		GVulkanGPUCompletedFrameNumber.store(CompletedFrame, std::memory_order_release);
+
 		TArray<UE::RHI::GPUProfiler::FEventStream, TInlineAllocator<(int32)EVulkanQueueType::Count>> Streams;
 		for (auto const& Timing : OldTiming)
 		{

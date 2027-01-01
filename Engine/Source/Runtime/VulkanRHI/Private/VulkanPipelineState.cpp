@@ -19,6 +19,18 @@
 #include "GlobalRenderResources.h"  // For GBlackTexture
 
 
+// Parallel (non-immediate) translate contexts normally share the device-wide descriptor set cache, which is protected
+// by a lock. Setting this to 0 routes them to the per-context descriptor pools instead (descriptors rewritten on every
+// draw: slower, but a useful diagnostic to isolate the shared cache).
+static int32 GDSetCacheParallelContexts = 1;
+static FAutoConsoleVariableRef CVarDSetCacheParallelContexts(
+	TEXT("r.Vulkan.DSetCacheParallelContexts"),
+	GDSetCacheParallelContexts,
+	TEXT("1: parallel translate contexts use the shared (locked) descriptor set cache (default)\n")
+	TEXT("0: parallel translate contexts use per-context descriptor pools (diagnostic, slower)"),
+	ECVF_RenderThreadSafe
+);
+
 #if UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
 static TAutoConsoleVariable<int32> GAlwaysWriteDS(
 	TEXT("r.Vulkan.AlwaysWriteDS"),
@@ -545,7 +557,7 @@ bool FVulkanGraphicsPipelineDescriptorState::InternalUpdateDescriptorSets(FVulka
 		}
 	}
 
-	if (UseVulkanDescriptorCache() && !HasVolatileResources())
+	if (UseVulkanDescriptorCache() && !HasVolatileResources() && (GDSetCacheParallelContexts || Context.IsImmediate()))
 	{
 		if (bIsResourcesDirty)
 		{

@@ -43,14 +43,14 @@
 
 ### Open-World Performance, Streaming & Platform Stability (`[UE6 backport]`)
 - [x] **Android Memory-Mapped IoStore OBB Containers** — Landed on `feat/ue6-tokyo-phase1` (`AndroidPlatformFile.cpp` OBB archive-entry `mmap` + `0xD935`-aligned stored OBB packaging in `AndroidPlatform.Automation.cs` honoring `[MemoryMappedFiles] Alignment`).
-- [ ] **IoStore Background Download Handoff** — Hands pending On-Demand asset downloads to the OS background downloader when apps leave foreground.
-- [ ] **Android Multi-Threaded RHI Command Buffer Fix + Swappy Frame Pacing Fix** — Safe multi-threaded Vulkan recording and drift-free 60 FPS frame pacing.
+- [ ] **IoStore On-Demand Reliability & Background Download Handoff** — Thread-safe HTTP stats, `JournaledCache` 23-bit phrase limit, and negative `ias.HttpRetryCount` guard landed on `feat/ue6-tokyo-phase1`; OS background handoff plugin remains queued.
+- [ ] **Android Multi-Threaded Vulkan RHI Command Buffer, Audio Focus & Keyboard Fixes + Swappy Frame Pacing** — Multi-threaded Vulkan descriptor-set cache (`VulkanRHI` 10 files), `ReacquireAudioFocus` on resume, and virtual keyboard `EditText` layout fix (with UEAL hosted-mode guards) landed on `feat/ue6-tokyo-phase1`; Swappy display-timing / Choreographer drift fix queued behind active primary-branch `VulkanAndroidPlatform.cpp` build.
 - [x] **iOS Embedded & Standalone Launch Crash Fixes** — Landed on `feat/ue6-tokyo-phase1` (`IOSAppDelegate.cpp` + `IOSView.cpp` pre-init `GConfig` / orientation / background-audio / VoiceOver crash guards).
-- [ ] **Mass Crowd Performance Suite** — Dynamic ISM groups enabled by default, decoupled static-mesh visualization, shared ISKM components, zero worker-pool stalls on small CPUs, and late-loaded processors.
+- [ ] **Mass Crowd Performance & Stability Suite** — Collision-free ISM `FMeshDescBackendKey`, custom-float swap-remove stride fix, multi-instance `SubInstanceIndex`, shared ISKM component refcount retention, EQS/ZoneGraph spawn-generator failure-path & `std::nextafter` loop guards, and `MassActors` dangling `this`-capture fix landed on `feat/ue6-tokyo-phase1`; dynamic ISM groups default-on and decoupled static-mesh visualization remain queued.
 - [ ] **RigLogic 5 Facial Animation Off-Game-Thread Optimizations** — Removes facial-rig overhead from the Game Thread for expressive NPCs/companions.
 - [x] **Slate UI Global Invalidation Cost Cuts** — Landed on `feat/ue6-tokyo-phase1` (`SlateUser.cpp` hidden-cursor tooltip fast path, `SScrollBox` redundant geometry walk removal, `SlateInvalidationRoot.cpp` hidden-widget skip). *(RenderTransform fast-path + Retainer fix queued separately.)*
 - [ ] **Deeper Layer-1 Binary & RAM Diet** — UHT strips editor-only properties/functions from cooked targets, Curve Atlas strips editor gradient curves, and mesh build/PSO structs move out of runtime `Engine`.
-- [ ] **Web / Wasm Runtime UX & Prefetch Polish** — Busy-engine loading cover handling and service-worker prefetch control *(pointer-lock / browser keyboard handling already implemented in fork `WasmApplication.cpp`)*.
+- [ ] **Web / Wasm Build Scaling & Runtime UX Polish** — `wasm-opt` `BINARYEN_CORES` 32-thread cap & build-metadata cache key landed on `feat/ue6-tokyo-phase1` *(pointer-lock & URL security already present in fork `WasmApplication.cpp` / `WasmPlatformProcess.cpp`)*; busy-engine loading cover and SW prefetch control remain queued.
 
 ### Ease of Development & Modular Content Pipelines
 - [ ] `[UE6 backport]` **Per-Content-Plugin Zen Shader Libraries & DLC Shader Indexing** — Build, cook, and ship districts, modes, or mini-games modularly.

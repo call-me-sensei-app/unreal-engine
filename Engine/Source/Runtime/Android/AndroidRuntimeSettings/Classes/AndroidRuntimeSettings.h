@@ -604,6 +604,10 @@ public:
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Input, meta = (DisplayName = "Block Android system keys being sent from controllers"))
 	bool bBlockAndroidKeysOnControllers;
 
+	// Fade-in length in milliseconds of the virtual keyboard text field once the keyboard has slid into place. 0 shows the field immediately.
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Input, meta = (DisplayName = "Virtual keyboard text field fade-in (ms)", ClampMin = "0"))
+	int32 VirtualKeyboardInputFadeInMs = 100;
+
 	// Block force feedback on the device when controllers are attached.
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Input, meta = (DisplayName = "Block force feedback on the device when controllers are attached"))
 	bool bControllersBlockDeviceFeedback;
@@ -627,6 +631,10 @@ public:
 	/** The number of workers to use to compute source audio. Will only use up to the max number of sources. Will evenly divide sources to each source worker. */
 	UPROPERTY(config, EditAnywhere, Category = "Audio", meta = (ClampMin = "0", UIMin = "0", DisplayName = "Number of Source Workers"))
 	int32 AudioNumSourceWorkers;
+
+	/** Request audio focus again when the app returns to the foreground. Only has an effect while something is listening for audio focus changes. */
+	UPROPERTY(config, EditAnywhere, Category = "Audio", meta = (DisplayName = "Reacquire Audio Focus On Resume"))
+	bool bReacquireAudioFocusOnResume;
 
 	/** Which of the currently enabled spatialization plugins to use. */
 	UPROPERTY(config, EditAnywhere, Category = "Audio")

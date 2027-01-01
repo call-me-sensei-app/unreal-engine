@@ -6,6 +6,7 @@
 // would pull Linux code (UnixCommonStartup, AudioMixerSDL) into the build.
 
 using System;
+using System.Text;
 using EpicGames.Core;
 using Microsoft.Extensions.Logging;
 using UnrealBuildBase;
@@ -342,6 +343,15 @@ namespace UnrealBuildTool
 
 		/// <summary>How to get the emsdk (WASM_EMSDK_ROOT, EMSDK or AutoSDK; GettingStarted.md section 2), in UBT's SDK error</summary>
 		public override string? GetSDKInstallHint() => WasmPlatformSDK.GetInstallHint();
+
+		public override void GetExternalBuildMetadata(FileReference? ProjectFile, StringBuilder Metadata)
+		{
+			base.GetExternalBuildMetadata(ProjectFile, Metadata);
+			// A reused makefile restores the environment it was made with, so a new BINARYEN_CORES, or a new default after the
+			// host's processor count changes, must invalidate it. Read at UBT's start, before the toolchain sets its default.
+			string? BinaryenCores = UnrealBuildTool.InitialEnvironment?["BINARYEN_CORES"] as string;
+			Metadata.AppendLine($"BINARYEN_CORES: {(String.IsNullOrEmpty(BinaryenCores) ? "default " + WasmToolChain.DefaultBinaryenCores : BinaryenCores)}");
+		}
 
 		public override bool CanUseXGE() => false;
 		public override bool CanUseFASTBuild() => false;

@@ -4,6 +4,8 @@
 #pragma once
 
 #include "Async/AsyncWork.h"
+#include "Async/Mutex.h"
+#include "Async/SharedMutex.h"
 #include "VulkanConfiguration.h"
 #include "VulkanDevice.h"
 #include "VulkanMemory.h"
@@ -894,19 +896,54 @@ private:
 	uint32 PoolSizes[VK_DESCRIPTOR_TYPE_RANGE_SIZE];
 };
 
+// Device-wide cache of descriptor sets (used when UseVulkanDescriptorCache() is true, i.e. mobile feature levels).
+// It is shared by the immediate context and by the parallel translate contexts (RDG parallel execute,
+// r.RDG.ParallelMobile=1 with r.Vulkan.RHIThread=2), so every access goes through CacheLock: lookups take the lock
+// shared, publishing new sets / pool swaps / GC take it exclusive. The Vulkan calls of a miss (vkAllocateDescriptorSets
+// under the pool's AllocMutex, vkUpdateDescriptorSets on the still private set) run with no cache lock held, see
+// GetDescriptorSets(). Without the lock, concurrent TMap writes and concurrent allocations from one VkDescriptorPool
+// crash inside the driver.
 class FVulkanDescriptorSetCache : FNoncopyable
 {
 public:
 	FVulkanDescriptorSetCache(FVulkanDevice* InDevice);
 	~FVulkanDescriptorSetCache();
 
+	// Thread safe.
 	void GetDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
 		TArray<FVulkanDescriptorSetWriter>& DSWriters, VkDescriptorSet* OutSets);
+	// Thread safe (called from the RHI thread at end of frame; parallel translate tasks of the next frame may already be running).
 	void GC();
 
 private:
+	class FCachedPool;
+
+	bool FindInPools(const FVulkanDSetsKey& DSetsKey, VkDescriptorSet* OutSets);
 	void UpdateAllocRatio();
-	void AddCachedPool();
+	// Must be called with CacheLock held exclusively. Moves the spare FreePool (already reset by GC(), see below) to the
+	// front of CachedPools, or creates a new pool when FreePool is missing or badly sized. If FreePool is discarded it is
+	// returned in OutDiscardedPool so the caller can destroy it after releasing the lock. Nothing expensive happens here:
+	// the swap used to call FreePool->Reset() (vkResetDescriptorPool + freeing ~2 x TargetSetsPerPool cached keys) under
+	// the lock, which outlasted the lock spin budget and parked every waiting reader for a futex round trip (~1 ms).
+	// GC() now evicts a pool under the lock, resets it with the lock released, and only then publishes it as FreePool.
+	void AddCachedPool(TUniquePtr<FCachedPool>& OutDiscardedPool);
+	// Must be called with CacheLock held exclusively: UpdateAllocRatio() + AddCachedPool().
+	void SwapFrontPool(TUniquePtr<FCachedPool>& OutDiscardedPool);
+
+	// CacheLock helpers. A thread that cannot take the lock at once keeps retrying for up to r.Vulkan.DSetCacheLockSpinUs
+	// (CPU yield hint between attempts, no syscall) before it falls back to the parking path of UE::FSharedMutex. Without
+	// the spin a reader that arrives while a writer is queued parks immediately and pays the futex wake-up latency (~1 ms
+	// on Android) for a critical section of a few microseconds, and the writer does the same once readers hold the lock.
+	// The spin keeps the writer preference of FSharedMutex (TryLockShared keeps failing while a writer is queued) and is
+	// bounded, so a holder that was preempted costs a waiter at most the budget before it sleeps as before.
+	// The uncontended path is the same single CAS as UE::TSharedLock / UE::TUniqueLock. FSharedScope / FExclusiveScope are
+	// the RAII wrappers (defined in VulkanPendingState.cpp).
+	struct FSharedScope;
+	struct FExclusiveScope;
+	void AcquireShared();
+	void ReleaseShared() { CacheLock.UnlockShared(); }
+	void AcquireExclusive();
+	void ReleaseExclusive();
 
 private:
 	struct FSetsEntry
@@ -930,22 +967,58 @@ private:
 		float CalcAllocRatio() const;
 
 		bool FindDescriptorSets(const FVulkanDSetsKey& DSetsKey, VkDescriptorSet* OutSets);
-		bool CreateDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
-			TArray<FVulkanDescriptorSetWriter>& DSWriters, VkDescriptorSet* OutSets);
+
+		// A miss in flight on one thread: the handles found in SetCache when the miss was planned plus the sets this thread
+		// allocated and wrote with no CacheLock held. Private to the thread until CommitDescriptorSets() publishes it.
+		struct FPendingSets
+		{
+			TStaticArray<VkDescriptorSet, ShaderStage::MaxNumStages> Sets;
+			int32 NumSets = 0;
+			uint32 NeedAllocMask = 0;	// set indices that were not in SetCache when planned
+			uint32 AllocatedMask = 0;	// of those, the ones this thread has allocated (not yet published)
+			int32 NumAllocated() const { return (int32)FMath::CountBits(AllocatedMask); }
+		};
+
+		// CacheLock shared (or exclusive). Reads SetCache only and stamps RecentFrame, which keeps this pool out of GC()
+		// while the caller works on it without the lock (see FVulkanDescriptorSetCache::GetDescriptorSets()).
+		void PlanDescriptorSets(TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& OutPending);
+		// No CacheLock. vkAllocateDescriptorSets under AllocMutex (the VkDescriptorPool is externally synchronized),
+		// vkUpdateDescriptorSets with no lock (the set is private to this thread until committed). Returns false when
+		// the pool is exhausted (VK_ERROR_OUT_OF_POOL_MEMORY); the sets already allocated stay orphaned until Reset().
+		bool AllocateAndWriteDescriptorSets(const FVulkanDescriptorSetsLayout& SetsLayout,
+			TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& Pending);
+		// CacheLock exclusive, map inserts only. A set published meanwhile by another thread wins and ours stays orphaned in
+		// the pool until its next reset. Returns false when SetCapacity would be exceeded: the caller swaps pools and starts over.
+		bool CommitDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
+			TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& Pending, VkDescriptorSet* OutSets);
 
 		void CalcPoolSizesRatio(float PoolSizesRatio[VK_DESCRIPTOR_TYPE_RANGE_SIZE]);
 
+		uint32 GetRecentFrame() const { return RecentFrame.load(std::memory_order_relaxed); }
+		int32 GetNumCachedSets() const { return SetCache.Num(); }
+		uint32 GetSetCapacity() const { return SetCapacity; }
+
 	private:
+		// Stamps the pool with GVulkanRHIDeletionFrameNumber. Monotonic (never moves RecentFrame backwards): several cache
+		// hits run concurrently under the shared lock, and one of them may read the counter before the immediate context
+		// advanced it and store after another hit stored the newer frame. A plain store would then replace the newer
+		// frame with the older one and CanGC() could reclaim a pool whose sets are still referenced by pending GPU work.
+		void MarkUsedThisFrame();
+
 		static const float MinAllocRatio;
 		static const float MaxAllocRatio;
 
 	private:
 		const uint32 SetCapacity;
 		FVulkanGenericDescriptorPool Pool;
+		// Serializes vkAllocateDescriptorSets on Pool between threads that allocate with CacheLock released (one allocation
+		// per hold). vkUpdateDescriptorSets and vkResetDescriptorPool need no extra synchronization: the set written is
+		// still private to its thread, and Reset() only runs on a pool nobody can be allocating from (see GC()).
+		UE::FMutex AllocMutex;
 		TMap<FVulkanDSetsKey, FSetsEntry> SetsCache;
 		TMap<FVulkanDSetKey, VkDescriptorSet> SetCache;
-		uint32 RecentFrame;
-	
+		std::atomic<uint32> RecentFrame;	// last frame the pool was used; written by MarkUsedThisFrame (shared or exclusive lock), read by CanGC (exclusive lock)
+
 	public:
 		uint32 PoolSizesStatistic[VK_DESCRIPTOR_TYPE_RANGE_SIZE];
 	};
@@ -955,4 +1028,8 @@ private:
 	TArray<TUniquePtr<FCachedPool>> CachedPools;
 	TUniquePtr<FCachedPool> FreePool;
 	float PoolAllocRatio;
+	// UE::FSharedMutex rather than FRWLock: on Android FRWLock is a pthread rwlock (libc call on every acquire, syscall
+	// when contended), while FSharedMutex is a 4-byte atomic with a user-space fast path. The cache is read-mostly
+	// (~90% of lookups are hits taken under the shared lock), no recursion or lock upgrade is needed.
+	UE::FSharedMutex CacheLock;
 };

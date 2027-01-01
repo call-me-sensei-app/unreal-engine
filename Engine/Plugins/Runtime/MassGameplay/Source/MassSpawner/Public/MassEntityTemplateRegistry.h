@@ -306,6 +306,7 @@ struct FMassEntityTemplateBuildContext
 	// Template access
 	//----------------------------------------------------------------------//
 	FMassEntityTemplateID GetTemplateID() const { return TemplateID; }
+	/** @see FMassEntityTemplateData::GetMutableObjectFragmentInitializers for what an initializer may capture. */
 	TArray<FMassEntityTemplateData::FObjectFragmentInitializerFunction>& GetMutableObjectFragmentInitializers() { return TemplateData.GetMutableObjectFragmentInitializers(); }
 
 	//----------------------------------------------------------------------//

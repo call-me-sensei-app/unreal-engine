@@ -31,10 +31,10 @@ protected:
 	FZoneGraphTagFilter TagFilter;
 
 	/** Minimum gap for spawning entities on a given lanes */
-	UPROPERTY(EditAnywhere, Category = "ZoneGraph Generator Config")
+	UPROPERTY(EditAnywhere, Category = "ZoneGraph Generator Config", meta = (ClampMin = 0.0f, UIMin = 0.0f))
 	float MinGap = 100;
 
 	/** Maximum gap for spawning entities on a given lanes */
-	UPROPERTY(EditAnywhere, Category = "ZoneGraph Generator Config")
+	UPROPERTY(EditAnywhere, Category = "ZoneGraph Generator Config", meta = (ClampMin = 0.0f, UIMin = 0.0f))
 	float MaxGap = 300;
 };

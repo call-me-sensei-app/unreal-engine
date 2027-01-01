@@ -513,22 +513,22 @@ FCounterAtomicFloat		GCacheWriteRate(TEXT("Iax/DiskWriteMegabytesPerSecond"), Tr
 double					GAnalyticsStartTiming = 0.0;
 // http stats
 int64					GAppResumeCount = 0;
-FCounterInt				GHttpConnectCount(TEXT("Ias/HttpConnectCount"), TraceCounterDisplayHint_None);
+FCounterAtomicInt		GHttpConnectCount(TEXT("Ias/HttpConnectCount"), TraceCounterDisplayHint_None);
 FCounterInt				GHttpDisconnectCount(TEXT("Ias/HttpDisconnectCount"), TraceCounterDisplayHint_None);
-UE_IAX_COUNTER(HttpGetCount, FCounterInt);
-UE_IAX_COUNTER(HttpErrorCount, FCounterInt);
+UE_IAX_COUNTER(HttpGetCount, FCounterAtomicInt);
+UE_IAX_COUNTER(HttpErrorCount, FCounterAtomicInt);
 UE_IAX_COUNTER(HttpDecodeErrorCount, FCounterAtomicInt);
-UE_IAX_COUNTER(HttpRetryCount, FCounterInt);
-UE_IAX_COUNTER(HttpCancelCount, FCounterInt);
+UE_IAX_COUNTER(HttpRetryCount, FCounterAtomicInt);
+UE_IAX_COUNTER(HttpCancelCount, FCounterAtomicInt);
 UE_IAX_COUNTER(HttpPendingCount, FCounterAtomicInt);
 UE_IAX_MEMORY_COUNTER(HttpPendingBytes, FCounterAtomicInt);
 UE_IAX_COUNTER(HttpInflightCount, FCounterInt);
-UE_IAX_MEMORY_COUNTER(HttpDownloadedBytes, FCounterInt);
+UE_IAX_MEMORY_COUNTER(HttpDownloadedBytes, FCounterAtomicInt);
 UE_IAX_COUNTER(HttpDurationMs, FCounterInt);
 UE_IAX_COUNTER(HttpBandwidthMbps, FCounterFloat);
-double GHttpDurationMsAvg[(uint8)EHttpRequestType::NUM_SOURCES] = { 0.0 };
-int32 GHttpDurationMsMax[(uint8)EHttpRequestType::NUM_SOURCES] = { 0 };
-int64 GHttpDurationMsSum[(uint8)EHttpRequestType::NUM_SOURCES] = { 0 };
+std::atomic<double> GHttpDurationMsAvg[(uint8)EHttpRequestType::NUM_SOURCES] = {};
+std::atomic<int32> GHttpDurationMsMax[(uint8)EHttpRequestType::NUM_SOURCES] = {};
+std::atomic<int64> GHttpDurationMsSum[(uint8)EHttpRequestType::NUM_SOURCES] = {};
 std::atomic<uint32> GHttpNumPausedRequests[(uint8)EHttpRequestType::NUM_SOURCES] = {};
 std::atomic<uint32> GHttpNumConcurrentRequests = 0;
 
@@ -572,9 +572,9 @@ struct FHttpRecentHistoryStatistics
 FHttpRecentHistoryStatistics GHttpHistory[(uint8)EHttpRequestType::NUM_SOURCES];
 
 // Experimental Http Stats
-static uint32			GHttpCdnCacheHit = 0;
-static uint32			GHttpCdnCacheMiss = 0;
-static uint32			GHttpCdnCacheUnknown = 0;
+static std::atomic<uint32>	GHttpCdnCacheHit = 0;
+static std::atomic<uint32>	GHttpCdnCacheMiss = 0;
+static std::atomic<uint32>	GHttpCdnCacheUnknown = 0;
 
 ////////////////////////////////////////////////////////////////////////////////
 // CSV STATS
@@ -983,8 +983,8 @@ void FOnDemandIoBackendStats::PrintPeriodicLogging()
 					(int32)GHttpCancelCount[(uint8)Type].Get(),
 					(int32)GHttpErrorCount[(uint8)Type].Get(),
 					(int32)GHttpPendingCount[(uint8)Type].Get(),
-					(int32)GHttpDurationMsAvg[(uint8)Type],
-					GHttpDurationMsMax[(uint8)Type]);
+					(int32)GHttpDurationMsAvg[(uint8)Type].load(std::memory_order_relaxed),
+					GHttpDurationMsMax[(uint8)Type].load(std::memory_order_relaxed));
 			};
 
 		HttpLog(TEXT("Streaming"), EHttpRequestType::Streaming);
@@ -1023,16 +1023,16 @@ void FOnDemandIoBackendStats::ResetOnScreenStatistics()
 #if UE_ENABLE_ONSCREEN_STATISTICS
 
 #define UE_IAX_RESET_COUNTER(Counter) {for(auto& Value:Counter){Value.Set(0);}}	
-#define UE_IAX_RESET_VALUE(Counter) {for(auto& Value:Counter){Value = 0;}}
+#define UE_IAX_RESET_VALUE(Counter) {for(auto& Value:Counter){Value.store(0, std::memory_order_relaxed);}}
 
 	UE_IAX_RESET_COUNTER(GHttpDownloadedBytes);
 	UE_IAX_RESET_COUNTER(GHttpGetCount);
 	UE_IAX_RESET_VALUE(GHttpDurationMsAvg);
 	UE_IAX_RESET_COUNTER(GHttpRetryCount);
 
-	GHttpCdnCacheHit = 0;
-	GHttpCdnCacheMiss = 0;
-	GHttpCdnCacheUnknown = 0;
+	GHttpCdnCacheHit.store(0, std::memory_order_relaxed);
+	GHttpCdnCacheMiss.store(0, std::memory_order_relaxed);
+	GHttpCdnCacheUnknown.store(0, std::memory_order_relaxed);
 
 	GCacheRejectBytes.Set(0);
 	GCacheReadBytes.Set(0);
@@ -1188,16 +1188,21 @@ bool GatherIaxOnScreenStatLines(TArray<FIaxStatLine>& OutLines)
 	{
 		TStringBuilder<256> Builder;
 		Builder << TEXT("IAX CDN: Hit/Miss/??: ");
-		Builder << GHttpCdnCacheHit;
-		Builder << TEXT("/") << GHttpCdnCacheMiss;
-		Builder << TEXT("/") << GHttpCdnCacheUnknown;
 
-		if (uint32 Total = GHttpCdnCacheHit + GHttpCdnCacheMiss + GHttpCdnCacheUnknown; Total)
+		const uint32 CdnCacheHit = GHttpCdnCacheHit.load(std::memory_order_relaxed);
+		const uint32 CdnCacheMiss = GHttpCdnCacheMiss.load(std::memory_order_relaxed);
+		const uint32 CdnCacheUnknown = GHttpCdnCacheUnknown.load(std::memory_order_relaxed);
+
+		Builder << CdnCacheHit;
+		Builder << TEXT("/") << CdnCacheMiss;
+		Builder << TEXT("/") << CdnCacheUnknown;
+
+		if (uint32 Total = CdnCacheHit + CdnCacheMiss + CdnCacheUnknown; Total)
 		{
 			auto AsPercent = [Total](uint32 Value) { return (Value * 100 + (Total >> 1)) / Total; };
-			Builder << TEXT(" - ") << AsPercent(GHttpCdnCacheHit);
-			Builder << TEXT("%/") << AsPercent(GHttpCdnCacheMiss);
-			Builder << TEXT("%/") << AsPercent(GHttpCdnCacheUnknown);
+			Builder << TEXT(" - ") << AsPercent(CdnCacheHit);
+			Builder << TEXT("%/") << AsPercent(CdnCacheMiss);
+			Builder << TEXT("%/") << AsPercent(CdnCacheUnknown);
 			Builder << TEXT("%");
 		}
 
@@ -1215,7 +1220,7 @@ bool GatherIaxOnScreenStatLines(TArray<FIaxStatLine>& OutLines)
 					Title,
 					*FText::AsMemory(GHttpDownloadedBytes[(uint8)Type].Get()).ToString(),
 					GHttpGetCount[(uint8)Type].Get(),
-					(int32)GHttpDurationMsAvg[(uint8)Type],
+					(int32)GHttpDurationMsAvg[(uint8)Type].load(std::memory_order_relaxed),
 					GHttpRetryCount[(uint8)Type].Get(),
 					GHttpPendingCount[(uint8)Type].Get()
 				);
@@ -1346,8 +1351,10 @@ void FOnDemandIoBackendStats::ReportEndPointAnalytics(TArray<FAnalyticsEventAttr
 			const int64 ByteCount = GDeltaTracking.Get(UE_PREFIX(TEXT("HttpDownloadedBytes")), GHttpDownloadedBytes[(uint8)Type].Get());
 			const int64 GetCount = GDeltaTracking.Get(UE_PREFIX(TEXT("HttpGetCount")), GHttpGetCount[(uint8)Type].Get());
 
-			const double DataRateBPS = GHttpDurationMsSum[(uint8)Type] > 0 ? static_cast<double>(ByteCount) / (static_cast<double>(GHttpDurationMsSum[(uint8)Type]) / 1000.0) : 0.0;
-			const double DurationMean = GetCount ? static_cast<double>(GHttpDurationMsSum[(uint8)Type]) / static_cast<double>(GetCount) : 0.0;
+			// Only analytics uses the sum, so read and reset it in one step to keep durations that complete during the report
+			const int64 DurationMsSum = GHttpDurationMsSum[(uint8)Type].exchange(0, std::memory_order_relaxed);
+			const double DataRateBPS = DurationMsSum > 0 ? static_cast<double>(ByteCount) / (static_cast<double>(DurationMsSum) / 1000.0) : 0.0;
+			const double DurationMean = GetCount ? static_cast<double>(DurationMsSum) / static_cast<double>(GetCount) : 0.0;
 
 			AppendAnalyticsEventAttributeArray(OutAnalyticsArray
 				, UE_TRACK_DELTA(UE_PREFIX("HttpErrorCount"), GHttpErrorCount[(uint8)Type].Get())
@@ -1356,12 +1363,9 @@ void FOnDemandIoBackendStats::ReportEndPointAnalytics(TArray<FAnalyticsEventAttr
 				, *UE_PREFIX(TEXT("HttpGetCount")), GetCount
 				, *UE_PREFIX(TEXT("HttpDownloadedBytes")), ByteCount
 				, *UE_PREFIX(TEXT("HttpDurationMean")), DurationMean
-				, *UE_PREFIX(TEXT("HttpDurationSum")), GHttpDurationMsSum[(uint8)Type]
+				, *UE_PREFIX(TEXT("HttpDurationSum")), DurationMsSum
 				, *UE_PREFIX(TEXT("HttpDataRateMean")), DataRateBPS
 			);
-
-			// These values we can just reset as they are only being used with analytics
-			GHttpDurationMsSum[(uint8)Type] = 0;
 #undef UE_TRACK_DELTA
 #undef UE_PREFIX
 		};
@@ -1540,6 +1544,10 @@ private:
 			{
 				return Counter;
 			}
+			else if constexpr (std::is_same_v<CounterType, std::atomic<int64>>)
+			{
+				return Counter.load(std::memory_order_relaxed);
+			}
 			else
 			{
 				return Counter.Get();
@@ -1553,12 +1561,12 @@ private:
 	/** Http Stats */
 	struct FHttpStats
 	{
-		TTrackedValue<FCounterInt, GHttpErrorCount[0]>				ErrorCount;
+		TTrackedValue<FCounterAtomicInt, GHttpErrorCount[0]>		ErrorCount;
 		TTrackedValue<FCounterAtomicInt, GHttpDecodeErrorCount[0]>	DecodeErrorCount;
-		TTrackedValue<FCounterInt, GHttpRetryCount[0]>				RetryCount;
-		TTrackedValue<FCounterInt, GHttpGetCount[0]>				GetCount;
-		TTrackedValue<FCounterInt, GHttpDownloadedBytes[0]>			DownloadedBytes;
-		TTrackedValue<int64, GHttpDurationMsSum[0]>					TotalDuration;
+		TTrackedValue<FCounterAtomicInt, GHttpRetryCount[0]>		RetryCount;
+		TTrackedValue<FCounterAtomicInt, GHttpGetCount[0]>			GetCount;
+		TTrackedValue<FCounterAtomicInt, GHttpDownloadedBytes[0]>	DownloadedBytes;
+		TTrackedValue<std::atomic<int64>, GHttpDurationMsSum[0]>	TotalDuration;
 		
 	} Http;
 
@@ -1745,21 +1753,29 @@ void FOnDemandIoBackendStats::OnHttpCompleted(
 
 		GHttpGetCount[Index].Increment();
 		GHttpDownloadedBytes[Index].Add(SizeBytes);
-		GHttpDurationMsSum[Index] += DurationMs;
+		GHttpDurationMsSum[Index].fetch_add(DurationMs, std::memory_order_relaxed);
 		GHttpDurationMs[Index].Set(DurationMs);
 
 		GHttpHistory[Index].OnGet(SizeBytes, DurationMs);
 
 		GHttpBandwidthMbps[Index].Set(GHttpHistory[Index].GetBandwidthMbps());
-		GHttpDurationMsAvg[Index] = GHttpHistory[Index].GetAverage();
+		GHttpDurationMsAvg[Index].store(GHttpHistory[Index].GetAverage(), std::memory_order_relaxed);
 
-		GHttpDurationMsMax[Index] = FMath::Max(GHttpDurationMsMax[Index], (int32)DurationMs);
+		// Only this thread writes the max, so a load and a store do not lose updates
+		const int32 DurationMsMax = FMath::Max(GHttpDurationMsMax[Index].load(std::memory_order_relaxed), (int32)DurationMs);
+		GHttpDurationMsMax[Index].store(DurationMsMax, std::memory_order_relaxed);
 
 		switch (CDNCacheStatus)
 		{
-		case -1:	GHttpCdnCacheUnknown += 1;	break;	
-		case 0:		GHttpCdnCacheMiss += 1;		break;
-		default:	GHttpCdnCacheHit += 1;		break;
+		case -1:
+			GHttpCdnCacheUnknown.fetch_add(1, std::memory_order_relaxed);
+			break;
+		case 0:
+			GHttpCdnCacheMiss.fetch_add(1, std::memory_order_relaxed);
+			break;
+		default:
+			GHttpCdnCacheHit.fetch_add(1, std::memory_order_relaxed);
+			break;
 		}
 	}
 	else if (bCanceled)

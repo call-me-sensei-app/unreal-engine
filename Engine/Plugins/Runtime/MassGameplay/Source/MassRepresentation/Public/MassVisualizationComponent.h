@@ -6,13 +6,17 @@
 #include "MassRepresentationTypes.h"
 #include "MassSkinnedMeshRepresentationTypes.h"
 #include "Components/ActorComponent.h"
+#include "Containers/ArrayView.h"
 #include "Misc/MTAccessDetector.h"
+#include "UObject/ObjectKey.h"
 #if UE_ENABLE_INCLUDE_ORDER_DEPRECATED_IN_5_6
 #include "MassCommonTypes.h"
 #endif // UE_ENABLE_INCLUDE_ORDER_DEPRECATED_IN_5_6
 #include "MassVisualizationComponent.generated.h"
 
 class UInstancedStaticMeshComponent;
+class UMaterialInterface;
+class UStaticMesh;
 
 /** 
  * This component handles all the static mesh instances for a MassRepresentationProcessor and is an actor component off a MassVisualizer actor.
@@ -120,14 +124,61 @@ protected:
 
 	FMassISMCSharedDataMap ISMCSharedData;
 
-	/** 
-	 * Mapping FMassStaticMeshInstanceVisualizationMeshDesc hash to FMassISMCSharedData entries for all FMassStaticMeshInstanceVisualizationMeshDesc
-	 * that didn't come with ISMC explicitly provided. Used only for initialization.
-	 * Note that FMassStaticMeshInstanceVisualizationMeshDesc that were added with ISMComponents provided directly
-	 * (via AddVisualDescWithISMComponents call) will never make it to this map.
+private:
+	/**
+	 * Collision-free key for MeshDescToISMCMap matching all backend-relevant mesh fields
+	 * while ignoring LOD ranges so meshes share renderers across LODs.
 	 */
-	TMap<uint32, FISMCSharedDataKey> MeshDescToISMCMap;
+	struct FMeshDescBackendKey
+	{
+		TObjectKey<UStaticMesh> Mesh;
+		TArray<TObjectKey<UMaterialInterface>> MaterialOverrides;
+		TObjectKey<UClass> ISMComponentClass;
+		FTransform LocalTransform = FTransform::Identity;
+		TEnumAsByte<EComponentMobility::Type> Mobility = EComponentMobility::Movable;
+		bool bCastShadows = false;
+		bool bRequiresExternalInstanceIDTracking = false;
 
+		FMeshDescBackendKey() = default;
+		explicit FMeshDescBackendKey(const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc);
+
+		bool operator==(const FMeshDescBackendKey& Other) const
+		{
+			return Mesh == Other.Mesh
+				&& MaterialOverrides == Other.MaterialOverrides
+				&& ISMComponentClass == Other.ISMComponentClass
+				&& bCastShadows == Other.bCastShadows
+				&& bRequiresExternalInstanceIDTracking == Other.bRequiresExternalInstanceIDTracking
+				&& Mobility == Other.Mobility
+				&& LocalTransform.GetTranslation() == Other.LocalTransform.GetTranslation()
+				&& LocalTransform.GetScale3D() == Other.LocalTransform.GetScale3D()
+				&& LocalTransform.GetRotation() == Other.LocalTransform.GetRotation();
+		}
+
+		friend uint32 GetTypeHash(const FMeshDescBackendKey& Key)
+		{
+			uint32 Hash = GetTypeHash(Key.Mesh);
+			Hash = HashCombine(GetTypeHash(Key.bCastShadows), Hash);
+			Hash = HashCombine(GetTypeHash(Key.bRequiresExternalInstanceIDTracking), Hash);
+			Hash = HashCombine(GetTypeHash(Key.Mobility.GetValue()), Hash);
+			Hash = HashCombine(GetTypeHash(Key.LocalTransform), Hash);
+			Hash = HashCombine(GetTypeHash(Key.ISMComponentClass), Hash);
+			for (const TObjectKey<UMaterialInterface>& MaterialOverride : Key.MaterialOverrides)
+			{
+				Hash = HashCombine(GetTypeHash(MaterialOverride), Hash);
+			}
+			return Hash;
+		}
+	};
+
+	/**
+	 * Mapping FMeshDescBackendKey to FMassISMCSharedData entries for all FMassStaticMeshInstanceVisualizationMeshDesc
+	 * that did not come with an external ISMC explicitly provided. Used only for initialization.
+	 * Note that FMassStaticMeshInstanceVisualizationMeshDesc added via AddVisualDescWithISMComponents never enter this map.
+	 */
+	TMap<FMeshDescBackendKey, FISMCSharedDataKey> MeshDescToISMCMap;
+
+protected:
 	/** Indices to InstancedStaticMeshInfos that need their SMComponent constructed */
 	TArray<FStaticMeshInstanceVisualizationDescHandle> InstancedSMComponentsRequiringConstructing;
 
@@ -163,8 +214,9 @@ public:
 	MASSREPRESENTATION_API const FMassInstancedSkinnedMeshComponentSharedData* GetSharedDataForInstancedSkinnedMeshComponent(const UInstancedSkinnedMeshComponent* InstancedSkinnedMeshComponent) const;
 
 	/**
-	 * Removes all data associated with a given VisualizationIndex. Note that this is safe to do only if there are no
-	 * entities relying on this index. No entity data patching will take place.
+	 * Removes the bookkeeping associated with a given VisualizationHandle. Safe only when no entities rely on this handle,
+	 * since no entity data patching will take place. A component's shared data and map entry stay while another desc
+	 * references it, and components themselves stay registered.
 	 */
 	MASSREPRESENTATION_API void RemoveSkinnedMeshInstanceVisualDesc(const FSkinnedMeshInstanceVisualizationDescHandle VisualizationHandle);
 
@@ -213,7 +265,7 @@ protected:
 	/** Indices to InstancedSkinnedMeshInfos that have been released and can be reused */
 	TArray<FSkinnedMeshInstanceVisualizationDescHandle> InstancedSkinnedMeshInfosFreeIndices;
 
-	/** Mapping from InstancedSkinnedMeshComponent (indicated by FInstancedSkinnedMeshComponentSharedDataKey) to corresponding SkinnedMeshInstanceVisualizationDescHandle */
+	/** Maps each tracked component to the desc that created it. Other descs can share it, so the handle may be stale or reused while kept alive. */
 	TMap<FInstancedSkinnedMeshComponentSharedDataKey, FSkinnedMeshInstanceVisualizationDescHandle> InstancedSkinnedMeshComponentMap;
 
 	FMassInstancedSkinnedMeshComponentSharedDataMap InstancedSkinnedMeshComponentSharedData;

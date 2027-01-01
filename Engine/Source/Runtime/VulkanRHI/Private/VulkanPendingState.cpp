@@ -11,14 +11,25 @@
 #include "VulkanPendingState.h"
 #include "VulkanPipeline.h"
 #include "VulkanContext.h"
+#include "Async/SharedLock.h"
+#include "Async/UniqueLock.h"
 
 static int32 GVulkanNumFramesToWaitForDescriptorDelete = 2;
 static FAutoConsoleVariableRef CVarVulkanNumFramesToWaitForDescriptorDelete(
 	TEXT("r.Vulkan.NumFramesToWaitForDescriptorDelete"),
 	GVulkanNumFramesToWaitForDescriptorDelete,
-	TEXT("The number of frames to wait before deleting unused descriptors. (default:2)\n"),
+	TEXT("GPU-completed frames to wait after the last frame that used a descriptor pool before its sets are recycled. Values below 1 are treated as 1. (default:2)\n"),
 	ECVF_ReadOnly
 );
+
+// Frame counters used to decide when a descriptor pool can be reclaimed.
+// GVulkanRHIDeletionFrameNumber is bumped by the immediate context in the Vulkan BeginFrame lambda (VulkanRHI.cpp); the
+// translate tasks of frame N read N (a parallel translate that starts before the immediate context ran that lambda can
+// still read N-1, which is why CanGC() always keeps one frame of slack). GVulkanGPUCompletedFrameNumber is written by the
+// end-of-pipe task enqueued from FVulkanDynamicRHI::RHIEndFrame() once the GPU has executed every payload of that frame
+// on every queue; the frame number travels with the payloads (FVulkanPayload::FrameNumber), not through this global.
+// GFrameNumberRenderThread is deliberately not used here: it only tells how far the render thread got, not the GPU.
+std::atomic<uint32> GVulkanGPUCompletedFrameNumber{ 0 };
 
 int32 GVulkanPSOFreeAfterUnusedFrames = 0;
 static FAutoConsoleVariableRef GVulkanPSOFreeAfterUnusedFramesCVar(
@@ -1018,7 +1029,44 @@ FAutoConsoleVariableRef CVarDSetCacheMaxPoolLookups(
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 );
 
-const float DefaultPoolSizes[VK_DESCRIPTOR_TYPE_RANGE_SIZE] = 
+// How long a thread keeps retrying CacheLock before it parks, see FVulkanDescriptorSetCache::AcquireShared().
+static int32 GDSetCacheLockSpinUs = 100;
+static FAutoConsoleVariableRef CVarDSetCacheLockSpinUs(
+	TEXT("r.Vulkan.DSetCacheLockSpinUs"),
+	GDSetCacheLockSpinUs,
+	TEXT("Microseconds a thread keeps retrying the descriptor set cache lock (CPU yield hint between attempts) before it parks in\n")
+	TEXT("UE::FSharedMutex. A reader that parks behind a queued writer pays the futex wake-up latency (~1 ms on Android) for a\n")
+	TEXT("critical section of a few microseconds. 0 = park immediately (previous behaviour)."),
+	ECVF_RenderThreadSafe
+);
+
+// Cycle count at which a spin that starts at StartCycles has to give up, 0 when spinning is disabled.
+static FORCEINLINE uint64 DSetCacheSpinDeadline(uint64 StartCycles)
+{
+	return (GDSetCacheLockSpinUs > 0) ? (StartCycles + (uint64)((double)GDSetCacheLockSpinUs * 1e-6 / FPlatformTime::GetSecondsPerCycle64())) : 0;
+}
+
+// Retries TryLockFn until it succeeds (true) or the deadline passes (false). The caller has already tried once.
+template <typename TryLockFn>
+static FORCEINLINE bool DSetCacheSpinLock(uint64 Deadline, TryLockFn&& TryLockFunc)
+{
+	while (Deadline != 0)
+	{
+		FPlatformProcess::Yield();	// CPU pause / isb hint, not a thread yield: the holder runs on another core for a few microseconds
+		if (TryLockFunc())
+		{
+			return true;
+		}
+		if (FPlatformTime::Cycles64() >= Deadline)
+		{
+			break;
+		}
+	}
+	return false;
+}
+
+
+const float DefaultPoolSizes[VK_DESCRIPTOR_TYPE_RANGE_SIZE] =
 {
 	2,		// VK_DESCRIPTOR_TYPE_SAMPLER
 	2,		// VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
@@ -1097,6 +1145,20 @@ bool FVulkanGenericDescriptorPool::AllocateDescriptorSet(VkDescriptorSetLayout L
 	return (VK_SUCCESS == VulkanRHI::vkAllocateDescriptorSets(Device->GetHandle(), &DescriptorSetAllocateInfo, &OutSet));
 }
 
+struct FVulkanDescriptorSetCache::FSharedScope
+{
+	FSharedScope(FVulkanDescriptorSetCache& InCache) : Cache(InCache) { Cache.AcquireShared(); }
+	~FSharedScope() { Cache.ReleaseShared(); }
+	FVulkanDescriptorSetCache& Cache;
+};
+
+struct FVulkanDescriptorSetCache::FExclusiveScope
+{
+	FExclusiveScope(FVulkanDescriptorSetCache& InCache) : Cache(InCache) { Cache.AcquireExclusive(); }
+	~FExclusiveScope() { Cache.ReleaseExclusive(); }
+	FVulkanDescriptorSetCache& Cache;
+};
+
 FVulkanDescriptorSetCache::FVulkanDescriptorSetCache(FVulkanDevice* InDevice)
 	: Device(InDevice)
 	, PoolAllocRatio(0.0f)
@@ -1109,13 +1171,49 @@ FVulkanDescriptorSetCache::~FVulkanDescriptorSetCache()
 {
 }
 
+void FVulkanDescriptorSetCache::AcquireShared()
+{
+	if (LIKELY(CacheLock.TryLockShared()))
+	{
+		return;
+	}
+	const uint64 Start = FPlatformTime::Cycles64();
+	// TryLockShared keeps failing while a writer is queued (writer preference kept), but a spinning reader is running the
+	// moment the writer releases instead of waiting for a futex wake.
+	const bool bParked = !DSetCacheSpinLock(DSetCacheSpinDeadline(Start), [this]() { return CacheLock.TryLockShared(); });
+	if (bParked)
+	{
+		CacheLock.LockShared();
+	}
+}
+
+void FVulkanDescriptorSetCache::AcquireExclusive()
+{
+	if (!CacheLock.TryLock())
+	{
+		const uint64 Start = FPlatformTime::Cycles64();
+		// A spinning writer does not raise MayHaveWaitingLockFlag, so readers keep flowing during the spin; a read holds
+		// the lock for about a microsecond, and once the budget is spent Lock() queues the writer with the usual preference.
+		const bool bParked = !DSetCacheSpinLock(DSetCacheSpinDeadline(Start), [this]() { return CacheLock.TryLock(); });
+		if (bParked)
+		{
+			CacheLock.Lock();
+		}
+	}
+}
+
+void FVulkanDescriptorSetCache::ReleaseExclusive()
+{
+	CacheLock.Unlock();
+}
+
 void FVulkanDescriptorSetCache::UpdateAllocRatio()
 {
 	const float FilterParam = ((PoolAllocRatio > 0.0f) ? 2.0f : 0.0f);
 	PoolAllocRatio = (PoolAllocRatio * FilterParam + CachedPools[0]->CalcAllocRatio()) / (FilterParam + 1.0f);
 }
 
-void FVulkanDescriptorSetCache::AddCachedPool()
+void FVulkanDescriptorSetCache::AddCachedPool(TUniquePtr<FCachedPool>& OutDiscardedPool)
 {
 	check(PoolAllocRatio > 0.0f);
 	const uint32 MaxDescriptorSets = FMath::RoundFromZero(GDSetCacheTargetSetsPerPool / PoolAllocRatio);
@@ -1126,14 +1224,16 @@ void FVulkanDescriptorSetCache::AddCachedPool()
 		const float Error = ((static_cast<float>(FreePool->GetMaxDescriptorSets()) - static_cast<float>(MaxDescriptorSets)) / static_cast<float>(MaxDescriptorSets));
 		if ((Error >= MinErrorTolerance) && (Error <= MaxErrorTolerance))
 		{
-			FreePool->Reset();
+			// FreePool was reset by GC() with the lock released; only the pointer moves here.
 			CachedPools.EmplaceAt(0, MoveTemp(FreePool));
 			return;
 		}
 
 		// Don't write 'error' as it confuses reporting; it's a perf warning more than an actual error
-		UE_LOGF(LogVulkanRHI, Display, "FVulkanDescriptorSetCache::AddCachedPool() MaxDescriptorSets Delta/Err: %f. Tolerance: [%f..%f].",	Error, MinErrorTolerance, MaxErrorTolerance);
-		FreePool.Reset();
+		UE_LOGF(LogVulkanRHI, Display, "FVulkanDescriptorSetCache::AddCachedPool() MaxDescriptorSets Delta/Err: %f. Tolerance: [%f..%f].", Error, MinErrorTolerance, MaxErrorTolerance);
+		// Hand the pool to the caller instead of destroying it here: we run under the exclusive CacheLock and the
+		// destruction (vkDestroyDescriptorPool + freeing the set caches) does not need it.
+		OutDiscardedPool = MoveTemp(FreePool);
 	}
 	
 	// use current pool sizes statistic for a new pool
@@ -1143,41 +1243,132 @@ void FVulkanDescriptorSetCache::AddCachedPool()
 	CachedPools.EmplaceAt(0, MakeUnique<FCachedPool>(Device, MaxDescriptorSets, PoolSizesRatio));
 }
 
-void FVulkanDescriptorSetCache::GetDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
-	TArray<FVulkanDescriptorSetWriter>& DSWriters, VkDescriptorSet* OutSets)
+bool FVulkanDescriptorSetCache::FindInPools(const FVulkanDSetsKey& DSetsKey, VkDescriptorSet* OutSets)
 {
-	check(CachedPools.Num() > 0);
-
 	for (int32 Index = 0; (Index < GDSetCacheMaxPoolLookups) && (Index < CachedPools.Num()); ++Index)
 	{
 		if (CachedPools[Index]->FindDescriptorSets(DSetsKey, OutSets))
 		{
-			return;
+			return true;
 		}
 	}
+	return false;
+}
 
-	bool bFirstTime = true;
-	while (!CachedPools[0]->CreateDescriptorSets(DSetsKey, SetsLayout, DSWriters, OutSets))
+void FVulkanDescriptorSetCache::SwapFrontPool(TUniquePtr<FCachedPool>& OutDiscardedPool)
+{
+	UpdateAllocRatio();
+	AddCachedPool(OutDiscardedPool);
+}
+
+void FVulkanDescriptorSetCache::GetDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
+	TArray<FVulkanDescriptorSetWriter>& DSWriters, VkDescriptorSet* OutSets)
+{
+	// A miss is served in three steps so that the exclusive lock only covers map inserts (microseconds):
+	//  1. shared lock: hit test (the common case), and on a miss plan the allocation against the front pool.
+	//  2. no cache lock: vkAllocateDescriptorSets (under the pool's own AllocMutex) + vkUpdateDescriptorSets.
+	//  3. exclusive lock: publish, unless another thread published the same sets meanwhile (race hit; our sets stay
+	//     orphaned in the pool until its next reset, the pools have no FREE_DESCRIPTOR_SET flag on purpose).
+	// Before this split step 2 ran under the exclusive lock. On a Mali phone that held it long enough for every reader to
+	// park (hundreds of >= 1 ms waits per run), and a holder preempted inside the driver stalled all recording threads.
+	// The pool pointer taken in step 1 stays valid without the lock: PlanDescriptorSets() stamps RecentFrame, so GC()
+	// cannot reclaim the pool until the GPU completes two more frames, which cannot happen while this translate task of
+	// the current frame is running; another thread's pool swap only moves it to index 1 of CachedPools.
+	FCachedPool::FPendingSets Pending;
+	int32 NumSwaps = 0;
+	for (;;)
 	{
-		checkf(bFirstTime, TEXT("FATAL! Failed to create descriptor sets from new pool!"));
-		bFirstTime = false;
-		UpdateAllocRatio();
-		AddCachedPool();
+		FCachedPool* Pool = nullptr;
+		{
+			FSharedScope ReadLock(*this);
+			check(CachedPools.Num() > 0);
+			if (FindInPools(DSetsKey, OutSets))
+			{
+				return;
+			}
+			Pool = CachedPools[0].Get();
+			Pool->PlanDescriptorSets(DSWriters, Pending);
+		}
+
+		// DiscardedPool is declared before the exclusive scopes so that, if AddCachedPool() drops the spare pool, its
+		// destruction (vkDestroyDescriptorPool + freeing the set caches) happens after the lock is released.
+		TUniquePtr<FCachedPool> DiscardedPool;
+		if (!Pool->AllocateAndWriteDescriptorSets(SetsLayout, DSWriters, Pending))
+		{
+			// Pool exhausted: swap the pre-reset FreePool (or a new pool) in and start over.
+			FExclusiveScope WriteLock(*this);
+			if (CachedPools[0].Get() == Pool)	// another thread may have swapped it already
+			{
+				SwapFrontPool(DiscardedPool);
+				if (++NumSwaps >= 3)
+				{
+					UE_LOGF(LogVulkanRHI, Fatal, "FVulkanDescriptorSetCache: failed to allocate descriptor sets from a freshly swapped pool");
+				}
+			}
+			continue;
+		}
+
+		{
+			FExclusiveScope WriteLock(*this);
+			if (FindInPools(DSetsKey, OutSets))
+			{
+				return;
+			}
+			if (Pool->CommitDescriptorSets(DSetsKey, SetsLayout, DSWriters, Pending, OutSets))
+			{
+				return;
+			}
+			// SetCapacity reached between plan and commit (our sets stay orphaned in the pool): swap pools
+			// and start over.
+			if (CachedPools[0].Get() == Pool)
+			{
+				SwapFrontPool(DiscardedPool);
+			}
+		}
 	}
 }
 
 void FVulkanDescriptorSetCache::GC()
 {
-	// Loop is for OOM safety. Normally there would be at most 1 loop.
-	while ((CachedPools.Num() > GDSetCacheMaxPoolLookups) && CachedPools.Last()->CanGC())
+	// Three phases so that nothing slow runs under CacheLock (the parallel translate tasks of the next frame may already
+	// be spinning on it):
+	//  1. exclusive: evict the pools that CanGC(); the evicted pool stays private to this thread.
+	//  2. unlocked: Reset() it (vkResetDescriptorPool + freeing the cached keys). Safe here: CanGC() proved the GPU
+	//     finished every frame that used the pool, and nothing can find it any more (lookups only visit the first
+	//     GDSetCacheMaxPoolLookups pools and it is no longer in CachedPools).
+	//  3. exclusive, microseconds: publish it as FreePool, so AddCachedPool() always finds a pre-reset pool.
+	// Pools that cannot be kept as the single spare are destroyed after the lock is released (~FCachedPool calls
+	// vkDestroyDescriptorPool and frees the set caches).
+	TArray<TUniquePtr<FCachedPool>, TInlineAllocator<2>> PoolsToDestroy;
+	TUniquePtr<FCachedPool> Reclaimed;
 	{
-		const uint32 RemoveIndex = (CachedPools.Num() - 1);
+		FExclusiveScope WriteLock(*this);
+
+		// Loop is for OOM safety. Normally there would be at most 1 loop.
+		while ((CachedPools.Num() > GDSetCacheMaxPoolLookups) && CachedPools.Last()->CanGC())
+		{
+			const uint32 RemoveIndex = (CachedPools.Num() - 1);
+			if (Reclaimed)
+			{
+				UE_LOGF(LogVulkanRHI, Warning, "FVulkanDescriptorSetCache::GC() more than one pool reclaimed in a frame! Too small r.Vulkan.DSetCacheTargetSetsPerPool?");
+				PoolsToDestroy.Add(MoveTemp(Reclaimed));
+			}
+			Reclaimed = MoveTemp(CachedPools[RemoveIndex]);
+			CachedPools.RemoveAt(RemoveIndex, EAllowShrinking::No);
+		}
+	}
+
+	if (Reclaimed)
+	{
+		Reclaimed->Reset();
+
+		FExclusiveScope WriteLock(*this);
 		if (FreePool)
 		{
 			UE_LOGF(LogVulkanRHI, Warning, "FVulkanDescriptorSetCache::GC() Free Pool is not empty! Too small r.Vulkan.DSetCacheTargetSetsPerPool?");
+			PoolsToDestroy.Add(MoveTemp(FreePool));
 		}
-		FreePool = MoveTemp(CachedPools[RemoveIndex]);
-		CachedPools.RemoveAt(RemoveIndex, EAllowShrinking::No);
+		FreePool = MoveTemp(Reclaimed);
 	}
 }
 
@@ -1201,81 +1392,160 @@ bool FVulkanDescriptorSetCache::FCachedPool::FindDescriptorSets(const FVulkanDSe
 	}
 
 	FMemory::Memcpy(OutSets, &SetsEntry->Sets, sizeof(VkDescriptorSet) * SetsEntry->NumSets);
-	RecentFrame = GFrameNumberRenderThread;
+	MarkUsedThisFrame();
 
 	return true;
 }
 
-bool FVulkanDescriptorSetCache::FCachedPool::CreateDescriptorSets(
-	const FVulkanDSetsKey& DSetsKey, 
-	const FVulkanDescriptorSetsLayout& SetsLayout,
-	TArray<FVulkanDescriptorSetWriter>& DSWriters, 
-	VkDescriptorSet* OutSets)
+void FVulkanDescriptorSetCache::FCachedPool::PlanDescriptorSets(TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& Out)
 {
-	FSetsEntry NewSetEntry{};
+	Out.NumSets = DSWriters.Num();
+	Out.NeedAllocMask = 0;
+	Out.AllocatedMask = 0;
+	check(Out.NumSets <= Out.Sets.Num());
 
-	NewSetEntry.NumSets = DSWriters.Num();
-	check(NewSetEntry.NumSets <= NewSetEntry.Sets.Num());
-	check(SetsLayout.GetHandles().Num() <= NewSetEntry.NumSets);
-
-	for (int32 Index = 0; Index < NewSetEntry.NumSets; ++Index)
+	for (int32 Index = 0; Index < Out.NumSets; ++Index)
 	{
 		FVulkanDescriptorSetWriter& DSWriter = DSWriters[Index];
 		if (DSWriter.GetNumWrites() == 0)
 		{
-			NewSetEntry.Sets[Index] = VK_NULL_HANDLE;
+			Out.Sets[Index] = VK_NULL_HANDLE;
+		}
+		else if (VkDescriptorSet* FoundSet = SetCache.Find(DSWriter.GetKey()))
+		{
+			// Stays valid after the lock is released: entries are only removed by Reset(), which cannot run on a pool
+			// stamped this frame.
+			Out.Sets[Index] = *FoundSet;
+		}
+		else
+		{
+			Out.Sets[Index] = VK_NULL_HANDLE;
+			Out.NeedAllocMask |= (1u << Index);
+		}
+	}
+	MarkUsedThisFrame();
+}
+
+bool FVulkanDescriptorSetCache::FCachedPool::AllocateAndWriteDescriptorSets(const FVulkanDescriptorSetsLayout& SetsLayout,
+	TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& Pending)
+{
+	check(SetsLayout.GetHandles().Num() <= Pending.NumSets);
+
+	for (int32 Index = 0; Index < Pending.NumSets; ++Index)
+	{
+		const uint32 Bit = (1u << Index);
+		if (!(Pending.NeedAllocMask & Bit))
+		{
 			continue;
 		}
-		if (VkDescriptorSet* FoundSet = SetCache.Find(DSWriter.GetKey()))
 		{
-			NewSetEntry.Sets[Index] = *FoundSet;
-			continue;
+			UE::TUniqueLock AllocLock(AllocMutex);
+			if (!Pool.AllocateDescriptorSet(SetsLayout.GetHandles()[Index], Pending.Sets[Index]))
+			{
+				return false;
+			}
 		}
+		Pending.AllocatedMask |= Bit;
 
-		if ((SetCache.Num() == SetCapacity) ||
-			!Pool.AllocateDescriptorSet(SetsLayout.GetHandles()[Index], NewSetEntry.Sets[Index]))
-		{
-			return false;
-		}
-		SetCache.Emplace(DSWriter.GetKey().CopyDeep(), NewSetEntry.Sets[Index]);
-
-		DSWriter.SetDescriptorSet(NewSetEntry.Sets[Index]);
+		FVulkanDescriptorSetWriter& DSWriter = DSWriters[Index];
+		DSWriter.SetDescriptorSet(Pending.Sets[Index]);
 		DSWriter.CheckAllWritten();
-
-		for (int32 i = 0; i < VK_DESCRIPTOR_TYPE_RANGE_SIZE; ++i)
-		{
-			VkDescriptorType DescriptorType = static_cast<VkDescriptorType>(VK_DESCRIPTOR_TYPE_BEGIN_RANGE + i);
-			PoolSizesStatistic[i] += SetsLayout.GetTypesUsed(DescriptorType);
-		}
 
 #if VULKAN_ENABLE_AGGRESSIVE_STATS
 		INC_DWORD_STAT_BY(STAT_VulkanNumUpdateDescriptors, DSWriter.GetNumWrites());
 		INC_DWORD_STAT(STAT_VulkanNumDescSets);
 		SCOPE_CYCLE_COUNTER(STAT_VulkanVkUpdateDS);
 #endif
+		// dstSet is a set no other thread knows about yet: no external synchronization needed, no lock held.
 		VulkanRHI::vkUpdateDescriptorSets(Pool.GetDevice()->GetHandle(),
 			DSWriter.GetNumWrites(), DSWriter.GetWriteDescriptors(), 0, nullptr);
 	}
+	return true;
+}
 
-	SetsCache.Emplace(DSetsKey.CopyDeep(), MoveTemp(NewSetEntry));
+bool FVulkanDescriptorSetCache::FCachedPool::CommitDescriptorSets(const FVulkanDSetsKey& DSetsKey, const FVulkanDescriptorSetsLayout& SetsLayout,
+	TArray<FVulkanDescriptorSetWriter>& DSWriters, FPendingSets& Pending, VkDescriptorSet* OutSets)
+{
+	// Capacity accounting (was the SetCache.Num() == SetCapacity test before the allocation): count what this thread adds.
+	int32 NewSets = 0;
+	for (int32 Index = 0; Index < Pending.NumSets; ++Index)
+	{
+		if ((Pending.AllocatedMask & (1u << Index)) && !SetCache.Contains(DSWriters[Index].GetKey()))
+		{
+			++NewSets;
+		}
+	}
+	if ((SetCache.Num() + NewSets) > (int32)SetCapacity)
+	{
+		return false;
+	}
+
+	FSetsEntry NewSetEntry{};
+	NewSetEntry.NumSets = Pending.NumSets;
+	for (int32 Index = 0; Index < Pending.NumSets; ++Index)
+	{
+		if (!(Pending.AllocatedMask & (1u << Index)))
+		{
+			// VK_NULL_HANDLE (writer without writes) or found in SetCache when planned.
+			NewSetEntry.Sets[Index] = Pending.Sets[Index];
+			continue;
+		}
+		const FVulkanDSetKey& Key = DSWriters[Index].GetKey();
+		if (VkDescriptorSet* FoundSet = SetCache.Find(Key))
+		{
+			// Another thread published this set first; ours stays in the pool until the next reset.
+			NewSetEntry.Sets[Index] = *FoundSet;
+			continue;
+		}
+		SetCache.Emplace(Key.CopyDeep(), Pending.Sets[Index]);
+		NewSetEntry.Sets[Index] = Pending.Sets[Index];
+
+		for (int32 i = 0; i < VK_DESCRIPTOR_TYPE_RANGE_SIZE; ++i)
+		{
+			VkDescriptorType DescriptorType = static_cast<VkDescriptorType>(VK_DESCRIPTOR_TYPE_BEGIN_RANGE + i);
+			PoolSizesStatistic[i] += SetsLayout.GetTypesUsed(DescriptorType);
+		}
+	}
+
+	SetsCache.Emplace(DSetsKey.CopyDeep(), NewSetEntry);
 
 	FMemory::Memcpy(OutSets, &NewSetEntry.Sets, sizeof(VkDescriptorSet) * NewSetEntry.NumSets);
-	RecentFrame = GFrameNumberRenderThread;
+	MarkUsedThisFrame();
 
 	return true;
 }
 
 void FVulkanDescriptorSetCache::FCachedPool::Reset()
 {
+	// Called by GC() with CacheLock released. Keep TMap::Reset() (not Empty()): it keeps the maps' allocation, so the
+	// refill after the swap does not rehash under the exclusive lock.
 	Pool.Reset();
 	SetsCache.Reset();
 	SetCache.Reset();
 	FMemory::Memzero(PoolSizesStatistic, sizeof(PoolSizesStatistic));
 }
 
+void FVulkanDescriptorSetCache::FCachedPool::MarkUsedThisFrame()
+{
+	const uint32 CurrentFrame = GVulkanRHIDeletionFrameNumber.load(std::memory_order_relaxed);
+	uint32 Observed = RecentFrame.load(std::memory_order_relaxed);
+	// Only ever move forward (wrap-around safe compare). In the common case Observed == CurrentFrame already and no CAS
+	// is issued; the loop ends as soon as RecentFrame is at least CurrentFrame or our CAS succeeded.
+	while (((int32)(CurrentFrame - Observed) > 0) &&
+		!RecentFrame.compare_exchange_weak(Observed, CurrentFrame, std::memory_order_relaxed))
+	{
+	}
+}
+
 bool FVulkanDescriptorSetCache::FCachedPool::CanGC() const
 {
-	return ((int32)(GFrameNumberRenderThread - RecentFrame) > GVulkanNumFramesToWaitForDescriptorDelete);
+	// GPU completion of the last frame that used this pool is what keeps in-flight sets alive (Completed >= RecentFrame).
+	// One extra completed frame is always required: RecentFrame can be one frame low when a parallel translate of frame
+	// N+1 stamped the pool before the immediate context bumped GVulkanRHIDeletionFrameNumber to N+1. The CVar only adds
+	// slack beyond that.
+	const uint32 Completed = GVulkanGPUCompletedFrameNumber.load(std::memory_order_acquire);
+	const int32 FramesToWait = FMath::Max(1, GVulkanNumFramesToWaitForDescriptorDelete);
+	return ((int32)(Completed - RecentFrame.load(std::memory_order_relaxed)) >= FramesToWait);
 }
 
 float FVulkanDescriptorSetCache::FCachedPool::CalcAllocRatio() const

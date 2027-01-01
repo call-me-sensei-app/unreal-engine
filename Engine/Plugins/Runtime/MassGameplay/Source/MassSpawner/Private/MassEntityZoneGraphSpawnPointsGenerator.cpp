@@ -11,6 +11,7 @@
 #include "MassSpawnLocationProcessor.h"
 #include "Engine/World.h"
 #include "MassCommonUtils.h"
+#include <cmath>
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MassEntityZoneGraphSpawnPointsGenerator)
 
@@ -26,6 +27,7 @@ void UMassEntityZoneGraphSpawnPointsGenerator::Generate(UObject& QueryOwner, TCo
 	if (ZoneGraph == nullptr)
 	{
 		UE_VLOG_UELOG(&QueryOwner, LogMassSpawner, Error, TEXT("No zone graph subsystem found in world"));
+		FinishedGeneratingSpawnPointsDelegate.Execute(TArray<FMassEntitySpawnDataGeneratorResult>());
 		return;
 	}
 
@@ -36,6 +38,7 @@ void UMassEntityZoneGraphSpawnPointsGenerator::Generate(UObject& QueryOwner, TCo
 	if (RegisteredZoneGraphs.IsEmpty())
 	{
 		UE_VLOG_UELOG(&QueryOwner, LogMassSpawner, Error, TEXT("No zone graphs found"));
+		FinishedGeneratingSpawnPointsDelegate.Execute(TArray<FMassEntitySpawnDataGeneratorResult>());
 		return;
 	}
 
@@ -50,6 +53,7 @@ void UMassEntityZoneGraphSpawnPointsGenerator::Generate(UObject& QueryOwner, TCo
 	if (Locations.IsEmpty())
 	{
 		UE_VLOG_UELOG(&QueryOwner, LogMassSpawner, Error, TEXT("No locations found on zone graphs"));
+		FinishedGeneratingSpawnPointsDelegate.Execute(TArray<FMassEntitySpawnDataGeneratorResult>());
 		return;
 	}
 
@@ -120,11 +124,11 @@ void UMassEntityZoneGraphSpawnPointsGenerator::Generate(UObject& QueryOwner, TCo
 
 void UMassEntityZoneGraphSpawnPointsGenerator::GeneratePointsForZoneGraphData(const ::AZoneGraphData& ZoneGraphData, TArray<FVector>& Locations, const FRandomStream& RandomStream) const
 {
-	// Avoid an infinite loop.
-	if (MinGap == 0.0f && MaxGap == 0.0f)
+	// the two bounds of the gap can come in either order
+	if (FMath::Min(MinGap, MaxGap) < 0.0f || FMath::Max(MinGap, MaxGap) <= 0.0f)
 	{
-		UE_VLOG_UELOG(this, LogMassSpawner, Error, TEXT("You cannot set both Min Gap and Max Gap to 0.0f"));
-		return;						
+		UE_VLOG_UELOG(this, LogMassSpawner, Error, TEXT("Min Gap and Max Gap cannot be negative and one of them has to be greater than 0.0f"));
+		return;
 	}
 
 	const FZoneGraphStorage &ZoneGraphStorage = ZoneGraphData.GetStorage();
@@ -149,7 +153,13 @@ void UMassEntityZoneGraphSpawnPointsGenerator::GeneratePointsForZoneGraphData(co
 				Locations.Add(LaneLocation.Position + Perp * RandomStream.FRandRange(-LaneHalfWidth, LaneHalfWidth));
 
 				// Advance ahead past the space we just consumed, plus a random gap.
-				Distance += static_cast<float>(RandomStream.FRandRange(MinGap, MaxGap));
+				// the smallest step that changes a distance of this magnitude
+				const float MinStep = std::nextafter(Distance, TNumericLimits<float>::Max()) - Distance;
+				if (FMath::Max(MinGap, MaxGap) < MinStep)
+				{
+					break;
+				}
+				Distance += FMath::Max(static_cast<float>(RandomStream.FRandRange(MinGap, MaxGap)), MinStep);
 			}
 		}
 	}

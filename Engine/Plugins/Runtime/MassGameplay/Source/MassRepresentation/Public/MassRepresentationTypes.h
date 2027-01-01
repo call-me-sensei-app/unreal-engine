@@ -126,7 +126,9 @@ struct FMassStaticMeshInstanceVisualizationMeshDesc
 			FMath::IsNearlyEqual(MinLODSignificance, Other.MinLODSignificance, KINDA_SMALL_NUMBER) &&
 			FMath::IsNearlyEqual(MaxLODSignificance, Other.MaxLODSignificance, KINDA_SMALL_NUMBER) &&
 			bCastShadows == Other.bCastShadows && 
+			bRequiresExternalInstanceIDTracking == Other.bRequiresExternalInstanceIDTracking &&
 			Mobility == Other.Mobility &&
+			ISMComponentClass == Other.ISMComponentClass &&
 			LocalTransform.Equals(Other.LocalTransform);
 	}
 	
@@ -135,8 +137,10 @@ struct FMassStaticMeshInstanceVisualizationMeshDesc
 		uint32 Hash = 0x0;
 		Hash = PointerHash(MeshDesc.Mesh, Hash);
 		Hash = HashCombine(GetTypeHash(MeshDesc.bCastShadows), Hash);
+		Hash = HashCombine(GetTypeHash(MeshDesc.bRequiresExternalInstanceIDTracking), Hash);
 		Hash = HashCombine(GetTypeHash(MeshDesc.Mobility), Hash);
 		Hash = HashCombine(GetTypeHash(MeshDesc.LocalTransform), Hash);
+		Hash = PointerHash(MeshDesc.ISMComponentClass.Get(), Hash);
 		for (UMaterialInterface* MaterialOverride : MeshDesc.MaterialOverrides)
 		{
 			if (MaterialOverride)
@@ -277,11 +281,12 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	UInstancedStaticMeshComponent* GetMutableISMComponent() { return ISMC; }
 	const UInstancedStaticMeshComponent* GetISMComponent() const { return ISMC; }
 	int32 OnISMComponentReferenceStored() { return ++ISMComponentReferencesCount; }
-	int32 OnISMComponentReferenceReleased() { ensure(ISMComponentReferencesCount >= 0); return --ISMComponentReferencesCount; }
+	int32 OnISMComponentReferenceReleased() { ensure(ISMComponentReferencesCount > 0); return --ISMComponentReferencesCount; }
 
 	void ResetAccumulatedData()
 	{
 		UpdateInstanceIds.Reset();
+		UpdateSubInstanceIds.Reset();
 		StaticMeshInstanceCustomFloats.Reset();
 		StaticMeshInstanceTransforms.Reset();
 		StaticMeshInstancePrevTransforms.Reset();
@@ -289,19 +294,38 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 		WriteIterator = 0;
 	}
 
-	void RemoveUpdatedInstanceIdsAtSwap(const int32 InstanceIDIndex)
+	void RemoveUpdatedInstanceIdsAtSwap(const int32 InstanceIDIndex, const int32 NumCustomDataFloatsPerInstance)
 	{
+		const int32 PrevNumInstances = UpdateInstanceIds.Num();
 		UpdateInstanceIds.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
-		StaticMeshInstanceTransforms.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
-		StaticMeshInstancePrevTransforms.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
-		if (StaticMeshInstanceCustomFloats.Num())
+		if (UpdateSubInstanceIds.IsValidIndex(InstanceIDIndex))
 		{
-			StaticMeshInstanceCustomFloats.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
+			UpdateSubInstanceIds.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
+		}
+		StaticMeshInstanceTransforms.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
+		if (StaticMeshInstancePrevTransforms.IsValidIndex(InstanceIDIndex))
+		{
+			StaticMeshInstancePrevTransforms.RemoveAtSwap(InstanceIDIndex, EAllowShrinking::No);
+		}
+		if ((!StaticMeshInstanceCustomFloats.IsEmpty() || NumCustomDataFloatsPerInstance > 0)
+			&& ensureMsgf(NumCustomDataFloatsPerInstance > 0
+				&& StaticMeshInstanceCustomFloats.Num() == PrevNumInstances * NumCustomDataFloatsPerInstance
+				, TEXT("Custom float count %d does not match %d instances * %d floats per instance")
+				, StaticMeshInstanceCustomFloats.Num(), PrevNumInstances, NumCustomDataFloatsPerInstance))
+		{
+			StaticMeshInstanceCustomFloats.RemoveAtSwap(
+				InstanceIDIndex * NumCustomDataFloatsPerInstance, NumCustomDataFloatsPerInstance, EAllowShrinking::No);
 		}
 	}
 
 	bool HasUpdatesToApply() const { return UpdateInstanceIds.Num() || RemoveInstanceIds.Num(); }
 	TConstArrayView<FMassEntityHandle> GetUpdateInstanceIds() const { return UpdateInstanceIds; }
+#if WITH_DEV_AUTOMATION_TESTS
+	TConstArrayView<uint32> GetUpdateSubInstanceIds() const
+	{
+		return UpdateSubInstanceIds;
+	}
+#endif // WITH_DEV_AUTOMATION_TESTS
 	TConstArrayView<FTransform> GetStaticMeshInstanceTransforms() const { return StaticMeshInstanceTransforms; }
 	/** 
 	 * this function is a flavor we need to interact with older engine API that's using TArray references. 
@@ -356,6 +380,33 @@ protected:
 	uint8 bRequiresExternalInstanceIDTracking : 1;
 	
 private:
+	struct FMassISMSubInstanceKey
+	{
+		FMassEntityHandle EntityHandle;
+		uint32 SubInstanceIndex = 0;
+
+		bool operator==(const FMassISMSubInstanceKey& Other) const
+		{
+			return EntityHandle == Other.EntityHandle && SubInstanceIndex == Other.SubInstanceIndex;
+		}
+
+		friend uint32 GetTypeHash(const FMassISMSubInstanceKey& Key)
+		{
+			return HashCombine(GetTypeHash(Key.EntityHandle), GetTypeHash(Key.SubInstanceIndex));
+		}
+	};
+
+	using FSubInstanceToPrimitiveIdMap = Experimental::TRobinHoodHashMap<FMassISMSubInstanceKey, FPrimitiveInstanceId>;
+
+	/** Lazily populated parallel to UpdateInstanceIds only when a caller submits a non-zero SubInstanceIndex. */
+	TArray<uint32> UpdateSubInstanceIds;
+
+	/**
+	 * Tracks legacy ISMC primitive IDs for non-zero sub-instances.
+	 * SubInstanceIndex 0 remains in EntityHandleToPrimitiveIdMap.
+	 */
+	FSubInstanceToPrimitiveIdMap SubInstanceToPrimitiveIdMap;
+
 	/** Indicates that mutating changes, that can affect MassInstanceIdToComponentInstanceIdMap, have been performed.
 	 *	Can be used to validate whether cached data stored in other placed needs to be re-cached. */
 	uint16 ComponentInstanceIdTouchCounter = 0;
@@ -555,7 +606,13 @@ struct FMassLODSignificanceRange
 	GENERATED_BODY()
 public:
 
-	UE_API void AddBatchedTransform(const FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform, TConstArrayView<FISMCSharedDataKey> ExcludeStaticMeshRefs);
+	/**
+	 * Queues an instance transform for each non-excluded ISMC in this range.
+	 * Non-zero SubInstanceIndex distinguishes extra instances for the same entity; external-ID-tracked batches ignore it
+	 * (dropping same-entity extras as duplicates) and trip ensureMsgf when DO_ENSURE is enabled.
+	 */
+	UE_API void AddBatchedTransform(FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform
+		, TConstArrayView<FISMCSharedDataKey> ExcludeStaticMeshRefs, uint32 SubInstanceIndex = 0);
 
 	// Adds the specified struct reinterpreted as custom floats to our custom data. Individual members of the specified struct should always fit into a float.
 	// When adding any custom data, the custom data must be added for every instance.
@@ -636,18 +693,23 @@ public:
 		return nullptr;
 	}
 
-	void AddBatchedTransform(const FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform, const float LODSignificance, const float PrevLODSignificance = -1.0f)
+	/**
+	 * Queues an instance transform for the matching LOD range (and PrevLODSignificance range if distinct).
+	 * @see FMassLODSignificanceRange::AddBatchedTransform for SubInstanceIndex semantics and external-ID-tracking hazard.
+	 */
+	void AddBatchedTransform(const FMassEntityHandle EntityHandle, const FTransform& Transform, const FTransform& PrevTransform
+		, const float LODSignificance, const float PrevLODSignificance = -1.0f, const uint32 SubInstanceIndex = 0)
 	{
 		if (FMassLODSignificanceRange* Range = GetLODSignificanceRange(LODSignificance))
 		{
-			Range->AddBatchedTransform(EntityHandle, Transform, PrevTransform, {});
+			Range->AddBatchedTransform(EntityHandle, Transform, PrevTransform, {}, SubInstanceIndex);
 			if(PrevLODSignificance >= 0.0f)
 			{
 				FMassLODSignificanceRange* PrevRange = GetLODSignificanceRange(PrevLODSignificance);
 				if (ensureMsgf(PrevRange, TEXT("Couldn't find a valid LODSignificanceRange for PrevLODSignificance %f"), PrevLODSignificance)
 					&& PrevRange != Range)
 				{
-					PrevRange->AddBatchedTransform(EntityHandle, Transform, PrevTransform, Range->StaticMeshRefs);
+					PrevRange->AddBatchedTransform(EntityHandle, Transform, PrevTransform, Range->StaticMeshRefs, SubInstanceIndex);
 				}
 			}
 		}

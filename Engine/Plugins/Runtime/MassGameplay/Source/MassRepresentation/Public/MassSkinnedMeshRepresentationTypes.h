@@ -324,7 +324,7 @@ struct FMassInstancedSkinnedMeshComponentSharedData
 	int32 OnInstancedSkinnedMeshComponentReferenceStored() { return ++InstancedSkinnedMeshComponentReferencesCount; }
 	int32 OnInstancedSkinnedMeshComponentReferenceReleased() 
 	{ 
-		ensure(InstancedSkinnedMeshComponentReferencesCount >= 0); 
+		ensure(InstancedSkinnedMeshComponentReferencesCount > 0); 
 		return --InstancedSkinnedMeshComponentReferencesCount;
 	}
 

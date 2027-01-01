@@ -7,6 +7,7 @@
 #include "CoreMinimal.h"
 #include "Containers/IndirectArray.h"
 #include "Misc/ScopeLock.h"
+#include <atomic>
 #include "RHI.h"
 #include "RenderUtils.h"
 #include "RHIValidation.h"
@@ -684,6 +685,10 @@ extern bool GRenderDocFound;
 const int GMaxCrashBufferEntries = 2048;
 
 extern VULKANRHI_API class FVulkanDynamicRHI* GVulkanRHI;
+
+// Frame counter of the Vulkan deletion queues. Bumped by the immediate context in the Vulkan BeginFrame lambda and read by
+// every translate thread; relaxed accesses are enough, the task-graph dependencies between translate tasks order the bump.
+extern std::atomic<uint32> GVulkanRHIDeletionFrameNumber;
 
 extern TAtomic<uint64> GVulkanBufferHandleIdCounter;
 extern TAtomic<uint64> GVulkanBufferViewHandleIdCounter;

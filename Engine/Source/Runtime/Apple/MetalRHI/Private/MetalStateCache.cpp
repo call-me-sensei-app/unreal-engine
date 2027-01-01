@@ -78,7 +78,8 @@ static MTL::StoreAction ConditionalOverrideStoreAction(MTL::StoreAction StoreAct
 		return StoreAction;
 	}
 	
-	static int Mode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Mobile.XRMSAAMode"))->GetValueOnAnyThread();
+	static const auto* CVarXRMSAAMode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Mobile.XRMSAAMode"));
+	const int Mode = CVarXRMSAAMode ? CVarXRMSAAMode->GetValueOnAnyThread() : 0;
 	if (Mode != 0)
 	{
 		// @todo visionos: this needs to be experimented on to find best mode
@@ -677,6 +678,29 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 					FinalStoreAction = ConditionalOverrideStoreAction(FinalStoreAction, false, !!Surface.MSAATexture);
 					
 					MTL::Texture* resolveTexture = Surface.MSAAResolveTexture ? Surface.MSAAResolveTexture.get() : Surface.Texture.get();
+					uint32 ResolveLevel = RenderTargetView.MipIndex;
+					uint32 ResolveSlice = ArraySliceIndex;
+					if (FMetalCommandQueue::SupportsSeparateMSAAAndResolveTarget()
+						&& ResolveSurface
+						&& ResolveSurface != &Surface
+						&& ResolveSurface->Texture
+						&& !RenderPassInfo.ResolveRect.IsValid()
+						&& !Surface.GetDesc().IsTexture3D()
+						&& Surface.MSAATexture->pixelFormat() != MTL::PixelFormatR32Float)
+					{
+						const FRHITextureDesc& SrcDesc = Surface.GetDesc();
+						const FRHITextureDesc& DstDesc = ResolveSurface->GetDesc();
+						const bool bSingleSlice = (RenderTargetView.ArraySlice >= 0) || (SrcDesc.ArraySize == 1 && !SrcDesc.IsTextureCube());
+						if (bSingleSlice
+							&& !DstDesc.IsMultisample()
+							&& DstDesc.Format == SrcDesc.Format
+							&& DstDesc.Extent == SrcDesc.Extent
+							&& ArraySliceIndex < DstDesc.ArraySize
+							&& RenderTargetView.MipIndex < DstDesc.NumMips)
+						{
+							resolveTexture = ResolveSurface->Texture.get();
+						}
+					}
 #if PLATFORM_IOS
 					if (Surface.MSAATexture->pixelFormat() == MTL::PixelFormatR32Float)
 					{
@@ -687,6 +711,8 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 					ColorAttachment->setStoreAction(FinalStoreAction);
 					
 					ColorAttachment->setResolveTexture(resolveTexture);
+					ColorAttachment->setResolveLevel(resolveTexture ? ResolveLevel : 0);
+					ColorAttachment->setResolveSlice(resolveTexture ? ResolveSlice : 0);
 					SampleCount = Surface.MSAATexture->sampleCount();
 				}
 				else
@@ -1342,7 +1368,8 @@ bool FMetalStateCache::NeedsToSetRenderTarget(const FRHIRenderPassInfo& InRender
 	
 	// basic checks
 	bool bAllChecksPassed = GetHasValidRenderTarget() && bIsRenderTargetActive && CurrentNumColorRenderTargets == NewNumColorRenderTargets &&
-		(InRenderPassInfo.DepthStencilRenderTarget.DepthStencilTarget == RenderPassInfo.DepthStencilRenderTarget.DepthStencilTarget);
+		(InRenderPassInfo.DepthStencilRenderTarget.DepthStencilTarget == RenderPassInfo.DepthStencilRenderTarget.DepthStencilTarget) &&
+		(InRenderPassInfo.ResolveRect == RenderPassInfo.ResolveRect);
 
 	// now check each color target if the basic tests passe
 	if (bAllChecksPassed)

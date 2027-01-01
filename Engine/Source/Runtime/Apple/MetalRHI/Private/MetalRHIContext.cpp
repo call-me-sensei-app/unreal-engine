@@ -439,6 +439,29 @@ void FMetalRHICommandContext::ResolveTexture(UE::RHICore::FResolveTextureInfo In
 	// Resolve required - Device must support this - Using Shader for resolve not supported amd NumSamples should be 1
 	check((!bDepthStencil && bSupportsMSAAStoreAndResolve) || (bDepthStencil && bSupportsMSAADepthResolve));
 
+	// Skip redundant BlitEncoder copy when hardware MSAA resolve already wrote directly into Destination->Texture
+	// during the render pass (matching FMetalStateCache::SetRenderPassInfo direct resolve conditions).
+	if (!bDepthStencil
+		&& FMetalCommandQueue::SupportsSeparateMSAAAndResolveTarget()
+		&& Source->MSAATexture
+		&& Source->MSAATexture->pixelFormat() != MTL::PixelFormatR32Float
+		&& Destination->Texture
+		&& !Info.ResolveRect.IsValid()
+		&& !SourceDesc.IsTexture3D())
+	{
+		const bool bSingleSlice = (Info.ArraySlice >= 0) || (SourceDesc.ArraySize == 1 && !SourceDesc.IsTextureCube());
+		const uint32 ResolveSlice = Info.ArraySlice < 0 ? 0u : static_cast<uint32>(Info.ArraySlice);
+		if (bSingleSlice
+			&& !DestinationDesc.IsMultisample()
+			&& DestinationDesc.Format == SourceDesc.Format
+			&& DestinationDesc.Extent == SourceDesc.Extent
+			&& ResolveSlice < DestinationDesc.ArraySize
+			&& Info.MipLevel < DestinationDesc.NumMips)
+		{
+			return;
+		}
+	}
+
 	MTL::Origin Origin(0, 0, 0);
     MTL::Size Size(0, 0, 1);
 

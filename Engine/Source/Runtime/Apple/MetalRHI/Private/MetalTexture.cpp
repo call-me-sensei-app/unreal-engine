@@ -61,7 +61,8 @@ bool ShouldUseMemoryless(ETextureCreateFlags Flags)
 
 	constexpr bool bIsVisionOS = PLATFORM_VISIONOS;
 	const bool bIsDepth = EnumHasAnyFlags(Flags, TexCreate_DepthStencilTargetable | TexCreate_DepthStencilResolveTarget);
-	static int MSAAMode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Mobile.XRMSAAMode"))->GetValueOnAnyThread();
+	static const auto* CVarXRMSAAMode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Mobile.XRMSAAMode"));
+	const int MSAAMode = CVarXRMSAAMode ? CVarXRMSAAMode->GetValueOnAnyThread() : 0;
 
 	// allow memoryless on mobile if not disabled
 	return bIsMobile && bWantsMemoryless && !GMetalDisableIOSMemoryless && !(bIsVisionOS && bIsDepth && MSAAMode == 1);

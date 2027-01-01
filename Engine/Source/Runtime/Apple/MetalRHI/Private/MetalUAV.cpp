@@ -824,55 +824,71 @@ FMetalGPUFence::FMetalGPUFence(FMetalDevice& InDevice, FName InName)
 
 FMetalGPUFence::~FMetalGPUFence()
 {
-	if(GMetalUseEventForGPUFence)
+	if (SharedEvent)
 	{
-		FMetalDynamicRHI::Get().DeferredDelete([Event=SharedEvent]{});
+		FMetalDynamicRHI::Get().DeferredDelete([Event = MoveTemp(SharedEvent)](){});
 	}
 }
 
 void FMetalGPUFence::Clear()
 {
 	SyncPoint = nullptr;
+	bWriteIssued.store(false, std::memory_order_release);
 
-	if(GMetalUseEventForGPUFence)
+	// Reuse the persistent MTLSharedEvent with a monotonically increasing signal value
+	// to avoid per-frame kernel IOSurfaceSharedEvent allocation/deallocation churn and
+	// eliminate data races with in-flight RHI-thread RHIWriteGPUFence lambdas.
+	if (SharedEvent)
 	{
-		FMetalDynamicRHI::Get().DeferredDelete([Event=SharedEvent]{});
-		SharedEvent = Device->CreateSharedEvent();
+		SignalValue.fetch_add(1, std::memory_order_acq_rel);
 	}
 }
 
 bool FMetalGPUFence::Poll() const
 {
-	bool bHasAnySyncPoint = false;
-	
 	if (SyncPoint && SyncPoint->IsComplete())
 	{
 		return true;
 	}
-	
-	if (SharedEvent && SharedEvent->signaledValue() > 0)
+
+	if (SharedEvent && bWriteIssued.load(std::memory_order_acquire))
 	{
-		return true;
+		const uint64 ExpectedValue = SignalValue.load(std::memory_order_acquire);
+		if (SharedEvent->signaledValue() >= ExpectedValue)
+		{
+			return true;
+		}
 	}
-		
+
 	return false;
 }
 
 void FMetalGPUFence::Wait(FRHICommandListImmediate& RHICmdList, FRHIGPUMask GPUMask) const
 {
-	if(!Poll())
+	if (!Poll())
 	{
+		if (SharedEvent && !bWriteIssued.load(std::memory_order_acquire))
+		{
+			return;
+		}
+
+		if (NumPendingWriteCommands.GetValue() > 0)
+		{
+			RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+		}
+
 		bool bSuccess = false;
 		if (SharedEvent)
 		{
 			static const uint64_t FENCE_EVENT_WAIT_TIMEOUT = 1000000;
-			bSuccess = SharedEvent->waitUntilSignaledValue(1, FENCE_EVENT_WAIT_TIMEOUT);
+			const uint64 ExpectedValue = SignalValue.load(std::memory_order_acquire);
+			bSuccess = SharedEvent->waitUntilSignaledValue(ExpectedValue, FENCE_EVENT_WAIT_TIMEOUT);
 		}
-		if(!bSuccess && SyncPoint)
+		if (!bSuccess && SyncPoint)
 		{
 			SyncPoint->Wait();
 		}
-	}	
+	}
 }
 
 void FMetalDynamicRHI::RHIWriteGPUFence_TopOfPipe(FRHICommandListBase& RHICmdList, FRHIGPUFence* FenceRHI)
@@ -881,26 +897,32 @@ void FMetalDynamicRHI::RHIWriteGPUFence_TopOfPipe(FRHICommandListBase& RHICmdLis
 	check(Fence);
 
 	checkf(Fence->SyncPoint == nullptr, TEXT("The fence for the current GPU node has already been issued."));
-	
-	if(!Fence->SharedEvent)
+
+	if (!Fence->SharedEvent)
 	{
 		Fence->SyncPoint = FMetalSyncPoint::Create(EMetalSyncPointType::GPUAndCPU);
 	}
 
+	const uint64 TargetValue = Fence->SharedEvent ? Fence->SignalValue.load(std::memory_order_acquire) : 0;
+	if (Fence->SharedEvent)
+	{
+		Fence->bWriteIssued.store(true, std::memory_order_release);
+	}
+
 	Fence->NumPendingWriteCommands.Increment();
-	RHICmdList.EnqueueLambda([Fence, SyncPoint = Fence->SyncPoint](FRHICommandListBase& CmdList)
+	RHICmdList.EnqueueLambda([Fence, SyncPoint = Fence->SyncPoint, SharedEvent = Fence->SharedEvent, TargetValue](FRHICommandListBase& CmdList)
 	{
 		FMetalRHICommandContext& Context = FMetalRHICommandContext::Get(CmdList);
-		
-		if(Fence->SharedEvent)
+
+		if (SharedEvent)
 		{
-			Context.SignalSharedEvent(Fence->SharedEvent, 1);
+			Context.SignalSharedEvent(SharedEvent, TargetValue);
 		}
 		else
 		{
 			Context.SignalSyncPoint(SyncPoint);
 		}
-		
+
 		Fence->NumPendingWriteCommands.Decrement();
 	});
 }

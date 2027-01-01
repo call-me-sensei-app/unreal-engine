@@ -539,14 +539,17 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 				if (bFuseSignalIntoLastCB && CBIdx == NumCBs - 1)
 				{
 					check(Queue.GetSignalEvent().LastSignaledValue < Payload->CompletionFenceValue);
-					MTL::HandlerFunction CompletionHandler = [this](MTL::CommandBuffer* CompletedBuffer)
+					if (InterruptThread)
 					{
-						if (InterruptThread)
+						MTL::HandlerFunction CompletionHandler = [this](MTL::CommandBuffer* CompletedBuffer)
 						{
-							InterruptThread->Kick();
-						}
-					};
-					CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CompletionHandler);
+							if (InterruptThread)
+							{
+								InterruptThread->Kick();
+							}
+						};
+						CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CompletionHandler);
+					}
 					CommandBuffer->GetMTLCmdBuffer()->encodeSignalEvent(Queue.GetSignalEvent().MetalEvent, Payload->CompletionFenceValue);
 				}
 				Payload->Queue.CommitCommandBuffer(CommandBuffer);
@@ -574,16 +577,18 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 			check(Queue.GetSignalEvent().LastSignaledValue < Payload->CompletionFenceValue);
 
 			FMetalCommandBuffer* CommandBuffer = Queue.CreateCommandBuffer();
-			
-			MTL::HandlerFunction CompletionHandler = [this](MTL::CommandBuffer* CompletedBuffer)
+
+			if (InterruptThread)
 			{
-				if(InterruptThread)
+				MTL::HandlerFunction CompletionHandler = [this](MTL::CommandBuffer* CompletedBuffer)
 				{
-					InterruptThread->Kick();
-				}
-			};
-			
-			CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CompletionHandler);
+					if(InterruptThread)
+					{
+						InterruptThread->Kick();
+					}
+				};
+				CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CompletionHandler);
+			}
 			CommandBuffer->GetMTLCmdBuffer()->encodeSignalEvent(Queue.GetSignalEvent().MetalEvent, Payload->CompletionFenceValue);
 			Payload->SignalCommandBuffer = CommandBuffer;
 		

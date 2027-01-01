@@ -684,6 +684,8 @@ public:
 private:
 	FMetalSyncPointRef SyncPoint;
 	MTLSharedEventPtr SharedEvent;
+	std::atomic<uint64> SignalValue{1};
+	std::atomic<bool> bWriteIssued{false};
 	FMetalDevice* Device = nullptr;
 	
 	friend class FMetalDynamicRHI;

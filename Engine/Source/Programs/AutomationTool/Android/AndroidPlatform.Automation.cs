@@ -5,11 +5,14 @@ using AutomationTool;
 using EpicGames.Core;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -1200,45 +1203,405 @@ public class AndroidPlatform : Platform
 		return FileLimit;
 	}
 
-	private bool CreateOBBFile(DeploymentContext SC, string OutputFilename, List<FileReference> FilesForObb)
+	private const int ObbVersionLength = 10;
+
+	/// <summary>
+	/// Minimal spec-compliant uncompressed (STORE) ZIP/ZIP64 writer that pads each entry's local extra field
+	/// with the Android APK alignment tag (0xD935) so Android's FAndroidPlatformFile::OpenMappedEx2 can mmap
+	/// IoStore/Pak files directly out of the OBB at the configured [MemoryMappedFiles] Alignment boundary.
+	/// </summary>
+	private static class AlignedStoredZipWriter
 	{
-		Logger.LogInformation("Creating {OutputFilename} from {Arg1}", OutputFilename, SC.StageDirectory);
+		private const uint LocalFileHeaderSignature = 0x04034b50u;
+		private const uint CentralDirectoryHeaderSignature = 0x02014b50u;
+		private const uint EndOfCentralDirectorySignature = 0x06054b50u;
+		private const uint Zip64EndOfCentralDirectorySignature = 0x06064b50u;
+		private const uint Zip64EndOfCentralDirectoryLocatorSignature = 0x07064b50u;
+
+		private const ushort Zip64ExtraFieldTag = 0x0001;
+		private const ushort AlignmentExtraFieldTag = 0xD935;
+
+		private const int LocalFileHeaderSize = 30;
+		private const int CentralDirectoryHeaderSize = 46;
+		private const int ExtraFieldHeaderSize = 4;
+		private const int Zip64LocalExtraSize = ExtraFieldHeaderSize + (2 * sizeof(ulong));
+		private const int AlignmentExtraFieldSize = ExtraFieldHeaderSize + sizeof(ushort);
+
+		public const int MaxStoredEntryAlignment = UInt16.MaxValue - Zip64LocalExtraSize - AlignmentExtraFieldSize + 1;
+
+		public static int GetMaxAlignmentPadding(int Alignment) => Alignment > 1 ? AlignmentExtraFieldSize + Alignment - 1 : 0;
+
+		private static readonly uint[] Crc32Table = BuildCrc32Table();
+
+		private static uint[] BuildCrc32Table()
+		{
+			uint[] Table = new uint[256];
+			for (uint i = 0; i < 256; ++i)
+			{
+				uint Crc = i;
+				for (int Bit = 0; Bit < 8; ++Bit)
+				{
+					Crc = (Crc & 1u) != 0 ? (Crc >> 1) ^ 0xEDB88320u : (Crc >> 1);
+				}
+				Table[i] = Crc;
+			}
+			return Table;
+		}
+
+		private static uint UpdateCrc32(uint Crc, ReadOnlySpan<byte> Data)
+		{
+			uint[] Table = Crc32Table;
+			for (int i = 0; i < Data.Length; ++i)
+			{
+				Crc = Table[(Crc ^ Data[i]) & 0xFFu] ^ (Crc >> 8);
+			}
+			return Crc;
+		}
+
+		private static void ToDosDateTime(DateTime UtcTime, out ushort DosTime, out ushort DosDate)
+		{
+			int Year = Math.Clamp(UtcTime.Year, 1980, 2107);
+			int Month = UtcTime.Year < 1980 ? 1 : (UtcTime.Year > 2107 ? 12 : UtcTime.Month);
+			int Day = UtcTime.Year < 1980 ? 1 : (UtcTime.Year > 2107 ? 31 : UtcTime.Day);
+			int Hour = UtcTime.Year < 1980 ? 0 : (UtcTime.Year > 2107 ? 23 : UtcTime.Hour);
+			int Minute = UtcTime.Year < 1980 ? 0 : (UtcTime.Year > 2107 ? 59 : UtcTime.Minute);
+			int Second = UtcTime.Year < 1980 ? 0 : (UtcTime.Year > 2107 ? 58 : UtcTime.Second);
+
+			DosTime = (ushort)((Hour << 11) | (Minute << 5) | (Second >> 1));
+			DosDate = (ushort)(((Year - 1980) << 9) | (Month << 5) | Day);
+		}
+
+		private readonly record struct EntryRecord(
+			byte[] NameBytes,
+			ushort Flags,
+			ushort DosTime,
+			ushort DosDate,
+			uint Crc32,
+			long Length,
+			long LocalHeaderOffset);
+
+		public static long Create(string OutputPath, List<(FileReference SourceFile, string EntryName)> Entries, int Alignment)
+		{
+			if (Alignment < 1 || Alignment > MaxStoredEntryAlignment)
+			{
+				throw new ArgumentOutOfRangeException(nameof(Alignment));
+			}
+
+			using FileStream Output = new FileStream(OutputPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1024 * 1024);
+			byte[] CopyBuffer = new byte[1024 * 1024];
+			byte[] HeaderBuffer = new byte[LocalFileHeaderSize + UInt16.MaxValue + Zip64LocalExtraSize + GetMaxAlignmentPadding(Alignment)];
+			Span<byte> CrcBytes = stackalloc byte[4];
+			List<EntryRecord> Records = new List<EntryRecord>(Entries.Count);
+
+			foreach ((FileReference SourceFile, string EntryName) in Entries)
+			{
+				byte[] NameBytes = Encoding.UTF8.GetBytes(EntryName);
+				if (NameBytes.Length > UInt16.MaxValue)
+				{
+					throw new InvalidDataException($"Entry name '{EntryName}' exceeds ZIP filename length limit.");
+				}
+
+				FileInfo Info = new FileInfo(SourceFile.FullName);
+				long FileLength = Info.Length;
+				ToDosDateTime(Info.LastWriteTimeUtc, out ushort DosTime, out ushort DosDate);
+
+				ushort Flags = 0;
+				for (int i = 0; i < NameBytes.Length; ++i)
+				{
+					if (NameBytes[i] >= 0x80)
+					{
+						Flags = 0x0800; // UTF-8 filename flag
+						break;
+					}
+				}
+
+				long LocalHeaderOffset = Output.Position;
+				bool bZip64Local = FileLength >= UInt32.MaxValue;
+				int ExtraLength = bZip64Local ? Zip64LocalExtraSize : 0;
+				long UnpaddedDataOffset = LocalHeaderOffset + LocalFileHeaderSize + NameBytes.Length + ExtraLength;
+				int AlignmentLength = 0;
+				if (Alignment > 1 && (UnpaddedDataOffset % Alignment) != 0)
+				{
+					AlignmentLength = AlignmentExtraFieldSize;
+					AlignmentLength += (int)((Alignment - ((UnpaddedDataOffset + AlignmentLength) % Alignment)) % Alignment);
+					ExtraLength += AlignmentLength;
+					if (ExtraLength > UInt16.MaxValue)
+					{
+						throw new InvalidDataException($"Cannot align '{SourceFile}' to {Alignment} bytes within the ZIP extra field limit.");
+					}
+				}
+
+				int HeaderTotalLength = LocalFileHeaderSize + NameBytes.Length + ExtraLength;
+				Span<byte> Header = HeaderBuffer.AsSpan(0, HeaderTotalLength);
+				Header.Clear();
+
+				BinaryPrimitives.WriteUInt32LittleEndian(Header, LocalFileHeaderSignature);
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[4..], (ushort)(bZip64Local ? 45 : 20));
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[6..], Flags);
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[8..], 0); // Method 0 = STORE
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[10..], DosTime);
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[12..], DosDate);
+				BinaryPrimitives.WriteUInt32LittleEndian(Header[14..], 0u); // Patched with CRC32 after streaming
+				BinaryPrimitives.WriteUInt32LittleEndian(Header[18..], bZip64Local ? UInt32.MaxValue : (uint)FileLength);
+				BinaryPrimitives.WriteUInt32LittleEndian(Header[22..], bZip64Local ? UInt32.MaxValue : (uint)FileLength);
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[26..], (ushort)NameBytes.Length);
+				BinaryPrimitives.WriteUInt16LittleEndian(Header[28..], (ushort)ExtraLength);
+
+				NameBytes.CopyTo(Header[LocalFileHeaderSize..]);
+				int ExtraCursor = LocalFileHeaderSize + NameBytes.Length;
+
+				if (bZip64Local)
+				{
+					Span<byte> Zip64Extra = Header.Slice(ExtraCursor, Zip64LocalExtraSize);
+					BinaryPrimitives.WriteUInt16LittleEndian(Zip64Extra, Zip64ExtraFieldTag);
+					BinaryPrimitives.WriteUInt16LittleEndian(Zip64Extra[2..], 16);
+					BinaryPrimitives.WriteUInt64LittleEndian(Zip64Extra[4..], (ulong)FileLength);
+					BinaryPrimitives.WriteUInt64LittleEndian(Zip64Extra[12..], (ulong)FileLength);
+					ExtraCursor += Zip64LocalExtraSize;
+				}
+
+				if (AlignmentLength > 0)
+				{
+					Span<byte> AlignExtra = Header.Slice(ExtraCursor, AlignmentLength);
+					BinaryPrimitives.WriteUInt16LittleEndian(AlignExtra, AlignmentExtraFieldTag);
+					BinaryPrimitives.WriteUInt16LittleEndian(AlignExtra[2..], (ushort)(AlignmentLength - ExtraFieldHeaderSize));
+					BinaryPrimitives.WriteUInt16LittleEndian(AlignExtra[4..], (ushort)Alignment);
+				}
+
+				Output.Write(HeaderBuffer, 0, HeaderTotalLength);
+
+				uint Crc = 0xFFFFFFFFu;
+				long TotalRead = 0;
+				using (FileStream Input = new FileStream(SourceFile.FullName, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.SequentialScan))
+				{
+					int BytesRead;
+					while ((BytesRead = Input.Read(CopyBuffer, 0, CopyBuffer.Length)) > 0)
+					{
+						Crc = UpdateCrc32(Crc, CopyBuffer.AsSpan(0, BytesRead));
+						Output.Write(CopyBuffer, 0, BytesRead);
+						TotalRead += BytesRead;
+					}
+				}
+
+				if (TotalRead != FileLength)
+				{
+					throw new IOException($"File '{SourceFile}' changed size while writing OBB (expected {FileLength} bytes, read {TotalRead}).");
+				}
+
+				Crc ^= 0xFFFFFFFFu;
+				long EndOfEntryOffset = Output.Position;
+				Output.Position = LocalHeaderOffset + 14;
+				BinaryPrimitives.WriteUInt32LittleEndian(CrcBytes, Crc);
+				Output.Write(CrcBytes);
+				Output.Position = EndOfEntryOffset;
+
+				Records.Add(new EntryRecord(NameBytes, Flags, DosTime, DosDate, Crc, FileLength, LocalHeaderOffset));
+			}
+
+			long CentralDirectoryOffset = Output.Position;
+			Span<byte> CdHeader = stackalloc byte[CentralDirectoryHeaderSize];
+			Span<byte> CdZip64 = stackalloc byte[ExtraFieldHeaderSize + (3 * sizeof(ulong))];
+
+			foreach (EntryRecord Record in Records)
+			{
+				bool bZip64Size = Record.Length >= UInt32.MaxValue;
+				bool bZip64Offset = Record.LocalHeaderOffset >= UInt32.MaxValue;
+				int CdZip64Payload = (bZip64Size ? 2 * sizeof(ulong) : 0) + (bZip64Offset ? sizeof(ulong) : 0);
+				int CdExtraLength = CdZip64Payload > 0 ? ExtraFieldHeaderSize + CdZip64Payload : 0;
+				ushort VersionNeeded = (ushort)(CdExtraLength > 0 ? 45 : 20);
+
+				CdHeader.Clear();
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader, CentralDirectoryHeaderSignature);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[4..], (ushort)((3 << 8) | VersionNeeded));
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[6..], VersionNeeded);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[8..], Record.Flags);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[10..], 0); // STORE
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[12..], Record.DosTime);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[14..], Record.DosDate);
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader[16..], Record.Crc32);
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader[20..], bZip64Size ? UInt32.MaxValue : (uint)Record.Length);
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader[24..], bZip64Size ? UInt32.MaxValue : (uint)Record.Length);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[28..], (ushort)Record.NameBytes.Length);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[30..], (ushort)CdExtraLength);
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[32..], 0); // comment length
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[34..], 0); // disk number start
+				BinaryPrimitives.WriteUInt16LittleEndian(CdHeader[36..], 0); // internal attributes
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader[38..], 0u); // external attributes
+				BinaryPrimitives.WriteUInt32LittleEndian(CdHeader[42..], bZip64Offset ? UInt32.MaxValue : (uint)Record.LocalHeaderOffset);
+
+				Output.Write(CdHeader);
+				Output.Write(Record.NameBytes, 0, Record.NameBytes.Length);
+
+				if (CdExtraLength > 0)
+				{
+					Span<byte> Extra = CdZip64.Slice(0, CdExtraLength);
+					BinaryPrimitives.WriteUInt16LittleEndian(Extra, Zip64ExtraFieldTag);
+					BinaryPrimitives.WriteUInt16LittleEndian(Extra[2..], (ushort)CdZip64Payload);
+					int Cursor = ExtraFieldHeaderSize;
+					if (bZip64Size)
+					{
+						BinaryPrimitives.WriteUInt64LittleEndian(Extra[Cursor..], (ulong)Record.Length);
+						Cursor += sizeof(ulong);
+						BinaryPrimitives.WriteUInt64LittleEndian(Extra[Cursor..], (ulong)Record.Length);
+						Cursor += sizeof(ulong);
+					}
+					if (bZip64Offset)
+					{
+						BinaryPrimitives.WriteUInt64LittleEndian(Extra[Cursor..], (ulong)Record.LocalHeaderOffset);
+					}
+					Output.Write(Extra);
+				}
+			}
+
+			long CentralDirectorySize = Output.Position - CentralDirectoryOffset;
+			bool bNeedsZip64Eocd = Records.Count >= UInt16.MaxValue || CentralDirectoryOffset >= UInt32.MaxValue || CentralDirectorySize >= UInt32.MaxValue;
+			if (bNeedsZip64Eocd)
+			{
+				long Zip64EocdOffset = Output.Position;
+				Span<byte> Zip64Eocd = stackalloc byte[56];
+				Zip64Eocd.Clear();
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Eocd, Zip64EndOfCentralDirectorySignature);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Eocd[4..], 44ul);
+				BinaryPrimitives.WriteUInt16LittleEndian(Zip64Eocd[12..], (ushort)((3 << 8) | 45));
+				BinaryPrimitives.WriteUInt16LittleEndian(Zip64Eocd[14..], 45);
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Eocd[16..], 0u);
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Eocd[20..], 0u);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Eocd[24..], (ulong)Records.Count);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Eocd[32..], (ulong)Records.Count);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Eocd[40..], (ulong)CentralDirectorySize);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Eocd[48..], (ulong)CentralDirectoryOffset);
+				Output.Write(Zip64Eocd);
+
+				Span<byte> Zip64Locator = stackalloc byte[20];
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Locator, Zip64EndOfCentralDirectoryLocatorSignature);
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Locator[4..], 0u);
+				BinaryPrimitives.WriteUInt64LittleEndian(Zip64Locator[8..], (ulong)Zip64EocdOffset);
+				BinaryPrimitives.WriteUInt32LittleEndian(Zip64Locator[16..], 1u);
+				Output.Write(Zip64Locator);
+			}
+
+			Span<byte> Eocd = stackalloc byte[22];
+			Eocd.Clear();
+			BinaryPrimitives.WriteUInt32LittleEndian(Eocd, EndOfCentralDirectorySignature);
+			BinaryPrimitives.WriteUInt16LittleEndian(Eocd[4..], 0);
+			BinaryPrimitives.WriteUInt16LittleEndian(Eocd[6..], 0);
+			ushort SaturatedCount = Records.Count >= UInt16.MaxValue ? UInt16.MaxValue : (ushort)Records.Count;
+			BinaryPrimitives.WriteUInt16LittleEndian(Eocd[8..], SaturatedCount);
+			BinaryPrimitives.WriteUInt16LittleEndian(Eocd[10..], SaturatedCount);
+			BinaryPrimitives.WriteUInt32LittleEndian(Eocd[12..], CentralDirectorySize >= UInt32.MaxValue ? UInt32.MaxValue : (uint)CentralDirectorySize);
+			BinaryPrimitives.WriteUInt32LittleEndian(Eocd[16..], CentralDirectoryOffset >= UInt32.MaxValue ? UInt32.MaxValue : (uint)CentralDirectoryOffset);
+			BinaryPrimitives.WriteUInt16LittleEndian(Eocd[20..], 0); // Comment added by SetObbStoreVersion
+			Output.Write(Eocd);
+
+			Output.Flush();
+			return Output.Length;
+		}
+	}
+
+	private static int GetObbAlignment(ConfigHierarchy EngineIni)
+	{
+		if (!EngineIni.GetString("MemoryMappedFiles", "Alignment", out string Value))
+		{
+			return 16;
+		}
+		if (!int.TryParse(Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int Alignment) || Alignment < 1 || Alignment > AlignedStoredZipWriter.MaxStoredEntryAlignment)
+		{
+			throw new AutomationException(ExitCode.Error_AndroidOBBError, "Invalid [MemoryMappedFiles] Alignment '{0}' for Android OBBs. Expected a value between 1 and {1} bytes.", Value, AlignedStoredZipWriter.MaxStoredEntryAlignment);
+		}
+		return Alignment;
+	}
+
+	private static bool IsObbAligned(string Filename, int Alignment)
+	{
 		try
 		{
-			using ZipArchive ObbFile = ZipFile.Open(OutputFilename, ZipArchiveMode.Create);
-			ObbFile.Comment = $"{"1",10}";
-			int ObbFileCount = 0;
+			using FileStream Stream = File.OpenRead(Filename);
+			using ZipArchive Obb = new ZipArchive(Stream, ZipArchiveMode.Read);
+			Span<byte> Header = stackalloc byte[30];
+			Int64 Offset = 0;
+			foreach (ZipArchiveEntry Entry in Obb.Entries)
+			{
+				// UAT writes stored entries in directory order without data descriptors.
+				Stream.Position = Offset;
+				Stream.ReadExactly(Header);
+				if (BinaryPrimitives.ReadUInt32LittleEndian(Header) != 0x04034b50 || BinaryPrimitives.ReadUInt16LittleEndian(Header[8..]) != 0)
+				{
+					return false;
+				}
+				Int64 DataOffset = Stream.Position + BinaryPrimitives.ReadUInt16LittleEndian(Header[26..]) + BinaryPrimitives.ReadUInt16LittleEndian(Header[28..]);
+				if (DataOffset % Alignment != 0 || Entry.Length > Stream.Length - DataOffset)
+				{
+					return false;
+				}
+				Offset = DataOffset + Entry.Length;
+			}
+			return Obb.Comment.Length == ObbVersionLength;
+		}
+		catch (Exception Ex) when (Ex is InvalidDataException or EndOfStreamException)
+		{
+			return false;
+		}
+	}
 
+	private void CreateOBBFile(DeploymentContext SC, string OutputFilename, List<FileReference> FilesForObb, int Alignment, Int64 SizeLimit)
+	{
+		Logger.LogInformation("Creating {OutputFilename} from {Arg1} (stored entry alignment: {Alignment} bytes)", OutputFilename, SC.StageDirectory, Alignment);
+		FileReference TempFile = new FileReference(OutputFilename + "." + Path.GetRandomFileName());
+		try
+		{
+			List<(FileReference SourceFile, string EntryName)> Entries = new List<(FileReference, string)>(FilesForObb.Count);
 			foreach (FileReference FileRef in FilesForObb)
 			{
 				string RelativePath = FileRef.MakeRelativeTo(SC.StageDirectory).Replace("\\", "/");
-				ObbFile.CreateEntryFromFile_CrossPlatform(FileRef.FullName, RelativePath, CompressionLevel.NoCompression);
-				ObbFileCount += 1;
-				Logger.LogInformation("[{Count}/{Total}] Adding {File} to OBB", ObbFileCount, FilesForObb.Count, RelativePath);
+				Entries.Add((FileRef, RelativePath));
+				Logger.LogInformation("[{Count}/{Total}] Adding {File} to OBB", Entries.Count, FilesForObb.Count, RelativePath);
+			}
+
+			Int64 ArchiveSize = AlignedStoredZipWriter.Create(TempFile.FullName, Entries, Alignment);
+			Int64 FinalSize = ArchiveSize + ObbVersionLength;
+			if (FinalSize > SizeLimit)
+			{
+				throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. OBB {0} is {1} bytes and exceeds the limit of {2} bytes.", OutputFilename, FinalSize, SizeLimit);
+			}
+			SetObbStoreVersion(TempFile.FullName, "1", 0);
+			File.Move(TempFile.FullName, OutputFilename, true);
+		}
+		catch (Exception Ex) when (Ex is not AutomationException)
+		{
+			throw new AutomationException(ExitCode.Error_AndroidOBBError, Ex, "Failed to create OBB {0}. {1}", OutputFilename, Ex.Message);
+		}
+		finally
+		{
+			if (FileReference.Exists(TempFile))
+			{
+				CommandUtils.DeleteFile_NoExceptions(TempFile.FullName);
 			}
 		}
-		catch (Exception)
-		{
-			return false;
-		}
-		return true;
 	}
 
-	private bool UpdateObbStoreVersion(string Filename)
+	// UAT creates the ZIP without a comment, then reserves a fixed-width version before generating OBBData.java.
+	private static void SetObbStoreVersion(string Filename, string Version, int ExistingCommentLength)
 	{
-		string Version = Path.GetFileNameWithoutExtension(Filename).Split('.')[1];
+		using FileStream Archive = File.Open(Filename, FileMode.Open, FileAccess.ReadWrite);
+		Span<byte> EndRecord = stackalloc byte[22];
+		Archive.Seek(-EndRecord.Length - ExistingCommentLength, SeekOrigin.End);
+		Archive.ReadExactly(EndRecord);
+		if (BinaryPrimitives.ReadUInt32LittleEndian(EndRecord) != 0x06054b50 || BinaryPrimitives.ReadUInt16LittleEndian(EndRecord[20..]) != ExistingCommentLength || Version.Length > ObbVersionLength)
+		{
+			throw new AutomationException(ExitCode.Error_AndroidOBBError, "Invalid OBB version or ZIP end record in {0}", Filename);
+		}
+		if (ExistingCommentLength == 0)
+		{
+			Archive.Seek(-2, SeekOrigin.Current);
+			BinaryPrimitives.WriteUInt16LittleEndian(EndRecord[20..], ObbVersionLength);
+			Archive.Write(EndRecord[20..]);
+		}
+		Archive.Write(Encoding.ASCII.GetBytes(Version.PadLeft(ObbVersionLength)));
+	}
 
-		try
-		{
-			using ZipArchive ObbFile = ZipFile.Open(Filename, ZipArchiveMode.Update);
-			// Add the store version from the filename as a comment
-			ObbFile.Comment = $"{Version,10}";
-		}
-		catch (Exception)
-		{
-			return false;
-		}
-		return true;
+	private static void UpdateObbStoreVersion(string Filename)
+	{
+		SetObbStoreVersion(Filename, Path.GetFileNameWithoutExtension(Filename).Split('.')[1], ObbVersionLength);
 	}
 	private class OverflowFileInfo
 	{
@@ -1361,19 +1724,20 @@ public class AndroidPlatform : Platform
 				FilesForObb.AddRange(ObbFileFilter.ApplyToDirectory(new DirectoryReference(ProjectStageDirectoryPath), true));
 			}
 
+			int ObbAlignment = GetObbAlignment(EngineIni);
 			bool OBBNeedsUpdate = false;
 
 			if (File.Exists(LocalObbName))
-			{ 
-				System.DateTime OBBTimeStamp = File.GetLastWriteTimeUtc(LocalObbName);
-				foreach (FileReference FileToObb in FilesForObb)
+			{
+				OBBNeedsUpdate = !IsObbAligned(LocalObbName, ObbAlignment) || (File.Exists(LocalPatchName) && !IsObbAligned(LocalPatchName, ObbAlignment));
+				for (int Index = 1; !OBBNeedsUpdate && File.Exists(string.Format(LocalOverflowNameTemplate, Index)); ++Index)
 				{
-					System.DateTime FileTimeStamp = File.GetLastWriteTimeUtc(FileToObb.FullName);
-					if (FileTimeStamp > OBBTimeStamp)
-					{
-						OBBNeedsUpdate = true;
-						break;
-					}
+					OBBNeedsUpdate = !IsObbAligned(string.Format(LocalOverflowNameTemplate, Index), ObbAlignment);
+				}
+				if (!OBBNeedsUpdate)
+				{
+					System.DateTime OBBTimeStamp = File.GetLastWriteTimeUtc(LocalObbName);
+					OBBNeedsUpdate = FilesForObb.Any(FileToObb => File.GetLastWriteTimeUtc(FileToObb.FullName) > OBBTimeStamp);
 				}
 			}
 			else
@@ -1421,8 +1785,9 @@ public class AndroidPlatform : Platform
 					FilesToObb = new List<FileReference>();
 
 					// Collect the filesize and place into Obb or Patch list
-					Int64 StagingDirLength = SC.StageDirectory.FullName.Length;
-					Int64 MinimumObbSize = 22 + 10;		// EOCD with comment (store version)
+					int StagingDirLength = SC.StageDirectory.FullName.Length;
+					int MaxAlignmentPadding = AlignedStoredZipWriter.GetMaxAlignmentPadding(ObbAlignment);
+					Int64 MinimumObbSize = 22 + ObbVersionLength;		// EOCD with comment (store version)
 					Int64 MainObbSize = MinimumObbSize;
 					Int64 PatchObbSize = MinimumObbSize;
 
@@ -1430,9 +1795,9 @@ public class AndroidPlatform : Platform
 					{
 						FileInfo LocalFileInfo = new FileInfo(FileRef.FullName);
 						Int64 LocalFileLength = LocalFileInfo.Length;
-						Int64 FilenameLength = FileRef.FullName.Length - StagingDirLength - 1;
+						Int64 FilenameLength = Encoding.UTF8.GetByteCount(FileRef.FullName.AsSpan(StagingDirLength + 1));
 
-						Int64 LocalOverhead = (30 + FilenameLength + 36);       // local file descriptor
+						Int64 LocalOverhead = 30 + FilenameLength + 36 + MaxAlignmentPadding;       // local header and alignment field
 						Int64 GlobalOverhead = (46 + FilenameLength + 36);      // central directory cost
 						Int64 FileRequirements = LocalFileLength + LocalOverhead + GlobalOverhead;
 
@@ -1494,36 +1859,36 @@ public class AndroidPlatform : Platform
 					}
 				}
 
-				// Now create the main OBB as a ZIP archive.
-				if (!CreateOBBFile(SC, LocalObbName, FilesToObb))
+				List<(string Filename, List<FileReference> Files)> Archives = new();
+				if (FilesToPatch.Count > 0)
 				{
-					Logger.LogInformation("{Text}", "Failed to build OBB: " + LocalObbName);
-					throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. Could not build OBB {0}. The file may be too big to fit in an OBB ({1} limit)", LocalObbName, LimitString);
+					Archives.Add((LocalPatchName, FilesToPatch));
 				}
-
-				// Now create the patch OBB as a ZIP archive if required.
-				if (FilesToPatch.Count() > 0)
-				{
-					if (!CreateOBBFile(SC, LocalPatchName, FilesToPatch))
-					{
-						Logger.LogInformation("{Text}", "Failed to build OBB: " + LocalPatchName);
-						throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. Could not build OBB {0}. The file may be too big to fit in an OBB ({1} limit)", LocalPatchName, LimitString);
-					}
-				}
-
 				OverflowIndex = 1;
 				foreach (OverflowFileInfo OverflowRef in OverflowInfos)
 				{
-					if (OverflowRef.FilesForOverflow.Count() > 0)
+					if (OverflowRef.FilesForOverflow.Count > 0)
 					{
-						string LocalOverflowName = string.Format(LocalOverflowNameTemplate, OverflowIndex);
-						if (!CreateOBBFile(SC, LocalOverflowName, OverflowRef.FilesForOverflow))
-						{
-							Logger.LogInformation("{Text}", "Failed to build OBB: " + LocalOverflowName);
-							throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. Could not build OBB {0}. The file may be too big to fit in an OBB ({1} limit)", LocalOverflowName, LimitString);
-						}
+						Archives.Add((string.Format(LocalOverflowNameTemplate, OverflowIndex++), OverflowRef.FilesForOverflow));
 					}
-					OverflowIndex++;
+				}
+
+				// Publish the main OBB last. Its timestamp marks the whole set as up to date.
+				Archives.Add((LocalObbName, FilesToObb));
+				try
+				{
+					foreach (var Archive in Archives)
+					{
+						CreateOBBFile(SC, Archive.Filename, Archive.Files, ObbAlignment, OBBSizeAllowed);
+					}
+				}
+				catch
+				{
+					foreach (var Archive in Archives)
+					{
+						CommandUtils.DeleteFile_NoExceptions(Archive.Filename);
+					}
+					throw;
 				}
 			}
 

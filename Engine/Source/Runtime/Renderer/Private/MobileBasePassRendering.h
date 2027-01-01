@@ -30,6 +30,7 @@
 #include "DBufferTextures.h"
 #include "CompositionLighting/PostProcessDeferredDecals.h"
 #include "MobileSSR.h"
+#include <type_traits>
 
 struct FMobileBasePassTextures
 {
@@ -127,9 +128,13 @@ enum class EMobileTranslucentColorTransmittanceMode
 
 EMobileTranslucentColorTransmittanceMode MobileDefaultTranslucentColorTransmittanceMode(EShaderPlatform Platform);
 EMobileTranslucentColorTransmittanceMode MobileActiveTranslucentColorTransmittanceMode(EShaderPlatform Platform, bool bExplicitDefaultMode);
-bool MaterialRequiresColorTransmittanceBlending(const FMaterial& MaterialResource);
-bool MaterialRequiresColorTransmittanceBlending(const FMaterialShaderParameters& MaterialParameters);
-bool ShouldCacheShaderForColorTransmittanceFallback(const FMaterialShaderPermutationParameters& Parameters, EMobileTranslucentColorTransmittanceMode TranslucentColorTransmittanceFallback);
+// Single layer water is blended over the scene as translucency, unless FMobileSingleLayerWaterPolicy draws it as opaque
+template <typename LightMapPolicyType>
+inline constexpr bool TMobileBlendsSingleLayerWater = !std::is_same_v<LightMapPolicyType, FMobileSingleLayerWaterPolicy>;
+
+bool MaterialRequiresColorTransmittanceBlending(const FMaterial& MaterialResource, bool bBlendsSingleLayerWater);
+bool MaterialRequiresColorTransmittanceBlending(const FMaterialShaderParameters& MaterialParameters, bool bBlendsSingleLayerWater);
+bool ShouldCacheShaderForColorTransmittanceFallback(const FMaterialShaderPermutationParameters& Parameters, EMobileTranslucentColorTransmittanceMode TranslucentColorTransmittanceFallback, bool bBlendsSingleLayerWater);
 
 // shared defines for mobile base pass VS and PS
 void MobileBasePassModifyCompilationEnvironment(const FMaterialShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment);
@@ -387,7 +392,7 @@ public:
 
 		return TMobileBasePassPSBaseType<LightMapPolicyType>::ShouldCompilePermutation(Parameters) && 
 				bShouldCacheByLocalLights && 
-				ShouldCacheShaderForColorTransmittanceFallback(Parameters, TranslucentColorTransmittanceFallback);
+				ShouldCacheShaderForColorTransmittanceFallback(Parameters, TranslucentColorTransmittanceFallback, TMobileBlendsSingleLayerWater<LightMapPolicyType>);
 	}
 	
 	static void ModifyCompilationEnvironment(const FMaterialShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -416,7 +421,7 @@ public:
 		OutEnvironment.SetDefine(TEXT("ENABLE_SHADOWMASKTEXTURE"), bMobileUsesShadowMaskTexture && !bTranslucentOrSLWMaterial ? 1u : 0u);
 		OutEnvironment.SetDefine(TEXT("ENABLE_DBUFFER_TEXTURES"), Parameters.MaterialParameters.MaterialDomain == MD_Surface ? 1u : 0u);
 		EMobileTranslucentColorTransmittanceMode TranslucentColorTransmittanceMode = EMobileTranslucentColorTransmittanceMode::DEFAULT;
-		if (MaterialRequiresColorTransmittanceBlending(Parameters.MaterialParameters))
+		if (MaterialRequiresColorTransmittanceBlending(Parameters.MaterialParameters, TMobileBlendsSingleLayerWater<LightMapPolicyType>))
 		{
 			TranslucentColorTransmittanceMode = (TranslucentColorTransmittanceFallback == EMobileTranslucentColorTransmittanceMode::DEFAULT) ? MobileDefaultTranslucentColorTransmittanceMode(Parameters.Platform) : TranslucentColorTransmittanceFallback;
 		}

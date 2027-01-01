@@ -94,10 +94,12 @@ UHLODLayer* UHLODLayer::DuplicateHLODLayersSetup(UHLODLayer* HLODLayer, const FS
 
 		FObjectDuplicationParameters ObjParameters(CurrentHLODLayer, Package);
 		ObjParameters.DestName = FName(Prefix + TEXT("_") + CurrentHLODLayer->GetName());
-		ObjParameters.ApplyFlags = RF_Public | RF_Standalone;
+		ObjParameters.ApplyFlags = RF_Public;
 
 		UHLODLayer* NewHLODLayer = CastChecked<UHLODLayer>(StaticDuplicateObjectEx(ObjParameters));
 		check(NewHLODLayer);
+		// Not through ApplyFlags, which is set on every duplicated object
+		NewHLODLayer->SetFlags(RF_Standalone);
 
 		if (LastHLODLayer)
 		{

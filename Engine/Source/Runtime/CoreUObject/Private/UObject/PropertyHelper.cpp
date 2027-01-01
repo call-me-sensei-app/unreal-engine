@@ -333,6 +333,8 @@ UObject* FindObjectByTypePath(UClass* Class, FPropertyTypeName TypePath)
 }
 
 #if WITH_EDITORONLY_DATA
+const FName NAME_OriginalType(ANSITEXTVIEW("OriginalType"));
+
 const FString* FindOriginalTypeName(const UField* Field)
 {
 	return Field ? Field->FindMetaData(NAME_OriginalType) : nullptr;

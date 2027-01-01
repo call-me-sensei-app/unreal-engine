@@ -70,6 +70,11 @@ void UUnrealEmbedSubsystem::TrimMemoryForBackground()
 	FUnrealEmbedBridge::TrimMemoryForBackground();
 }
 
+void UUnrealEmbedSubsystem::PurgeMemoryForTransition(const FString& TransitionTag)
+{
+	FUnrealEmbedBridge::PurgeMemoryForTransition(TransitionTag);
+}
+
 FString UUnrealEmbedSubsystem::GetRuntimeMetricsJson() const
 {
 	return FUnrealEmbedBridge::GetRuntimeMetricsJson();

@@ -35,28 +35,28 @@
 
 ### Graphics Fidelity & Lighting (`[UE6 backport]`)
 - [ ] **Lumen Irradiance Gather Spatial Probe Flicker Fix** — Eliminates GI probe filtering flicker with lower ALU cost.
-- [ ] **Mobile Point-Light Shadow Fallback** — Local point-light shadows on mobile GPUs that cannot render cube shadow maps in a single pass.
-- [ ] **Mobile Single-Layer Water Colored Transmittance** — Improved mobile water visuals for urban canals, rain puddles, and coastal scenes.
-- [ ] **SkyAtmosphere Distant Skylight Sync Fix** — Fixes wave-size / lockstep synchronization issues across mobile & desktop GPUs.
-- [ ] **Substrate Haze & Legacy Material Baking Fixes** — Cleaner diffuse/specular haze PDFs and thin-translucent/opacity bakes.
+- [ ] **Mobile Point-Light Shadow Fallback** — Local point-light shadows on mobile GPUs that cannot render cube shadow maps in a single pass. *(Queued behind active primary-branch Renderer build.)*
+- [x] **Mobile Single-Layer Water Colored Transmittance** — Landed on `feat/ue6-tokyo-phase1` (`MobileBasePass*`, supporting both dual-source blending and UE 5.9 framebuffer-fetch programmable blending with grey-alpha fallback).
+- [x] **SkyAtmosphere Distant Skylight Sync Fix** — Landed on `feat/ue6-tokyo-phase1` (`SkyAtmosphere.usf` `GroupMemoryBarrierWithGroupSync` for all GPU wave sizes).
+- [x] **Substrate Haze & Importance-Sampling PDF Fixes** — Landed on `feat/ue6-tokyo-phase1` (`SubstrateEvaluation.ush` Slab/Eye/Toon `TermPDF` + `SpecularHazePDF` MIS weight fixes).
 - [ ] *(Optional / Flagship Evaluation)* **Nanite Morph Targets & ML Deformer Atlas** — Evaluate experimental UV-space deformation for flagship/desktop tiers.
 
 ### Open-World Performance, Streaming & Platform Stability (`[UE6 backport]`)
-- [ ] **Android Memory-Mapped IoStore OBB Containers** — Cuts RAM overhead and accelerates open-world district streaming on Android.
+- [x] **Android Memory-Mapped IoStore OBB Containers** — Landed on `feat/ue6-tokyo-phase1` (`AndroidPlatformFile.cpp` OBB archive-entry `mmap` + `0xD935`-aligned stored OBB packaging in `AndroidPlatform.Automation.cs` honoring `[MemoryMappedFiles] Alignment`).
 - [ ] **IoStore Background Download Handoff** — Hands pending On-Demand asset downloads to the OS background downloader when apps leave foreground.
 - [ ] **Android Multi-Threaded RHI Command Buffer Fix + Swappy Frame Pacing Fix** — Safe multi-threaded Vulkan recording and drift-free 60 FPS frame pacing.
-- [ ] **iOS Embedded & Standalone Launch Crash Fixes** — Resolves UIKit rotation gesture query and pre-init VoiceOver launch crashes.
+- [x] **iOS Embedded & Standalone Launch Crash Fixes** — Landed on `feat/ue6-tokyo-phase1` (`IOSAppDelegate.cpp` + `IOSView.cpp` pre-init `GConfig` / orientation / background-audio / VoiceOver crash guards).
 - [ ] **Mass Crowd Performance Suite** — Dynamic ISM groups enabled by default, decoupled static-mesh visualization, shared ISKM components, zero worker-pool stalls on small CPUs, and late-loaded processors.
 - [ ] **RigLogic 5 Facial Animation Off-Game-Thread Optimizations** — Removes facial-rig overhead from the Game Thread for expressive NPCs/companions.
-- [ ] **Slate UI Global Invalidation Cost Cuts & Cache Fixes** — Lower per-frame HUD overhead and fixed Retainer/Invalidation Box transforms.
+- [x] **Slate UI Global Invalidation Cost Cuts** — Landed on `feat/ue6-tokyo-phase1` (`SlateUser.cpp` hidden-cursor tooltip fast path, `SScrollBox` redundant geometry walk removal, `SlateInvalidationRoot.cpp` hidden-widget skip). *(RenderTransform fast-path + Retainer fix queued separately.)*
 - [ ] **Deeper Layer-1 Binary & RAM Diet** — UHT strips editor-only properties/functions from cooked targets, Curve Atlas strips editor gradient curves, and mesh build/PSO structs move out of runtime `Engine`.
-- [ ] **Web / Wasm Runtime UX & Prefetch Polish** — Busy-engine loading cover handling, service-worker prefetch control, and pointer-lock / browser keyboard shortcut fixes.
+- [ ] **Web / Wasm Runtime UX & Prefetch Polish** — Busy-engine loading cover handling and service-worker prefetch control *(pointer-lock / browser keyboard handling already implemented in fork `WasmApplication.cpp`)*.
 
 ### Ease of Development & Modular Content Pipelines
 - [ ] `[UE6 backport]` **Per-Content-Plugin Zen Shader Libraries & DLC Shader Indexing** — Build, cook, and ship districts, modes, or mini-games modularly.
-- [ ] `[Fork]` **Fast Open-World ↔ Mini-Game Memory Handoff** — Coordinated `UnrealEmbed` + World Partition/FastGeo cell & render-target purge to keep 4 GB iOS Jetsam and low-RAM Android safe across transitions.
+- [x] `[Fork]` **Fast Open-World ↔ Mini-Game Memory Handoff** — Landed on `feat/ue6-tokyo-phase1` (`FUnrealEmbedBridge::PurgeMemoryForTransition`, `UUnrealEmbedSubsystem::PurgeMemoryForTransition`, and `__embed.purgeForTransition` with async-load/streaming flush, GPU pool trim, and before/after memory telemetry).
 - [ ] `[UE6 backport]` **Upgraded AI / Agent Editor Toolsets** — Async viewport captures, package-save-safe asset/level/NavMesh/ControlRig reads, and upgraded automated UI testing tools.
-- [ ] `[UE6 backport]` **Faster Engine & Material Iteration** — CoreUObject compile-time reduction (`-11.5%`), World Partition HLOD subobject fix, and worker-thread MIR material translation groundwork.
+- [x] `[UE6 backport]` **Faster Engine & Material Iteration (Wave 1)** — Landed on `feat/ue6-tokyo-phase1` (`CoreUObject` `NAME_OriginalType` compile-time fix + World Partition `UHLODLayer` `RF_Standalone` subobject duplication fix); worker-thread MIR material translation remains queued.
 
 ---
 

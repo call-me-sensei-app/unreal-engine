@@ -212,7 +212,7 @@ bool MobileBasePass::GetShaders(
 	TShaderRef<TMobileBasePassPSPolicyParamType<LightMapPolicyType>>& PixelShader)
 {
 	EMobileTranslucentColorTransmittanceMode ColoredTransmittanceFallback = EMobileTranslucentColorTransmittanceMode::DEFAULT;
-	if (MaterialRequiresColorTransmittanceBlending(MaterialResource))
+	if (MaterialRequiresColorTransmittanceBlending(MaterialResource, TMobileBlendsSingleLayerWater<LightMapPolicyType>))
 	{
 		const EShaderPlatform ShaderPlatform = GetFeatureLevelShaderPlatform(MaterialResource.GetFeatureLevel());
 		ColoredTransmittanceFallback = MobileActiveTranslucentColorTransmittanceMode(ShaderPlatform, false);
@@ -568,7 +568,7 @@ void MobileBasePass::SetTranslucentRenderState(FMeshPassProcessorRenderState& Dr
 
 	if (Material.IsSubstrateMaterial())
 	{
-		if (Material.IsDualBlendingEnabled() || Material.GetBlendMode() == BLEND_TranslucentColoredTransmittance)
+		if (Material.IsDualBlendingEnabled() || Material.GetBlendMode() == BLEND_TranslucentColoredTransmittance || ShadingModels.HasShadingModel(MSM_SingleLayerWater))
 		{
 			DrawRenderState.SetBlendState(GetBlendStateForColorTransmittanceBlending(ShaderPlatform));
 		}
@@ -588,8 +588,9 @@ void MobileBasePass::SetTranslucentRenderState(FMeshPassProcessorRenderState& Dr
 			DrawRenderState.SetBlendState(TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_InverseSourceAlpha, BO_Add, BF_Zero, BF_InverseSourceAlpha>::GetRHI());
 		}
 	}
-	else if (ShadingModels.HasShadingModel(MSM_ThinTranslucent))
+	else if (ShadingModels.HasShadingModel(MSM_ThinTranslucent) || ShadingModels.HasShadingModel(MSM_SingleLayerWater))
 	{
+		// The single layer water fallback renders an opaque material as translucent: the scene is attenuated by the RGB water transmittance, or by a grey one without dual source / programmable blending
 		DrawRenderState.SetBlendState(GetBlendStateForColorTransmittanceBlending(ShaderPlatform));
 	}
 	else
@@ -666,22 +667,7 @@ void MobileBasePass::SetTranslucentRenderState(FMeshPassProcessorRenderState& Dr
 															CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero>::GetRHI());
 			break;
 		default:
-			if (ShadingModels.HasShadingModel(MSM_SingleLayerWater))
-			{
-				// Single layer water is an opaque marerial rendered as translucent on Mobile. We force pre-multiplied alpha to achieve water depth based transmittance.
-				DrawRenderState.SetBlendState(TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_InverseSourceAlpha, BO_Add, BF_Zero, BF_InverseSourceAlpha,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero,
-																CW_NONE, BO_Add, BF_One, BF_Zero, BO_Add, BF_One, BF_Zero>::GetRHI());
-			}
-			else
-			{
-				check(0);
-			}
+			check(0);
 		};
 	}
 

@@ -46,6 +46,13 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "UnrealEmbed")
 	void TrimMemoryForBackground();
 
+	/**
+	 * Flush async loading and resource streaming, trim GPU/engine caches, and run GC during
+	 * heavy open-world <-> mini-game or native-view transitions.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "UnrealEmbed")
+	void PurgeMemoryForTransition(const FString& TransitionTag);
+
 	/** Returns live runtime metrics (FPS, frame time, RAM usage, RHI) as a JSON string. */
 	UFUNCTION(BlueprintCallable, Category = "UnrealEmbed")
 	FString GetRuntimeMetricsJson() const;

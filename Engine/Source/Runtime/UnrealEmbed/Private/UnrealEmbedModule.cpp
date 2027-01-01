@@ -6,11 +6,13 @@
 
 #include "Async/Async.h"
 #include "Async/TaskGraphInterfaces.h"
+#include "ContentStreaming.h"
 #include "CoreGlobals.h"
 #include "Engine/Engine.h"
 #include "HAL/MemoryBase.h"
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformMisc.h"
+#include "HAL/PlatformTime.h"
 #include "HAL/UnrealMemory.h"
 #include "Misc/App.h"
 #include "Misc/EmbeddedCommunication.h"
@@ -23,6 +25,7 @@
 #include "RHIGlobals.h"
 #include "UObject/GarbageCollection.h"
 #include "UObject/UObjectArray.h"
+#include "UObject/UObjectGlobals.h"
 #include "UObject/WeakObjectPtr.h"
 
 #include <atomic>
@@ -241,6 +244,56 @@ namespace UnrealEmbedPrivate
 		}
 	}
 
+	static FString ExtractTransitionTag(const FString& Payload)
+	{
+		static constexpr int32 MaxTransitionTagLen = 128;
+		FString Trimmed = Payload;
+		Trimmed.TrimStartAndEndInline();
+		if (Trimmed.IsEmpty())
+		{
+			return FString();
+		}
+
+		// Accept either a plain string tag ("minigame_enter") or a small JSON object ({"tag":"minigame_enter"}).
+		if (Trimmed.StartsWith(TEXT("{")) && Trimmed.EndsWith(TEXT("}")))
+		{
+			const int32 KeyPos = Trimmed.Find(TEXT("\"tag\""), ESearchCase::CaseSensitive);
+			if (KeyPos != INDEX_NONE)
+			{
+				const int32 ColonPos = Trimmed.Find(TEXT(":"), ESearchCase::CaseSensitive, ESearchDir::FromStart, KeyPos + 5);
+				if (ColonPos != INDEX_NONE)
+				{
+					const int32 OpenQuote = Trimmed.Find(TEXT("\""), ESearchCase::CaseSensitive, ESearchDir::FromStart, ColonPos + 1);
+					if (OpenQuote != INDEX_NONE)
+					{
+						FString Extracted;
+						Extracted.Reserve(FMath::Min(MaxTransitionTagLen, Trimmed.Len() - OpenQuote));
+						for (int32 i = OpenQuote + 1; i < Trimmed.Len() && Extracted.Len() < MaxTransitionTagLen; ++i)
+						{
+							const TCHAR Ch = Trimmed[i];
+							if (Ch == TEXT('\\') && (i + 1) < Trimmed.Len())
+							{
+								Extracted.AppendChar(Trimmed[++i]);
+							}
+							else if (Ch == TEXT('"'))
+							{
+								break;
+							}
+							else
+							{
+								Extracted.AppendChar(Ch);
+							}
+						}
+						return Extracted;
+					}
+				}
+			}
+			return FString();
+		}
+
+		return Trimmed.Len() > MaxTransitionTagLen ? Trimmed.Left(MaxTransitionTagLen) : Trimmed;
+	}
+
 	static bool TryHandleBuiltInSystemMessage(const FString& Target, const FString& Method, const FString& Payload)
 	{
 		if (!Target.Equals(TEXT("__embed"), ESearchCase::IgnoreCase))
@@ -266,6 +319,11 @@ namespace UnrealEmbedPrivate
 		{
 			FUnrealEmbedBridge::TrimMemoryForBackground();
 			FUnrealEmbedBridge::SendMessageToHost(TEXT("__embed"), TEXT("memoryTrimmed"), FUnrealEmbedBridge::GetRuntimeMetricsJson());
+			return true;
+		}
+		if (Method.Equals(TEXT("purgeForTransition"), ESearchCase::IgnoreCase))
+		{
+			FUnrealEmbedBridge::PurgeMemoryForTransition(ExtractTransitionTag(Payload));
 			return true;
 		}
 
@@ -813,6 +871,97 @@ void FUnrealEmbedBridge::TrimMemoryForBackground()
 	else if (UnrealEmbedPrivate::CanPostToGameThread())
 	{
 		UnrealEmbedPrivate::PostToGameThread(MoveTemp(DoTrimOnGameThread));
+	}
+}
+
+void FUnrealEmbedBridge::PurgeMemoryForTransition(const FString& TransitionTag)
+{
+	if (IsEngineExitRequested() || !GIsGameThreadIdInitialized || GGameThreadId == 0)
+	{
+		return;
+	}
+
+	auto DoTransitionPurgeOnGameThread = [TagCopy = TransitionTag]()
+	{
+		if (IsEngineExitRequested() || !GIsGameThreadIdInitialized || GGameThreadId == 0 || !GEngine || IsGarbageCollecting())
+		{
+			return;
+		}
+
+		if (UnrealEmbedPrivate::GIsTrimmingMemory.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+		ON_SCOPE_EXIT
+		{
+			UnrealEmbedPrivate::GIsTrimmingMemory.store(false, std::memory_order_release);
+		};
+
+		const double StartSeconds = FPlatformTime::Seconds();
+		const FPlatformMemoryStats MemBefore = FPlatformMemory::GetStats();
+		const double UsedBeforeMB = static_cast<double>(MemBefore.UsedPhysical) / (1024.0 * 1024.0);
+
+		// Finish in-flight async package loads so newly unloaded levels/mini-games do not retain
+		// stale object references across the upcoming full GC purge.
+		FlushAsyncLoading();
+
+		// Release forced streaming requests and drain pending streaming I/O with a bounded wait
+		// so open-world texture/mesh mips can be reclaimed cleanly before entering a mini-game.
+		if (!IStreamingManager::HasShutdown())
+		{
+			FStreamingManagerCollection& StreamingManager = IStreamingManager::Get();
+			StreamingManager.CancelForcedResources();
+			StreamingManager.BlockTillAllRequestsFinished(1.0f, false);
+		}
+
+		// Run full synchronous GC, flush RHI/VT pending resources, and broadcast MemoryTrimDelegate.
+		GEngine->TrimMemory();
+
+		// Release unused GPU render target pools on RenderThread.
+		if (GIsThreadedRendering && GIsRHIInitialized && !IsEngineExitRequested())
+		{
+			ENQUEUE_RENDER_COMMAND(UnrealEmbedTransitionPurgeRenderMemory)([](FRHICommandListImmediate& RHICmdList)
+			{
+				GRenderTargetPool.FreeUnusedResources();
+				GRenderTargetPool.TickPoolElements();
+				RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
+			});
+			FlushRenderingCommands();
+		}
+
+		// Trim allocator thread caches once on the Game Thread.
+		if (FMalloc* Malloc = UE::Private::GMalloc)
+		{
+			Malloc->Trim(true);
+		}
+
+		const double DurationMs = (FPlatformTime::Seconds() - StartSeconds) * 1000.0;
+		const FPlatformMemoryStats MemAfter = FPlatformMemory::GetStats();
+		const double UsedAfterMB = static_cast<double>(MemAfter.UsedPhysical) / (1024.0 * 1024.0);
+		const double ReclaimedMB = UsedBeforeMB - UsedAfterMB;
+		const FString MetricsJson = GetRuntimeMetricsJson();
+
+		UE_LOG(LogUnrealEmbed, Log, TEXT("Transition memory purge [%s] completed in %.1f ms (%.1f MB -> %.1f MB, reclaimed %.1f MB)"),
+			TagCopy.IsEmpty() ? TEXT("default") : *TagCopy, DurationMs, UsedBeforeMB, UsedAfterMB, ReclaimedMB);
+
+		const FString ResponseJson = FString::Printf(
+			TEXT("{\"tag\":\"%s\",\"durationMs\":%s,\"usedPhysicalMBBefore\":%s,\"usedPhysicalMBAfter\":%s,\"reclaimedMB\":%s,\"metrics\":%s}"),
+			*EscapeJsonString(TagCopy),
+			*FormatJsonNumber(DurationMs, 1),
+			*FormatJsonNumber(UsedBeforeMB, 1),
+			*FormatJsonNumber(UsedAfterMB, 1),
+			*FormatJsonNumber(ReclaimedMB, 1),
+			*MetricsJson);
+		SendMessageToHost(TEXT("__embed"), TEXT("transitionPurged"), ResponseJson);
+	};
+
+	if (UnrealEmbedPrivate::IsOnInitializedGameThread())
+	{
+		DoTransitionPurgeOnGameThread();
+	}
+	else if (UnrealEmbedPrivate::CanPostToGameThread())
+	{
+		UnrealEmbedPrivate::PostToGameThread(MoveTemp(DoTransitionPurgeOnGameThread));
 	}
 }
 

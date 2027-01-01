@@ -102,7 +102,7 @@ T* FindObjectByTypePath(FPropertyTypeName TypePath)
 }
 
 #if WITH_EDITORONLY_DATA
-inline const FName NAME_OriginalType(ANSITEXTVIEW("OriginalType"));
+extern const FName NAME_OriginalType;
 const FString* FindOriginalTypeName(const UField* Field);
 const FString* FindOriginalTypeName(const FProperty* Property);
 FPropertyTypeName FindOriginalType(const UField* Field);

@@ -446,6 +446,9 @@ private:
 		}
 	}
 
+	float ComputeViewFraction(const FGeometry& ScrollPanelGeometry) const;
+	float ComputeViewOffsetFraction(float ViewFraction) const;
+
 	/** Scroll offset that the user asked for. We will clamp it before actually scrolling there. */
 	float DesiredScrollOffset;
 

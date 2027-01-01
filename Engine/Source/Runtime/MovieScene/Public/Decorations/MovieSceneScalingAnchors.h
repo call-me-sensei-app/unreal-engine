@@ -209,4 +209,5 @@ private:
 
 	mutable FFrameTime NewDuration;
 	mutable bool bPlayRateCurveIsUpToDate = false;
+	mutable bool bPlayRateCurveBuiltWhileSaving = false;
 };

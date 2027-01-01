@@ -1771,7 +1771,7 @@ void FActivatableTreeRoot::ApplyLeafmostNodeConfig(bool bAttemptRetainFocus)
 #endif
 	if (!CanSetInputConfigAndFocus())
 	{
-		UE_LOGF(LogUIActionRouter, Log, "Didn't apply input config for leaf-most node of root node [%ls] because it's not the active action domain node", *GetNameSafe(GetWidget()));
+		UE_LOGF(LogUIActionRouter, Log, "Didn't apply input config for leaf-most node of root node [%ls] because another root has priority", *GetNameSafe(GetWidget()));
 		return;
 	}
 
@@ -1834,7 +1834,8 @@ bool FActivatableTreeRoot::IsActiveActionDomainRoot() const
 
 bool FActivatableTreeRoot::CanSetInputConfigAndFocus() const
 {
-	return !IsAnActionDomainRoot() || IsActiveActionDomainRoot();
+	// Action domains still receive input method changes while a regular root owns input config and focus.
+	return !IsAnActionDomainRoot() || (!GetActionRouter().ActiveRootNode.IsValid() && IsActiveActionDomainRoot());
 }
 
 bool FActivatableTreeRoot::IsWidgetInLeafmostNodeHierarchy(const UWidget& Widget) const

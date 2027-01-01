@@ -2409,8 +2409,10 @@ void FAnimationRuntime::CreateMaskWeights(TArray<FPerBoneBlendWeight>& BoneBlend
 	}
 }
 
-void FAnimationRuntime::CreateMaskWeights(TArray<FPerBoneBlendWeight>& BoneBlendWeights, const TArray<class UBlendProfile*>& BlendMasks, const USkeleton* Skeleton)
+bool FAnimationRuntime::CreateMaskWeights(TArray<FPerBoneBlendWeight>& BoneBlendWeights, const TArray<class UBlendProfile*>& BlendMasks, const USkeleton* Skeleton)
 {
+	bool bAllMaskBonesResolved = Skeleton != nullptr;
+
 	if (Skeleton)
 	{
 		const FReferenceSkeleton& RefSkeleton = Skeleton->GetReferenceSkeleton();
@@ -2433,7 +2435,22 @@ void FAnimationRuntime::CreateMaskWeights(TArray<FPerBoneBlendWeight>& BoneBlend
 			const FSkeletonRemapping& SkeletonRemapping = UE::Anim::FSkeletonRemappingRegistry::Get().GetRemapping(MaskSkeleton, Skeleton);
 			for (int32 EntryIndex = 0; EntryIndex < BlendMask->GetNumBlendEntries(); EntryIndex++)
 			{
-				const int32 BoneIndex = SkeletonRemapping.IsValid() ? SkeletonRemapping.GetTargetSkeletonBoneIndex(BlendMask->ProfileEntries[EntryIndex].BoneReference.BoneIndex) : BlendMask->ProfileEntries[EntryIndex].BoneReference.BoneIndex;
+				const FBoneReference& MaskBoneReference = BlendMask->ProfileEntries[EntryIndex].BoneReference;
+
+				// Resolve bone reference to bone index in case it hasn't been resolved yet
+				int32 MaskBoneIndex = MaskBoneReference.BoneIndex;
+				if (MaskBoneIndex == INDEX_NONE && MaskSkeleton)
+				{
+					MaskBoneIndex = MaskSkeleton->GetReferenceSkeleton().FindBoneIndex(MaskBoneReference.BoneName);
+				}
+
+				if (MaskBoneIndex == INDEX_NONE)
+				{
+					bAllMaskBonesResolved = false;
+					continue;
+				}
+
+				const int32 BoneIndex = SkeletonRemapping.IsValid() ? SkeletonRemapping.GetTargetSkeletonBoneIndex(MaskBoneIndex) : MaskBoneIndex;
 				if (BoneBlendWeights.IsValidIndex(BoneIndex))
 				{
 					// Match the BoneBlendWeight's input pose with BlendMasks's MaskIndex and use the blend mask's weight
@@ -2445,6 +2462,8 @@ void FAnimationRuntime::CreateMaskWeights(TArray<FPerBoneBlendWeight>& BoneBlend
 			}
 		}
 	}
+
+	return bAllMaskBonesResolved;
 }
 
 void FAnimationRuntime::ConvertCSTransformToBoneSpace(const FTransform& ComponentTransform, FCSPose<FCompactPose>& MeshBases, FTransform& InOutCSBoneTM, FCompactPoseBoneIndex BoneIndex, EBoneControlSpace Space)

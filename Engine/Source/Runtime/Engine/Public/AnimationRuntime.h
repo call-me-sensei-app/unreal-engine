@@ -554,8 +554,9 @@ public:
 	/**
 	 *	Create Mask Weight for skeleton joints, not per mesh or per required bones
 	 *  Individual alphas are read from a BlendProfile using a BlendMask mode
+	 *  @return false if a bone of a blend mask could not be resolved (the weights may then be incomplete)
 	 */
-	static ENGINE_API void CreateMaskWeights(
+	static ENGINE_API bool CreateMaskWeights(
 		TArray<FPerBoneBlendWeight>& BoneBlendWeights,
 		const TArray<class UBlendProfile*>& BlendMasks,
 		const USkeleton* Skeleton);

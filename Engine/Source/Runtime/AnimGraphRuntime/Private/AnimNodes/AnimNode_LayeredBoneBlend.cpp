@@ -57,7 +57,16 @@ void FAnimNode_LayeredBoneBlend::RebuildPerBoneBlendWeights(const USkeleton* InS
 		}
 		else
 		{
-			FAnimationRuntime::CreateMaskWeights(PerBoneBlendWeights, BlendMasks, InSkeleton);
+			const bool bMaskWeightsCreated = FAnimationRuntime::CreateMaskWeights(PerBoneBlendWeights, BlendMasks, InSkeleton);
+#if WITH_EDITOR
+			// Mask bones not resolved yet (e.g. compiled during async load): leave the GUIDs unset to force a later rebuild
+			if (!bMaskWeightsCreated)
+			{
+				SkeletonGuid = FGuid();
+				VirtualBoneGuid = FGuid();
+				return;
+			}
+#endif // WITH_EDITOR
 		}
 
 		SkeletonGuid = InSkeleton->GetGuid();

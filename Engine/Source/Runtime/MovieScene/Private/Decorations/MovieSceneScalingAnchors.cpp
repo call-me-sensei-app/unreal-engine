@@ -12,6 +12,7 @@
 #include "Evaluation/MovieSceneSequenceTransform.h"
 #include "EntitySystem/BuiltInComponentTypes.h"
 #include "EntitySystem/MovieSceneEntitySystemLinker.h"
+#include "UObject/UObjectGlobals.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MovieSceneScalingAnchors)
 
@@ -81,6 +82,7 @@ void UMovieSceneScalingAnchors::ResetScaling()
 	PlayRate.Reset();
 	bUpToDate = false;
 	bPlayRateCurveIsUpToDate = false;
+	bPlayRateCurveBuiltWhileSaving = false;
 }
 
 FMovieSceneNestedSequenceTransform UMovieSceneScalingAnchors::GenerateTimeWarpTransform()
@@ -195,12 +197,16 @@ bool UMovieSceneScalingAnchors::DeleteChannel(FMovieSceneTimeWarpVariant& OutVar
 
 void UMovieSceneScalingAnchors::UpdateCurve(UMovieScenePlayRateCurve* Curve) const
 {
-	if (bPlayRateCurveIsUpToDate)
+	// Drivers cannot load assets during a save, so a curve built then may come from fallback assets:
+	// reuse it for the rest of the save, but rebuild it on the first call after the save
+	const bool bIsSavingPackage = UE::IsSavingPackage();
+	if (bPlayRateCurveIsUpToDate && (bIsSavingPackage || !bPlayRateCurveBuiltWhileSaving))
 	{
 		return;
 	}
 
 	bPlayRateCurveIsUpToDate = true;
+	bPlayRateCurveBuiltWhileSaving = bIsSavingPackage;
 
 	Curve->bUpToDate = false;
 	Curve->PlayRate.Reset();

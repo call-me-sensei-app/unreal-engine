@@ -3,6 +3,7 @@
 
 #include "AttributeDetails.h"
 #include "UObject/UnrealType.h"
+#include "UObject/StructOnScope.h"
 #include "SlateOptMacros.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Input/SComboButton.h"
@@ -639,11 +640,24 @@ void FScalableFloatDetails::RefreshSourceData()
 			ValueProperty->SetValue(1.f);
 		}
 	}
-	else
+	else if (ValueResult == FPropertyAccess::Success && Value == 1.f)
 	{
-		if (Value == 1.f || ValueResult == FPropertyAccess::MultipleValues)
+		TSharedPtr<IPropertyHandle> ScalableFloatHandle = ValueProperty->GetParentHandle();
+		const FProperty* ScalableFloatProperty = ScalableFloatHandle.IsValid() ? ScalableFloatHandle->GetProperty() : nullptr;
+		if (const UScriptStruct* OwnerStruct = ScalableFloatProperty ? ScalableFloatProperty->GetOwner<UScriptStruct>() : nullptr)
 		{
-			ValueProperty->SetValue(0.f);
+			// Use the owning struct's member initializer: container elements (e.g. GameplayEffect modifiers) have no archetype counterpart,
+			// so the property editor's default would be a zero-initialized float rather than e.g. FAttributeBasedFloat::Coefficient's 1
+			FStructOnScope OwnerDefaults(OwnerStruct);
+			const float DefaultValue = ScalableFloatProperty->ContainerPtrToValuePtr<FScalableFloat>(OwnerDefaults.GetStructMemory())->Value;
+			if (DefaultValue != Value)
+			{
+				ValueProperty->SetValue(DefaultValue);
+			}
+		}
+		else if (ValueProperty->DiffersFromDefault())
+		{
+			ValueProperty->ResetToDefault();
 		}
 	}
 

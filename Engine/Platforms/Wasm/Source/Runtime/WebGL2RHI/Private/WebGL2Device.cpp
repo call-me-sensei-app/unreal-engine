@@ -23,6 +23,29 @@ FWebGL2DeviceState GWebGL2;
 FWebGL2DynamicRHI* GWebGL2RHI = nullptr;
 
 static FWebGL2FormatInfo GWebGL2Formats[PF_MAX];
+static FAnsiString GWebGL2CanvasSelector("#canvas");
+bool GWebGL2CanvasAlpha = false;
+static bool GWebGL2ContextReady = false;
+
+void WebGL2SetCanvasSelector(const ANSICHAR* Selector)
+{
+	GWebGL2CanvasSelector = (Selector && Selector[0]) ? FAnsiString(Selector) : FAnsiString("#canvas");
+}
+
+void WebGL2SetCanvasAlpha(bool bAlpha)
+{
+	GWebGL2CanvasAlpha = bAlpha;
+}
+
+bool WebGL2IsContextReady()
+{
+	return GWebGL2ContextReady;
+}
+
+const ANSICHAR* WebGL2GetCanvasSelector()
+{
+	return *GWebGL2CanvasSelector;
+}
 
 #if PLATFORM_WASM
 EM_JS(void, WebGL2TellPageTier, (), {
@@ -61,7 +84,11 @@ void FWebGL2Executor::Stop()
 bool FWebGL2Executor::IsExecutorThread() const
 {
 #if PLATFORM_WASM
+#if UE_WASM_NO_PTHREAD
+	return true;
+#else
 	return emscripten_is_main_runtime_thread();
+#endif
 #else
 	return true;
 #endif
@@ -69,7 +96,7 @@ bool FWebGL2Executor::IsExecutorThread() const
 
 void FWebGL2Executor::WakeUp()
 {
-#if PLATFORM_WASM
+#if PLATFORM_WASM && !UE_WASM_NO_PTHREAD
 	if (bStop.load(std::memory_order_acquire))
 	{
 		return;
@@ -396,7 +423,8 @@ void FWebGL2DynamicRHI::Init()
 		emscripten_webgl_init_context_attributes(&Attrs);
 		Attrs.majorVersion = 2;
 		Attrs.minorVersion = 0;
-		Attrs.alpha = false;
+		Attrs.alpha = GWebGL2CanvasAlpha;
+		Attrs.premultipliedAlpha = true;
 		Attrs.depth = false;
 		Attrs.stencil = false;
 		Attrs.antialias = false;
@@ -405,10 +433,10 @@ void FWebGL2DynamicRHI::Init()
 		Attrs.failIfMajorPerformanceCaveat = false;
 		Attrs.enableExtensionsByDefault = false;
 
-		GWebGL2.Context = emscripten_webgl_create_context("#canvas", &Attrs);
+		GWebGL2.Context = emscripten_webgl_create_context(WebGL2GetCanvasSelector(), &Attrs);
 		if (GWebGL2.Context <= 0)
 		{
-			UE_LOG(LogWebGL2, Error, TEXT("WebGL2: emscripten_webgl_create_context(#canvas) failed (%d)"), int32(GWebGL2.Context));
+			UE_LOG(LogWebGL2, Error, TEXT("WebGL2: emscripten_webgl_create_context(%hs) failed (%d)"), WebGL2GetCanvasSelector(), int32(GWebGL2.Context));
 			return;
 		}
 		emscripten_webgl_make_context_current(GWebGL2.Context);
@@ -451,9 +479,16 @@ void FWebGL2DynamicRHI::Init()
 
 	if (!bContextOk)
 	{
-		UE_LOG(LogWebGL2, Fatal, TEXT("WebGL2RHI: failed to initialize WebGL2 context on #canvas"));
+		GWebGL2ContextReady = false;
+#if UE_WASM_NO_PTHREAD
+		UE_LOG(LogWebGL2, Error, TEXT("WebGL2RHI: failed to initialize WebGL2 context on %hs"), WebGL2GetCanvasSelector());
 		return;
+#else
+		UE_LOG(LogWebGL2, Fatal, TEXT("WebGL2RHI: failed to initialize WebGL2 context on %hs"), WebGL2GetCanvasSelector());
+		return;
+#endif
 	}
+	GWebGL2ContextReady = true;
 #endif
 
 	const EShaderPlatform ShaderPlatform = FDataDrivenShaderPlatformInfo::GetShaderPlatformFromName(FName(TEXT("SP_WEBGL2")));
@@ -543,13 +578,18 @@ void FWebGL2DynamicRHI::Init()
 		GWebGL2.MaxTextureSize, GWebGL2.MaxUniformBufferBindings, GWebGL2.MaxCombinedTextureUnits));
 
 #if PLATFORM_WASM
+#if UE_WASM_NO_PTHREAD
+	WebGL2TellPageTier();
+#else
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 		[](void*) { WebGL2TellPageTier(); }, nullptr);
+#endif
 #endif
 }
 
 void FWebGL2DynamicRHI::Shutdown()
 {
+	GWebGL2ContextReady = false;
 	GWebGL2Executor.EnqueueAndWait([]()
 	{
 		WebGL2ShutdownExecState();
@@ -610,6 +650,9 @@ bool FWebGL2DynamicRHIModule::IsSupported(ERHIFeatureLevel::Type RequestedFeatur
 		return false;
 	}
 #if PLATFORM_WASM
+#if UE_WASM_NO_PTHREAD
+	return WebGL2HasContextSupport() != 0;
+#else
 	bool bSupported = false;
 	if (emscripten_is_main_runtime_thread())
 	{
@@ -630,6 +673,7 @@ bool FWebGL2DynamicRHIModule::IsSupported(ERHIFeatureLevel::Type RequestedFeatur
 		FPlatformProcess::ReturnSynchEventToPool(Done);
 	}
 	return bSupported;
+#endif
 #else
 	return false;
 #endif

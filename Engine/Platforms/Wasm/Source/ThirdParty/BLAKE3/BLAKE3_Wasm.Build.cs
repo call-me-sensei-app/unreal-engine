@@ -8,6 +8,7 @@ public class BLAKE3_Wasm : BLAKE3
 {
 	public BLAKE3_Wasm(ReadOnlyTargetRules Target) : base(Target)
 	{
-		PublicAdditionalLibraries.Add(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "BLAKE3", "wasm64", "libBLAKE3.a"));
+		string ArchDir = Target.WasmPlatform.bNoPthread ? "wasm64-nothread" : "wasm64";
+		PublicAdditionalLibraries.Add(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "BLAKE3", ArchDir, "libBLAKE3.a"));
 	}
 }

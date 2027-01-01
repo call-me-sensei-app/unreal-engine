@@ -11,6 +11,7 @@ public class zlib_Wasm : zlib
 	public zlib_Wasm(ReadOnlyTargetRules Target) : base(Target)
 	{
 		// wasm64 objects serve both 64-bit memory modes (MEMORY64=2 lowers the pointers at link time); there is no wasm32 build
-		PublicAdditionalLibraries.Add(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "zlib", "wasm64", "libz.a"));
+		string ArchDir = Target.WasmPlatform.bNoPthread ? "wasm64-nothread" : "wasm64";
+		PublicAdditionalLibraries.Add(Path.Combine(EngineDirectory, "Platforms", "Wasm", "Build", "ThirdParty", "zlib", ArchDir, "libz.a"));
 	}
 }

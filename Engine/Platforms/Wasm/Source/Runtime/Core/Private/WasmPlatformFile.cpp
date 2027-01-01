@@ -6,16 +6,63 @@
 
 #include "WasmPlatformFile.h"
 
+// The Unix file layer's tunables (defined in UnixPlatformMemory.cpp on Unix): no exclusive locks (one process per page) and
+// no file-mapping cache (WasmFS copies on mmap)
+bool GAllowExclusiveLockOnWrite = false;
+int32 CORE_API GMaxNumberFileMappingCache = 0;
+
+#if defined(UE_WASM_MINIMAL_FS) && UE_WASM_MINIMAL_FS
+
+namespace UE::Wasm::Private
+{
+	/**
+	 * Minimal-FS physical platform file for -sFILESYSTEM=0 builds.
+	 * Emscripten's no-filesystem stubs return 0/ENOSYS for POSIX open(), which UnixPlatformFile mistakes for fd 0 (stdin),
+	 * crashing inside fd_write(0). Returning clean negative/null results avoids POSIX syscalls altogether.
+	 */
+	class FWasmNullPlatformFile final : public IPhysicalPlatformFile
+	{
+	public:
+		using IPhysicalPlatformFile::OpenRead;
+		using IPhysicalPlatformFile::OpenWrite;
+		virtual bool Initialize(IPlatformFile* Inner, const TCHAR* CmdLine) override { return true; }
+		virtual IPlatformFile* GetLowerLevel() override { return nullptr; }
+		virtual void SetLowerLevel(IPlatformFile* NewLowerLevel) override {}
+		virtual const TCHAR* GetName() const override { return TEXT("PhysicalFile"); }
+		virtual bool FileExists(const TCHAR* Filename) override { return false; }
+		virtual int64 FileSize(const TCHAR* Filename) override { return -1; }
+		virtual bool DeleteFile(const TCHAR* Filename) override { return false; }
+		virtual bool IsReadOnly(const TCHAR* Filename) override { return true; }
+		virtual bool MoveFile(const TCHAR* To, const TCHAR* From) override { return false; }
+		virtual bool SetReadOnly(const TCHAR* Filename, bool bNewReadOnlyValue) override { return false; }
+		virtual FDateTime GetTimeStamp(const TCHAR* Filename) override { return FDateTime::MinValue(); }
+		virtual void SetTimeStamp(const TCHAR* Filename, FDateTime DateTime) override {}
+		virtual FDateTime GetAccessTimeStamp(const TCHAR* Filename) override { return FDateTime::MinValue(); }
+		virtual FString GetFilenameOnDisk(const TCHAR* Filename) override { return Filename ? FString(Filename) : FString(); }
+		virtual IFileHandle* OpenRead(const TCHAR* Filename, bool bAllowWrite = false) override { return nullptr; }
+		virtual IFileHandle* OpenWrite(const TCHAR* Filename, bool bAppend = false, bool bAllowRead = false) override { return nullptr; }
+		virtual bool DirectoryExists(const TCHAR* Directory) override { return false; }
+		virtual bool CreateDirectory(const TCHAR* Directory) override { return false; }
+		virtual bool DeleteDirectory(const TCHAR* Directory) override { return false; }
+		virtual FFileStatData GetStatData(const TCHAR* FilenameOrDirectory) override { return FFileStatData(); }
+		virtual bool IterateDirectory(const TCHAR* Directory, FDirectoryVisitor& Visitor) override { return false; }
+		virtual bool IterateDirectoryStat(const TCHAR* Directory, FDirectoryStatVisitor& Visitor) override { return false; }
+	};
+}
+
+IPlatformFile& IPlatformFile::GetPlatformPhysical()
+{
+	static UE::Wasm::Private::FWasmNullPlatformFile Singleton;
+	return Singleton;
+}
+
+#else
+
 #define UNIX_PLATFORM_FILE_SPEEDUP_FILE_OPERATIONS 1
 #include <atomic>
 #include <time.h>
 typedef time_t __time_t; // the Unix file uses glibc's name for time_t (musl has none)
 #include "Unix/UnixPlatformFile.cpp"
-
-// The Unix file layer's tunables (defined in UnixPlatformMemory.cpp on Unix): no exclusive locks (one process per page) and
-// no file-mapping cache (WasmFS copies on mmap)
-bool GAllowExclusiveLockOnWrite = false;
-int32 CORE_API GMaxNumberFileMappingCache = 0;
 
 namespace UE::Wasm::Private
 {
@@ -84,3 +131,5 @@ IPlatformFile& IPlatformFile::GetPlatformPhysical()
 	static UE::Wasm::Private::FWasmPlatformFile Singleton;
 	return Singleton;
 }
+
+#endif

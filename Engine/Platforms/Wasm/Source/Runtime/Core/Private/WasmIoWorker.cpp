@@ -2,12 +2,22 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "WasmIoWorker.h"
+#include <cerrno>
+#if (defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD) || (defined(UE_WASM_MINIMAL_FS) && UE_WASM_MINIMAL_FS)
+namespace UE::WasmIoWorker
+{
+	bool Start() { return false; }
+	bool FetchRanges(const void*, int32, const void*, int32*, int32*, double, double) { return false; }
+	bool CheckWorkerAlive() { return true; }
+	int64 ReadFile(const char*, uint32, uint64, uint64, uint8*) { return -EBADF; }
+	int64 FileSize(const char*, uint32) { return -EIO; }
+}
+#else
 #include <emscripten/emscripten.h>
 #include <emscripten/em_asm.h>
 #include <emscripten/proxying.h>
 #include <emscripten/threading.h>
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 
@@ -1040,3 +1050,4 @@ namespace UE::WasmIoWorker
 		return Result == -1.0 ? -ENOENT : Result < 0.0 ? -EIO : int64(Result);
 	}
 }
+#endif

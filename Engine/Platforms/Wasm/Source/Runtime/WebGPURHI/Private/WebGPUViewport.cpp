@@ -22,6 +22,32 @@ using namespace UE::WebGPU;
 
 namespace
 {
+	FAnsiString GWebGPUCanvasSelector("#canvas");
+	bool GWebGPUCanvasAlpha = false;
+}
+
+void WebGPUSetCanvasSelector(const ANSICHAR* Selector)
+{
+	GWebGPUCanvasSelector = (Selector && Selector[0]) ? FAnsiString(Selector) : FAnsiString("#canvas");
+}
+
+void WebGPUSetCanvasAlpha(bool bPremultipliedAlpha)
+{
+	GWebGPUCanvasAlpha = bPremultipliedAlpha;
+}
+
+#if PLATFORM_WASM
+EM_JS(int, WebGPUQueryPreferredCanvasRGBA, (), {
+	try {
+		return (typeof navigator !== 'undefined' && navigator.gpu && navigator.gpu.getPreferredCanvasFormat && navigator.gpu.getPreferredCanvasFormat() === 'rgba8unorm') ? 1 : 0;
+	} catch (e) {
+		return 0;
+	}
+});
+#endif
+
+namespace
+{
 	/**
 	 * The back buffer's format. Wasm: the canvas's preferred format (navigator.gpu.getPreferredCanvasFormat(); the first of
 	 * emdawnwebgpu's surface formats), rgba8unorm on some systems (Chrome on Linux and Android), where a bgra8unorm canvas costs
@@ -38,16 +64,23 @@ namespace
 #if PLATFORM_WASM
 			if (!FParse::Param(FCommandLine::Get(), TEXT("WebGPUCanvasBGRA")))
 			{
-				GWebGPUExecutor.EnqueueAndWait([&Out]()
+				if (GWebGPU.Adapter)
 				{
-					WGPUSurfaceCapabilities Capabilities = WGPU_SURFACE_CAPABILITIES_INIT;
-					// emdawnwebgpu reads only the preferred format (the surface and adapter are not used)
-					if (wgpuSurfaceGetCapabilities(nullptr, GWebGPU.Adapter, &Capabilities) == WGPUStatus_Success && Capabilities.formatCount > 0)
+					GWebGPUExecutor.EnqueueAndWait([&Out]()
 					{
-						Out = Capabilities.formats[0] == WGPUTextureFormat_RGBA8Unorm ? PF_R8G8B8A8 : PF_B8G8R8A8;
-						wgpuSurfaceCapabilitiesFreeMembers(Capabilities);
-					}
-				});
+						WGPUSurfaceCapabilities Capabilities = WGPU_SURFACE_CAPABILITIES_INIT;
+						// emdawnwebgpu reads only the preferred format (the surface and adapter are not used)
+						if (wgpuSurfaceGetCapabilities(nullptr, GWebGPU.Adapter, &Capabilities) == WGPUStatus_Success && Capabilities.formatCount > 0)
+						{
+							Out = Capabilities.formats[0] == WGPUTextureFormat_RGBA8Unorm ? PF_R8G8B8A8 : PF_B8G8R8A8;
+							wgpuSurfaceCapabilitiesFreeMembers(Capabilities);
+						}
+					});
+				}
+				else
+				{
+					Out = WebGPUQueryPreferredCanvasRGBA() ? PF_R8G8B8A8 : PF_B8G8R8A8;
+				}
 			}
 #endif
 			UE_LOG(LogWebGPU, Display, TEXT("WebGPU back buffer format: %s"), GPixelFormats[Out].Name);
@@ -116,7 +149,7 @@ void FWebGPUViewport::ConfigureSurface()
 		Desc.nextInChain = &Source.chain;
 #elif PLATFORM_WASM
 		WGPUEmscriptenSurfaceSourceCanvasHTMLSelector Source = WGPU_EMSCRIPTEN_SURFACE_SOURCE_CANVAS_HTML_SELECTOR_INIT;
-		Source.selector = WebGPUString("#canvas");
+		Source.selector = WebGPUString(*GWebGPUCanvasSelector);
 		Desc.nextInChain = &Source.chain;
 #endif
 		Surface = wgpuInstanceCreateSurface(GWebGPUExecutor.Instance, &Desc);
@@ -126,6 +159,10 @@ void FWebGPUViewport::ConfigureSurface()
 		if (BackBufferPixelFormat() == PF_R8G8B8A8)
 		{
 			SurfaceFormat = WGPUTextureFormat_RGBA8Unorm;
+		}
+		else if (!GWebGPU.Adapter)
+		{
+			SurfaceFormat = WGPUTextureFormat_BGRA8Unorm;
 		}
 		else
 #endif
@@ -172,7 +209,7 @@ void FWebGPUViewport::ConfigureSurface()
 #endif
 	Config.width = SizeX;
 	Config.height = SizeY;
-	Config.alphaMode = WGPUCompositeAlphaMode_Opaque;
+	Config.alphaMode = GWebGPUCanvasAlpha ? WGPUCompositeAlphaMode_Premultiplied : WGPUCompositeAlphaMode_Opaque;
 	Config.presentMode = WGPUPresentMode_Fifo;
 	wgpuSurfaceConfigure(Surface, &Config);
 	bConfigured = true;
@@ -285,7 +322,9 @@ FViewportRHIRef FWebGPUDynamicRHI::RHICreateViewport(void* WindowHandle, uint32 
 	Viewport->SizeX = SizeX;
 	Viewport->SizeY = SizeY;
 	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), SizeX, SizeY, BackBufferPixelFormat())
-		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable).SetClearValue(FClearValueBinding::Black).SetInitialState(ERHIAccess::Present);
+		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable)
+		.SetClearValue(GWebGPUCanvasAlpha ? FClearValueBinding::Transparent : FClearValueBinding::Black)
+		.SetInitialState(ERHIAccess::Present);
 	Viewport->BackBuffer = new FWebGPUTexture(Desc);
 	Viewport->BackBuffer->bIsBackBuffer = true;
 	Viewport->BackBuffer->Viewport = Viewport;
@@ -296,6 +335,10 @@ FViewportRHIRef FWebGPUDynamicRHI::RHICreateViewport(void* WindowHandle, uint32 
 void FWebGPUDynamicRHI::RHIResizeViewport(FRHIViewport* ViewportRHI, uint32 SizeX, uint32 SizeY, bool bIsFullscreen, EPixelFormat PixelFormat)
 {
 	FWebGPUViewport* Viewport = static_cast<FWebGPUViewport*>(ViewportRHI);
+	if (Viewport->bConfigured && Viewport->SizeX == SizeX && Viewport->SizeY == SizeY)
+	{
+		return;
+	}
 	GWebGPUExecutor.EnqueueAndWait([Viewport, SizeX, SizeY]()
 	{
 #if PLATFORM_WASM
@@ -311,7 +354,9 @@ void FWebGPUDynamicRHI::RHIResizeViewport(FRHIViewport* ViewportRHI, uint32 Size
 		Viewport->ConfigureSurface();
 	});
 	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), SizeX, SizeY, BackBufferPixelFormat())
-		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable).SetClearValue(FClearValueBinding::Black).SetInitialState(ERHIAccess::Present);
+		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable)
+		.SetClearValue(GWebGPUCanvasAlpha ? FClearValueBinding::Transparent : FClearValueBinding::Black)
+		.SetInitialState(ERHIAccess::Present);
 	Viewport->BackBuffer = new FWebGPUTexture(Desc);
 	Viewport->BackBuffer->bIsBackBuffer = true;
 	Viewport->BackBuffer->Viewport = Viewport;
@@ -392,9 +437,14 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 				GWebGPUExecutor.EndAsync();
 			};
 			wgpuQueueOnSubmittedWorkDone(GWebGPU.Queue, Callback);
+#if !(defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD)
 			GWebGPUExecutor.YieldAfterCurrent();
+#endif
 		});
 	});
+#if defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD
+	RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
+#else
 	// At most two frames in flight: presented and, unless -WebGPUNoGpuPacing (the old bound, for A/B runs), GPU-complete.
 	// (A measured run on an NVIDIA L4: Chrome on Linux fires onSubmittedWorkDone 50-67 ms after a
 	// present with 3 ms of GPU work, so the GPU bound held frames at 40 ms p95; without it frame p95 was 8.35 ms but the lag
@@ -441,4 +491,5 @@ void FWebGPUDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 		GWebGPUWaitStats.Count[uint8(bNoGpuPacing || Viewport->FramesCompleted->load() + GpuSlack >= Viewport->FramesPresented.load()
 			? EWebGPUWait::InFlightPresent : EWebGPUWait::InFlightGpu)].fetch_add(1);
 	}
+#endif
 }

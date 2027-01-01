@@ -494,7 +494,11 @@ namespace UE::Wasm::CrashReport::Private
 			// The browser's main thread (the WebGPU executor): no engine thread, so only traps and aborts are meaningful there
 			static FString MainKind;
 			MainKind = Kind;
+#if UE_WASM_NO_PTHREAD
+			ForceCrash(MainKind);
+#else
 			emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(), [](void*) { ForceCrash(MainKind); }, nullptr);
+#endif
 		}
 		else
 		{

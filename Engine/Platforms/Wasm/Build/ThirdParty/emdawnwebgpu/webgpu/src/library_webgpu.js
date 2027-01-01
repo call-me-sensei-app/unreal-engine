@@ -2364,6 +2364,60 @@ var LibraryWebGPU = {
     queue.writeTexture(destination, subarray, dataLayout, writeSize);
   },
 
+  // UE 5.9: zero-copy GPU external image/video/canvas upload directly into an RHI WGPUTexture.
+  emwgpuQueueCopyExternalImageToTexture__deps: ['$WebGPU'],
+  emwgpuQueueCopyExternalImageToTexture: (queuePtr, texPtr, width, height, flipY) => {
+    var src = globalThis['__ue59TexSource'];
+    if (!src) return 0;
+    try {
+      var queue = WebGPU.getJsObject(queuePtr);
+      var tex = WebGPU.getJsObject(texPtr);
+      if (!queue || !tex) return 0;
+      var uploadSrc = src;
+      if (typeof HTMLVideoElement !== 'undefined' && src instanceof HTMLVideoElement && (src.readyState < 2 || src.videoWidth <= 0 || src.videoHeight <= 0)) {
+        return 0;
+      }
+      if (typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement && (!src.complete || src.naturalWidth <= 0 || src.naturalHeight <= 0)) {
+        return 0;
+      }
+      if (typeof HTMLCanvasElement !== 'undefined' && src instanceof HTMLCanvasElement) {
+        if (src.width <= 0 || src.height <= 0) return 0;
+        // Initialize a 2D backing store if the caller created an untouched placeholder canvas; no-op if already initialized.
+        src.getContext('2d');
+      }
+      var sw = src.videoWidth || src.naturalWidth || src.width || 0;
+      var sh = src.videoHeight || src.naturalHeight || src.height || 0;
+      if (sw <= 0 || sh <= 0) return 0;
+      // WebGPU spec accepts Video/Canvas/OffscreenCanvas/ImageBitmap directly; HTMLImageElement or mismatched sizes stage via a tiny reusable 2D canvas.
+      if ((typeof HTMLImageElement !== 'undefined' && src instanceof HTMLImageElement) || (sw > 0 && sh > 0 && (sw !== width || sh !== height))) {
+        var cv = globalThis['__ue59UploadCanvas'];
+        if (!cv) {
+          cv = document.createElement('canvas');
+          globalThis['__ue59UploadCanvas'] = cv;
+        }
+        if (cv.width !== width || cv.height !== height) {
+          cv.width = width;
+          cv.height = height;
+        }
+        var ctx = cv.getContext('2d');
+        if (!ctx) return 0;
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(src, 0, 0, width, height);
+        uploadSrc = cv;
+      }
+      queue['copyExternalImageToTexture'](
+        { 'source': uploadSrc, 'flipY': !!flipY },
+        { 'texture': tex },
+        [width, height]
+      );
+      return 1;
+    } catch (e) {
+      return 0;
+    } finally {
+      globalThis['__ue59TexSource'] = null;
+    }
+  },
+
   // --------------------------------------------------------------------------
   // Methods of RenderBundle
   // --------------------------------------------------------------------------

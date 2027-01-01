@@ -26,7 +26,7 @@
 
 #include "CoreTypes.h"
 
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING && !(defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD)
 
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMemory.h"

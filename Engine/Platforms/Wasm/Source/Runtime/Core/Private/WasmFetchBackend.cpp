@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "WasmFetchBackend.h"
+#if !UE_WASM_MINIMAL_FS
 #include "WasmIoWorker.h"
 #include <errno.h>
 #include <atomic>
@@ -115,3 +116,12 @@ namespace UE::WasmFetchBackend
 		return reinterpret_cast<backend_t>(wasmfs::wasmFS.addBackend(std::make_unique<FBackend>(BaseUrl ? BaseUrl : "", ChunkSize)));
 	}
 }
+#else
+namespace UE::WasmFetchBackend
+{
+	backend_t Create(const char*, uint32)
+	{
+		return nullptr;
+	}
+}
+#endif

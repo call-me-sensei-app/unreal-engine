@@ -24,17 +24,33 @@ OUT = HERE / "ThirdParty"
 ARCH = "wasm64"
 
 
+def _tool(emsdk: Path, *parts: str) -> str:
+    p = emsdk.joinpath(*parts)
+    if p.exists():
+        return str(p)
+    win = p.with_suffix(".exe")
+    if win.exists():
+        return str(win)
+    return str(p)
+
+
 def emsdk_env(emsdk: Path, allow_downloads: bool = False) -> dict:
     env = dict(os.environ)
     node = next((emsdk / "node").iterdir())
     python = next((emsdk / "python").iterdir())
+    node_bin = node / "bin" / "node"
+    if not node_bin.exists():
+        node_bin = node / "node.exe" if (node / "node.exe").exists() else node / "bin" / "node.exe"
+    py_bin = python / "bin" / "python3"
+    if not py_bin.exists():
+        py_bin = python / "python.exe"
     env.update({
         "EMSDK": str(emsdk).replace("\\", "/"),
         "EM_CONFIG": str(emsdk / ".emscripten"),
-        "EMSDK_NODE": str(node / "node.exe") if (node / "node.exe").exists() else str(node / "bin" / "node.exe"),
-        "EMSDK_PYTHON": str(python / "python.exe"),
+        "EMSDK_NODE": str(node_bin),
+        "EMSDK_PYTHON": str(py_bin),
     })
-    env["PATH"] = os.pathsep.join([str(emsdk / "upstream" / "emscripten"), str(emsdk / "upstream" / "bin"), str(node), str(python), env["PATH"]])
+    env["PATH"] = os.pathsep.join([str(emsdk / "upstream" / "emscripten"), str(emsdk / "upstream" / "bin"), str(node), str(node / "bin"), str(python), str(python / "bin"), env["PATH"]])
     # UE 5.9: offline by default. A frozen cache never builds or fetches a port (emscripten downloads port sources from the
     # internet) and never writes the emsdk's cache; --allow-port-downloads lifts it for a deliberate first-time setup
     if allow_downloads:
@@ -64,9 +80,14 @@ def build_c_library(name: str, sources: list[Path], includes: list[Path], define
                     base_flags: list[str] | None = None, out_name: str | None = None, library: Path | None = None) -> Path:
     obj_dir = OUT / name / ARCH / "obj"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    emcc = str(emsdk / "upstream" / "emscripten" / "emcc.exe")
-    emar = str(emsdk / "upstream" / "bin" / "llvm-ar.exe")
-    flags = (["-O3", "-pthread", "-msimd128", "-fvisibility=hidden"] if base_flags is None else base_flags) + ["-m64"]
+    emcc = _tool(emsdk, "upstream", "emscripten", "emcc")
+    emar = _tool(emsdk, "upstream", "bin", "llvm-ar")
+    default_flags = ["-O3", "-msimd128", "-fvisibility=hidden"] if ARCH == "wasm64-nothread" else ["-O3", "-pthread", "-msimd128", "-fvisibility=hidden"]
+    if base_flags is None:
+        flags = default_flags + ["-m64"]
+    else:
+        filtered = [f for f in base_flags if not (ARCH == "wasm64-nothread" and f == "-pthread")]
+        flags = filtered + ["-m64"]
     objects = []
     for source in sources:
         obj = obj_dir / (source.stem + ".o")
@@ -312,8 +333,12 @@ def main(argv=None) -> int:
     # No machine path; the emsdk comes from --emsdk, WASM_EMSDK_ROOT or EMSDK
     parser.add_argument("--emsdk", default=os.environ.get("WASM_EMSDK_ROOT") or os.environ.get("EMSDK"))
     parser.add_argument("--allow-port-downloads", action="store_true", help="unfreeze the emscripten cache (ports may be downloaded)")
+    parser.add_argument("--no-pthread", action="store_true", help="build single-threaded wasm64-nothread archives (for WasmPlatform.bNoPthread targets)")
     parser.add_argument("libraries", nargs="*", default=list(LIBRARIES))
     args = parser.parse_args(argv)
+    if args.no_pthread:
+        global ARCH
+        ARCH = "wasm64-nothread"
     if not args.emsdk or not (Path(args.emsdk) / ".emscripten").is_file():
         parser.error("no emsdk: pass --emsdk <folder> or set WASM_EMSDK_ROOT (version: Engine/Platforms/Wasm/Config/Wasm_SDK.json)")
     emsdk = Path(args.emsdk)

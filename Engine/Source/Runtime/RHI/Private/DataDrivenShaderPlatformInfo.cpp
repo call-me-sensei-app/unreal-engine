@@ -551,6 +551,48 @@ void FGenericDataDrivenShaderPlatformInfo::Initialize()
 #endif
 		}
 	}
+#if PLATFORM_WASM && defined(UE_WASM_MINIMAL_FS) && UE_WASM_MINIMAL_FS
+	if (PlatformNameToShaderPlatformMap.Num() == 0)
+	{
+		static const TCHAR* MinimalWasmDDPI =
+			TEXT("[ShaderPlatform SP_WEBGPU_ES3_1]\n")
+			TEXT("Language=WebGPU\n")
+			TEXT("MaxFeatureLevel=ES3_1\n")
+			TEXT("ShaderFormat=SF_WEBGPU_ES3_1\n")
+			TEXT("bIsMobile=true\n")
+			TEXT("bSupportsVertexShaderSRVs=true\n")
+			TEXT("bSupportsIndependentSamplers=true\n")
+			TEXT("MaxSamplers=32\n")
+			TEXT("MobileShadingPath=Forward\n")
+			TEXT("\n")
+			TEXT("[ShaderPlatform SP_WEBGL2]\n")
+			TEXT("Language=WebGPU\n")
+			TEXT("MaxFeatureLevel=ES3_1\n")
+			TEXT("ShaderFormat=SF_WEBGL2\n")
+			TEXT("bIsMobile=true\n")
+			TEXT("bSupportsUniformBufferObjects=true\n")
+			TEXT("bSupportsIndependentSamplers=false\n")
+			TEXT("MaxSamplers=16\n")
+			TEXT("MobileShadingPath=Forward\n");
+		FConfigFile MinimalIni;
+		MinimalIni.ProcessInputFileContents(MinimalWasmDDPI, TEXT("MinimalWasmDataDrivenPlatformInfo.ini"));
+		for (const TPair<FString, FConfigSection>& Section : AsConst(MinimalIni))
+		{
+			if (Section.Key.StartsWith(TEXT("ShaderPlatform ")))
+			{
+				const EShaderPlatform ShaderPlatform = ParseShaderPlatform(*Section.Key.Mid(15));
+				if (ShaderPlatform != SP_NumPlatforms)
+				{
+					Infos[ShaderPlatform].Name = *Section.Key.Mid(15);
+					Infos[ShaderPlatform].PlatformName = FName(TEXT("Wasm"));
+					PlatformNameToShaderPlatformMap.FindOrAdd(Infos[ShaderPlatform].Name) = ShaderPlatform;
+					ParseDataDrivenShaderInfo(Section.Value, ShaderPlatform);
+					Infos[ShaderPlatform].bContainsValidPlatformInfo = true;
+				}
+			}
+		}
+	}
+#endif
 	bInitialized = true;
 }
 

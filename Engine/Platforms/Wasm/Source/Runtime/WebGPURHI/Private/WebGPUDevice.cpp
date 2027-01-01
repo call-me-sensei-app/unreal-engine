@@ -46,6 +46,11 @@ extern CORE_API bool GIsGPUCrashed;
 
 DEFINE_LOG_CATEGORY(LogWebGPU);
 
+bool WebGPUIsDeviceReady()
+{
+	return GWebGPU.Device != nullptr && GWebGPU.Queue != nullptr;
+}
+
 void UE::WebGPU::WebGPUBufferOutOfMemory(uint64 Size)
 {
 #if PLATFORM_WASM
@@ -358,6 +363,11 @@ static TArray<FString> WebGPUTierContainers(const TCHAR* Tier)
 // tier container's libraries name its shader groups, and a required shader whose group no mounted container holds is fatal
 static bool WebGPUMountTierShaders(const TCHAR* Tier, const TCHAR* ShaderPlatformName)
 {
+#if defined(UE_WASM_MINIMAL_FS) && UE_WASM_MINIMAL_FS
+	(void)Tier;
+	(void)ShaderPlatformName;
+	return true;
+#else
 	const FString GlobalShaderMap = FPaths::EngineDir() / FString::Printf(TEXT("GlobalShaderCache-%s.bin"), ShaderPlatformName);
 	const TArray<FString> Paks = WebGPUTierContainers(Tier);
 	if (!Paks.IsEmpty() && !FCoreDelegates::MountPak.IsBound())
@@ -389,6 +399,7 @@ static bool WebGPUMountTierShaders(const TCHAR* Tier, const TCHAR* ShaderPlatfor
 		}
 	}
 	return false;
+#endif
 }
 #endif
 
@@ -453,6 +464,19 @@ void FWebGPUExecutor::Start()
 #if PLATFORM_WASM
 	// The browser main thread is the executor: work reaches it through Emscripten's proxying queue
 	ExecutorThreadId = 0;
+#if UE_WASM_NO_PTHREAD
+	emscripten_set_visibilitychange_callback(nullptr, false,
+		[](int, const EmscriptenVisibilityChangeEvent* Event, void*) -> bool
+		{
+			GWebGPUExecutor.SetPageHidden(Event->hidden);
+			return false;
+		});
+	EmscriptenVisibilityChangeEvent Status;
+	if (emscripten_get_visibility_status(&Status) == EMSCRIPTEN_RESULT_SUCCESS)
+	{
+		GWebGPUExecutor.SetPageHidden(Status.hidden);
+	}
+#else
 	// The page's visibility, followed on the main thread (registered there, so the callback runs there): a page hidden from
 	// load is hidden already
 	emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
@@ -470,6 +494,7 @@ void FWebGPUExecutor::Start()
 				GWebGPUExecutor.SetPageHidden(Status.hidden);
 			}
 		}, nullptr);
+#endif
 #else
 	Runnable = new FWebGPUExecutorRunnable();
 	Thread = FRunnableThread::Create(Runnable, TEXT("WebGPUExecutor"), 512 * 1024, TPri_AboveNormal);
@@ -493,7 +518,11 @@ void FWebGPUExecutor::Stop()
 bool FWebGPUExecutor::IsExecutorThread() const
 {
 #if PLATFORM_WASM
+#if UE_WASM_NO_PTHREAD
+	return true;
+#else
 	return emscripten_is_main_runtime_thread();
+#endif
 #else
 	return FPlatformTLS::GetCurrentThreadId() == ExecutorThreadId;
 #endif
@@ -502,6 +531,7 @@ bool FWebGPUExecutor::IsExecutorThread() const
 void FWebGPUExecutor::WakeUp()
 {
 #if PLATFORM_WASM
+#if !UE_WASM_NO_PTHREAD
 	if (!bDrainScheduled.exchange(true))
 	{
 		// The proxied task only schedules the drain: Emscripten runs the system queue until it is empty, so a proxied task that
@@ -513,6 +543,7 @@ void FWebGPUExecutor::WakeUp()
 				emscripten_set_timeout([](void*) { GWebGPUExecutor.DrainFromEventLoop(); }, 0.0, nullptr);
 			}, nullptr);
 	}
+#endif
 #else
 	if (WorkEvent)
 	{
@@ -1307,6 +1338,52 @@ void FWebGPUDynamicRHI::Init()
 {
 	GRHITransitionPrivateData_SizeInBytes = sizeof(FWebGPUTransitionData);
 	GRHITransitionPrivateData_AlignInBytes = alignof(FWebGPUTransitionData);
+#if PLATFORM_WASM && defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD
+	// Single-threaded browser main-thread mode (no SharedArrayBuffer / COOP / COEP):
+	// JS acquires navigator.gpu adapter + device asynchronously into Module.preinitializedWebGPUDevice before Init().
+	if (!WebGPUHasPageDevice() || !WebGPUCreateInstance())
+	{
+		UE_LOG(LogWebGPU, Warning, TEXT("WebGPU (no-pthread): no preinitializedWebGPUDevice provided; caller may fall back to WebGL2RHI"));
+		return;
+	}
+	WGPUDevice PageDevice = emscripten_webgpu_get_device();
+	if (!PageDevice)
+	{
+		UE_LOG(LogWebGPU, Warning, TEXT("WebGPU (no-pthread): emscripten_webgpu_get_device() returned null"));
+		return;
+	}
+	GWebGPU.Device = PageDevice;
+	GWebGPU.Queue = wgpuDeviceGetQueue(PageDevice);
+	GWebGPU.Limits = WGPU_LIMITS_INIT;
+	wgpuDeviceGetLimits(PageDevice, &GWebGPU.Limits);
+	GWebGPU.AdapterName = TEXT("WebGPU (Browser)");
+	GWebGPU.VendorId = uint32(EGpuVendorId::Unknown);
+	GWebGPU.bPerAspectUsage = EM_ASM_INT({ return navigator.userAgent.indexOf('Firefox') < 0 ? 1 : 0; }) != 0;
+	GWebGPU.WebKitMajor = EM_ASM_INT({
+		var U = navigator.userAgent;
+		var Apple = typeof navigator.vendor === 'string' && navigator.vendor.indexOf('Apple') === 0;
+		if (!Apple && (U.indexOf('AppleWebKit') < 0 || U.indexOf('Chrome') >= 0)) return -1;
+		var Major = 0;
+		var Os = /(?:iPhone OS|CPU OS) ([0-9]+)_([0-9]+)/.exec(U);
+		if (Os && Os[1] != '18') Major = parseInt(Os[1], 10);
+		var At = U.indexOf(' Version/');
+		var Safari = At >= 0 ? parseInt(U.substring(At + 9), 10) : 0;
+		if (Safari > Major) Major = Safari;
+		return Major;
+	});
+	GWebGPU.bFragmentStageAlways = GWebGPU.WebKitMajor >= 0;
+	GWebGPU.bWritableDepthAttachments = (GWebGPU.WebKitMajor >= 0 && GWebGPU.WebKitMajor < 27);
+	GWebGPU.bFloat32Filterable = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_Float32Filterable) != 0;
+	GWebGPU.bFloat32Blendable = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_Float32Blendable) != 0;
+	GWebGPU.bDepth32Stencil8 = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_Depth32FloatStencil8) != 0;
+	GWebGPU.bRG11B10Renderable = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_RG11B10UfloatRenderable) != 0;
+	GWebGPU.bDepthClipControl = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_DepthClipControl) != 0;
+	GWebGPU.bBC = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_TextureCompressionBC) != 0;
+	GWebGPU.bASTC = wgpuDeviceHasFeature(PageDevice, WGPUFeatureName_TextureCompressionASTC) != 0;
+	GWebGPU.DynamicUniformsPerStage = int32(DynamicUniformBuffersToRequest(GWebGPU.Limits.maxDynamicUniformBuffersPerPipelineLayout, false) / 2);
+	WebGPUWatchPageDevice();
+	WebGPUAnswerPageDevice(1, "");
+#else
 	FWebGPURequestState State;
 	State.Done = FPlatformProcess::GetSynchEventFromPool(true);
 
@@ -1792,6 +1869,7 @@ void FWebGPUDynamicRHI::Init()
 		UE_LOGF(LogWebGPU, Fatal, "%ls", *State.Message);
 		return;
 	}
+#endif // !(PLATFORM_WASM && UE_WASM_NO_PTHREAD)
 
 	// Shader platform: looked up by name, so this module needs no generated enum header
 	EShaderPlatform ShaderPlatform = FDataDrivenShaderPlatformInfo::GetShaderPlatformFromName(FName(TEXT("SP_WEBGPU_ES3_1")));
@@ -2061,8 +2139,12 @@ void FWebGPUDynamicRHI::Init()
 		// the page's event, on the browser main thread (the RHI starts on the game thread)
 		static int32 GTierForPage = 0;
 		GTierForPage = GWebGPU.bSM5 ? 2 : GWebGPU.bMobileDeferred ? 1 : 0;
+#if UE_WASM_NO_PTHREAD
+		WebGPUTellPageTier(GTierForPage);
+#else
 		emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Tier) { WebGPUTellPageTier(*static_cast<int32*>(Tier)); }, &GTierForPage);
+#endif
 #endif
 	}
 #if PLATFORM_WASM
@@ -2259,6 +2341,11 @@ void FWebGPUDynamicRHI::RHIBlockUntilGPUIdle()
 	if (Context)
 	{
 		Context->Flush();
+	}
+	if (GWebGPUExecutor.IsExecutorThread())
+	{
+		WebGPUFlushDeferredDestroys();
+		return;
 	}
 	FEvent* Done = FPlatformProcess::GetSynchEventFromPool(true);
 	GWebGPUExecutor.BeginAsync();

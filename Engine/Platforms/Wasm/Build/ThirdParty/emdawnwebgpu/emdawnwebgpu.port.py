@@ -239,8 +239,9 @@ def get(ports, settings, shared):
 
     # UE 5.9: the Wasm kit's prebuilt wasm64 archive (Build/BuildThirdParty.py emdawnwebgpu: -O2, NDEBUG, shared memory, no
     # machine paths) when it exists, instead of compiling webgpu.cpp into the emsdk's cache
-    if settings.SHARED_MEMORY and settings.MEMORY64:
-        _kit = os.path.join(_pkg_dir, 'wasm64', 'libemdawnwebgpu.a')
+    if settings.MEMORY64:
+        _sub = 'wasm64' if settings.SHARED_MEMORY else 'wasm64-nothread'
+        _kit = os.path.join(_pkg_dir, _sub, 'libemdawnwebgpu.a')
         if os.path.isfile(_kit):
             return [_kit]
 

@@ -1119,6 +1119,7 @@ static void WebGPUUploadInitialMipsNow(FWebGPUTexture* Texture, void** InitialMi
 		Upload();
 		return;
 	}
+#if !(defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD)
 	struct FTask
 	{
 		FWebGPUTexture* Texture;
@@ -1149,6 +1150,7 @@ static void WebGPUUploadInitialMipsNow(FWebGPUTexture* Texture, void** InitialMi
 	{
 		GWebGPUExecutor.EnqueueAndWait(MoveTemp(Upload));
 	}
+#endif
 }
 #endif
 
@@ -1946,6 +1948,39 @@ FShaderResourceViewRHIRef FWebGPUDynamicRHI::RHICreateShaderResourceView(FRHICom
 	NoteTypedViewFormat(Resource, ViewDesc);
 	return new FRHIShaderResourceView(Resource, ViewDesc);
 }
+
+#if PLATFORM_WASM
+extern "C" int emwgpuQueueCopyExternalImageToTexture(WGPUQueue Queue, WGPUTexture Texture, uint32 Width, uint32 Height, int FlipY);
+
+bool WebGPUUploadExternalTexture2D(FRHITexture* TextureRHI, uint32 Width, uint32 Height, bool bFlipY)
+{
+	if (!TextureRHI || Width == 0 || Height == 0 || !GWebGPU.Queue)
+	{
+		return false;
+	}
+	FWebGPUTexture* Tex = static_cast<FWebGPUTexture*>(TextureRHI->GetTextureBaseRHI());
+	if (!Tex)
+	{
+		return false;
+	}
+	bool bOk = false;
+	GWebGPUExecutor.EnqueueAndWait([Tex, Width, Height, bFlipY, &bOk]()
+	{
+		WGPUTexture Handle = Tex->GetTexture();
+		if (!Handle)
+		{
+			return;
+		}
+		bOk = emwgpuQueueCopyExternalImageToTexture(GWebGPU.Queue, Handle, Width, Height, bFlipY ? 1 : 0) != 0;
+	});
+	return bOk;
+}
+#else
+bool WebGPUUploadExternalTexture2D(FRHITexture*, uint32, uint32, bool)
+{
+	return false;
+}
+#endif
 
 FUnorderedAccessViewRHIRef FWebGPUDynamicRHI::RHICreateUnorderedAccessView(FRHICommandListBase& RHICmdList, FRHIViewableResource* Resource, FRHIViewDesc const& ViewDesc)
 {

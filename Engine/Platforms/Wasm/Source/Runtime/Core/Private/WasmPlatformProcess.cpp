@@ -250,13 +250,21 @@ void FWasmPlatformProcess::SetThreadAffinityMask(uint64 AffinityMask)
 
 void FWasmPlatformProcess::SetThreadName(const TCHAR* ThreadName)
 {
+#if !UE_WASM_NO_PTHREAD
 	// Names a worker in the browser's devtools
 	emscripten_set_thread_name(pthread_self(), TCHAR_TO_UTF8(ThreadName));
+#else
+	(void)ThreadName;
+#endif
 }
 
 FRunnableThread* FWasmPlatformProcess::CreateRunnableThread()
 {
+#if UE_WASM_NO_PTHREAD
+	return nullptr;
+#else
 	return new FRunnableThreadWasm();
+#endif
 }
 
 bool FWasmPlatformProcess::IsApplicationRunning(const TCHAR* ProcName)
@@ -390,8 +398,12 @@ const TCHAR* FWasmPlatformProcess::GetBinariesSubdirectory()
 
 bool FWasmPlatformProcess::SupportsMultithreading()
 {
+#if UE_WASM_NO_PTHREAD
+	return false;
+#else
 	// -nothreading for iOS Safari, which copies the module's data and table into every pthread and kills the tab at about 7
 	return FGenericPlatformProcess::SupportsMultithreading();
+#endif
 }
 
 // UE-411827: FPThreadEvent::Wait opens a task worker's oversubscription scope while it holds the event mutex. On Wasm that
@@ -427,6 +439,16 @@ public:
 		return FPThreadEvent::Wait(WaitTime, bIgnoreThreadIdleStats);
 	}
 };
+
+void FWasmPlatformProcess::SleepInfinite()
+{
+#if UE_WASM_NO_PTHREAD
+	// Single-threaded browser main thread cannot block infinitely on POSIX pause() (which also drags in __syscall_poll/$FS).
+	__builtin_trap();
+#else
+	FGenericPlatformProcess::SleepInfinite();
+#endif
+}
 
 FEvent* FWasmPlatformProcess::CreateSynchEvent(bool bIsManualReset)
 {

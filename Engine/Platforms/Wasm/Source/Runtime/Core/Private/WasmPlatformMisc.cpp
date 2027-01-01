@@ -192,6 +192,9 @@ namespace
 	{
 		static const int32 Value = []()
 		{
+#if UE_WASM_NO_PTHREAD
+			return int32(WasmPlatformMisc_TouchScreen());
+#else
 			if (emscripten_is_main_runtime_thread())
 			{
 				return int32(WasmPlatformMisc_TouchScreen());
@@ -200,6 +203,7 @@ namespace
 			emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 				[](void* Out) { *static_cast<int32*>(Out) = WasmPlatformMisc_TouchScreen(); }, &Result);
 			return Result;
+#endif
 		}();
 		return Value;
 	}
@@ -311,8 +315,12 @@ namespace UE::Wasm::Private
 			bQueueTask = !Queue.bTaskQueued;
 			Queue.bTaskQueued = true;
 		}
-		if (bQueueTask && !emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
-			[](void*) { PrintQueuedWorkerLines(true); }, nullptr))
+		if (bQueueTask
+#if !UE_WASM_NO_PTHREAD
+			&& !emscripten_proxy_async(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
+				[](void*) { PrintQueuedWorkerLines(true); }, nullptr)
+#endif
+			)
 		{
 			// not queued: the next line tries again (the lines wait, or a main-thread line prints them)
 			std::lock_guard<std::mutex> Lock(Queue.Mutex);
@@ -348,6 +356,12 @@ void FWasmPlatformMisc::LocalPrint(const TCHAR* Str)
 		{
 			emscripten_out(Line.GetData());
 		}
+#if UE_WASM_NO_PTHREAD
+		else
+		{
+			emscripten_out(Line.GetData());
+		}
+#else
 		else if (emscripten_is_main_runtime_thread())
 		{
 			// The other threads' lines logged before this one first, where they come through this thread (WebKit)
@@ -366,6 +380,7 @@ void FWasmPlatformMisc::LocalPrint(const TCHAR* Str)
 		{
 			emscripten_console_log(Line.GetData());
 		}
+#endif
 	}
 }
 

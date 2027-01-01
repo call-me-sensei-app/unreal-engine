@@ -192,6 +192,9 @@ namespace
 	 */
 	FString ChooseLogFilename(const FString& Base)
 	{
+#if defined(UE_WASM_MINIMAL_FS) && UE_WASM_MINIMAL_FS
+		return Base;
+#else
 		if (!FWasmStartup::IsSavedOnOpfs())
 		{
 			return Base;
@@ -236,6 +239,7 @@ namespace
 		}
 		printf("LogWasm: Warning: log file %s and %s_2.log to _9.log are open in other instances of this page: this instance writes no log file\n", TCHAR_TO_UTF8(*Base), TCHAR_TO_UTF8(*Stem));
 		return Base;
+#endif
 	}
 }
 

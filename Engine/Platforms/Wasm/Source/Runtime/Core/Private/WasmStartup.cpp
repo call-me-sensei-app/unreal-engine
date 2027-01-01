@@ -7,9 +7,13 @@
 #include "Containers/StringConv.h"
 #include "Containers/UnrealString.h"
 #include <emscripten/emscripten.h>
+#if !UE_WASM_MINIMAL_FS
 #include <emscripten/wasmfs.h>
+#endif
+#if !UE_WASM_NO_PTHREAD
 #include <emscripten/proxying.h>
 #include <emscripten/threading.h>
+#endif
 #include <unistd.h>
 #include <errno.h>
 #include <stdio.h>
@@ -111,6 +115,9 @@ namespace
 	/** WasmStartup_WorkerLogRoute on the browser main thread (a pthread has neither the page's navigator nor its Module) */
 	int32 WorkerLogRouteFromMainThread()
 	{
+#if UE_WASM_NO_PTHREAD
+		return 0;
+#else
 		if (emscripten_is_main_runtime_thread())
 		{
 			return WasmStartup_WorkerLogRoute();
@@ -119,6 +126,7 @@ namespace
 		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Arg) { *static_cast<int*>(Arg) = WasmStartup_WorkerLogRoute(); }, &Result);
 		return Result;
+#endif
 	}
 
 	char* WasmStartup_GetManifest()
@@ -129,6 +137,9 @@ namespace
 	/** Runs WasmStartup_GetManifest on the browser main thread, where the page's Module object lives (main() runs on a worker) */
 	char* GetManifestFromMainThread()
 	{
+#if UE_WASM_NO_PTHREAD
+		return WasmStartup_GetManifest();
+#else
 		if (emscripten_is_main_runtime_thread())
 		{
 			return WasmStartup_GetManifest();
@@ -137,11 +148,15 @@ namespace
 		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Arg) { *static_cast<char**>(Arg) = WasmStartup_GetManifest(); }, &Result);
 		return Result;
+#endif
 	}
 
 	/** WasmStartup_SavedMode on the browser main thread (a pthread's location is its Worker script) */
 	int32 SavedModeFromMainThread()
 	{
+#if UE_WASM_NO_PTHREAD
+		return WasmStartup_SavedMode();
+#else
 		if (emscripten_is_main_runtime_thread())
 		{
 			return WasmStartup_SavedMode();
@@ -150,6 +165,7 @@ namespace
 		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Arg) { *static_cast<int*>(Arg) = WasmStartup_SavedMode(); }, &Result);
 		return Result;
+#endif
 	}
 
 	/** The manifest's fetch-backed files: lower-case path -> absolute URL (written once, before the engine starts) */
@@ -218,12 +234,14 @@ namespace
 		return true;
 	}
 
+#if !UE_WASM_MINIMAL_FS
 	/** A fetch backend read on the page's IO worker (no pthread), or WasmFS's own (a pthread each) when the worker did not start */
 	backend_t CreateFetchBackend(const std::string& Url, uint32 ChunkSize)
 	{
 		backend_t Backend = UE::WasmFetchBackend::Create(Url.c_str(), ChunkSize);
 		return Backend ? Backend : wasmfs_create_fetch_backend(Url.c_str(), ChunkSize);
 	}
+#endif
 }
 
 bool FWasmStartup::IsNode()
@@ -254,6 +272,10 @@ bool FWasmStartup::GetFetchUrl(const TCHAR* Path, FString& OutUrl)
 
 bool FWasmStartup::MountFileSystems(const ANSICHAR* ProjectName)
 {
+#if UE_WASM_MINIMAL_FS
+	(void)ProjectName;
+	return true;
+#else
 	// First, before anything logs: the route of the pthreads' log lines (main() runs on a pthread, so the browser main thread is
 	// free to answer). Node keeps emscripten_out on every thread (FWasmPlatformMisc::LocalPrint)
 	if (!IsNode())
@@ -474,6 +496,7 @@ bool FWasmStartup::MountFileSystems(const ANSICHAR* ProjectName)
 	}
 	printf("LogWasm: Display: file systems: %s on %s, %d fetch-backed files\n", Saved.c_str(), IsNode() ? "memory (node)" : SavedMode == 1 ? "memory (?saved=memory)" : SavedMode == 2 ? "memory (iOS; ?saved=opfs for OPFS)" : SavedMode == 3 ? "memory (the browser refused OPFS)" : "OPFS", Mounted);
 	return bOk;
+#endif
 }
 
 void FWasmStartup::ExitProcess(int32 ExitCode)
@@ -484,12 +507,22 @@ void FWasmStartup::ExitProcess(int32 ExitCode)
 	{
 		printf("HARNESS EXIT %d\n", ExitCode);
 		fflush(stdout);
+#if UE_WASM_NO_PTHREAD
+		WasmStartup_ExitNode(ExitCode);
+#else
 		// _Exit on a worker ends only that worker in Node: end the process from the main thread
 		static int32 Code;
 		Code = ExitCode;
 		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Arg) { WasmStartup_ExitNode(*static_cast<int32*>(Arg)); }, &Code);
+#endif
 	}
+#if UE_WASM_NO_PTHREAD
+	else
+	{
+		WasmStartup_ExitWeb(ExitCode);
+	}
+#else
 	else if (emscripten_is_main_runtime_thread())
 	{
 		WasmStartup_ExitWeb(ExitCode);
@@ -502,5 +535,6 @@ void FWasmStartup::ExitProcess(int32 ExitCode)
 		emscripten_proxy_sync(emscripten_proxy_get_system_queue(), emscripten_main_runtime_thread_id(),
 			[](void* Arg) { WasmStartup_ExitWeb(*static_cast<int32*>(Arg)); }, &WebCode);
 	}
+#endif
 	_Exit(ExitCode);
 }

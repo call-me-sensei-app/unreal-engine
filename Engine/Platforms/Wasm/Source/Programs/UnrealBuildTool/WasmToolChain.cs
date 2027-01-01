@@ -1030,13 +1030,13 @@ namespace UnrealBuildTool
 				// the port decides from the link's final settings (Build/Link/unsigned_heap_offsets.port.py).
 				$"--use-port={QuoteForResponseFile(ToToolPath(UnsignedHeapOffsetsPort.MakeRelativeTo(LinkWorkingDirectory)))}",
 				"-sINCOMING_MODULE_JS_API=ENVIRONMENT,arguments,canvas,dynamicLibraries,elementPointerLock,instantiateWasm,locateFile,"
-					+ "monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,print,"
-					+ "printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,mainScriptUrlOrBlob,wasmMemory",
+					+ "monitorRunDependencies,noExitRuntime,noInitialRun,onAbort,onExit,onRuntimeInitialized,postRun,preInit,preRun,"
+					+ "print,printErr,setStatus,statusMessage,stderr,stdin,stdout,thisProgram,wasm,websocket,mainScriptUrlOrBlob,wasmMemory",
 			]);
 			if (Rules.bMinimalFileSystem)
 			{
 				Arguments.Add("-sFILESYSTEM=0");
-				Arguments.Add("-sEXPORTED_RUNTIME_METHODS=['callMain','UTF8ToString','stringToUTF8']");
+				Arguments.Add("-sEXPORTED_RUNTIME_METHODS=['callMain','HEAPU8','HEAPU16','HEAPU32','HEAPF32','HEAP32','UTF8ToString','stringToUTF8','stringToNewUTF8']");
 			}
 			else
 			{
@@ -1085,7 +1085,7 @@ namespace UnrealBuildTool
 				Arguments.Add("-sMODULARIZE=1");
 				Arguments.Add("-sEXPORT_NAME=createUEModule");
 				Arguments.Add("-sENVIRONMENT=web,worker");
-				Arguments.Add("-sEXIT_RUNTIME=1");
+				Arguments.Add(Rules.bNoPthread ? "-sEXIT_RUNTIME=0" : "-sEXIT_RUNTIME=1");
 			}
 			Arguments.Add("-m64");
 			// Binaryen's memory64/table64 lowering; em++ applies -s settings after -m64, so this wins

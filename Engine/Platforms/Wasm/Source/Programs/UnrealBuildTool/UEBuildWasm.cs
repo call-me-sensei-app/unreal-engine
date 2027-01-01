@@ -463,15 +463,18 @@ namespace UnrealBuildTool
 			// Core's fetch backend subclasses WasmFS's backend classes (WasmFetchBackend.cpp includes "wasmfs/backend.h")
 			if (ModuleName == "Core")
 			{
-				if (Target.WasmPlatform.bNoPthread)
+				if (Target.WasmPlatform.bNoPthread && Target.bCompileAgainstEngine)
 				{
-					throw new BuildException("-WasmNoPthread (WasmPlatform.bNoPthread) is reserved for future single-threaded UE Wasm runtime support; UE's Emscripten main loop currently requires pthreads (use default single-threaded desktop worker mode without ?threads=1 for low-memory Web builds).");
+					throw new BuildException("-WasmNoPthread (WasmPlatform.bNoPthread) is only supported for standalone Core/RHI programs (bCompileAgainstEngine = false); full Engine targets currently require pthreads.");
 				}
-				if (Target.WasmPlatform.bMinimalFileSystem)
+				if (Target.WasmPlatform.bMinimalFileSystem && Target.bCompileAgainstEngine)
 				{
-					throw new BuildException("-WasmMinimalFS (WasmPlatform.bMinimalFileSystem) is reserved until WasmFetchBackend.cpp is decoupled from WasmFS headers.");
+					throw new BuildException("-WasmMinimalFS (WasmPlatform.bMinimalFileSystem) is only supported for standalone Core/RHI programs (bCompileAgainstEngine = false).");
 				}
-				Rules.PrivateIncludePaths.Add(DirectoryReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "system", "lib").FullName);
+				if (!Target.WasmPlatform.bMinimalFileSystem)
+				{
+					Rules.PrivateIncludePaths.Add(DirectoryReference.Combine(WasmPlatformSDK.GetEmscriptenDir(), "system", "lib").FullName);
+				}
 				// Staging reads this from the receipt (WasmPlatform.Automation.cs): a build without ICU uses only the invariant culture
 				Rules.AdditionalPropertiesForReceipt.Add(WasmICUReceiptProperty, Target.bCompileICU ? "true" : "false");
 				Rules.AdditionalPropertiesForReceipt.Add(WasmWebGL2FallbackReceiptProperty, Target.WasmPlatform.bCompileWebGL2Fallback ? "true" : "false");

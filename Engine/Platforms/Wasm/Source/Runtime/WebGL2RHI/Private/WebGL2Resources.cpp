@@ -1506,6 +1506,102 @@ void FWebGL2Viewport::EnsureOffscreen()
 #endif
 }
 
+#if PLATFORM_WASM
+extern const ANSICHAR* WebGL2GetCanvasSelector();
+
+EM_JS(int, WebGL2JsTexSubImage2DDom, (int TexId, int FlipY, int ExpectW, int ExpectH), {
+	var src = globalThis['__ue59TexSource'];
+	if (!src) return 0;
+	var tex = GL.textures[TexId];
+	if (!tex) { globalThis['__ue59TexSource'] = null; return 0; }
+	try {
+		GLctx.bindTexture(0x0DE1 /* GL_TEXTURE_2D */, tex);
+		GLctx.pixelStorei(0x0CF5 /* GL_UNPACK_ALIGNMENT */, 1);
+		if (FlipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 1);
+		var sw = src.videoWidth || src.naturalWidth || src.width || 0;
+		var sh = src.videoHeight || src.naturalHeight || src.height || 0;
+		var uploadSrc = src;
+		if (sw !== ExpectW || sh !== ExpectH) {
+			var cv = globalThis['__ue59UploadCanvas'];
+			if (!cv) { cv = document.createElement('canvas'); globalThis['__ue59UploadCanvas'] = cv; }
+			if (cv.width !== ExpectW || cv.height !== ExpectH) { cv.width = ExpectW; cv.height = ExpectH; }
+			var ctx = cv.getContext('2d');
+			if (!ctx) return 0;
+			ctx.clearRect(0, 0, ExpectW, ExpectH);
+			ctx.drawImage(src, 0, 0, ExpectW, ExpectH);
+			uploadSrc = cv;
+		}
+		GLctx.texSubImage2D(0x0DE1, 0, 0, 0, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, uploadSrc);
+		if (FlipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 0);
+		return 1;
+	} catch (e) {
+		if (FlipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 0);
+		return 0;
+	} finally {
+		globalThis['__ue59TexSource'] = null;
+	}
+});
+#endif
+
+bool WebGL2UploadExternalTexture2D(FRHITexture* TextureRHI, uint32 Width, uint32 Height, bool bFlipY, bool bGenMips)
+{
+#if PLATFORM_WASM
+	if (!TextureRHI || Width == 0 || Height == 0 || GWebGL2.Context <= 0)
+	{
+		return false;
+	}
+	FWebGL2Texture* Tex = static_cast<FWebGL2Texture*>(TextureRHI->GetTextureBaseRHI());
+	if (!Tex)
+	{
+		return false;
+	}
+	bool bOk = false;
+	GWebGL2Executor.EnqueueAndWait([Tex, Width, Height, bFlipY, bGenMips, &bOk]()
+	{
+		GLuint Handle = Tex->EnsureGLTexture();
+		if (!Handle)
+		{
+			return;
+		}
+		bOk = WebGL2JsTexSubImage2DDom(int(Handle), bFlipY ? 1 : 0, int(Width), int(Height)) != 0;
+		if (bOk && bGenMips && Tex->GetDesc().NumMips > 1)
+		{
+			glBindTexture(GL_TEXTURE_2D, Handle);
+			glGenerateMipmap(GL_TEXTURE_2D);
+		}
+		glBindTexture(GL_TEXTURE_2D, 0);
+	});
+	return bOk;
+#else
+	return false;
+#endif
+}
+
+void WebGL2GenerateMips(FRHITexture* TextureRHI)
+{
+#if PLATFORM_WASM
+	if (!TextureRHI || GWebGL2.Context <= 0)
+	{
+		return;
+	}
+	FWebGL2Texture* Tex = static_cast<FWebGL2Texture*>(TextureRHI->GetTextureBaseRHI());
+	if (!Tex || Tex->GetDesc().NumMips <= 1)
+	{
+		return;
+	}
+	GWebGL2Executor.Enqueue([Tex = TRefCountPtr<FWebGL2Texture>(Tex)]()
+	{
+		GLuint Handle = Tex->EnsureGLTexture();
+		if (Handle)
+		{
+			glBindTexture(GL_TEXTURE_2D, Handle);
+			glGenerateMipmap(GL_TEXTURE_2D);
+			glBindTexture(GL_TEXTURE_2D, 0);
+		}
+	});
+#endif
+}
+
 void FWebGL2Viewport::PresentOffscreen()
 {
 #if PLATFORM_WASM
@@ -1514,10 +1610,11 @@ void FWebGL2Viewport::PresentOffscreen()
 		return;
 	}
 	int CanvasW = 0, CanvasH = 0;
-	emscripten_get_canvas_element_size("#canvas", &CanvasW, &CanvasH);
+	const ANSICHAR* Selector = WebGL2GetCanvasSelector();
+	emscripten_get_canvas_element_size(Selector, &CanvasW, &CanvasH);
 	if (CanvasW != int(SizeX) || CanvasH != int(SizeY))
 	{
-		emscripten_set_canvas_element_size("#canvas", int(SizeX), int(SizeY));
+		emscripten_set_canvas_element_size(Selector, int(SizeX), int(SizeY));
 	}
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, OffscreenFbo);
 	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
@@ -1539,6 +1636,8 @@ void FWebGL2Viewport::PresentOffscreen()
 #endif
 }
 
+extern bool GWebGL2CanvasAlpha;
+
 FViewportRHIRef FWebGL2DynamicRHI::RHICreateViewport(void* WindowHandle, uint32 SizeX, uint32 SizeY, bool bIsFullscreen, EPixelFormat PixelFormat)
 {
 	TRefCountPtr<FWebGL2Viewport> Viewport = new FWebGL2Viewport();
@@ -1546,7 +1645,7 @@ FViewportRHIRef FWebGL2DynamicRHI::RHICreateViewport(void* WindowHandle, uint32 
 	Viewport->SizeY = FMath::Max(1u, SizeY);
 	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), Viewport->SizeX, Viewport->SizeY, PF_R8G8B8A8)
 		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable | ETextureCreateFlags::ShaderResource)
-		.SetClearValue(FClearValueBinding::Black)
+		.SetClearValue(GWebGL2CanvasAlpha ? FClearValueBinding::Transparent : FClearValueBinding::Black)
 		.SetInitialState(ERHIAccess::Present);
 	Viewport->BackBuffer = new FWebGL2Texture(Desc);
 	Viewport->BackBuffer->bIsBackBuffer = true;
@@ -1567,7 +1666,7 @@ void FWebGL2DynamicRHI::RHIResizeViewport(FRHIViewport* ViewportRHI, uint32 Size
 	TRefCountPtr<FWebGL2Texture> OldBackBuffer = Viewport->BackBuffer;
 	const FRHITextureCreateDesc Desc = FRHITextureCreateDesc::Create2D(TEXT("BackBuffer"), NewW, NewH, PF_R8G8B8A8)
 		.SetFlags(ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::Presentable | ETextureCreateFlags::ShaderResource)
-		.SetClearValue(FClearValueBinding::Black)
+		.SetClearValue(GWebGL2CanvasAlpha ? FClearValueBinding::Transparent : FClearValueBinding::Black)
 		.SetInitialState(ERHIAccess::Present);
 	TRefCountPtr<FWebGL2Texture> NewBackBuffer = new FWebGL2Texture(Desc);
 	NewBackBuffer->bIsBackBuffer = true;
@@ -1610,7 +1709,9 @@ void FWebGL2DynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLi
 					Frame, Target->SizeX, Target->SizeY, GWebGL2ErrorCount.load(), GWebGL2RejectedDrawCount.load()));
 			}
 			Target->FramesPresented.store(Frame);
+#if !(defined(UE_WASM_NO_PTHREAD) && UE_WASM_NO_PTHREAD)
 			GWebGL2Executor.YieldAfterCurrent();
+#endif
 		});
 	});
 	RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);

@@ -66,11 +66,42 @@ void UActorDescContainerInstance::OnContainerReplaced(UActorDescContainer* InOld
 			{
 				FWorldPartitionActorDescInstance* ContainerDescInstance = GetActorDescInstance(ContainerGuid);
 				check(ContainerDescInstance);
-				ContainerDescInstance->UpdateChildContainerInstance();
+				UpdateChildContainerInstance(ContainerDescInstance);
 				check(ContainerDescInstance->GetChildContainerInstance()->GetContainer() == InNewContainer);
 			}
 		}
 	}
+}
+
+void UActorDescContainerInstance::UpdateChildContainerInstance(FWorldPartitionActorDescInstance* InContainerDescInstance)
+{
+	// Updating the child container instance can change the actor desc bounds (e.g. FLevelInstanceActorDesc::CreateChildContainerInstance re-registers a replaced child container),
+	// so unhash it before and rehash it after, like an actor desc update does (see OnActorDescPreUpdate/OnActorDescUpdated)
+	UWorldPartition* WorldPartition = GetOuterWorldPartition();
+	if (WorldPartition)
+	{
+		WorldPartition->OnActorDescInstanceUpdating(InContainerDescInstance);
+	}
+
+	InContainerDescInstance->OnPreUpdate();
+
+	OnActorDescInstanceUpdatingEvent.Broadcast(InContainerDescInstance);
+
+	InContainerDescInstance->UpdateChildContainerInstance();
+
+	if (WorldPartition)
+	{
+		WorldPartition->OnActorDescInstanceUpdated(InContainerDescInstance);
+	}
+	else if (UWorldPartition* TopWorldPartition = GetTopWorldPartition())
+	{
+		if (const UDataLayerManager* ResolvingDataLayerManager = TopWorldPartition->GetResolvingDataLayerManager())
+		{
+			ResolvingDataLayerManager->ResolveActorDescInstanceDataLayers(InContainerDescInstance);
+		}
+	}
+
+	OnActorDescInstanceUpdatedEvent.Broadcast(InContainerDescInstance);
 }
 
 void UActorDescContainerInstance::Initialize(const FInitializeParams& InParams)

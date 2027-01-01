@@ -2124,6 +2124,26 @@ bool UWorldPartition::CanAddCellToWorld(const IWorldPartitionCell* InCell) const
 	return true;
 }
 
+bool UWorldPartition::IsCellPendingActivation(const UWorldPartitionRuntimeCell* InCell) const
+{
+	return StreamingPolicy && StreamingPolicy->IsCellPendingActivation(InCell);
+}
+
+bool UWorldPartition::IsTargetStateCurrent() const
+{
+	return !StreamingPolicy || StreamingPolicy->IsTargetStateCurrent();
+}
+
+uint32 UWorldPartition::GetUpdateStreamingStateCounter() const
+{
+	return StreamingPolicy ? StreamingPolicy->GetUpdateStreamingStateCounter() : 0;
+}
+
+bool UWorldPartition::IsTargetStateUpToDate(uint32 InUpdateCounter) const
+{
+	return !StreamingPolicy || StreamingPolicy->IsTargetStateUpToDate(InUpdateCounter);
+}
+
 bool UWorldPartition::IsStreamingCompleted(const TArray<FWorldPartitionStreamingSource>* InStreamingSources) const
 {
 	if (GetWorld()->IsGameWorld() && StreamingPolicy)

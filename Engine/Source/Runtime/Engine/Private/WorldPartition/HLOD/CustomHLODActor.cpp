@@ -74,6 +74,16 @@ void AWorldPartitionCustomHLOD::SetVisibility(bool bInVisible)
 	});
 }
 
+bool AWorldPartitionCustomHLOD::IsVisible() const
+{
+	bool bIsVisible = false;
+	ForEachComponent<USceneComponent>(false, [&bIsVisible](const USceneComponent* SceneComponent)
+	{
+		bIsVisible |= SceneComponent && SceneComponent->GetVisibleFlag();
+	});
+	return bIsVisible;
+}
+
 const FGuid& AWorldPartitionCustomHLOD::GetSourceCellGuid() const
 {
 	static const FGuid InvalidGuid;

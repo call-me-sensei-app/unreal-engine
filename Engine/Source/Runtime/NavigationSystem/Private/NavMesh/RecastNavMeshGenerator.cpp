@@ -829,7 +829,9 @@ FORCEINLINE_DEBUGGABLE void ExportRigidBodyConvexElements(UBodySetup& BodySetup,
 
 		if (ConvexElem->GetChaosConvexMesh())
 		{
-			ExportChaosConvexMesh(ConvexElem, ConvexElem->GetTransform() * LocalToWorld, VertexBuffer, IndexBuffer, UnrealBounds);
+			// Matches UBodySetup::GetCookInfoConvex, which cooks the convex with identity when the element transform is invalid
+			const FTransform ElemTransform = ConvexElem->GetTransform().IsValid() ? ConvexElem->GetTransform() : FTransform::Identity;
+			ExportChaosConvexMesh(ConvexElem, ElemTransform * LocalToWorld, VertexBuffer, IndexBuffer, UnrealBounds);
 		}
 	}
 }

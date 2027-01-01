@@ -104,6 +104,13 @@ public:
 	virtual bool GetIntersectingCells(const TArray<FWorldPartitionStreamingQuerySource>& InSources, TArray<const IWorldPartitionCell*>& OutCells) const;
 	virtual void UpdateStreamingState();
 	virtual bool CanAddCellToWorld(const UWorldPartitionRuntimeCell* InCell) const;
+	// True while the streaming sources want InCell activated and it isn't in the world yet, including cells still waiting for a loading slot. A cell that failed to load isn't pending.
+	bool IsCellPendingActivation(const UWorldPartitionRuntimeCell* InCell) const;
+	// Counter of the latest update. Requests made after it are reflected by the next update's target, one update later still with asynchronous updates
+	uint32 GetUpdateStreamingStateCounter() const { return UpdateStreamingStateCounter; }
+	// True when TargetState reflects the requests made before update InUpdateCounter ran. A skipped update leaves an empty target, exact since nothing was outstanding
+	bool IsTargetStateUpToDate(uint32 InUpdateCounter) const { return TargetStateUpdateCounter >= InUpdateCounter; }
+	bool IsTargetStateCurrent() const { return IsTargetStateUpToDate(UpdateStreamingStateCounter); }
 	virtual bool DrawRuntimeHash2D(FWorldPartitionDraw2DContext& DrawContext);
 	virtual void DrawRuntimeHash3D();
 	virtual void DrawRuntimeCellsDetails(class UCanvas* Canvas, FVector2D& Offset) {}
@@ -251,6 +258,8 @@ private:
 	uint32 UpdateStreamingHash;
 	uint32 UpdateStreamingSourcesHash;
 	uint32 UpdateStreamingStateCounter;
+	uint32 TargetStateUpdateCounter;	// UpdateStreamingStateCounter whose requests TargetState reflects, 0 while an update has produced no target (asynchronous task armed, result collected by the next update)
+	uint32 AsyncUpdateTaskCounter;		// UpdateStreamingStateCounter that armed AsyncUpdateStreamingStateTask
 
 	// Asynchronous update task
 	EAsyncUpdateTaskState AsyncUpdateTaskState;

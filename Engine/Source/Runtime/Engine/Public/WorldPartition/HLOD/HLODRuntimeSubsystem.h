@@ -6,6 +6,7 @@
 #include "Containers/Array.h"
 #include "Containers/Map.h"
 #include "UObject/ObjectKey.h"
+#include "UObject/WeakObjectPtrTemplates.h"
 #include "Containers/Ticker.h"
 #include "Templates/Function.h"
 #include "HLODRuntimeSubsystem.generated.h"
@@ -113,6 +114,7 @@ private:
 
 	struct FCellData
 	{
+		TWeakObjectPtr<const UWorldPartitionRuntimeCell> Cell;
 		bool bIsCellVisible = false;
 		TArray<IWorldPartitionHLODObject*> LoadedHLODs;	// HLOD representation of the cell itself
 	};
@@ -127,6 +129,15 @@ private:
 	ENGINE_API FCellData* GetCellData(const UWorldPartitionRuntimeCell* InCell);
 	ENGINE_API FCellData* GetCellData(IWorldPartitionHLODObject* InWorldPartitionHLOD);
 	ENGINE_API FCellData* GetCellData(const UWorldPartition* InWorldPartition, const FGuid& InCellGuid);
+
+	// Adds the HLOD object to the source cell's LoadedHLODs, with the visibility matching the cell's state
+	void AttachHLODObjectToSourceCell(IWorldPartitionHLODObject* InHLODObject, FCellData& InOutSourceCellData);
+
+	// Source cells whose HLOD objects registered hidden because the cell was pending activation, with the streaming update counter at that time
+	TMap<TWeakObjectPtr<const UWorldPartitionRuntimeCell>, uint32> SourceCellsPendingActivation;
+	void OnStreamingStateUpdated();
+	// Call when a visible HLOD object standing in for the HLOD cell was just hidden. Shows the HLOD objects living in the cell that were hidden for their pending source cells, and those of every shown HLOD cell below it
+	void ShowHLODObjectsOfPendingCells(const UWorldPartitionRuntimeCell* InHLODCell);
 
 	// Keep track of the state of warmup for an HLOD object
 	struct FWorldPartitionHLODWarmupState

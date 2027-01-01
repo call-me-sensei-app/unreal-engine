@@ -1368,6 +1368,20 @@ void UAnimSequence::PostEditChangeProperty(FPropertyChangedEvent& PropertyChange
 
 		bShouldResample = PropertyChangedEvent.GetMemberPropertyName() == GET_MEMBER_NAME_CHECKED(UAnimSequence, PlatformTargetFrameRate) || bChangedRefFrameIndex;
 	}
+	else if (IsDataModelValid() && IsCompressedDataValid())
+	{
+		// An event with no property does not tell what changed. An undo or a redo sends one (UObject::PostEditUndo): the
+		// transaction restores the settings, but not the cached key or the compressed data. The cached key then still finds
+		// valid data for the settings before the undo, so compare it with the key of the current settings (UE-421780).
+		const ITargetPlatform* RunningPlatform = GetTargetPlatformManagerRef().GetRunningTargetPlatform();
+		// Read the cached key first, because CreateDerivedDataKeyHash replaces it
+		const FIoHash CachedKeyHash = GetDerivedDataKeyHash(RunningPlatform);
+		const bool bKeyChanged = CachedKeyHash != CreateDerivedDataKeyHash(RunningPlatform);
+		bCompressionAffectingSettingsChanged = bKeyChanged;
+		// A direct write of PlatformTargetFrameRate before a bare PostEditChange also changes the key, and the sampled keys must
+		// follow it
+		bShouldResample = bKeyChanged;
+	}
 
 	if (bShouldResample)
 	{

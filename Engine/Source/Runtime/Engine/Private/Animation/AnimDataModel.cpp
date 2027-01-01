@@ -509,6 +509,7 @@ void UAnimDataModel::GenerateStateHash(HasherType& Hasher, const FGuidGeneration
 		for (const FBoneAnimationTrack& Track : BoneAnimationTracks)
 		{
 			Hasher.BeginObject();
+			Hasher.UpdateString(Track.Name.ToString(), TEXT("N"));
 			Hasher.UpdateArray(Track.InternalTrackData.PosKeys, TEXT("P"));
 			Hasher.UpdateArray(Track.InternalTrackData.RotKeys, TEXT("R"));
 			Hasher.UpdateArray(Track.InternalTrackData.ScaleKeys, TEXT("S"));

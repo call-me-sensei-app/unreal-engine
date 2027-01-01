@@ -162,6 +162,16 @@ void AWorldPartitionHLOD::SetVisibility(bool bInVisible)
 	});
 }
 
+bool AWorldPartitionHLOD::IsVisible() const
+{
+	bool bIsVisible = false;
+	ForEachComponent<USceneComponent>(false, [&bIsVisible](const USceneComponent* SceneComponent)
+	{
+		bIsVisible |= SceneComponent && SceneComponent->GetVisibleFlag();
+	});
+	return bIsVisible;
+}
+
 TSet<UObject*> AWorldPartitionHLOD::GetAssetsToWarmup() const
 {
 	TSet<UObject*> AssetsToWarmup;

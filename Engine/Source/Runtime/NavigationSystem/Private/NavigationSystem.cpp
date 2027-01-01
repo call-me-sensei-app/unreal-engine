@@ -5738,28 +5738,17 @@ void UNavigationSystemV1::CycleNavigationDataDrawn()
 
 bool UNavigationSystemV1::IsNavigationDirty() const
 {
-	if (!IsThereAnywhereToBuildNavigation())
-	{
-		// Nowhere to build navigation so it can't be dirty.
-		return false;
-	}
-	
+	// Test dirtiness first: IsThereAnywhereToBuildNavigation can walk all actors in the world.
+	bool bIsDirty = false;
 #if !UE_BUILD_SHIPPING
-	if (DefaultDirtyAreasController.HadDirtyAreasReportedWhileAccumulationLocked())
-	{
-		return true;
-	}
+	bIsDirty = DefaultDirtyAreasController.HadDirtyAreasReportedWhileAccumulationLocked();
 #endif // !UE_BUILD_SHIPPING
-
-	for (int32 NavDataIndex=0; NavDataIndex < NavDataSet.Num(); ++NavDataIndex)
+	for (int32 NavDataIndex = 0; !bIsDirty && NavDataIndex < NavDataSet.Num(); ++NavDataIndex)
 	{
-		if (NavDataSet[NavDataIndex] && NavDataSet[NavDataIndex]->NeedsRebuild())
-		{
-			return true;
-		}
+		bIsDirty = NavDataSet[NavDataIndex] && NavDataSet[NavDataIndex]->NeedsRebuild();
 	}
 
-	return false;
+	return bIsDirty && IsThereAnywhereToBuildNavigation();
 }
 
 bool UNavigationSystemV1::CanRebuildDirtyNavigation() const

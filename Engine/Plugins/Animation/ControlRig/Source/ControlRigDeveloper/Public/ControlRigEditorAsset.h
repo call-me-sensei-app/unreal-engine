@@ -241,6 +241,9 @@ public:
 
 	UE_API const FControlRigShapeDefinition* GetControlShapeByName(const FName& InName) const;
 
+	/** Refresh the cached shape library names on the runtime asset and generated CDO. */
+	UE_API void UpdateCachedShapeLibraryNames(bool bAllowLoad = true);
+
 #endif
 
 #if WITH_EDITOR

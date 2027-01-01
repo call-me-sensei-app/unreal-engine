@@ -189,6 +189,12 @@ public:
 	virtual void FlushLoading(TConstArrayView<int32> RequestIds) = 0;
 
 	/**
+	 * Returns whether any of the specified request IDs are currently pending in the loader,
+	 * or whether any request is pending if RequestIds is empty.
+	 */
+	virtual bool HasPendingRequests(TConstArrayView<int32> RequestIds) = 0;
+
+	/**
 	 *	Returns the number of queued packages.
 	 */
 	virtual int32 GetNumQueuedPackages() = 0;
@@ -255,6 +261,9 @@ extern COREUOBJECT_API uint32 GFlushAsyncLoadingCount;
 extern COREUOBJECT_API uint32 GSyncLoadCount;
 
 extern COREUOBJECT_API void ResetAsyncLoadingStats();
+
+/** Returns the active async package loader. */
+extern COREUOBJECT_API IAsyncPackageLoader& GetAsyncPackageLoader();
 
 // Time limit
 extern COREUOBJECT_API int32 GWarnIfTimeLimitExceeded;

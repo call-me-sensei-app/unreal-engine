@@ -6,6 +6,7 @@
 =============================================================================*/
 
 #include "ShaderParameterStruct.h"
+#include "ShaderCore.h"
 
 FRDGTextureAccess::FRDGTextureAccess(FRDGTexture* InTexture, ERHIAccess InAccess)
 	: FRDGTextureAccess(InTexture, InTexture ? InTexture->GetSubresourceRange() : FRDGTextureSubresourceRange(), InAccess)
@@ -656,7 +657,7 @@ FResourceExclusionArray GetSpecializationResourceExclusions(const TShaderRef<FSh
 	{
 		FResourceExclusionArray ResourceExclusions;
 
-		const uint32 SpecializationHash = GetTypeHash(Shader.GetSpecializationConstants());
+		const uint32 SpecializationHash = FSpecializationConstantData::HashValues(Shader.GetSpecializationConstants());
 		const FShaderParameterBindings& Bindings = Shader->Bindings;
 		// Only one of the two following loops will fill ResourceExclusions (depending on if bindless is enabled)
 		for (const FShaderParameterBindings::FResourceParameter& Parameter : Bindings.ResourceParameters)

@@ -317,7 +317,7 @@ FSpecializationConstantData ProcessSpirvSpecializationConstants(
 				FSpirvReflectBindings EvalBindings;
 				EvalBindings.GatherDescriptorBindings(EvalReflection);
 
-				const uint32 SpecHash = GetTypeHash(SpecValues);
+				const uint32 SpecHash = FSpecializationConstantData::HashValues(SpecValues);
 
 				if (bIsBindless)
 				{

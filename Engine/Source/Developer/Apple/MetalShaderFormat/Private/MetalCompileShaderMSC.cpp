@@ -721,7 +721,7 @@ static FSpecializationConstantData ProcessMSCSpecializationConstantsWithExclusio
 				}
 
 				TSet<FString> VariantNames = ReflectDXILResourceNames(VariantDxilData);
-				const uint32 SpecHash = GetTypeHash(CurrentValues);
+				const uint32 SpecHash = FSpecializationConstantData::HashValues(CurrentValues);
 
 				for (const FString& UnspecName : UnspecializedResourceNames)
 				{

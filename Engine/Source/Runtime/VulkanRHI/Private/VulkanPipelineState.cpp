@@ -16,6 +16,7 @@
 #include "VulkanBindlessDescriptorManager.h"
 #include "RHICoreShader.h"
 #include "RHIUniformBufferUtilities.h"
+#include "ShaderCore.h"
 #include "GlobalRenderResources.h"  // For GBlackTexture
 
 
@@ -312,7 +313,7 @@ bool FVulkanComputePipelineDescriptorState::InternalUpdateDescriptorSets(FVulkan
 		if (ComputePipeline && ComputePipeline->GetComputeShader()->HasSpecializationConstants())
 		{
 			check(ComputePipeline->GetSpecializationConstants().Num());
-			const uint32 SpecializationHash = GetTypeHash(ComputePipeline->GetSpecializationConstants());
+			const uint32 SpecializationHash = FSpecializationConstantData::HashValues(ComputePipeline->GetSpecializationConstants());
 			SetDefaultDescriptorsForMissingBuffers(DSWriter[ShaderStage::Compute], ComputePipeline->GetComputeShader(), SpecializationHash);
 		}
 
@@ -438,7 +439,7 @@ TArray<uint32> FVulkanComputePipelineDescriptorState::GetExcludedResources(uint3
 	FRHIShader* RHIShader = ComputePipeline->GetComputeShader();
 	if (RHIShader && RHIShader->HasSpecializationConstants())
 	{
-		const uint32 SpecializationHash = GetTypeHash(ComputePipeline->GetSpecializationConstants());
+		const uint32 SpecializationHash = FSpecializationConstantData::HashValues(ComputePipeline->GetSpecializationConstants());
 
 		for (auto& Pair : RHIShader->GetSpecializationExclusions())
 		{
@@ -604,7 +605,7 @@ bool FVulkanGraphicsPipelineDescriptorState::InternalUpdateDescriptorSets(FVulka
 				FRHIShader* Shader = GfxPipeline->GetShader(GetFrequencyForGfxStage((ShaderStage::EStage)Stage));
 				if (Shader && Shader->HasSpecializationConstants())
 				{
-					const uint32 SpecializationHash = GetTypeHash(GfxPipeline->SpecializationConstants[Stage]);
+					const uint32 SpecializationHash = FSpecializationConstantData::HashValues(GfxPipeline->SpecializationConstants[Stage]);
 					SetDefaultDescriptorsForMissingBuffers(DSWriter[Stage], Shader, SpecializationHash);
 				}
 			}
@@ -787,7 +788,7 @@ TArray<uint32> FVulkanGraphicsPipelineDescriptorState::GetExcludedResources(uint
 	FRHIShader* RHIShader = GfxPipeline->GetShader(GetFrequencyForGfxStage((ShaderStage::EStage)SetIndex));
 	if (RHIShader && RHIShader->HasSpecializationConstants())
 	{
-		const uint32 SpecializationHash = GetTypeHash(GfxPipeline->SpecializationConstants[SetIndex]);
+		const uint32 SpecializationHash = FSpecializationConstantData::HashValues(GfxPipeline->SpecializationConstants[SetIndex]);
 
 		for (auto& Pair : RHIShader->GetSpecializationExclusions())
 		{

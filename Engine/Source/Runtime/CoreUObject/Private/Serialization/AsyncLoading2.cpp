@@ -5224,6 +5224,11 @@ public:
 		return Algo::AnyOf(RequestIDs, [this](int32 RequestID) { return PendingRequests.Contains(RequestID); });
 	}
 
+	bool HasPendingRequests(TConstArrayView<int32> RequestIDs) override
+	{
+		return RequestIDs.IsEmpty() ? ContainsAnyPendingRequests() : ContainsAnyRequestID(RequestIDs);
+	}
+
 	/**
 	 * [ASYNC/GAME THREAD] Adds a request ID to the list of pending requests
 	 */

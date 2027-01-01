@@ -6,6 +6,7 @@
 #include "AutoRTFM/Testing.h"
 #include "MyAutoRTFMTestObject.h"
 #include "Misc/PackageName.h"
+#include "Serialization/AsyncPackageLoader.h"
 #include "UObject/LinkerInstancingContext.h"
 #include "UObject/ObjectRedirector.h"
 #include "UObject/Package.h"
@@ -1011,6 +1012,210 @@ TEST_CASE("UPackage.AsyncLoading")
 			{
 				FlushAsyncLoading(RequestId);
 			});
+		});
+	}
+
+	const auto MakeCompletionDelegate = [](bool& bCompleted)
+	{
+		FLoadPackageAsyncDelegate Delegate;
+		Delegate.BindLambda([&bCompleted] AUTORTFM_ENABLE (const FName&, UPackage* Package, EAsyncLoadingResult::Type Result)
+		{
+			REQUIRE(Package != nullptr);
+			REQUIRE(Result == EAsyncLoadingResult::Succeeded);
+			bCompleted = true;
+		});
+		return Delegate;
+	};
+
+	SECTION("Flush lower request id in transaction after flushing higher request id")
+	{
+		FString NameA(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackageA%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FString NameB(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackageB%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FPackageScopedMaker ScopeA(NameA);
+		FPackageScopedMaker ScopeB(NameB);
+		const FPackagePath PathA = FPackagePath::FromPackageNameUnchecked(*NameA);
+		const FPackagePath PathB = FPackagePath::FromPackageNameUnchecked(*NameB);
+
+		bool bCompletedA = false;
+		bool bCompletedB = false;
+
+		ON_SCOPE_EXIT
+		{
+			FlushAsyncLoading();
+		};
+
+		const FLoadPackageAsyncDelegate DelegateA = MakeCompletionDelegate(bCompletedA);
+		const FLoadPackageAsyncDelegate DelegateB = MakeCompletionDelegate(bCompletedB);
+
+		// Queue both requests before loading resumes so B's higher priority can take effect.
+		SuspendAsyncLoading();
+		const int32 RequestIdA = LoadPackageAsync(PathA, NAME_None, DelegateA, PKG_None, INDEX_NONE, 0);
+		const int32 RequestIdB = LoadPackageAsync(PathB, NAME_None, DelegateB, PKG_None, INDEX_NONE, 1000);
+		ResumeAsyncLoading();
+
+		REQUIRE(RequestIdA > 0);
+		REQUIRE(RequestIdB > RequestIdA);
+
+		FlushAsyncLoading(RequestIdB);
+		REQUIRE(bCompletedB);
+		REQUIRE(!bCompletedA);
+
+		AutoRTFM::Testing::Commit([&]
+		{
+			FlushAsyncLoading(RequestIdA);
+			REQUIRE(bCompletedA);
+		});
+	}
+
+	SECTION("Full flush in transaction flushes pre-existing and deferred requests")
+	{
+		FString NameA(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackageA%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FString NameB(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackageB%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FPackageScopedMaker ScopeA(NameA);
+		FPackageScopedMaker ScopeB(NameB);
+		const FPackagePath PathA = FPackagePath::FromPackageNameUnchecked(*NameA);
+		const FPackagePath PathB = FPackagePath::FromPackageNameUnchecked(*NameB);
+
+		bool bCompletedA = false;
+		bool bCompletedB = false;
+
+		ON_SCOPE_EXIT
+		{
+			FlushAsyncLoading();
+		};
+
+		const FLoadPackageAsyncDelegate DelegateA = MakeCompletionDelegate(bCompletedA);
+
+		// Queue A outside the transaction so it is pending when the transaction starts.
+		LoadPackageAsync(PathA, NAME_None, DelegateA);
+
+		AutoRTFM::Testing::Commit([&]
+		{
+			FLoadPackageAsyncDelegate DelegateB;
+			DelegateB.BindLambda([&](const FName&, UPackage* Package, EAsyncLoadingResult::Type Result)
+			{
+				REQUIRE(Package != nullptr);
+				REQUIRE(Result == EAsyncLoadingResult::Succeeded);
+				bCompletedB = true;
+			});
+
+			LoadPackageAsync(PathB, NAME_None, DelegateB);
+			FlushAsyncLoading();
+			REQUIRE(bCompletedA);
+			REQUIRE(bCompletedB);
+		});
+	}
+
+	SECTION("Flush request started in previous transaction")
+	{
+		FString Name(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackage%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FPackageScopedMaker Scope(Name);
+		const FPackagePath Path = FPackagePath::FromPackageNameUnchecked(*Name);
+
+		bool bCompleted = false;
+
+		ON_SCOPE_EXIT
+		{
+			FlushAsyncLoading();
+		};
+
+		const FLoadPackageAsyncDelegate Delegate = MakeCompletionDelegate(bCompleted);
+
+		int32 RequestId = INDEX_NONE;
+		SuspendAsyncLoading();
+		AutoRTFM::Testing::Commit([&]
+		{
+			RequestId = LoadPackageAsync(Path, NAME_None, Delegate);
+		});
+		const bool bCompletedWhileSuspended = bCompleted;
+		ResumeAsyncLoading();
+		REQUIRE(!bCompletedWhileSuspended);
+
+		AutoRTFM::Testing::Commit([&]
+		{
+			FlushAsyncLoading(RequestId);
+			REQUIRE(bCompleted);
+		});
+	}
+
+	SECTION("HasPendingRequests reports pending for PackageCacheMiss after commit")
+	{
+		FString Name(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackage%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FPackageScopedMaker Scope(Name);
+		const FPackagePath Path = FPackagePath::FromPackageNameUnchecked(*Name);
+
+		bool bCompleted = false;
+		const FLoadPackageAsyncDelegate Delegate = MakeCompletionDelegate(bCompleted);
+
+		ON_SCOPE_EXIT
+		{
+			FlushAsyncLoading();
+		};
+
+		int32 RequestId = INDEX_NONE;
+		SuspendAsyncLoading();
+		AutoRTFM::Testing::Commit([&]
+		{
+			RequestId = LoadPackageAsync(Path, NAME_None, Delegate);
+		});
+
+		const bool bPendingWhileSuspended = GetAsyncPackageLoader().HasPendingRequests(MakeArrayView(&RequestId, 1));
+		ResumeAsyncLoading();
+		REQUIRE(bPendingWhileSuspended);
+
+		FlushAsyncLoading(RequestId);
+		REQUIRE(bCompleted);
+		REQUIRE(!GetAsyncPackageLoader().HasPendingRequests(MakeArrayView(&RequestId, 1)));
+	}
+
+	SECTION("Full flush in transaction does not cache failed pre-existing load")
+	{
+		FString Name(FString::Printf(TEXT("/Game/%dAutoRTFMTestPackage%d"), FPlatformProcess::GetCurrentProcessId(), __LINE__));
+		FPackageScopedMaker Scope(Name, EShouldDeferPackageCreation::Yes);
+		const FPackagePath Path = FPackagePath::FromPackageNameUnchecked(*Name);
+
+		bool bFailedMissing = false;
+		FLoadPackageAsyncDelegate MissingDelegate;
+		MissingDelegate.BindLambda([&bFailedMissing] AUTORTFM_ENABLE (const FName&, UPackage* Package, EAsyncLoadingResult::Type Result)
+		{
+			REQUIRE(Package == nullptr);
+			REQUIRE(Result == EAsyncLoadingResult::FailedMissing);
+			bFailedMissing = true;
+		});
+
+		ON_SCOPE_EXIT
+		{
+			FlushAsyncLoading();
+		};
+
+		// Queue a failing load outside the transaction while suspended so it is flushed during the retry.
+		SuspendAsyncLoading();
+		LoadPackageAsync(Path, NAME_None, MissingDelegate);
+		ResumeAsyncLoading();
+
+		AutoRTFM::Testing::Commit([&]
+		{
+			FlushAsyncLoading();
+		});
+		REQUIRE(bFailedMissing);
+
+		Scope.MakePackage();
+
+		bool bSucceeded = false;
+
+		AutoRTFM::Testing::Commit([&]
+		{
+			// Bind the delegate in closed code so EpicClang emits a closed clone of the functor.
+			FLoadPackageAsyncDelegate SucceededDelegate;
+			SucceededDelegate.BindLambda([&](const FName&, UPackage* Package, EAsyncLoadingResult::Type Result)
+			{
+				REQUIRE(Package != nullptr);
+				REQUIRE(Result == EAsyncLoadingResult::Succeeded);
+				bSucceeded = true;
+			});
+
+			FlushAsyncLoading(LoadPackageAsync(Path, NAME_None, SucceededDelegate));
+			REQUIRE(bSucceeded);
 		});
 	}
 

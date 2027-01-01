@@ -63,7 +63,7 @@ extern uint64 AppendShader_Metal(class FString const& ArchivePath, const FShader
 extern bool FinalizeLibrary_Metal(class FName const& Format, class FString const& ArchivePath, class FString const& LibraryPath, TArrayView<const uint64> Shaders, class FString const& DebugOutputDir, bool bStripLibs);
 
 /** Version for shader format, this becomes part of the DDC key. */
-static const FGuid UE_SHADER_METAL_VER = FGuid("B0DC25EF-C34D-437A-94E5-5E5146AF1B9A");
+static const FGuid UE_SHADER_METAL_VER = FGuid("73BD0682-138D-46AD-8288-D6FBD2AB2942");
 
 class FMetalShaderFormat : public UE::ShaderCompilerCommon::FBaseShaderFormat 
 {

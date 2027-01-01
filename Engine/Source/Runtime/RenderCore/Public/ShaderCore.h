@@ -24,6 +24,7 @@
 #include "Misc/AssertionMacros.h"
 #include "Misc/CString.h"
 #include "Misc/CoreStats.h"
+#include "Misc/Crc.h"
 #include "Misc/EnumClassFlags.h"
 #include "Misc/Optional.h"
 #include "Misc/Paths.h"
@@ -966,8 +967,18 @@ struct FSpecializationConstantData
 	// Possible values for the specialization constants
 	TArray<TArray<int32>> Values;
 
-	// Pairs of SpecializationHash -> ArrayOfResourceExclusions
+	// Pairs of resource BaseIndex -> HashValues() of every set of specialization values that excludes the resource
 	TArray<TPair<uint32, TArray<uint32>>> Exclusions;
+
+	/**
+	 * Hash of one full set of specialization constant values, as stored in Exclusions.
+	 * Compiled shaders keep this hash, so it has to give the same result in every engine build.
+	 * Changing it requires new versions for the shader formats that write specialization constant data.
+	 */
+	static uint32 HashValues(FSpecializationViewType SpecializationValues)
+	{
+		return FCrc::MemCrc32(SpecializationValues.GetData(), static_cast<int32>(SpecializationValues.NumBytes()));
+	}
 
 	void Sort()
 	{

@@ -17,6 +17,8 @@
 
 #define UE_API CONTROLRIG_API
 
+struct FStreamableHandle;
+
 UCLASS(MinimalAPI, BlueprintType, meta = (DisplayName = "Control Display Actor"))
 class AControlRigControlActor : public AActor
 {
@@ -101,6 +103,15 @@ private:
 	UE_API void RemoveUnbindDelegate() const;
 	
 	UE_API void HandleControlRigUnbind();
+
+	UE_API void CancelPendingAssetLoads();
+
+	UE_API bool RequestAsyncAssetLoad(TArray<FSoftObjectPath>&& InAssetsToLoad, bool bIsShapeLibraryStage);
+
+	TSharedPtr<FStreamableHandle> PendingAssetLoadHandle;
+	TSharedPtr<FStreamableHandle> ShapeLibrariesLoadHandle;
+	TSet<FSoftObjectPath> FailedAssetLoadPaths;
+	uint64 AsyncLoadRequestId = 0;
 };
 
 #undef UE_API

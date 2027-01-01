@@ -195,6 +195,8 @@ void IControlRigEditorAssetInterface::PostEditChangeChainProperty(FPropertyChang
 	// Propagate shape libraries
 	if (PropertyChangedEvent.Property && PropertyChangedEvent.Property->GetFName() == TEXT("ShapeLibraries"))
 	{
+		UpdateCachedShapeLibraryNames(/*bAllowLoad=*/true);
+
 		TArray<UObject*> ArchetypeInstances = GetRigVMAssetInterface()->GetArchetypeInstances(true, true);
 
 		// Propagate libraries to archetypes
@@ -1098,6 +1100,8 @@ void IControlRigEditorAssetInterface::PreSave(FObjectPreSaveContext ObjectSaveCo
 		SetControlRigType(EControlRigType::IndependentRig);
 		SetItemTypeDisplayName(TEXT("Control Rig"));
 	}
+
+	UpdateCachedShapeLibraryNames(/*bAllowLoad=*/true);
 
 	if (IsModularRig())
 	{
@@ -2203,6 +2207,42 @@ TArray<FControlRigAssetInterfacePtr> IControlRigEditorAssetInterface::GetCurrent
 {
 	return sCurrentlyOpenedRigBlueprints;
 }
+
+#if WITH_EDITORONLY_DATA
+void IControlRigEditorAssetInterface::UpdateCachedShapeLibraryNames(bool bAllowLoad)
+{
+	TScriptInterface<IControlRigRuntimeAssetInterface> RuntimeAsset = GetRuntimeAssetInterface();
+	UControlRig* CDO = nullptr;
+	if (UClass* GeneratedClass = GetControlRigAssetReference().GetBlueprintClass())
+	{
+		CDO = Cast<UControlRig>(GeneratedClass->GetDefaultObject(false));
+	}
+
+	TArray<FControlRigCachedShapeLibraryNames> CachedNames;
+	if (RuntimeAsset)
+	{
+		CachedNames = RuntimeAsset->GetCachedShapeLibraryNames();
+	}
+	else if (CDO)
+	{
+		CachedNames = CDO->CachedShapeLibraryNames;
+	}
+
+	const FString OwnerPath = GetObject() ? GetObject()->GetPathName() : FString();
+	UControlRigShapeLibrary::BuildCachedShapeLibraryNames(GetShapeLibraries(), CachedNames, bAllowLoad, OwnerPath.IsEmpty() ? nullptr : *OwnerPath);
+
+	if (RuntimeAsset)
+	{
+		RuntimeAsset->SetCachedShapeLibraryNames(CachedNames);
+	}
+
+	if (CDO)
+	{
+		CDO->CachedShapeLibraryNames = MoveTemp(CachedNames);
+		CDO->bHasCachedShapeLibraryNames = true;
+	}
+}
+#endif
 
 #if WITH_EDITOR
 

@@ -189,6 +189,10 @@ namespace EControlRigCookVersion
 		// FControlRigObjectVersion::OverridesStoreOwnerStructAsHardImport 
 		OverridesStoreOwnerStructAsHardImport,
 
+		// control rigs now cache shape library shape names at save/cook time so runtime Shape Exists
+		// queries do not need to load shape library assets.
+		CachedShapeLibraryNames,
+
 		LatestVersion
 	};
 }

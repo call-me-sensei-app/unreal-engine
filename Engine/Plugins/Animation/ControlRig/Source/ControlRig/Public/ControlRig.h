@@ -406,6 +406,12 @@ public:
 	CONTROLRIG_API FVector GetControlSpecifiedEulerAngle(const FRigControlElement* InControlElement, bool bIsInitial = false) const;
 
 	CONTROLRIG_API virtual const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& GetShapeLibraries() const;
+	/** Returns the rig's shape libraries without triggering synchronous loads. */
+	CONTROLRIG_API const TArray<TSoftObjectPtr<UControlRigShapeLibrary>>& GetShapeLibrariesNoLoad() const;
+	/** Returns the save/cook-time cached shape names from the owning runtime asset or CDO. */
+	CONTROLRIG_API const TArray<FControlRigCachedShapeLibraryNames>& GetCachedShapeLibraryNames() const;
+	/** Returns true if the owning runtime asset or CDO was saved/cooked with CachedShapeLibraryNames populated. */
+	CONTROLRIG_API bool HasCachedShapeLibraryNames() const;
 	const TMap<FString, FString>& GetShapeLibraryNameMap() const { return ShapeLibraryNameMap; }
 	CONTROLRIG_API virtual void CreateRigControlsForCurveContainer();
 	CONTROLRIG_API virtual void GetControlsInOrder(TArray<FRigControlElement*>& SortedControls) const;
@@ -532,6 +538,12 @@ protected:
 
 	UPROPERTY()
 	TArray<TSoftObjectPtr<UControlRigShapeLibrary>> ShapeLibraries;
+
+	UPROPERTY()
+	TArray<FControlRigCachedShapeLibraryNames> CachedShapeLibraryNames;
+
+	UPROPERTY()
+	bool bHasCachedShapeLibraryNames = false;
 
 	UPROPERTY(transient)
 	TMap<FString, FString> ShapeLibraryNameMap;

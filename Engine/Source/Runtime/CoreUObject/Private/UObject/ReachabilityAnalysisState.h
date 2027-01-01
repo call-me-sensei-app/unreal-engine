@@ -330,6 +330,8 @@ public:
 	}
 };
 
+extern FReachabilityAnalysisState GReachabilityState;
+
 } // namespace UE::GC
 
 namespace UE::GC::Private

@@ -6,6 +6,7 @@
 #include "EventLoop/EventLoopIOManagerNull.h"
 #include "GenericPlatform/HttpRequestCommon.h"
 #include "Http.h"
+#include "Misc/Optional.h"
 #include "PlatformHttp.h"
 #include "Stats/Stats.h"
 
@@ -45,22 +46,26 @@ void FEventLoopHttpThread::StartThread()
 
 void FEventLoopHttpThread::StopThread()
 {
+	// Declared here so that it outlives the thread join below. The http thread's shutdown callback can still be
+	// inside RequestShutdown, releasing the loop's mutex, after Run has returned on this thread.
+	TOptional<UE::EventLoop::TEventLoop<UE::EventLoop::FIOManagerNull>> ShutdownEventLoop;
+
 	UE::EventLoop::IEventLoop* EventLoop = GetEventLoop();
 	if (EventLoop)
 	{
-		UE::EventLoop::TEventLoop<UE::EventLoop::FIOManagerNull> ShutdownEventLoop;
-		verify(ShutdownEventLoop.Init());
+		ShutdownEventLoop.Emplace();
+		verify(ShutdownEventLoop->Init());
 
 		// Request shutdown for the http event loop, which will trigger shutdown of the
 		// ShutdownEventLoop on completion.
 		EventLoop->RequestShutdown([&ShutdownEventLoop]() {
-			ShutdownEventLoop.RequestShutdown();
+			ShutdownEventLoop->RequestShutdown();
 		});
 
 		// Set timer for shutdown duration warning.
 		const FTimespan ShutdownWarnTime = FTimespan::FromSeconds(10);
 		const double ShutdownStartTime = FPlatformTime::Seconds();
-		ShutdownEventLoop.SetTimer([ShutdownStartTime]()
+		ShutdownEventLoop->SetTimer([ShutdownStartTime]()
 		{
 			UE_LOGF(LogHttp, Warning, "Still waiting for event loop shutdown. Elapsed time: %f seconds", FPlatformTime::Seconds() - ShutdownStartTime);
 		},
@@ -71,7 +76,7 @@ void FEventLoopHttpThread::StopThread()
 		{
 			// Set timer to poll http event loop.
 			const FTimespan HttpEventLoopTickFrequency = FTimespan::FromMilliseconds(1);
-			ShutdownEventLoop.SetTimer([EventLoop]()
+			ShutdownEventLoop->SetTimer([EventLoop]()
 			{
 				// Run the http event loop waiting 0ms for IO.
 				EventLoop->RunOnce(FTimespan::Zero());
@@ -81,7 +86,7 @@ void FEventLoopHttpThread::StopThread()
 		}
 
 		// Wait for loop to shutdown.
-		ShutdownEventLoop.Run();
+		ShutdownEventLoop->Run();
 	}
 
 	// Stop the thread before destroying the event loop to give the loop a chance to return from 'Run'.

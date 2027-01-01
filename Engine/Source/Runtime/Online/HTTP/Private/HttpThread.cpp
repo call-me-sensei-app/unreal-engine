@@ -20,6 +20,8 @@
 #include "Stats/Stats.h"
 #include "Templates/UnrealTemplate.h"
 
+#include <atomic>
+
 CSV_DEFINE_CATEGORY(HttpRequest, true);
 
 TAutoConsoleVariable<int32> CVarHttpMaxConcurrentRequests(
@@ -92,12 +94,25 @@ const TCHAR* GHttpThreadPriortyNames[] =
 };
 
 static int32 GHttpThreadPriorityIndex = 3; // EThreadPriority::TPri_Normal
+// Copy of GHttpThreadPriorityIndex for the HTTP thread, which must not read the int: CVar changes write it on the game
+// thread. Written on the game thread only, by StartThread and the http.ThreadPriority change callback below; read
+// through GetHttpThreadPriorityIndex().
+static std::atomic<int32> GHttpThreadPriorityIndexForThread{ GHttpThreadPriorityIndex };
 FAutoConsoleVariableRef CVarHttpThreadPriority(
 	TEXT("http.ThreadPriority"), 
 	GHttpThreadPriorityIndex, 
 	TEXT("Thread priority of the Http Manager thread: 0=Lowest, 1=BelowNormal, 2=SlightlyBelowNormal, 3=Normal, 4=AboveNormal\n")
 	TEXT("Note that this is switchable at runtime"),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable*)
+	{
+		GHttpThreadPriorityIndexForThread.store(GHttpThreadPriorityIndex, std::memory_order_relaxed);
+	}),
 	ECVF_Default);
+
+static int32 GetHttpThreadPriorityIndex()
+{
+	return FMath::Clamp(GHttpThreadPriorityIndexForThread.load(std::memory_order_relaxed), 0, UE_ARRAY_COUNT(GHttpThreadPriorities) - 1);
+}
 
 DECLARE_STATS_GROUP(TEXT("HTTP Thread"), STATGROUP_HTTPThread, STATCAT_Advanced);
 DECLARE_CYCLE_STAT(TEXT("Process"), STAT_HTTPThread_Process, STATGROUP_HTTPThread);
@@ -149,8 +164,10 @@ void FHttpThreadBase::StartThread()
 
 	const bool bDisableForkedHTTPThread = FParse::Param(FCommandLine::Get(), TEXT("DisableForkedHTTPThread"));
 
-	// Get the requested thread priority from the cvar
-	CurrentThreadPriority = (EThreadPriority)GHttpThreadPriorities[FMath::Clamp(GHttpThreadPriorityIndex, 0, UE_ARRAY_COUNT(GHttpThreadPriorities)-1)];
+	// Get the requested thread priority from the cvar. Seed the HTTP thread's copy first (game thread, before the thread
+	// exists): a value applied while the cvar registered reached the int but not the change callback.
+	GHttpThreadPriorityIndexForThread.store(GHttpThreadPriorityIndex, std::memory_order_relaxed);
+	CurrentThreadPriority = (EThreadPriority)GHttpThreadPriorities[GetHttpThreadPriorityIndex()];
 
 	if (FForkProcessHelper::IsForkedMultithreadInstance() && bDisableForkedHTTPThread == false)
 	{
@@ -175,7 +192,7 @@ void FHttpThreadBase::UpdateThreadPriorityIfNeeded()
 {
 	if ( !bIsSingleThread && ensure(!IsInGameThread()))
 	{
-		int32 ThreadPriorityIndex = FMath::Clamp(GHttpThreadPriorityIndex, 0, UE_ARRAY_COUNT(GHttpThreadPriorities) - 1);
+		const int32 ThreadPriorityIndex = GetHttpThreadPriorityIndex();
 		EThreadPriority DesiredThreadPriority = (EThreadPriority)GHttpThreadPriorities[ThreadPriorityIndex];
 		if (DesiredThreadPriority != CurrentThreadPriority)
 		{

@@ -50,7 +50,11 @@ bool UHLODLayer::DoesRequireWarmup() const
 	IWorldPartitionHLODUtilitiesModule* WPHLODUtilitiesModule = FModuleManager::Get().LoadModulePtr<IWorldPartitionHLODUtilitiesModule>("WorldPartitionHLODUtilities");
 	if (IWorldPartitionHLODUtilities* WPHLODUtilities = WPHLODUtilitiesModule != nullptr ? WPHLODUtilitiesModule->GetUtilities() : nullptr)
 	{
-		return WPHLODUtilities->GetHLODBuilderClass(this)->GetDefaultObject<UHLODBuilder>()->RequiresWarmup();
+		// A Custom layer has no builder class until one is assigned
+		if (const UClass* BuilderClass = WPHLODUtilities->GetHLODBuilderClass(this))
+		{
+			return BuilderClass->GetDefaultObject<UHLODBuilder>()->RequiresWarmup();
+		}
 	}
 
 	return false;

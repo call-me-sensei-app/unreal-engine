@@ -1372,6 +1372,9 @@ protected:
 	/** tries to unregister navigation area */
 	NAVIGATIONSYSTEM_API void UnregisterNavAreaClass(UClass* NavAreaClass);
 
+	/** stops referencing the navigation area classes that belong to packages of modules being unloaded */
+	void ForgetNavAreaClassesInPackages(TConstArrayView<UPackage*> Packages);
+
 	NAVIGATIONSYSTEM_API void OnNavigationAreaEvent(UClass* AreaClass, ENavAreaEvent::Type Event);
 
 	NAVIGATIONSYSTEM_API FSetElementId RegisterNavigationElementWithNavOctree(const TSharedRef<const FNavigationElement>& Element, int32 UpdateFlags);

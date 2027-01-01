@@ -1163,6 +1163,9 @@ void UNavigationSystemV1::PostInitProperties()
 			RegisterNavAreaClass(NavAreaClass);
 		}
 
+		// NavAreaClasses keeps its classes alive, which would prevent a merged library from unloading the modules defining them.
+		FCoreUObjectDelegates::CompiledInUObjectsRemovedDelegate.AddUObject(this, &UNavigationSystemV1::ForgetNavAreaClassesInPackages);
+
 		ApplySupportedAgentsFilter();
 		for (int32 AgentIndex = 0; AgentIndex < SupportedAgents.Num(); ++AgentIndex)
 		{
@@ -3165,6 +3168,41 @@ void UNavigationSystemV1::UnregisterNavAreaClass(UClass* NavAreaClass)
 		{
 			UNavigationSystemBase::OnNavAreaUnregisteredDelegate().Broadcast(*World, NavAreaClass);
 		}
+	}
+}
+
+static bool bForgetNavAreaClassesOfUnloadingModules = true;
+static FAutoConsoleVariableRef CVarRollbackNavigationForgetNavAreaClassesOfUnloadingModules(
+	TEXT("UE.Rollback.Navigation.ForgetNavAreaClassesOfUnloadingModules"), bForgetNavAreaClassesOfUnloadingModules,
+	TEXT("Navigation systems stop holding the nav area classes of modules being unloaded, so those modules can unload."
+		"\nCategory: [Navigation]"),
+	ECVF_Default);
+
+void UNavigationSystemV1::ForgetNavAreaClassesInPackages(TConstArrayView<UPackage*> Packages)
+{
+	if (!bForgetNavAreaClassesOfUnloadingModules)
+	{
+		return;
+	}
+
+	TArray<UClass*> UnloadingNavAreaClasses;
+	for (const UClass* NavAreaClass : NavAreaClasses)
+	{
+		// A Blueprint area lives in its asset package but keeps its native superclass alive.
+		for (const UClass* Class = NavAreaClass; Class; Class = Class->GetSuperClass())
+		{
+			if (Packages.Contains(Class->GetPackage()))
+			{
+				UnloadingNavAreaClasses.Add(const_cast<UClass*>(NavAreaClass));
+				break;
+			}
+		}
+	}
+
+	// Nav data keeps its areas: its polygons rely on the area ids. A registered nav data holds every area class it supports, so its module still cannot unload while that nav data exists.
+	for (UClass* NavAreaClass : UnloadingNavAreaClasses)
+	{
+		NavAreaClasses.Remove(NavAreaClass);
 	}
 }
 

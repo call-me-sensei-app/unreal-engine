@@ -122,13 +122,29 @@ namespace Audio
 		// Returns the mixer submix Id
 		uint32 GetId() const { return Id; }
 
-		// Return the owners name 
+		// Return the owners name
+		// Audio thread only. Use GetOwningSubmixObject() from the game thread.
 		const FString& GetName() const { return SubmixName; }
 
 #if UE_AUDIO_PROFILERTRACE_ENABLED
-		// Return the owners path name 
+		// Return the owners path name
+		// Audio thread only. Use GetOwningSubmixObject() from the game thread.
 		const FString& GetPathName() const { return SubmixPathName; }
+
+		// Returns the trace id of this submix, the hash of its path name.
+		// Safe from any thread.
+		uint32 GetTraceId() const
+		{
+			return TraceId.load(std::memory_order_relaxed);
+		}
 #endif // UE_AUDIO_PROFILERTRACE_ENABLED
+
+		// Returns the owning submix object.
+		// Game thread only. Its name is the current asset name, which can be ahead of GetName() after a rename.
+		const USoundSubmixBase* GetOwningSubmixObject() const
+		{
+			return OwningSubmixObject.IsValid() ? OwningSubmixObject.Get() : nullptr;
+		}
 
 		// Sets the parent submix to the given submix
 		AUDIOMIXER_API void SetParentSubmix(TWeakPtr<FMixerSubmix, ESPMode::ThreadSafe> Submix);
@@ -736,6 +752,12 @@ namespace Audio
 		friend class FMixerDevice;
 
 	private:
+		// Sets every name copy on first init, before the submix renders.
+		void InitNames(const USoundSubmixBase& InSoundSubmix);
+
+		// Updates the name copies on re-init when the owning submix was renamed or moved.
+		void UpdateNames(const USoundSubmixBase& InSoundSubmix);
+
 		AUDIOMIXER_API void SendAudioToRegisteredAudioBuses(FAlignedFloatBuffer& OutAudioBuffer);
 
 		/** Appends this block to RecordingData if a recording is in progress. */
@@ -748,5 +770,16 @@ namespace Audio
 		// Registered audio buses
 		TMap<Audio::FAudioBusKey, Audio::FPatchInput> AudioBuses;
 		FAlignedFloatBuffer AudioBusSendBuffer;
+
+		// Render thread copy of SubmixName.
+		FString RenderSubmixName;
+
+#if UE_AUDIO_PROFILERTRACE_ENABLED
+		// Render thread copy of SubmixPathName.
+		FString RenderSubmixPathName;
+
+		// Hash of RenderSubmixPathName, written with it and read from any thread.
+		std::atomic<uint32> TraceId = 0;
+#endif // UE_AUDIO_PROFILERTRACE_ENABLED
 	};
 }

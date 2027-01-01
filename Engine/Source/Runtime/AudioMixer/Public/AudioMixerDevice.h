@@ -429,6 +429,9 @@ namespace Audio
 		void InitializeMainSubmixTruePeakEnvelopeFollower(int32 InSampleRate, int32 InNumChannels, int32 InNumSamples);
 		void InitializeMainSubmixLKFSAnalyzer(int32 InSampleRate, int32 InNumChannels);
 
+		// Reallocates both main submix analyzers for the current device format, so only call it while rendering is stopped.
+		void InitializeMainSubmixAnalyzers();
+
 		void SendMainSubmixLoadedMessage();
 		void SendMainSubmixAlivePingMessage();
 
@@ -549,6 +552,9 @@ namespace Audio
 
 		double SubmixesAlivePingTimeSec = 0.0;
 		static constexpr double SubmixesAlivePingWaitTimeSec = 1.0;
+
+		// Set when tracing starts so the render thread sends the alive pings on its next callback.
+		std::atomic<bool> bSendAlivePingsOnNextRender = false;
 #endif // UE_AUDIO_PROFILERTRACE_ENABLED
 
 		/** Whether or not we generate output audio to test multi-platform mixer. */

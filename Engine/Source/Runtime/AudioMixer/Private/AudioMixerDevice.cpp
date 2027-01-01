@@ -394,7 +394,7 @@ namespace Audio
 
 		const FString Indent = FCString::Spc(InIdent*3);
 		InOutput.Logf(TEXT("%sName=%s,Instance=0x%p,Id=%u"),
-			*Indent, *InRoot->GetName(), InRoot, InRoot->GetId());
+			*Indent, *GetNameSafe(InRoot->GetOwningSubmixObject()), InRoot, InRoot->GetId());
 
 		// Go downwards.
 		const TMap<uint32, FChildSubmixInfo>& Children = InRoot->GetChildren();
@@ -576,8 +576,7 @@ namespace Audio
 #if UE_AUDIO_PROFILERTRACE_ENABLED
 	void FMixerDevice::OnTraceStarted(FTraceAuxiliary::EConnectionType TraceType, const FString& TraceDestination)
 	{
-		SendSubmixesAlivePing();
-		SendMainSubmixAlivePingMessage();
+		bSendAlivePingsOnNextRender.store(true, std::memory_order_relaxed);
 	}
 
 	void FMixerDevice::OnTraceStopped(FTraceAuxiliary::EConnectionType TraceType, const FString& TraceDestination)
@@ -639,6 +638,14 @@ namespace Audio
 		MainSubmixLKFSAnalyzer = MakeUnique<FLKFSAnalyzer>(InNumChannels, static_cast<float>(InSampleRate), LKFSAnalyzerSettings);
 	}
 
+	void FMixerDevice::InitializeMainSubmixAnalyzers()
+	{
+		const int32 NumSamples = PlatformInfo.NumChannels * PlatformSettings.CallbackBufferFrameSize;
+
+		InitializeMainSubmixTruePeakEnvelopeFollower(PlatformSettings.SampleRate, PlatformInfo.NumChannels, NumSamples);
+		InitializeMainSubmixLKFSAnalyzer(PlatformSettings.SampleRate, PlatformInfo.NumChannels);
+	}
+
 	void FMixerDevice::SendMainSubmixLoadedMessage()
 	{
 		const bool bChannelEnabled = UE_TRACE_CHANNELEXPR_IS_ENABLED(AudioMixerChannel);
@@ -675,7 +682,7 @@ namespace Audio
 
 		UE_TRACE_LOG(Audio, MainSubmixAlivePing, AudioMixerChannel)
 			<< MainSubmixAlivePing.DeviceId(DeviceID)
-			<< MainSubmixAlivePing.SubmixId(GetTypeHash(MainSubmixPtr->GetPathName()))
+			<< MainSubmixAlivePing.SubmixId(MainSubmixPtr->GetTraceId())
 			<< MainSubmixAlivePing.Timestamp(FPlatformTime::Cycles64());
 	}
 
@@ -705,7 +712,7 @@ namespace Audio
 
 		UE_TRACE_LOG(Audio, MainSubmixTruePeakMaxValue, AudioMixerChannel)
 			<< MainSubmixTruePeakMaxValue.DeviceId(DeviceID)
-			<< MainSubmixTruePeakMaxValue.SubmixId(GetTypeHash(MainSubmixPtr->GetPathName()))
+			<< MainSubmixTruePeakMaxValue.SubmixId(MainSubmixPtr->GetTraceId())
 			<< MainSubmixTruePeakMaxValue.Timestamp(FPlatformTime::Cycles64())
 			<< MainSubmixTruePeakMaxValue.TruePeakMaxValueDb(MainSubmixTruePeakMaxValueDb);
 	}
@@ -748,7 +755,7 @@ namespace Audio
 
 			UE_TRACE_LOG(Audio, MainSubmixLKFSValues, AudioMixerChannel)
 				<< MainSubmixLKFSValues.DeviceId(DeviceID)
-				<< MainSubmixLKFSValues.SubmixId(GetTypeHash(MainSubmixPtr->GetPathName()))
+				<< MainSubmixLKFSValues.SubmixId(MainSubmixPtr->GetTraceId())
 				<< MainSubmixLKFSValues.Timestamp(FPlatformTime::Cycles64())
 				<< MainSubmixLKFSValues.LongTermLoudness(LatestLKFSResult.GatedLoudness)
 				<< MainSubmixLKFSValues.ShortTermLoudness(LatestLKFSResult.ShortTermLoudness)
@@ -767,9 +774,9 @@ namespace Audio
 			{
 				UE_TRACE_LOG(Audio, SubmixAlivePing, AudioChannel)
 					<< SubmixAlivePing.DeviceId(DeviceID)
-					<< SubmixAlivePing.SubmixId(GetTypeHash(InSubmix->GetPathName()))
+					<< SubmixAlivePing.SubmixId(InSubmix->GetTraceId())
 					<< SubmixAlivePing.Timestamp(FPlatformTime::Cycles64())
-					<< SubmixAlivePing.Name(*InSubmix->GetPathName())
+					<< SubmixAlivePing.Name(*InSubmix->RenderSubmixPathName)
 					<< SubmixAlivePing.NumChannels(InSubmix->NumChannels)
 					<< SubmixAlivePing.IsMainSubmix(InSubmix == GetMainSubmix());
 			};
@@ -799,7 +806,8 @@ namespace Audio
 	{
 		SubmixesAlivePingTimeSec += AudioClockDelta;
 
-		if (SubmixesAlivePingTimeSec > SubmixesAlivePingWaitTimeSec)
+		const bool bSendAlivePingsNow = bSendAlivePingsOnNextRender.exchange(false, std::memory_order_relaxed);
+		if (bSendAlivePingsNow || SubmixesAlivePingTimeSec > SubmixesAlivePingWaitTimeSec)
 		{
 			SendSubmixesAlivePing();
 			SendMainSubmixAlivePingMessage();
@@ -824,12 +832,12 @@ namespace Audio
 				
 				// If this submix has no parent, send the Audio Device as the receiver ID and mark as a final stage of the chain
 				const bool bIsFinalStage = !OutputSubmix.IsValid();
-				const uint32 ReceiverID = bIsFinalStage ? DeviceID : GetTypeHash(OutputSubmix->GetPathName());
+				const uint32 ReceiverID = bIsFinalStage ? DeviceID : OutputSubmix->GetTraceId();
 				
 				UE_TRACE_LOG(Audio, SubmixToSubmixSend, AudioMixerChannel)
 					<< SubmixToSubmixSend.DeviceId(DeviceID)
 					<< SubmixToSubmixSend.Timestamp(FPlatformTime::Cycles64())
-					<< SubmixToSubmixSend.SenderID(GetTypeHash(InSubmix->GetPathName()))
+					<< SubmixToSubmixSend.SenderID(InSubmix->GetTraceId())
 					<< SubmixToSubmixSend.ReceiverID(ReceiverID)
 					<< SubmixToSubmixSend.SendLevel(InSubmix->CurrentOutputVolume)
 					<< SubmixToSubmixSend.IsFinalStage(bIsFinalStage);
@@ -856,7 +864,7 @@ namespace Audio
 				UE_TRACE_LOG(Audio, SubmixToBusSend, AudioMixerChannel)
 					<< SubmixToBusSend.DeviceId(DeviceID)
 					<< SubmixToBusSend.Timestamp(FPlatformTime::Cycles64())
-					<< SubmixToBusSend.SenderID(GetTypeHash(InSubmix->GetPathName()))
+					<< SubmixToBusSend.SenderID(InSubmix->GetTraceId())
 					<< SubmixToBusSend.ReceiverIDs(ReceiverIDs.GetData(), ReceiverIDs.Num())
 					<< SubmixToBusSend.SendLevels(SendLevels.GetData(), SendLevels.Num());
 			};
@@ -974,7 +982,8 @@ namespace Audio
 	{
 		ensure(IsInGameThread());
 
-		FAudioThread::RunCommandOnAudioThread([this]()
+		// The analyzers are used by the render thread every buffer, so they must be reset there.
+		AudioRenderThreadCommand([this]()
 		{
 			ResetMainSubmixAnalyzers();
 		});
@@ -982,15 +991,18 @@ namespace Audio
 
 	void FMixerDevice::ResetMainSubmixAnalyzers()
 	{
-		ensure(IsInAudioThread());
+		AUDIO_MIXER_CHECK_AUDIO_PLAT_THREAD(this);
 
-		const int32 NumSamples = PlatformInfo.NumChannels * PlatformSettings.CallbackBufferFrameSize;
+		if (MainSubmixLKFSAnalyzer.IsValid())
+		{
+			MainSubmixLKFSAnalyzer.Reset();
+			InitializeMainSubmixLKFSAnalyzer(PlatformSettings.SampleRate, PlatformInfo.NumChannels);
+		}
 
-		MainSubmixLKFSAnalyzer.Reset();
-		InitializeMainSubmixLKFSAnalyzer(PlatformSettings.SampleRate, PlatformInfo.NumChannels);
-
-		MainSubmixTruePeakEnvelopeFollower.Reset();
-		InitializeMainSubmixTruePeakEnvelopeFollower(PlatformSettings.SampleRate, PlatformInfo.NumChannels, NumSamples);
+		if (MainSubmixTruePeakEnvelopeFollower.IsValid())
+		{
+			MainSubmixTruePeakEnvelopeFollower->Reset();
+		}
 	}
 #endif // UE_AUDIO_PROFILERTRACE_ENABLED
 
@@ -1306,10 +1318,7 @@ namespace Audio
 				InitSoundSubmixes();
 
 #if UE_AUDIO_PROFILERTRACE_ENABLED
-				const int32 NumSamples = PlatformInfo.NumChannels * PlatformSettings.CallbackBufferFrameSize;
-
-				InitializeMainSubmixTruePeakEnvelopeFollower(PlatformSettings.SampleRate, PlatformInfo.NumChannels, NumSamples);
-				InitializeMainSubmixLKFSAnalyzer(PlatformSettings.SampleRate, PlatformInfo.NumChannels);
+				InitializeMainSubmixAnalyzers();
 
 				RegisterResetMainSubmixAnalyzersCmd();
 #endif // UE_AUDIO_PROFILERTRACE_ENABLED
@@ -1452,6 +1461,15 @@ namespace Audio
 
 			// Initialize some data that depends on speaker configuration, etc.
 			InitializeChannelAzimuthMap(PlatformInfo.NumChannels);
+
+#if UE_AUDIO_PROFILERTRACE_ENABLED
+			// Rebuilding clears the loudness history, so only do it when the channel count changed.
+			const bool bAnalyzerChannelCountChanged = MainSubmixTruePeakEnvelopeFollower.IsValid() && MainSubmixTruePeakEnvelopeFollower->GetNumChannels() != PlatformInfo.NumChannels;
+			if (bAnalyzerChannelCountChanged)
+			{
+				InitializeMainSubmixAnalyzers();
+			}
+#endif // UE_AUDIO_PROFILERTRACE_ENABLED
 
 			// Update the channel device count in case it changed
 			SourceManager->UpdateDeviceChannelCount(PlatformInfo.NumChannels);

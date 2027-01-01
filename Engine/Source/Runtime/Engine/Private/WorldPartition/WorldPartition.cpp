@@ -64,7 +64,8 @@
 #include "WorldPartition/WorldPartitionActorDescInstance.h"
 #include "WorldPartition/ActorDescContainerInstance.h"
 #include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationLogErrorHandler.h"
-#include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationMapCheckErrorHandler.h"
+#include "WorldPartition/ErrorHandling/WorldPartitionStreamingGenerationTokenizedMessageErrorHandler.h"
+#include "Logging/MessageLog.h"
 #include "Modules/ModuleManager.h"
 #include "GameDelegates.h"
 
@@ -482,8 +483,9 @@ void UWorldPartition::PrepareEditorGameWorld()
 		OnPrepareEditorGameWorldForPIE.Broadcast(this);
 	}
 
-	// In PIE, we always want to populate the map check dialog
-	FStreamingGenerationMapCheckErrorHandler MapCheckErrorHandler;
+	// In PIE, we always want to populate the map check dialog. The messages are collected and sent to it in a single
+	// flush, since each flush refreshes the whole Map Check listing.
+	FTokenizedMessageAccumulatorErrorHandler MapCheckErrorHandler;
 	FStreamingGenerationLogErrorHandler LogErrorHandler;
 	
 	FGenerateStreamingParams Params = FGenerateStreamingParams()
@@ -494,6 +496,12 @@ void UWorldPartition::PrepareEditorGameWorld()
 		.SetLevelPackagesToGenerate((bIsPIE || IsRunningGame()) ? &OutGeneratedLevelStreamingPackageNames : nullptr);
 
 	GenerateStreaming(Params, Context);
+
+	if (bIsPIE && MapCheckErrorHandler.GetErrorMessages().Num())
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(UWorldPartition::PrepareEditorGameWorld_FlushMapCheck);
+		FMessageLog("MapCheck").AddMessages(MapCheckErrorHandler.GetErrorMessages());
+	}
 
 	// Prepare GeneratedStreamingPackages
 	check(GeneratedLevelStreamingPackageNames.IsEmpty());

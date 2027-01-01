@@ -116,7 +116,8 @@ struct FNavigationOctreeSemantics
 	enum { MinInclusiveElementsPerNode = 7 };
 	enum { MaxNodeDepth = 12 };
 
-	typedef TInlineAllocator<MaxElementsPerLeaf> ElementAllocator;
+	// Most nodes hold few or no elements, so inline storage for MaxElementsPerLeaf elements in every node costs more memory than it saves allocations.
+	typedef FDefaultAllocator ElementAllocator;
 
 	FORCEINLINE static const FBoxSphereBounds& GetBoundingBox(const FNavigationOctreeElement& NavData)
 	{

@@ -2246,10 +2246,9 @@ void USkinnedMeshComponent::GetStreamingRenderAssetInfo(FStreamingTextureLevelCo
 
 void USkinnedMeshComponent::OnRenderAssetFirstLodChange(const UStreamableRenderAsset* RenderAsset, int32 FirstLodIndex)
 {
-	if (!IsComponentTickEnabled())
+	// After an asset swap, the streamer lists this component under its previous asset until its pending streaming update is processed.
+	if (!IsComponentTickEnabled() && RenderAsset == GetSkinnedAsset())
 	{
-		check(RenderAsset == GetSkinnedAsset());
-
 		if (GetPredictedLODLevel() < FirstLodIndex)
 		{
 			SetPredictedLODLevel(FirstLodIndex);

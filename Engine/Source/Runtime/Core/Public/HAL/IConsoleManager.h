@@ -217,6 +217,14 @@ extern CORE_API const TCHAR* GetConsoleVariableSetByName(EConsoleVariableFlags C
 /** Inverse of GetConsoleVariableSetByName() */
 extern CORE_API EConsoleVariableFlags GetConsoleVariableSetByValue(const TCHAR* SetByName);
 
+/**
+ * Changes whenever a console variable value is set, on the game thread once the new value is readable there. Lets callers
+ * cache values derived from console variables and check that none changed since, without registering for each variable.
+ * Never 0, so 0 can mean "nothing cached". What other-platform lookups resolve to can also change without a value being set,
+ * see ConsoleVariablePlatformMapping::GetOtherPlatformCVarGeneration.
+ */
+extern CORE_API uint64 GetConsoleVariableChangeGeneration();
+
 namespace ConsoleVariablePlatformMapping
 {
 	// Store a mapping from EShaderPlatform (as int) to a Platform that is currently cooking for that ShaderPlatform

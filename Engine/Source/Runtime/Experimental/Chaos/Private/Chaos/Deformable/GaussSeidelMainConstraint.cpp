@@ -68,14 +68,15 @@ namespace Chaos::Softs
 		TransientConstraints += ExtraConstraints;
 		for (int32 ParticleIdx = 0; ParticleIdx < IncidentElementsPtr->Num(); ParticleIdx++)
 		{
-			if ((*IncidentElementsPtr)[ParticleIdx].Num() > 0)
+			const TArray<int32>& ExtraParticleIncidentElements = (*IncidentElementsPtr)[ParticleIdx];
+			if (ExtraParticleIncidentElements.Num() > 0)
 			{
-				TArray<int32> ExtraIncidentElementsWithOffset = (*IncidentElementsPtr)[ParticleIdx];
-				for (int32 LocalIdx = 0; LocalIdx < ExtraIncidentElementsWithOffset.Num(); LocalIdx++)
+				TArray<int32>& ParticleIncidentElements = TransientIncidentElements[ParticleIdx];
+				const int32 Start = ParticleIncidentElements.AddUninitialized(ExtraParticleIncidentElements.Num());
+				for (int32 LocalIdx = 0; LocalIdx < ExtraParticleIncidentElements.Num(); LocalIdx++)
 				{
-					ExtraIncidentElementsWithOffset[LocalIdx] += Offset;
+					ParticleIncidentElements[Start + LocalIdx] = ExtraParticleIncidentElements[LocalIdx] + Offset;
 				}
-				TransientIncidentElements[ParticleIdx] += ExtraIncidentElementsWithOffset;
 				TransientIncidentElementsLocal[ParticleIdx] += (*IncidentElementsLocalPtr)[ParticleIdx];
 			}
 		}
@@ -432,13 +433,14 @@ namespace Chaos::Softs
 
 	void FGaussSeidelMainConstraints::ResetTransientConstraints()
 	{
-		TransientConstraints = {};
+		// Keeps the outer and per-particle capacity (each constraint row is freed), since the transient constraints are rebuilt at every detection and substep
+		TransientConstraints.Reset();
 		for (int32 ParticleIdx = 0; ParticleIdx < TransientIncidentElements.Num(); ParticleIdx++)
 		{
-			TransientIncidentElements[ParticleIdx].SetNum(0);
-			TransientIncidentElementsLocal[ParticleIdx].SetNum(0);
+			TransientIncidentElements[ParticleIdx].Reset();
+			TransientIncidentElementsLocal[ParticleIdx].Reset();
 		}
-		TransientIncidentElementsOffsets = {};
+		TransientIncidentElementsOffsets.Reset();
 	}
 
 	void FGaussSeidelMainConstraints::ResetTransientConstraintsAndRules()

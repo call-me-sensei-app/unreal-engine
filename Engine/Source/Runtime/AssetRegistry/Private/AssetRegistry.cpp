@@ -878,15 +878,17 @@ void UAssetRegistryImpl::InitializeEvents(UE::AssetRegistry::Impl::FInitializeCo
 			// directories.
 
 #if UE_ENABLE_DIRECTORYWATCH_ROOTS
-			const FString ProjectPluginDir = UE::AssetRegistry::CreateStandardFilename(FPaths::ProjectPluginsDir());
-			if (IPlatformFile::GetPlatformPhysical().DirectoryExists(*ProjectPluginDir))
+			// The platform and restricted extension directories are roots too, as they are for the PluginManager's
+			// discovery. A content folder outside every root needs a watch of its own, and so has to be created on disk.
+			TArray<FString> PluginDirs = FPaths::GetExtensionDirs(FPaths::ProjectDir(), TEXT("Plugins"));
+			PluginDirs.Append(FPaths::GetExtensionDirs(FPaths::EngineDir(), TEXT("Plugins")));
+			for (const FString& PluginDir : PluginDirs)
 			{
-				DirectoryWatchRoots.Add(ProjectPluginDir);
-			}
-			const FString EnginePluginDir = UE::AssetRegistry::CreateStandardFilename(FPaths::EnginePluginsDir());
-			if (IPlatformFile::GetPlatformPhysical().DirectoryExists(*EnginePluginDir))
-			{
-				DirectoryWatchRoots.Add(EnginePluginDir);
+				FString WatchRoot = UE::AssetRegistry::CreateStandardFilename(PluginDir);
+				if (IPlatformFile::GetPlatformPhysical().DirectoryExists(*WatchRoot))
+				{
+					DirectoryWatchRoots.AddUnique(MoveTemp(WatchRoot));
+				}
 			}
 
 			for (FString& WatchRoot : DirectoryWatchRoots)
@@ -9170,8 +9172,12 @@ void UAssetRegistryImpl::OnMultipleMountPointsMounted(TConstArrayView<TRefCountP
 		{
 			if (DirectoryWatcher)
 			{
-				// Make sure the directory exits on disk so that the OS level DirectoryWatcher can be used to monitor it.
-				IPlatformFile::GetPlatformPhysical().CreateDirectoryTree(*WriteToString<512>(MountPoint->GetLocalPathStandard()));
+				const FString StandardFileSystemPath = UE::AssetRegistry::CreateStandardFilename(MountPoint->GetLocalPathStandard());
+				if (!IsDirAlreadyWatchedByRootWatchers(StandardFileSystemPath))
+				{
+					// Make sure the directory exits on disk so that the OS level DirectoryWatcher can be used to monitor it.
+					IPlatformFile::GetPlatformPhysical().CreateDirectoryTree(*StandardFileSystemPath);
+				}
 			}
 		}
 	}

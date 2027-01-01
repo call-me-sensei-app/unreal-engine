@@ -209,7 +209,9 @@ FPrimitiveSceneProxy* UZoneGraphRenderingComponent::CreateSceneProxy()
 #if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
 	FZoneGraphSceneProxy* ZoneGraphSceneProxy = nullptr;
 	const AZoneGraphData* ZoneGraphData = Cast<AZoneGraphData>(GetOwner());
-	if (ZoneGraphData != nullptr && IsVisible() && IsNavigationShowFlagSet(GetWorld()))
+	// The timer rebuilds the proxy only when the flag turns on, so it must know which value this proxy was built with.
+	bPreviousShowNavigation = IsNavigationShowFlagSet(GetWorld());
+	if (ZoneGraphData != nullptr && IsVisible() && bPreviousShowNavigation)
 	{
 		ZoneGraphSceneProxy = new FZoneGraphSceneProxy(*this, *ZoneGraphData);
 	}
@@ -360,10 +362,21 @@ bool UZoneGraphRenderingComponent::IsNavigationShowFlagSet(const UWorld* World)
 #if WITH_EDITOR
 	if (GEditor && WorldContext && WorldContext->WorldType != EWorldType::Game)
 	{
-		bShowNavigation = WorldContext->GameViewport != nullptr && WorldContext->GameViewport->EngineShowFlags.Navigation;
-		if (bShowNavigation == false)
+		const UGameViewportClient* GameViewport = WorldContext->GameViewport;
+		if (WorldContext->RunAsDedicated)
 		{
-			// we have to check all viewports because we can't to distinguish between SIE and PIE at this point.
+			// A dedicated server world has no viewport, so nothing can draw its proxy.
+			bShowNavigation = false;
+		}
+		else if (GameViewport && !GameViewport->IsSimulateInEditorViewport())
+		{
+			// Play-in-editor renders through the game viewport, and the proxy only draws in a view that has that viewport's flag.
+			bShowNavigation = GameViewport->EngineShowFlags.Navigation;
+		}
+		else
+		{
+			// Editor worlds have no game viewport and simulate-in-editor draws the play world through the level editor viewport,
+			// so any editor viewport's flag counts.
 			for (FEditorViewportClient* CurrentViewport : GEditor->GetAllViewportClients())
 			{
 				if (CurrentViewport && CurrentViewport->EngineShowFlags.Navigation)

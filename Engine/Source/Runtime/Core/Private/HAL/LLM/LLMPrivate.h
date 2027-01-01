@@ -248,14 +248,6 @@ FName LLMGetTagUniqueName(ELLMTag Tag);
 namespace UE::LLMPrivate
 {
 
-#if !PLATFORM_HAS_MULTITHREADED_PREMAIN
-
-struct FEnableStateScopeLock
-{
-};
-
-#else // !PLATFORM_HAS_MULTITHREADED_PREMAIN
-
 struct FEnableStateScopeLock
 {
 	// Undefine copy/move constructor since FReadScopeLock does not support it.
@@ -265,8 +257,6 @@ struct FEnableStateScopeLock
 
 	TOptional<FReadScopeLock> Inner;
 };
-
-#endif // else !PLATFORM_HAS_MULTITHREADED_PREMAIN
 
 /** FLLMCsvWriter: class for writing out the LLM tag sizes to a csv file every few seconds. */
 class FLLMCsvWriter

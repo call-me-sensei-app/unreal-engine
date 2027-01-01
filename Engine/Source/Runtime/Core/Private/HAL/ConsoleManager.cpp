@@ -181,6 +181,14 @@ TArray<const FAutoConsoleObject*>& FAutoConsoleObject::AccessDesktopShaderChange
 	return DesktopShaderChangeCvars;
 }
 
+// Starts at 1 and only increments, so it is never 0 in practice.
+static std::atomic<uint64> GConsoleVariableChangeGeneration{ 1 };
+
+uint64 GetConsoleVariableChangeGeneration()
+{
+	return GConsoleVariableChangeGeneration.load(std::memory_order_acquire);
+}
+
 class FConsoleVariableBase : public IConsoleVariable
 {
 public:
@@ -314,6 +322,9 @@ public:
 
 	virtual void OnChanged(EConsoleVariableFlags SetBy, bool bForce)
 	{	
+		// Every variable type ends here once its new value is readable on the game thread, SetOnly and NoSinkCall writes included.
+		GConsoleVariableChangeGeneration.fetch_add(1, std::memory_order_acq_rel);
+
 		// SetBy can include set flags. Discard them here
 		bool bIsSetOnly = SetBy & ECVF_Set_SetOnly_Unsafe;
 		SetBy = EConsoleVariableFlags(SetBy & ~ECVF_SetFlagMask);

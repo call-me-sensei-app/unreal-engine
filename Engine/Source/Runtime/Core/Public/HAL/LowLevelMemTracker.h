@@ -49,6 +49,8 @@
 #include "UObject/NameTypes.h"
 #include "UObject/UnrealNames.h"
 
+#include <atomic>
+
 class FTagTrace;
 
 #if DO_CHECK
@@ -727,15 +729,14 @@ private:
 	/**
 	 * A function that returns IsEnabled(), but also enters a lock if current state is NotYetKnown and therefore might
 	 * change if the main thread calls ProcessCommandLine and commandline specifies that LLM should disable itself.
-	 * The lock is only needed on platforms with PLATFORM_HAS_MULTITHREADED_PREMAIN; other platforms are not
-	 * multithreaded until after ProcessCommandLine is called. This function is only necessary on handlers for new
+	 * This function is only necessary on handlers for new
 	 * and delete (OnLowLevelAlloc, etc), since those are the only functions that can be called from other threads
 	 * before ProcessCommandLine.
 	 */
 	inline static bool TryEnterEnabled(UE::LLMPrivate::FEnableStateScopeLock& ScopeLock);
 
 	static CORE_API FLowLevelMemTracker* TrackerInstance;
-	static CORE_API UE::LLMPrivate::EEnabled EnabledState;
+	static CORE_API std::atomic<UE::LLMPrivate::EEnabled> EnabledState;
 
 	friend UE::LLMPrivate::FLLMGlobals;
 };
@@ -936,7 +937,7 @@ struct FLLMTagSetAllocationFilter
 
 inline bool FLowLevelMemTracker::IsEnabled()
 {
-	return EnabledState != UE::LLMPrivate::EEnabled::Disabled;
+	return EnabledState.load(std::memory_order_relaxed) != UE::LLMPrivate::EEnabled::Disabled;
 }
 
 #else

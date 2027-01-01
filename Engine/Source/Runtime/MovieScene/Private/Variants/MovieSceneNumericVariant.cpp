@@ -304,7 +304,10 @@ bool FMovieSceneNumericVariant::SerializeCustom(FArchive& Ar, TFunctionRef<void(
 
 		if (bIsLiteral)
 		{
-			Ar << GetLiteralRef();
+			// This variant may currently hold a custom getter (for example, when undo loads over a live object), so assign through Set rather than GetLiteralRef
+			double LiteralValue = 0.0;
+			Ar << LiteralValue;
+			Set(LiteralValue);
 		}
 		else
 		{

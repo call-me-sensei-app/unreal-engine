@@ -2092,7 +2092,12 @@ void FAssetDataDiscovery::EnsureCompletion()
 
 void FAssetDataDiscovery::OnInitialSearchCompleted()
 {
-	Cache.SaveCache();
+	// TickInternal drops the directories it has not scanned yet when stopped, so the tree may be incomplete and must
+	// not be persisted.
+	if (!IsStopped.load(std::memory_order_relaxed))
+	{
+		Cache.SaveCache();
+	}
 	Cache.Shutdown();
 }
 
@@ -2178,6 +2183,15 @@ void FAssetDataDiscovery::TickInternal(bool bTickAll)
 				}
 				LocalNumCachedDirectories = 0;
 				LocalNumUncachedDirectories = 0;
+			}
+
+			// A full tick can take minutes when the discovery cache is cold, so stop as soon as we are asked to rather
+			// than when all mounts have been discovered. Ticks for synchronous scans run until their paths are complete.
+			// Discovery is never resumed after Stop and the cache is not saved once stopped (see OnInitialSearchCompleted),
+			// so directories that were dropped from DirToScanDatas unscanned are not lost.
+			if (bTickAll && IsStopped.load(std::memory_order_relaxed))
+			{
+				return;
 			}
 
 			// Look for new dirs to scan, break out of the for (;;) loop if we don't find any
@@ -2416,7 +2430,7 @@ void FAssetDataDiscovery::TickInternal(bool bTickAll)
 		}
 
 		ParallelForWithExistingTaskContext(LocalScanBuffers, DirToScanDatasNum, FGatherSettings::GARDiscoverMinBatchSize,
-		[this](FDirToScanBuffer& ScanBuffer, int32 DirToScanDatasIndex)
+		[this, bTickAll](FDirToScanBuffer& ScanBuffer, int32 DirToScanDatasIndex)
 		{
 			FDirToScanData& Data = DirToScanDatas[DirToScanDatasIndex];
 			if (Data.bScanned)
@@ -2427,7 +2441,7 @@ void FAssetDataDiscovery::TickInternal(bool bTickAll)
 			{
 				return;
 			}
-			if (bPriorityDirty.load(std::memory_order_relaxed))
+			if (bPriorityDirty.load(std::memory_order_relaxed) || (bTickAll && IsStopped.load(std::memory_order_relaxed)))
 			{
 				ScanBuffer.bAbort = true;
 				return;
@@ -6536,6 +6550,9 @@ FFileReadScheduler::FFileReadScheduler(int32 InNumReadThreads, bool InGatherAsse
 
 FFileReadScheduler::~FFileReadScheduler()
 {
+	// Every scheduled read task still has to run before we can be destroyed, but the files they would read are
+	// discarded. With a large backlog (eg exiting the editor during the initial gather) reading them takes minutes.
+	bShuttingDown.store(true, std::memory_order_relaxed);
 	// Ensure all read tasks are complete
 	ReadConcurrencyLimiter.Wait();
 
@@ -6580,6 +6597,10 @@ void FFileReadScheduler::ProcessReadContexts(TArray<TUniquePtr<UE::AssetDataGath
 
 	for (int32 i = 0; i < ReadContexts.Num(); ++i)
 	{
+		if (bShuttingDown.load(std::memory_order_relaxed))
+		{
+			break;
+		}
 		if (bIsTimeSliced && Iteration++ > MinBatchSize)
 		{
 			if ((FPlatformTime::Seconds() - StartTime) >= TimeLimit)

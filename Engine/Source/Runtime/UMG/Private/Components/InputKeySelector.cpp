@@ -59,12 +59,26 @@ void UInputKeySelector::SetSelectedKey( const FInputChord& InSelectedKey )
 {
 	if (SelectedKey != InSelectedKey)
 	{
-		BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedKey);
 		if (MyInputKeySelector.IsValid())
 		{
-			MyInputKeySelector->SetSelectedKey(InSelectedKey);
+			// HandleKeySelected updates SelectedKey and broadcasts the field change.
+			// Keep the selector alive: a listener can release our Slate widget while the selection callback runs.
+			const TSharedRef<SInputKeySelector> KeySelector = MyInputKeySelector.ToSharedRef();
+			KeySelector->SetSelectedKey(InSelectedKey);
+
+			// Slate only calls HandleKeySelected when its own key changes, which it does not if it already had this key.
+			if (SelectedKey != InSelectedKey && KeySelector->GetSelectedKey() == InSelectedKey)
+			{
+				SelectedKey = InSelectedKey;
+				BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedKey);
+			}
 		}
-		SelectedKey = InSelectedKey;
+		else
+		{
+			// Broadcast after the value is assigned, so listeners reading GetSelectedKey() see the new value.
+			SelectedKey = InSelectedKey;
+			BroadcastFieldValueChanged(FFieldNotificationClassDescriptor::SelectedKey);
+		}
 	}
 }
 
@@ -143,11 +157,12 @@ void UInputKeySelector::SetButtonStyle( const FButtonStyle* InButtonStyle )
 PRAGMA_DISABLE_DEPRECATION_WARNINGS
 void UInputKeySelector::SetButtonStyle(const FButtonStyle& InButtonStyle)
 {
+	WidgetStyle = InButtonStyle;
 	if (MyInputKeySelector.IsValid())
 	{
-		MyInputKeySelector->SetButtonStyle(&InButtonStyle);
+		// SButton keeps the style pointer, so it must point at our member and not at the (possibly temporary) argument.
+		MyInputKeySelector->SetButtonStyle(&WidgetStyle);
 	}
-	WidgetStyle = InButtonStyle;
 }
 
 const FButtonStyle& UInputKeySelector::GetButtonStyle() const

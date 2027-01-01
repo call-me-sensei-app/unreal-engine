@@ -369,11 +369,12 @@ void ADaySequenceActor::BeginPlay()
 
 void ADaySequenceActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	StopDaySequenceUpdateTimer();
-	
 	if (UDaySequencePlayer* Player = GetSequencePlayerInternal())
 	{
 		RemoveReplicatedSubObject(Player);
+
+		// A budgeted evaluation in progress would defer Stop and keep instances alive past TearDown.
+		Player->FlushEvaluation();
 
 		// Stop may modify a lot of actor state so it needs to be called
 		// during EndPlay (when Actors + World are still valid) instead
@@ -387,6 +388,9 @@ void ADaySequenceActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 		Player->TearDown();
 	}
+
+	// After the flush and delegate removal, so a pause it completes cannot restart the timer.
+	StopDaySequenceUpdateTimer();
 
 	Super::EndPlay(EndPlayReason);
 }

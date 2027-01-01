@@ -21,17 +21,22 @@
 #include "WorldPartition/WorldPartitionHelpers.h"
 
 #if WITH_EDITOR
+#include "AssetCompilingManager.h"
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "Components/StaticMeshComponent.h"
+#include "CoreGlobals.h"
 #include "Editor.h"
 #include "Engine/StaticMeshSocket.h"
 #include "Engine/Texture.h"
 #include "HAL/FileManager.h"
 #include "MeshDescription.h"
 #include "Misc/ArchiveMD5.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/NotNull.h"
 #include "Modules/ModuleManager.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "Serialization/ArchiveReplaceObjectRef.h"
+#include "StaticMeshCompiler.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "Subsystems/EditorAssetSubsystem.h"
 #include "UObject/FortniteMainBranchObjectVersion.h"
@@ -54,6 +59,13 @@ static FAutoConsoleVariableRef CVarWorldPartitionHLODForceDisableShadows(
 	ECVF_Scalability);
 
 #if WITH_EDITOR
+static bool GWorldPartitionHLODDeferEditorCollisionForCompilingMeshes = false;
+static FAutoConsoleVariableRef CVarWorldPartitionHLODDeferEditorCollisionForCompilingMeshes(
+	TEXT("wp.Editor.HLOD.DeferEditorCollisionForCompilingMeshes"),
+	GWorldPartitionHLODDeferEditorCollisionForCompilingMeshes,
+	TEXT("When on, HLOD actors register without waiting for their static meshes to finish compiling, and editor collision is applied to those meshes once they finish.\n")
+	TEXT("When off, setting up an HLOD actor's editor collision waits for its meshes to finish compiling."));
+
 const FName AWorldPartitionHLOD::NAME_HLODHash_AssetTag(TEXT("HLODActor_HLODHash"));
 FWorldPartitionHLODBuildEventDelegate AWorldPartitionHLOD::HLODBuildEventDelegate;
 FWorldPartitionHLODActorEditorRegisteredDelegate AWorldPartitionHLOD::HLODActorEditorRegisteredDelegate;
@@ -434,6 +446,206 @@ void AWorldPartitionHLOD::ApplyCastShadowToComponents(bool bInShouldCastShadows)
 	});
 }
 
+// Editor collision for HLOD meshes that are still compiling is applied when they finish, instead of blocking registration.
+#if WITH_EDITOR
+namespace UE::WorldPartitionHLOD::Private
+{
+	/** Editor-only collision state applied to HLOD primitive components. */
+	enum class EEditorCollision : uint8
+	{
+		Disabled,
+		Enabled,
+	};
+
+	/**
+	 * Sets PrimitiveComponent to query-only collision blocking only Visibility and Camera when Enabled, or to no collision when Disabled.
+	 * Enabling a static mesh component whose mesh has no collision disables it instead. Waits for a compiling static mesh to finish.
+	 */
+	static void SetComponentEditorCollision(TNotNull<UPrimitiveComponent*> PrimitiveComponent, EEditorCollision Collision)
+	{
+		bool bEnableForComponent = Collision == EEditorCollision::Enabled;
+		if (bEnableForComponent)
+		{
+			if (const UStaticMeshComponent* StaticMeshComponent = Cast<UStaticMeshComponent>(PrimitiveComponent))
+			{
+				const UStaticMesh* StaticMesh = StaticMeshComponent->GetStaticMesh();
+				int32 SectionWithCollisionCount = 0;
+				int32 CollisionPrimitiveCount = 0;
+				if (StaticMesh != nullptr)
+				{
+					SectionWithCollisionCount = StaticMesh->GetNumSectionsWithCollision();
+					if (const UBodySetup* BodySetup = StaticMesh->GetBodySetup())
+					{
+						CollisionPrimitiveCount = BodySetup->AggGeom.GetElementCount();
+					}
+				}
+				bEnableForComponent = SectionWithCollisionCount != 0 || CollisionPrimitiveCount != 0;
+			}
+		}
+
+		ECollisionEnabled::Type CollisionEnabled = ECollisionEnabled::NoCollision;
+		ECollisionResponse EditorChannelResponse = ECR_Ignore;
+		if (bEnableForComponent)
+		{
+			CollisionEnabled = ECollisionEnabled::QueryOnly;
+			EditorChannelResponse = ECR_Block;
+		}
+
+		// Responses first: enabling collision on a registered instanced component copies responses into its instance bodies only then.
+		PrimitiveComponent->SetCollisionResponseToAllChannels(ECollisionResponse::ECR_Ignore);
+		PrimitiveComponent->SetCollisionResponseToChannel(ECC_Visibility, EditorChannelResponse);
+		PrimitiveComponent->SetCollisionResponseToChannel(ECC_Camera, EditorChannelResponse);
+		PrimitiveComponent->SetCollisionEnabled(CollisionEnabled);
+	}
+
+	/** Enables editor collision on HLOD static mesh components once their compiling meshes finish. */
+	class FDeferredEditorCollision
+	{
+	public:
+		/** Returns the process-wide deferred editor collision tracker. */
+		static FDeferredEditorCollision& Get()
+		{
+			static FDeferredEditorCollision Instance;
+			return Instance;
+		}
+
+		/** Enables StaticMeshComponent's editor collision once its static mesh finishes compiling, if its actor still has collision enabled then. */
+		void Add(TNotNull<UStaticMeshComponent*> StaticMeshComponent)
+		{
+			UStaticMesh* StaticMesh = StaticMeshComponent->GetStaticMesh();
+			TArray<TWeakObjectPtr<UStaticMeshComponent>>& MeshComponents = PendingComponentsByMesh.FindOrAdd(StaticMesh);
+			MeshComponents.Add(StaticMeshComponent);
+
+			if (!PostCompileHandle.IsValid())
+			{
+				FAssetCompilingManager& AssetCompilingManager = FAssetCompilingManager::Get();
+				FAssetPostCompileEvent& PostCompileEvent = AssetCompilingManager.OnAssetPostCompileEvent();
+				PostCompileHandle = PostCompileEvent.AddRaw(this, &FDeferredEditorCollision::HandleAssetPostCompile);
+				EnginePreExitHandle = FCoreDelegates::OnEnginePreExit.AddRaw(this, &FDeferredEditorCollision::Reset);
+			}
+		}
+
+	private:
+		/** Enables editor collision on the components of each compiled static mesh, and on all pending components once no static mesh is left compiling. */
+		void HandleAssetPostCompile(const TArray<FAssetCompileData>& CompiledAssets)
+		{
+			if (IsEngineExitRequested() || GExitPurge)
+			{
+				Reset();
+			}
+			else if (CompiledAssets.IsEmpty())
+			{
+				// Sent when no asset is left compiling. Canceled mesh compilations send no event, so their components are dropped here.
+				FStaticMeshCompilingManager& StaticMeshCompilingManager = FStaticMeshCompilingManager::Get();
+				const int32 RemainingMeshCount = StaticMeshCompilingManager.GetNumRemainingMeshes();
+				if (RemainingMeshCount == 0)
+				{
+					TMap<TWeakObjectPtr<UStaticMesh>, TArray<TWeakObjectPtr<UStaticMeshComponent>>> AllPendingComponents = MoveTemp(PendingComponentsByMesh);
+					for (const TPair<TWeakObjectPtr<UStaticMesh>, TArray<TWeakObjectPtr<UStaticMeshComponent>>>& MeshEntry : AllPendingComponents)
+					{
+						EnableEditorCollision(MeshEntry.Value);
+					}
+				}
+			}
+			else
+			{
+				for (const FAssetCompileData& CompiledAsset : CompiledAssets)
+				{
+					UStaticMesh* StaticMesh = Cast<UStaticMesh>(CompiledAsset.Asset.Get());
+					TArray<TWeakObjectPtr<UStaticMeshComponent>> MeshComponents;
+					if (StaticMesh != nullptr && PendingComponentsByMesh.RemoveAndCopyValue(StaticMesh, MeshComponents))
+					{
+						EnableEditorCollision(MeshComponents);
+					}
+				}
+			}
+
+			if (PendingComponentsByMesh.IsEmpty())
+			{
+				Unbind();
+			}
+		}
+
+		/** Enables editor collision on each live component whose actor still has collision enabled; re-adds a component whose mesh is compiling again. */
+		void EnableEditorCollision(TConstArrayView<TWeakObjectPtr<UStaticMeshComponent>> WeakComponents)
+		{
+			for (const TWeakObjectPtr<UStaticMeshComponent>& WeakComponent : WeakComponents)
+			{
+				UStaticMeshComponent* StaticMeshComponent = WeakComponent.Get();
+				const AActor* Owner = nullptr;
+				if (StaticMeshComponent != nullptr)
+				{
+					Owner = StaticMeshComponent->GetOwner();
+				}
+
+				// A save or a game world disables the actor's collision while its mesh compiles.
+				const bool bOwnerHasCollision = Owner != nullptr && Owner->GetActorEnableCollision();
+				if (bOwnerHasCollision)
+				{
+					if (StaticMeshComponent->IsCompiling())
+					{
+						// Its mesh was swapped for one that is still compiling.
+						Add(StaticMeshComponent);
+					}
+					else
+					{
+						EnableCompiledEditorCollision(StaticMeshComponent);
+					}
+				}
+			}
+		}
+
+		/** Enables editor collision on StaticMeshComponent, whose mesh finished compiling, including on instance bodies it already has. */
+		static void EnableCompiledEditorCollision(TNotNull<UStaticMeshComponent*> StaticMeshComponent)
+		{
+			// The mesh's post-compile recreates physics state before the post-compile event, and instance bodies keep the settings copied then.
+			const bool bHadPhysicsState = StaticMeshComponent->IsPhysicsStateCreated();
+			SetComponentEditorCollision(StaticMeshComponent, EEditorCollision::Enabled);
+
+			const bool bIsInstanced = StaticMeshComponent->IsA<UInstancedStaticMeshComponent>();
+			if (bIsInstanced && bHadPhysicsState)
+			{
+				StaticMeshComponent->RecreatePhysicsState();
+			}
+		}
+
+		/** Drops all pending components and unbinds from the engine events. */
+		void Reset()
+		{
+			PendingComponentsByMesh.Reset();
+			Unbind();
+		}
+
+		/** Unbinds from the asset post-compile and engine pre-exit events. */
+		void Unbind()
+		{
+			if (PostCompileHandle.IsValid())
+			{
+				FAssetCompilingManager& AssetCompilingManager = FAssetCompilingManager::Get();
+				FAssetPostCompileEvent& PostCompileEvent = AssetCompilingManager.OnAssetPostCompileEvent();
+				PostCompileEvent.Remove(PostCompileHandle);
+				PostCompileHandle.Reset();
+			}
+
+			if (EnginePreExitHandle.IsValid())
+			{
+				FCoreDelegates::OnEnginePreExit.Remove(EnginePreExitHandle);
+				EnginePreExitHandle.Reset();
+			}
+		}
+
+		// HLOD static mesh components waiting for a mesh to finish compiling, keyed by that mesh. Weak, since either can be destroyed first.
+		TMap<TWeakObjectPtr<UStaticMesh>, TArray<TWeakObjectPtr<UStaticMeshComponent>>> PendingComponentsByMesh;
+
+		// Subscription to the asset post-compile event; only bound while PendingComponentsByMesh is not empty.
+		FDelegateHandle PostCompileHandle;
+
+		// Subscription to engine pre-exit, which unbinds this tracker before the engine's compiling managers shut down. Bound with PostCompileHandle.
+		FDelegateHandle EnginePreExitHandle;
+	};
+}
+#endif
+
 void AWorldPartitionHLOD::PreRegisterAllComponents()
 {
 	Super::PreRegisterAllComponents();
@@ -451,25 +663,29 @@ void AWorldPartitionHLOD::PreRegisterAllComponents()
 		bool bShouldEnableCollision = !GetWorld()->IsGameWorld();
 		if (GetActorEnableCollision() != bShouldEnableCollision)
 		{
-			SetActorEnableCollision(bShouldEnableCollision);
-			ForEachComponent<UPrimitiveComponent>(false, [bShouldEnableCollision](UPrimitiveComponent* PrimitiveComponent)
-			{
-				bool bShouldEnableCollisionForComponent = bShouldEnableCollision;
-				if (bShouldEnableCollisionForComponent)
-				{
-					if (UStaticMeshComponent* StaticMeshComponent = Cast<UStaticMeshComponent>(PrimitiveComponent))
-					{
-						UStaticMesh* StaticMesh = StaticMeshComponent->GetStaticMesh();
-						int32 NumSectionsWithCollision = StaticMesh ? StaticMesh->GetNumSectionsWithCollision() : 0;
-						int32 NumCollisionPrims = StaticMesh ? (StaticMesh->GetBodySetup() ? StaticMesh->GetBodySetup()->AggGeom.GetElementCount() : 0) : 0;
-						bShouldEnableCollisionForComponent = NumSectionsWithCollision != 0 || NumCollisionPrims != 0;
-					}
-				}
+			using namespace UE::WorldPartitionHLOD::Private;
 
-				PrimitiveComponent->SetCollisionEnabled(bShouldEnableCollisionForComponent ? ECollisionEnabled::QueryOnly : ECollisionEnabled::NoCollision);
-				PrimitiveComponent->SetCollisionResponseToAllChannels(ECollisionResponse::ECR_Ignore);
-				PrimitiveComponent->SetCollisionResponseToChannel(ECC_Visibility, bShouldEnableCollisionForComponent ? ECR_Block : ECR_Ignore);
-				PrimitiveComponent->SetCollisionResponseToChannel(ECC_Camera, bShouldEnableCollisionForComponent ? ECR_Block : ECR_Ignore);
+			SetActorEnableCollision(bShouldEnableCollision);
+			EEditorCollision Collision = EEditorCollision::Disabled;
+			if (bShouldEnableCollision)
+			{
+				Collision = EEditorCollision::Enabled;
+			}
+			ForEachComponent<UPrimitiveComponent>(false, [Collision](UPrimitiveComponent* PrimitiveComponent) -> void
+			{
+				UStaticMeshComponent* StaticMeshComponent = Cast<UStaticMeshComponent>(PrimitiveComponent);
+
+				// Reading a compiling mesh's collision waits for its build to finish.
+				const bool bShouldDeferCollision = GWorldPartitionHLODDeferEditorCollisionForCompilingMeshes && Collision == EEditorCollision::Enabled && StaticMeshComponent != nullptr && StaticMeshComponent->IsCompiling();
+				if (bShouldDeferCollision)
+				{
+					FDeferredEditorCollision& DeferredEditorCollision = FDeferredEditorCollision::Get();
+					DeferredEditorCollision.Add(StaticMeshComponent);
+				}
+				else
+				{
+					SetComponentEditorCollision(PrimitiveComponent, Collision);
+				}
 			});
 		}
 	}	

@@ -3384,10 +3384,38 @@ void UMoverComponent::DispatchGameplayTagTransitionEvents(const FGameplayTagCont
 
 void UMoverComponent::DispatchUnexpectedTagDriftEvents(const FGameplayTagContainer& PreviousTags, const FGameplayTagContainer& NewTags, const TArray<TSharedPtr<FMoverSimulationEventData>>& Events, const FMoverTimeStep& TimeStep)
 {
-	const AActor* DebugOwner = GetOwner();
-	const UWorld* DebugWorld = DebugOwner ? DebugOwner->GetWorld() : nullptr;
-	const FString DebugActorName = FString::Printf(TEXT("%s[%s]"), *GetNameSafe(DebugOwner), DebugWorld ? *DebugWorld->GetOutermost()->GetName() : TEXT("null"));
-	const FString DebugActorRole = DebugOwner ? UEnum::GetValueAsString(TEXT("Engine.ENetRole"), DebugOwner->GetLocalRole()) : FString(TEXT("null"));
+	// Build debug strings lazily on first drift detection to avoid steady-state allocations and enum lookups.
+	FString DebugActorName;
+	FString DebugActorRole;
+	bool bDebugStringsBuilt = false;
+	const auto BuildDebugStrings = [this, &DebugActorName, &DebugActorRole, &bDebugStringsBuilt]() -> void
+	{
+		if (bDebugStringsBuilt)
+		{
+			return;
+		}
+		bDebugStringsBuilt = true;
+		const AActor* const DebugOwner = GetOwner();
+		const UWorld* DebugWorld = nullptr;
+		if (DebugOwner)
+		{
+			DebugWorld = DebugOwner->GetWorld();
+		}
+		FString WorldName = TEXT("null");
+		if (DebugWorld)
+		{
+			WorldName = DebugWorld->GetOutermost()->GetName();
+		}
+		DebugActorName = FString::Printf(TEXT("%s[%s]"), *GetNameSafe(DebugOwner), *WorldName);
+		if (DebugOwner)
+		{
+			DebugActorRole = UEnum::GetValueAsString(TEXT("Engine.ENetRole"), DebugOwner->GetLocalRole());
+		}
+		else
+		{
+			DebugActorRole = TEXT("null");
+		}
+	};
 
 	// Every change between PreviousTags and NewTags should ideally be accounted for by a corresponding
 	// FMoverGameplayTagChangeEventData in the simulation output events. These two sources of truth -
@@ -3417,6 +3445,7 @@ void UMoverComponent::DispatchUnexpectedTagDriftEvents(const FGameplayTagContain
 
 				if (!bAlreadyCovered)
 				{
+					BuildDebugStrings();
 					ensureMsgf(false, TEXT("Gameplay tag '%s' was removed on frame %d without a corresponding simulation event - possible PT/GT drift [Actor=%s Role=%s]"), *Tag.ToString(), TimeStep.ServerFrame, *DebugActorName, *DebugActorRole);
 					UE_LOGF(LogMover, Warning, "Gameplay tag '%ls' was removed on frame %d without a corresponding simulation event - possible PT/GT drift [Actor=%ls Role=%ls]", *Tag.ToString(), TimeStep.ServerFrame, *DebugActorName, *DebugActorRole);
 
@@ -3438,6 +3467,7 @@ void UMoverComponent::DispatchUnexpectedTagDriftEvents(const FGameplayTagContain
 
 				if (!bAlreadyCovered)
 				{
+					BuildDebugStrings();
 					ensureMsgf(false, TEXT("Gameplay tag '%s' was added on frame %d without a corresponding simulation event - possible PT/GT drift [Actor=%s Role=%s]"), *Tag.ToString(), TimeStep.ServerFrame, *DebugActorName, *DebugActorRole);
 					UE_LOGF(LogMover, Warning, "Gameplay tag '%ls' was added on frame %d without a corresponding simulation event - possible PT/GT drift [Actor=%ls Role=%ls]", *Tag.ToString(), TimeStep.ServerFrame, *DebugActorName, *DebugActorRole);
 

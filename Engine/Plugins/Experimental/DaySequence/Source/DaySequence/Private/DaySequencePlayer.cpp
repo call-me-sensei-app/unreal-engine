@@ -1180,6 +1180,18 @@ void UDaySequencePlayer::UpdateMovieSceneInstance(FMovieSceneEvaluationRange InR
 	}
 }
 
+void UDaySequencePlayer::FlushEvaluation()
+{
+	// The caller is about to stop and tear down, so playback requests queued during the evaluation must not run after Stop.
+	LatentActionManager.ClearLatentActions();
+
+	if (Runner && Runner->IsCurrentlyEvaluating())
+	{
+		SCOPE_CYCLE_COUNTER(DaySequenceEval_SynchronousFlush);
+		Runner->Flush();
+	}
+}
+
 void UDaySequencePlayer::TearDown()
 {
 	RootTemplateInstance.TearDown();

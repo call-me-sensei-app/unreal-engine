@@ -556,6 +556,11 @@ namespace UE::ToolsetRegistry
 	void FToolsetRegistry::ForEachToolset(
 		TFunctionRef<void(const FString& Name, const FToolset& Toolset)> Callback) const
 	{
+		// Toolsets still registered at exit can reference objects that the exit purge has freed.
+		if (!ensureMsgf(UObjectInitialized(), TEXT("The toolset registry was walked after UObjects were shut down.")))
+		{
+			return;
+		}
 		for (const TPair<FString, TSharedPtr<FToolset>>& Pair : ToolsetHandlers)
 		{
 			if (Pair.Value.IsValid() && Pair.Value->IsValid() && Pair.Value->IsEnabled())
@@ -567,6 +572,10 @@ namespace UE::ToolsetRegistry
 
 	TArray<FToolsetJsonSchema> FToolsetRegistry::GetToolsetJsonSchemas() const
 	{
+		if (!ensureMsgf(UObjectInitialized(), TEXT("The toolset registry was walked after UObjects were shut down.")))
+		{
+			return {};
+		}
 		TArray<FToolsetJsonSchema> Schemas;
 		Schemas.Reserve(ToolsetHandlers.Num());
 		for (const TPair<FString, TSharedPtr<FToolset>>& Pair : ToolsetHandlers)

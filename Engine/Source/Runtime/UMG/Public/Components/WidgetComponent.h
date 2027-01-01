@@ -155,8 +155,8 @@ public:
 
 	/**
 	 * Converts a world-space hit result to a hit location on the widget
-	 * @param HitResult The hit on this widget in the world
-	 * @param (Out) The transformed 2D hit location on the widget
+	 * @param WorldHitLocation The world-space location of the hit on this widget
+	 * @param OutLocalHitLocation (Out) The transformed 2D hit location on the widget
 	 */
 	UMG_API virtual void GetLocalHitLocation(FVector WorldHitLocation, FVector2D& OutLocalHitLocation) const;
 
@@ -396,9 +396,10 @@ public:
 
 	/** Defines the curvature of the widget component when using EWidgetGeometryMode::Cylinder; ignored otherwise.  */
 	UFUNCTION(BlueprintCallable, Category = UserInterface)
-	void SetCylinderArcAngle(const double InCylinderArcAngle) 
-	{ 
-		CylinderArcAngle = InCylinderArcAngle; 
+	void SetCylinderArcAngle(const double InCylinderArcAngle)
+	{
+		// Enforce the property's ClampMin; an angle of 0 (or less) would divide by zero when computing the cylinder radius.
+		CylinderArcAngle = FMath::Max(InCylinderArcAngle, 1.0);
 	}
 
 	

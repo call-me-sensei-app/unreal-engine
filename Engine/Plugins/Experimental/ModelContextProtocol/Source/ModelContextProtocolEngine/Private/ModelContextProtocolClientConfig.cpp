@@ -148,14 +148,6 @@ namespace UE::ModelContextProtocol::Private
 			return false;
 		}
 
-		// Ensure parent directory exists
-		const FString Directory = FPaths::GetPath(FilePath);
-		if (!FPlatformFileManager::Get().GetPlatformFile().CreateDirectoryTree(*Directory))
-		{
-			UE_LOGF(LogModelContextProtocol, Warning, "Failed to create directory: %ls", *Directory);
-			return false;
-		}
-
 		if (FFileHelper::SaveStringToFile(OutputString, *FilePath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
 		{
 			UE_LOGF(LogModelContextProtocol, Display, "MCP client configuration written to: %ls", *FilePath);
@@ -171,14 +163,6 @@ namespace UE::ModelContextProtocol::Private
 		if (FPlatformFileManager::Get().GetPlatformFile().FileExists(*FilePath))
 		{
 			UE_LOGF(LogModelContextProtocol, Error, "Codex configuration already exists at: %ls. TOML format does not support safe upsert - edit manually to add [mcp_servers.%ls].", *FilePath, ServerEntryName);
-			return false;
-		}
-
-		// Ensure parent directory exists
-		const FString Directory = FPaths::GetPath(FilePath);
-		if (!FPlatformFileManager::Get().GetPlatformFile().CreateDirectoryTree(*Directory))
-		{
-			UE_LOGF(LogModelContextProtocol, Warning, "Failed to create directory: %ls", *Directory);
 			return false;
 		}
 

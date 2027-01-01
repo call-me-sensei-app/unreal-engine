@@ -108,7 +108,17 @@ uint32 SMeshWidget::AddMeshWithInstancing(USlateVectorArtData& InMeshData, int32
 
 UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 {
+	if (!ensureMsgf(RenderData.IsValidIndex(MeshId), TEXT("SMeshWidget::ConvertToMID() called with invalid MeshId %u."), MeshId))
+	{
+		return nullptr;
+	}
+
 	FRenderData& MeshRenderData = RenderData[MeshId];
+	if (!MeshRenderData.Brush.IsValid())
+	{
+		// The mesh had no material when it was added (see AddMesh), so there is nothing to convert.
+		return nullptr;
+	}
 	UObject* ResourceObject = MeshRenderData.Brush->GetResourceObject();
 	UMaterialInterface* Material = Cast<UMaterialInterface>(ResourceObject);
 
@@ -143,7 +153,7 @@ void SMeshWidget::EnableInstancing(uint32 MeshId, int32 InitialSize)
 
 void SMeshWidget::UpdatePerInstanceBuffer(uint32 MeshId, FSlateInstanceBufferData& Data)
 {
-	EnableInstancing(MeshId, Data.Num() * Data.GetTypeSize());
+	EnableInstancing(MeshId, Data.Num());
 	RenderData[MeshId].PerInstanceBuffer->Update(Data);
 }
 

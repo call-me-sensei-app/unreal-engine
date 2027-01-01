@@ -17,7 +17,18 @@ static void StaticMeshToSlateRenderData(const UStaticMesh& DataSource, TArray<FS
 	OutExtentMin = FVector2D(FLT_MAX, FLT_MAX);
 	OutExtentMax = FVector2D(-FLT_MAX, -FLT_MAX);
 
-	const FStaticMeshLODResources& LOD = DataSource.GetRenderData()->LODResources[0];
+	const FStaticMeshRenderData* MeshRenderData = DataSource.GetRenderData();
+	if (MeshRenderData == nullptr || MeshRenderData->LODResources.Num() == 0)
+	{
+		UE_LOGF(LogUMG, Warning, "StaticMesh %ls has no render data. SMeshWidget cannot convert it to vector art.", *DataSource.GetName());
+		OutSlateVerts.Reset();
+		OutIndexes.Reset();
+		OutExtentMin = FVector2D::ZeroVector;
+		OutExtentMax = FVector2D::ZeroVector;
+		return;
+	}
+
+	const FStaticMeshLODResources& LOD = MeshRenderData->LODResources[0];
 	const int32 NumSections = LOD.Sections.Num();
 	if (NumSections > 1)
 	{

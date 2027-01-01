@@ -2337,8 +2337,9 @@ void UWorldPartition::AppendAssetRegistryTags(FAssetRegistryTagsContext Context)
 		Context.AddTag(FAssetRegistryTag(NAME_LevelHasStreamingDisabled, TEXT("1"), FAssetRegistryTag::TT_Hidden));
 	}
 
-	// Append world references so we can perform changelists validations without loading it
-	if (WorldExternalActorReferences.Num())
+	// Append world references so we can perform changelists validations without loading it.
+	// Only for the save that gathered them in PreSave: any other read would empty the list before the save writes the tag, or use actors that may be gone.
+	if (Context.IsSaving() && WorldExternalActorReferences.Num())
 	{
 		TStringBuilder<256> StringBuilder;
 		for (const ActorsReferencesUtils::FActorReference& ActorReference : WorldExternalActorReferences)

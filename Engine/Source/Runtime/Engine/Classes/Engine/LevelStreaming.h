@@ -40,6 +40,8 @@ struct FNetLevelVisibilityState
 	uint32 ClientPendingRequestIndex = 0;
 	uint32 ClientAckedRequestIndex = 0;
 	bool bHasClientPendingRequest = false;
+	/** Set when the server could not be told the level is no longer being made visible, so it can be retried. */
+	bool bPendingServerNotVisibleUpdate = false;
 
 	void InvalidateClientPendingRequest()
 	{
@@ -773,8 +775,9 @@ private:
 	/** Whether streaming level is concerned by net visibility transactions */
 	ENGINE_API bool IsConcernedByNetVisibilityTransactionAck() const;
 
-	/** Helper method that updates server level visibility for each player controller of streaming level world */
-	ENGINE_API void ServerUpdateLevelVisibility(bool bIsVisible, bool bTryMakeVisible = false, FNetLevelVisibilityTransactionId TransactionId = FNetLevelVisibilityTransactionId());
+	/** Helper method that updates server level visibility for each player controller of streaming level world.
+	 *  Returns false only when an update needed to be dispatched but no connection was available to send it. */
+	[[nodiscard]] ENGINE_API bool ServerUpdateLevelVisibility(bool bIsVisible, bool bTryMakeVisible = false, FNetLevelVisibilityTransactionId TransactionId = FNetLevelVisibilityTransactionId());
 
 	friend struct FAckNetVisibilityTransaction;
 	friend struct FStreamingLevelPrivateAccessor;

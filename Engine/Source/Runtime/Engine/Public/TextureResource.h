@@ -249,6 +249,7 @@ protected:
 	/** Cached owner settings */
 	bool bSinglePhysicalSpace = false;
 	bool bRequiresSinglePhysicalPool = false;
+	bool bTransparentFallback = false;
 	EVTProducerPriority VirtualTextureStreamingPriority;
 	/** Mip offset */
 	int32 FirstMipToUse = 0;

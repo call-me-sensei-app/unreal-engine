@@ -82,6 +82,8 @@ public:
 enum class EPhysicsReplicationCallbackOrder : int16
 {
 	Default                        = 0,
+	/** After game PostSolve callbacks, so that a game callback that integrates in PostSolve does not move the reverted state */
+	PhysicsReplicationPreResimRevert = 19000,
 	PhysicsReplicationQuantization = 20000,
 	PhysicsReplicationCache        = 21000,
 };

@@ -29,6 +29,8 @@ namespace Chaos
 	}
 }
 
+class FPhysicsReplicationPreResimRevertAsync;
+
 namespace CharacterMovementCVars
 {
 	extern ENGINE_API int32 SkipPhysicsReplication;
@@ -269,6 +271,11 @@ private:
 	void UpdateAsyncTarget(const FPhysicsRepAsyncInputData& Input, Chaos::FPBDRigidsSolver* RigidsSolver);
 	void UpdateRewindDataTarget(const FPhysicsRepAsyncInputData& Input);
 	void CacheResimInteractions();
+
+	/** On the final resimulation step, move Default and PredictiveInterpolation targets back to their pre-resim state. Called from PostSolve. */
+	void RevertToPreResimState_Internal();
+	friend class FPhysicsReplicationPreResimRevertAsync;
+
 	// Sets SettingsCurrent to either the objects custom settings or to the default settings
 	void FetchObjectSettings(Chaos::FConstPhysicsObjectHandle PhysicsObject); 
 	bool UsePhysicsReplicationLOD();
@@ -396,6 +403,7 @@ private:
 
 
 	FPhysicsReplicationAsync* PhysicsReplicationAsync;
+	FPhysicsReplicationPreResimRevertAsync* PreResimRevertAsync = nullptr;
 	FPhysicsReplicationAsyncInput* AsyncInput;	//async data being written into before we push into callback
 
 	bool NetworkPhysicsTickOffsetAssigned = false;

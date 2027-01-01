@@ -7,6 +7,7 @@
 
 #include "PhysicsReplication.h"
 #include "PhysicsReplicationLOD.h"
+#include "PhysicsEngine/PhysicsReplicationPreResimRevert.h"
 #include "Physics/PhysicsReplicationQuantization.h"
 #include "Engine/World.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -331,6 +332,7 @@ FPhysicsReplication::FPhysicsReplication(FPhysScene* InPhysicsScene)
 	{
 		PhysicsReplicationAsync = Solver->CreateAndRegisterSimCallbackObject_External<FPhysicsReplicationAsync>();
 		PhysicsReplicationAsync->Setup(UPhysicsSettings::Get()->PhysicErrorCorrection);
+		PreResimRevertAsync = Solver->CreateAndRegisterSimCallbackObject_External<FPhysicsReplicationPreResimRevertAsync>(PhysicsReplicationAsync);
 	}
 }
 
@@ -340,6 +342,10 @@ FPhysicsReplication::~FPhysicsReplication()
 	{
 		if (auto* Solver = PhysScene->GetSolver())
 		{
+			if (PreResimRevertAsync)
+			{
+				Solver->UnregisterAndFreeSimCallbackObject_External(PreResimRevertAsync);
+			}
 			Solver->UnregisterAndFreeSimCallbackObject_External(PhysicsReplicationAsync);
 		}
 	}
@@ -1034,6 +1040,12 @@ void FPhysicsReplicationAsync::AddResimulationRequest_Internal(const float Delta
 
 	if (FPhysicsReplication::ShouldSkipPhysicsReplication())
 	{
+		// Nothing is reverted while replication is skipped
+		Chaos::FPBDRigidsSolver* SkippedSolver = static_cast<Chaos::FPBDRigidsSolver*>(GetSolver());
+		if (Chaos::FRewindData* SkippedRewindData = SkippedSolver ? SkippedSolver->GetRewindData() : nullptr)
+		{
+			SkippedRewindData->ClearRevertedAfterResim();
+		}
 		return;
 	}
 
@@ -1118,6 +1130,24 @@ void FPhysicsReplicationAsync::AddResimulationRequest_Internal(const float Delta
 			RewindData->RequestResimulation(LocalFrame, RigidHandle);
 		}
 	}
+
+	// The passes above can change the mode of a target after ApplyTargetStatesAsync marked it, or add and remove targets, and no forward
+	// step runs between here and the rewind, so the marks are rebuilt here for the revert on the final resim step of that rewind.
+	if (RewindData && !PhysicsReplicationCVars::ResimulationCVars::bKeepResimStateForNonResimReplicatedObjects)
+	{
+		RewindData->ClearRevertedAfterResim();
+		for (const TPair<Chaos::FConstPhysicsObjectHandle, FReplicatedPhysicsTargetAsync>& ObjectAndTarget : ObjectToTarget)
+		{
+			const EPhysicsReplicationMode RepMode = ObjectAndTarget.Value.RepMode;
+			if (RepMode == EPhysicsReplicationMode::Default || RepMode == EPhysicsReplicationMode::PredictiveInterpolation)
+			{
+				if (const Chaos::FPBDRigidParticleHandle* RigidHandle = Interface.GetRigidParticle(ObjectAndTarget.Key))
+				{
+					RewindData->MarkRevertedAfterResim(RigidHandle);
+				}
+			}
+		}
+	}
 }
 
 void FPhysicsReplicationAsync::OnPreSimulate_Internal()
@@ -1132,6 +1162,13 @@ void FPhysicsReplicationAsync::OnPreSimulate_Internal()
 
 	if (FPhysicsReplication::ShouldSkipPhysicsReplication())
 	{
+		Chaos::FPBDRigidsSolver* SkippedSolver = static_cast<Chaos::FPBDRigidsSolver*>(GetSolver());
+		Chaos::FRewindData* SkippedRewindData = SkippedSolver ? SkippedSolver->GetRewindData() : nullptr;
+		if (SkippedRewindData && !SkippedRewindData->IsResim())
+		{
+			// Nothing is reverted while replication is skipped
+			SkippedRewindData->ClearRevertedAfterResim();
+		}
 		return;
 	}
 
@@ -1334,6 +1371,14 @@ void FPhysicsReplicationAsync::OnPostIntegrate_Internal()
 }
 
 void FPhysicsReplicationAsync::OnPostSolve_Internal()
+{
+	if (!FPhysicsReplicationPreResimRevertAsync::IsEnabled())
+	{
+		RevertToPreResimState_Internal();
+	}
+}
+
+void FPhysicsReplicationAsync::RevertToPreResimState_Internal()
 {
 	if (FPhysicsReplication::ShouldSkipPhysicsReplication() || PhysicsReplicationCVars::ResimulationCVars::bKeepResimStateForNonResimReplicatedObjects)
 	{
@@ -1717,6 +1762,15 @@ void FPhysicsReplicationAsync::ApplyTargetStatesAsync(const float DeltaSeconds)
 	}
 	const int32 CurrentSolverFrame = RigidsSolver->GetCurrentFrame();
 
+	// The final resim step reverts the Default and PredictiveInterpolation targets to their pre-resim state. Rebuilt on every
+	// forward step from the targets that stay, after the LOD has chosen their mode, so the marks match the targets of the next resim.
+	Chaos::FRewindData* RewindData = RigidsSolver->GetRewindData();
+	const bool bMarkRevertedAfterResim = RewindData != nullptr && !PhysicsReplicationCVars::ResimulationCVars::bKeepResimStateForNonResimReplicatedObjects;
+	if (RewindData)
+	{
+		RewindData->ClearRevertedAfterResim();
+	}
+
 	/** Helper function to remove replicated target*/
 	auto RemoveTargetHelper = [this](TMap<Chaos::FConstPhysicsObjectHandle, FReplicatedPhysicsTargetAsync>::TIterator Itr, FGeometryParticleHandle* Handle)
 	{
@@ -1824,6 +1878,10 @@ void FPhysicsReplicationAsync::ApplyTargetStatesAsync(const float DeltaSeconds)
 		if (bRemoveItr)
 		{
 			RemoveTargetHelper(Itr, RigidHandle);
+		}
+		else if (bMarkRevertedAfterResim && (Target.RepMode == EPhysicsReplicationMode::Default || Target.RepMode == EPhysicsReplicationMode::PredictiveInterpolation))
+		{
+			RewindData->MarkRevertedAfterResim(RigidHandle);
 		}
 	}
 

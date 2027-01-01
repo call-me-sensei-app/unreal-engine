@@ -8,6 +8,7 @@ ShaderCodeLibrary.cpp: Bound shader state cache implementation.
 #include "ShaderCodeLibrary.h"
 
 #include "Algo/Replace.h"
+#include "Async/EventCount.h"
 #include "Async/ParallelFor.h"
 #include "Containers/HashTable.h"
 #include "Containers/Set.h"
@@ -26,6 +27,7 @@ ShaderCodeLibrary.cpp: Bound shader state cache implementation.
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/MonotonicTime.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopeLock.h"
 #include "Misc/ScopeRWLock.h"
@@ -33,6 +35,7 @@ ShaderCodeLibrary.cpp: Bound shader state cache implementation.
 #include "Misc/StringBuilder.h"
 #include "PipelineFileCache.h"
 #include "ProfilingDebugging/AssetMetadataTrace.h"
+#include "ProfilingDebugging/CsvProfiler.h"
 #include "ProfilingDebugging/LoadTimeTracker.h"
 #include "ProfilingDebugging/DiagnosticTable.h"
 #include "RenderingThread.h"
@@ -74,6 +77,13 @@ ShaderCodeLibrary.cpp: Bound shader state cache implementation.
 #define UE_SHADERLIB_SUPPORT_CHUNK_DISCOVERY	(1)
 
 DEFINE_LOG_CATEGORY(LogShaderLibrary);
+
+static bool GShaderWorkGateEnabled = true;
+static FAutoConsoleVariableRef CVarShaderWorkGate(
+	TEXT("r.ShaderLibrary.ShaderWorkGate"),
+	GShaderWorkGateEnabled,
+	TEXT("When off, shader library closes move shader map resources without waiting for admitted shader work (async jobs that read the library binding)."),
+	ECVF_Default);
 
 using namespace UE::ShaderLibrary::Private;
 
@@ -272,6 +282,157 @@ FSharedShaderMapResourceExplicitRelease OnSharedShaderMapResourceExplicitRelease
 namespace UE::ShaderLibrary
 {
 	RENDERCORE_API TUniqueFunction<void(TFunctionRef<void()>)> GUnloadShaderLibraryWithRenderStateRecreate;
+
+	namespace Private
+	{
+		// Bit 31 Moving, bit 30 RefuseOptional (set from BeginShaderWorkMove to EndShaderWorkMove), low bits the admitted scopes plus unfinished legacy preload tasks (refused attempts add, then undo).
+		// Every RMW is seq_cst: a release publishes the scope's binding reads to ~FShaderLibraryInstance, an admit acquires its writes.
+		static std::atomic<uint32> GShaderWorkGate = 0;
+		constexpr uint32 ShaderWorkGateMoving = 1u << 31;
+		constexpr uint32 ShaderWorkGateRefuseOptional = 1u << 30;
+		constexpr uint32 ShaderWorkGateFlagMask = ShaderWorkGateMoving | ShaderWorkGateRefuseOptional;
+		constexpr uint32 ShaderWorkGateCountMask = ShaderWorkGateRefuseOptional - 1;
+
+		// Take the event token before reading GShaderWorkGate; otherwise the last Notify can fall between the read and PrepareWait and the wait never wakes.
+		static UE::FEventCount GShaderWorkDrainedEvent;
+		static UE::FEventCount GShaderWorkMoveEndedEvent;
+		static thread_local uint32 GShaderWorkAdmissionDepth = 0;
+
+		static void ReleaseShaderWorkAdmission()
+		{
+			const uint32 Previous = GShaderWorkGate.fetch_sub(1, std::memory_order_seq_cst);
+			checkSlow(Previous & ShaderWorkGateCountMask);
+			// The last scope or preload task to leave while RefuseOptional is set (count 1 -> 0) wakes the game thread parked in
+			// WaitShaderWorkDrained. Moving is ignored: that function has returned once Moving is set, so such a wake finds no waiter.
+			if ((Previous & (ShaderWorkGateRefuseOptional | ShaderWorkGateCountMask)) == (ShaderWorkGateRefuseOptional | 1))
+			{
+				GShaderWorkDrainedEvent.Notify();
+			}
+		}
+
+		// Don't test the scope depth or r.ShaderLibrary.ShaderWorkGate: PreloadPackageShaderMap starts preloads without a scope, and a
+		// task started while the CVar is 0 must still be counted if it is turned on before WaitShaderWorkDrained.
+		void AddShaderWorkPreloadTask()
+		{
+			GShaderWorkGate.fetch_add(1, std::memory_order_seq_cst);
+		}
+
+		void ReleaseShaderWorkPreloadTask()
+		{
+			ReleaseShaderWorkAdmission();
+		}
+
+		void BeginShaderWorkMove()
+		{
+			check(IsInGameThread());
+			const uint32 Previous = GShaderWorkGate.fetch_or(ShaderWorkGateRefuseOptional, std::memory_order_seq_cst);
+			check(!(Previous & ShaderWorkGateFlagMask));
+		}
+
+		void WaitShaderWorkDrained()
+		{
+			check(IsInGameThread());
+			check(GShaderWorkAdmissionDepth == 0);
+			// A wait this long usually means an admitted job or a preload task waits on the game thread, which deadlocks: FEventCount::WaitUntil doesn't pump.
+			FMonotonicTimePoint WarnTime = FMonotonicTimePoint::Now() + FMonotonicTimeSpan::FromSeconds(5.0);
+			for (;;)
+			{
+				const UE::FEventCountToken Token = GShaderWorkDrainedEvent.PrepareWait();
+				uint32 Current = GShaderWorkGate.load(std::memory_order_seq_cst);
+				check((Current & ShaderWorkGateFlagMask) == ShaderWorkGateRefuseOptional);
+				if (!(Current & ShaderWorkGateCountMask))
+				{
+					// Success means Moving is set with the count at 0: no scope is admitted and new ones are refused, so shader library teardown may move.
+					// Failure means a scope was admitted (or briefly refused) since the load; continue, don't park, as the count may be 0 again.
+					if (GShaderWorkGate.compare_exchange_strong(Current, Current | ShaderWorkGateMoving, std::memory_order_seq_cst))
+					{
+						return;
+					}
+					continue;
+				}
+				if (!WarnTime.IsInfinity() && FMonotonicTimePoint::Now() >= WarnTime)
+				{
+					UE_LOGF(LogShaderLibrary, Warning, "Shader library close has waited 5 s for %u admitted shader job(s) and preload task(s) to finish.", Current & ShaderWorkGateCountMask);
+					WarnTime = FMonotonicTimePoint::Infinity();
+				}
+#if CSV_PROFILER_STATS
+				const FMonotonicTimePoint ParkTime = FMonotonicTimePoint::Now();
+#endif
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(WaitShaderWorkDrained);
+					GShaderWorkDrainedEvent.WaitUntil(Token, WarnTime);
+				}
+#if CSV_PROFILER_STATS
+				CSV_CUSTOM_STAT(Shaders, ShaderLibraryCloseDrainWaitTime, static_cast<float>((FMonotonicTimePoint::Now() - ParkTime).ToMilliseconds()), ECsvCustomStatOp::Accumulate);
+#endif
+			}
+		}
+
+		void EndShaderWorkMove()
+		{
+			check(IsInGameThread());
+			const uint32 Previous = GShaderWorkGate.fetch_and(~ShaderWorkGateFlagMask, std::memory_order_seq_cst);
+			check((Previous & ShaderWorkGateFlagMask) == ShaderWorkGateFlagMask);
+			GShaderWorkMoveEndedEvent.Notify();
+		}
+
+		// Don't gate shader library teardown while this thread holds a scope: WaitShaderWorkDrained would wait for itself.
+		bool ShouldGateShaderWorkClose()
+		{
+			return GShaderWorkGateEnabled && GShaderWorkAdmissionDepth == 0;
+		}
+
+		bool IsShaderWorkMoving()
+		{
+			return (GShaderWorkGate.load(std::memory_order_relaxed) & ShaderWorkGateMoving) != 0;
+		}
+	}
+
+	FShaderWorkAdmissionScope::FShaderWorkAdmissionScope(EShaderWorkAdmission Mode)
+	{
+		using namespace Private;
+		if (GShaderWorkAdmissionDepth != 0)
+		{
+			++GShaderWorkAdmissionDepth;
+			bAdmitted = true;
+			return;
+		}
+
+		const uint32 RefusedMask = Mode == EShaderWorkAdmission::Optional ? ShaderWorkGateRefuseOptional : ShaderWorkGateMoving;
+		for (;;)
+		{
+			const uint32 Previous = GShaderWorkGate.fetch_add(1, std::memory_order_seq_cst);
+			if (!(Previous & RefusedMask))
+			{
+				GShaderWorkAdmissionDepth = 1;
+				bAdmitted = true;
+				return;
+			}
+			ReleaseShaderWorkAdmission();
+			if (Mode == EShaderWorkAdmission::Optional)
+			{
+				return;
+			}
+			// Only the game thread clears Moving, so it must never park here. Keep game-thread waits in ~FShaderLibraryInstance
+			// before EndShaderWorkMove from running game-thread tasks, which could reach this point.
+			checkf(!IsInGameThread(), TEXT("Required shader work on the game thread while it moves shader map resources would deadlock"));
+			// Don't call PrepareWait before fetch_add: it writes a shared word, which an admitted scope must not pay for.
+			const UE::FEventCountToken Token = GShaderWorkMoveEndedEvent.PrepareWait();
+			if (GShaderWorkGate.load(std::memory_order_seq_cst) & ShaderWorkGateMoving)
+			{
+				GShaderWorkMoveEndedEvent.Wait(Token);
+			}
+		}
+	}
+
+	FShaderWorkAdmissionScope::~FShaderWorkAdmissionScope()
+	{
+		using namespace Private;
+		if (bAdmitted && --GShaderWorkAdmissionDepth == 0)
+		{
+			ReleaseShaderWorkAdmission();
+		}
+	}
 }
 
 FORCEINLINE FName ParseFNameCached(const FStringView& Src, TMap<uint32,FName>& NameCache)

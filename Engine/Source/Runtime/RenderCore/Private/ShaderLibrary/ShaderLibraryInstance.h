@@ -16,6 +16,20 @@
 #include "Shader.h"
 #include "ShaderLibrary/ShaderMapResourceSharedCode.h"
 
+namespace UE::ShaderLibrary::Private
+{
+	/** Close side of GShaderWorkGate, called by ~FShaderLibraryInstance. Game thread only, never nested, in this order.
+	 *  BeginShaderWorkMove refuses Optional work; WaitShaderWorkDrained waits for admitted work to finish, then sets Moving; EndShaderWorkMove clears both. */
+	void BeginShaderWorkMove();
+	void WaitShaderWorkDrained();
+	void EndShaderWorkMove();
+	bool ShouldGateShaderWorkClose();
+	bool IsShaderWorkMoving();
+
+	/** Counts a legacy archive preload task in GShaderWorkGate, so WaitShaderWorkDrained waits for it. Release exactly once, after the task's last archive access. */
+	void AddShaderWorkPreloadTask();
+	void ReleaseShaderWorkPreloadTask();
+}
 
 class FShaderLibraryInstance
 {

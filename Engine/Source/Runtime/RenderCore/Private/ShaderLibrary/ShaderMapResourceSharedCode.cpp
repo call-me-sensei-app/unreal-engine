@@ -49,7 +49,8 @@ FShaderMapResource_SharedCode::~FShaderMapResource_SharedCode()
 
 FShaderHash FShaderMapResource_SharedCode::GetShaderHash(int32 ShaderIndex)
 {
-	return LibraryInstance->Library->GetShaderHash(ShaderMapIndex, ShaderIndex);
+	// Null after DetachFromShaderLibrary, while Required PSO precache tasks woken by EndShaderWorkMove may still read this resource.
+	return LibraryInstance ? LibraryInstance->Library->GetShaderHash(ShaderMapIndex, ShaderIndex) : FShaderHash();
 }
 
 FRHIShader* FShaderMapResource_SharedCode::CreateRHIShaderOrCrash(int32 ShaderIndex, bool bRequired)
@@ -110,6 +111,7 @@ void FShaderMapResource_SharedCode::AssignToNewShaderLibrary(FShaderLibraryInsta
 
 	// Release references to old RHI shaders in resource
 	ReleaseRHIShadersFromLibrary();
+	FShaderMapResource::ReleaseRHI();
 
 	// Remove shadermap entry from old library
 	OldLibraryInstance->TryRemoveResource(this, /*bForceRemoval:*/ true);
@@ -167,7 +169,7 @@ void FShaderMapResource_SharedCode::ReleasePreloadedShaderCode(int32 ShaderIndex
 
 int32 FShaderMapResource_SharedCode::GetLibraryShaderIndex(int32 ShaderIndex) const
 {
-	return LibraryInstance->Library->GetShaderIndex(ShaderMapIndex, ShaderIndex);
+	return LibraryInstance ? LibraryInstance->Library->GetShaderIndex(ShaderMapIndex, ShaderIndex) : INDEX_NONE;
 }
 
 void FShaderMapResource_SharedCode::PreloadShader(int32 ShaderIndex, FGraphEventArray& OutCompletionEvents)
@@ -178,12 +180,27 @@ void FShaderMapResource_SharedCode::PreloadShader(int32 ShaderIndex, FGraphEvent
 		return;
 	}
 
+	// Skip the preload while GShaderWorkGate has RefuseOptional set (until EndShaderWorkMove), as shader library teardown may move this resource's binding; the shader is loaded on use instead.
+	// Test LibraryInstance only once admitted: DetachFromShaderLibrary may clear it between an earlier test and an admission after EndShaderWorkMove.
+	const UE::ShaderLibrary::FShaderWorkAdmissionScope AdmissionScope(UE::ShaderLibrary::EShaderWorkAdmission::Optional);
+	if (!AdmissionScope.IsAdmitted() || LibraryInstance == nullptr)
+	{
+		return;
+	}
+
 	const int32 LibraryShaderIndex = LibraryInstance->Library->GetShaderIndex(ShaderMapIndex, ShaderIndex);
 	LibraryInstance->PreloadShader(LibraryShaderIndex, OutCompletionEvents);
 }
 
 void FShaderMapResource_SharedCode::PreloadShaderMap(FGraphEventArray& OutCompletionEvents)
 {
+	// One admission for the whole map; any nested scopes then nest without an atomic.
+	const UE::ShaderLibrary::FShaderWorkAdmissionScope AdmissionScope(UE::ShaderLibrary::EShaderWorkAdmission::Optional);
+	if (!AdmissionScope.IsAdmitted() || LibraryInstance == nullptr)
+	{
+		return;
+	}
+
 	TArray<int32> ShaderIndices;
 	LibraryInstance->Library->GetAllShaderIndices(ShaderMapIndex, ShaderIndices);
 
@@ -235,13 +252,12 @@ void FShaderMapResource_SharedCode::ReleaseRHIShadersFromLibrary()
 	}
 
 	bEntireShaderMapPreloaded = false;
-
-	FShaderMapResource::ReleaseRHI();
 }
 
 void FShaderMapResource_SharedCode::ReleaseRHI()
 {
 	ReleaseRHIShadersFromLibrary();
+	FShaderMapResource::ReleaseRHI();
 
 	if (GetNumRefs() > 0)
 	{
@@ -258,7 +274,18 @@ void FShaderMapResource_SharedCode::ReleaseRHI()
 		OnSharedShaderMapResourceExplicitRelease.ExecuteIfBound(this);
 	}
 
-	// on assumption that we aren't going to get resurrected
+	// Skipped when DetachFromShaderLibrary already cleared it: woken Required shader work may be reading LibraryInstance.
+	if (LibraryInstance)
+	{
+		// on assumption that we aren't going to get resurrected
+		LibraryInstance = nullptr;
+	}
+}
+
+void FShaderMapResource_SharedCode::DetachFromShaderLibrary()
+{
+	check(IsInGameThread());
+	ReleaseRHIShadersFromLibrary();
 	LibraryInstance = nullptr;
 }
 
@@ -275,7 +302,7 @@ bool FShaderMapResource_SharedCode::TryRelease()
 
 FString FShaderMapResource_SharedCode::GetFriendlyName() const
 {
-	return LibraryInstance->Library->GetName();
+	return LibraryInstance ? LibraryInstance->Library->GetName() : FString();
 }
 
 int32 FShaderMapResource_SharedCode::GetGroupIndexForShader(int32 ShaderIndex) const
@@ -287,6 +314,6 @@ int32 FShaderMapResource_SharedCode::GetGroupIndexForShader(int32 ShaderIndex) c
 
 int32 FShaderMapResource_SharedCode::GetLibraryId() const
 {
-	return LibraryInstance->Library->GetLibraryId();
+	return LibraryInstance ? LibraryInstance->Library->GetLibraryId() : INDEX_NONE;
 }
 

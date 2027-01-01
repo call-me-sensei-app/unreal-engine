@@ -45,6 +45,10 @@ public:
 	// Assigns this resource to the new shader library with its new shadermap index. See FShaderLibrariesCollection::MoveShaderMapResourceOwnership().
 	void AssignToNewShaderLibrary(FShaderLibraryInstance* NewLibraryInstance, int32 NewShaderMapIndex);
 
+	/** Drops library and preload references and clears the library binding while Moving is set, so a later render-thread ReleaseRHI doesn't race woken Required shader work.
+	 *  Doesn't clear the RHI shader slots: that ReleaseRHI does. */
+	void DetachFromShaderLibrary();
+
 	class FShaderLibraryInstance* LibraryInstance;
 	int32 ShaderMapIndex;
 	bool bEntireShaderMapPreloaded;

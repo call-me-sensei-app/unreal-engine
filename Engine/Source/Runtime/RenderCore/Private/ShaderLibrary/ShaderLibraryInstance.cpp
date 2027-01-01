@@ -96,6 +96,14 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 	checkf(IsInGameThread(), TEXT("Shader library closure is expected to happen only on the game thread, at the \'top\' of the pipeline"));
 	FlushRenderingCommands();
 
+	// Read once so BeginShaderWorkMove, DetachFromShaderLibrary and EndShaderWorkMove agree if r.ShaderLibrary.ShaderWorkGate changes in between.
+	const bool bShaderWorkGate = UE::ShaderLibrary::Private::ShouldGateShaderWorkClose();
+	if (bShaderWorkGate)
+	{
+		UE::ShaderLibrary::Private::BeginShaderWorkMove();
+		UE::ShaderLibrary::Private::WaitShaderWorkDrained();
+	}
+
 	// release RHI resources on all of the resources (note: this has nothing to do with their own lifetime and refcount)
 	for (FShaderMapResource_SharedCode* Resource : Resources)
 	{
@@ -113,7 +121,14 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 					// If no new shader library was found, something is still holding on to this resource which it shouldn't.
 					// If the reference was leaked, we'll only see the warning above. Otherwise, we'll see another warning or failure later on.
 					// Either way, this resource must be released or it could attempt to create shaders from a library that's being destroyed.
+					if (bShaderWorkGate)
+					{
+						// Detach on the game thread while Moving is set, before BeginReleaseResource queues ReleaseRHI on the render thread,
+						// so neither ReleaseRHI nor woken Required shader work races clearing LibraryInstance during the second FlushRenderingCommands.
+						Resource->DetachFromShaderLibrary();
+					}
 					BeginReleaseResource(Resource);
+					TryRemoveResource(Resource, true);
 				}
 			}
 			else
@@ -121,6 +136,12 @@ FShaderLibraryInstance::~FShaderLibraryInstance()
 				BeginReleaseResource(Resource);
 			}
 		}
+	}
+
+	// Before any wait on other threads: the second FlushRenderingCommands runs render commands that may park in a Required FShaderWorkAdmissionScope while Moving is set.
+	if (bShaderWorkGate)
+	{
+		UE::ShaderLibrary::Private::EndShaderWorkMove();
 	}
 
 	// if rendering thread is active, the actual teardown may happen later, so flush the rendering commands here.

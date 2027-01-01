@@ -21,6 +21,7 @@
 #include "RHIResources.h"	// Access to FRHIRayTracingShader::RayTracingPayloadType requires this
 #include "ShaderCompilerCore.h"
 #include "ShaderCompilerJobTypes.h"
+#include "ShaderCodeLibrary.h"
 #include "ShaderCore.h"
 #include "ShaderSerialization.h"
 #include "UObject/RenderingObjectVersion.h"
@@ -750,6 +751,15 @@ void FShaderMapResource::BeginCreateAllShaders()
 
 FRHIShader* FShaderMapResource::CreateShaderOrCrash(int32 ShaderIndex, bool bRequired)
 {
+	// Keeps shader library teardown from moving this resource's library binding while the shader is created and stored.
+	// Optional for bRequired false: a refusal returns null, as a preload still in flight does in FIoStoreShaderCodeArchive::VisitCreateShaderDesc.
+	const UE::ShaderLibrary::FShaderWorkAdmissionScope AdmissionScope(bRequired ? UE::ShaderLibrary::EShaderWorkAdmission::Required : UE::ShaderLibrary::EShaderWorkAdmission::Optional);
+	if (!AdmissionScope.IsAdmitted())
+	{
+		check(!bRequired);
+		return nullptr;
+	}
+
 	FRHIShader* Shader = nullptr;
 	// create before taking the lock. This may cause multiple creations, but it's better
 	// than a potential oversubscription deadlock, since CreateShader can spawn async tasks

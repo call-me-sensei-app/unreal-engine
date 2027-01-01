@@ -668,7 +668,13 @@ static std::atomic<bool> GEmbedViewAttached{false};
     dispatch_sync(dispatch_get_main_queue(),^
     {
         [UIApplication sharedApplication].idleTimerDisabled = NO;
+        // Main-thread callbacks gated on these must not touch the engine once it's torn down below
+        self.bEngineInit = false;
+        self.bPlatformInit = false;
     });
+#else
+    self.bEngineInit = false;
+    self.bPlatformInit = false;
 #endif
 
 	[AutoreleasePool release];
@@ -2428,7 +2434,8 @@ extern double GCStartTime;
 
 - (void)application:(UIApplication *)application didRegisterForRemoteNotificationsWithDeviceToken:(NSData *)deviceToken
 {
-	if (FApp::IsUnattended())
+	// UIKit can call this at any point in the engine's lifetime.
+	if (FApp::IsUnattended() || !FTaskGraphInterface::IsRunning() || IsEngineExitRequested())
 	{
 		return;
 	}
@@ -2454,6 +2461,11 @@ extern double GCStartTime;
 
 -(void)application:(UIApplication *)application didFailToRegisterForRemoteNotificationsWithError:(NSError *)error
 {
+	if (!FTaskGraphInterface::IsRunning() || IsEngineExitRequested())
+	{
+		return;
+	}
+
 	FString errorDescription([error description]);
 	
 	UE_LOGF(LogTemp, Warning, "FAILED to register for remote notificaiton: %ls", *errorDescription);

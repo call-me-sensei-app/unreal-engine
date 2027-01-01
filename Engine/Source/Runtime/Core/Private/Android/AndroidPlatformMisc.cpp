@@ -746,6 +746,11 @@ uint32 FAndroidMisc::GetLastError()
 	return (uint32)errno;
 }
 
+void FAndroidMisc::SetLastError(uint32 ErrorCode)
+{
+	errno = (int)ErrorCode;
+}
+
 EAppReturnType::Type FAndroidMisc::MessageBoxExt( EAppMsgType::Type MsgType, const TCHAR* Text, const TCHAR* Caption )
 {
 #if USE_ANDROID_JNI

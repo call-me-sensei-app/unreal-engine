@@ -2268,6 +2268,16 @@ public:
 		return OpenReadInternal(Filename, bForceAllowLocal, bAllowWrite);
 	}
 
+	virtual FFileOpenResult OpenRead(const TCHAR* Filename, EOpenReadFlags Flags) override
+	{
+		IFileHandle* Handle = OpenRead(Filename, EnumHasAnyFlags(Flags, EOpenReadFlags::AllowWrite));
+		if (Handle == nullptr)
+		{
+			return MakeError(TEXT("Failed to open file for reading"));
+		}
+		return MakeValue(Handle);
+	}
+
 	IFileHandle* OpenReadInternal(const TCHAR* Filename, bool bForceAllowLocal, bool bAllowWrite)
 	{
 #if LOG_ANDROID_FILE

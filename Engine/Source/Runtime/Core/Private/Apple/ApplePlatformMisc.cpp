@@ -110,6 +110,11 @@ uint32 FApplePlatformMisc::GetLastError()
 	return (uint32)errno;
 }
 
+void FApplePlatformMisc::SetLastError(uint32 ErrorCode)
+{
+	errno = (int)ErrorCode;
+}
+
 FString FApplePlatformMisc::GetDefaultLocale()
 {
 	CFLocaleRef Locale = CFLocaleCopyCurrent();

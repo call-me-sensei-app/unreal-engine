@@ -402,7 +402,15 @@ namespace UnrealBuildTool
 				Text.AppendLine("\t<key>ITSEncryptionExportComplianceCode</key>");
 				Text.AppendLine(String.Format("\t<string>{0}</string>", ITSEncryptionExportComplianceCode));
 			}
-			
+
+			// declare OS Game Mode support
+			Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bGCSupportsGameMode", out bool bGCSupportsGameMode);
+			Text.AppendLine("\t<key>GCSupportsGameMode</key>");
+			Text.AppendLine(String.Format("\t<{0}/>", bGCSupportsGameMode ? "true" : "false"));
+			Ini.GetBool("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bLSSupportsGameMode", out bool bLSSupportsGameMode);
+			Text.AppendLine("\t<key>LSSupportsGameMode</key>");
+			Text.AppendLine(String.Format("\t<{0}/>", bLSSupportsGameMode ? "true" : "false"));
+
 			// add location services descriptions if used
 			if (!String.IsNullOrWhiteSpace(LocationAlwaysUsageDescription))
 			{

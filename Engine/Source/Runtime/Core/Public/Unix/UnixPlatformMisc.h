@@ -44,6 +44,7 @@ struct FUnixPlatformMisc : public FGenericPlatformMisc
 	static CORE_API void RequestExitWithStatus(bool Force, uint8 ReturnCode, const TCHAR* CallSite = nullptr);
 	static CORE_API const TCHAR* GetSystemErrorMessage(TCHAR* OutBuffer, int32 BufferCount, int32 Error);
 	static CORE_API uint32 GetLastError();
+	static CORE_API void SetLastError(uint32 ErrorCode);
 
 	static CORE_API void NormalizePath(FString& InPath);
 	static CORE_API void NormalizePath(FStringBuilderBase& InPath);

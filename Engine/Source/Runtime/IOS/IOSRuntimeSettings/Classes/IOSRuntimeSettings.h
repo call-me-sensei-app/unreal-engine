@@ -282,6 +282,14 @@ public:
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "ITSAppUsesNonExemptEncryption plist value"))
 	bool bUsesNonExemptEncryption;
 
+	// Declares that the app supports Apple's Game Mode feature via the GCSupportsGameMode Info.plist value (Deprecated with iOS18.6)
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "Enable GameMode (pre iOS 18.6)"))
+	bool bGCSupportsGameMode = true;
+
+	// Declares that the app supports Apple's Game Mode via the LSSupportsGameMode Info.plist value (Required for iOS18.6+)
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "Enable GameMode (iOS 18.6+)"))
+	bool bLSSupportsGameMode = true;
+
 	// If bUsesNonExemptEncryption, set the ITSEncryptionExportComplianceCode
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (EditCondition = "bUsesNonExemptEncryption", DisplayName = "Set ITSEncryptionExportComplianceCode"))
 	FString ITSEncryptionExportComplianceCode;

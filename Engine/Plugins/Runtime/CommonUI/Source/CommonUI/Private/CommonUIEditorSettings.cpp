@@ -22,6 +22,9 @@ void UCommonUIEditorSettings::PostEditChangeProperty(struct FPropertyChangedEven
 {
 	bDefaultDataLoaded = false;
 	LoadData();
+
+	// Super broadcasts OnObjectPropertyChanged, so call it after reloading for listeners to see the new data
+	Super::PostEditChangeProperty(PropertyChangedEvent);
 }
 
 void UCommonUIEditorSettings::LoadEditorData()

@@ -4,6 +4,8 @@
 #include "CoreMinimal.h"
 #include "Tests/TestHarnessAdapter.h"
 #include "Misc/ByteSwap.h"
+#include "Serialization/LargeMemoryData.h"
+#include "Serialization/LargeMemoryWriter.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/MemoryReader.h"
 
@@ -268,6 +270,79 @@ TEST_CASE_NAMED(FMemoryWriterTest, "System::Core::Serialization::MemoryWriter", 
 			check(FMemory::Memcmp(Bytes.GetData(), &CharCountInBufferSwapped, sizeof(int32)) == 0); // Check the count encoded as the first 4 bytes.
 			check(FMemory::Memcmp(Bytes.GetData() + sizeof(int32), RawStrBytesSwapped, StrByteCount) == 0); // Check the string content.
 		}
+	}
+}
+
+TEST_CASE_NAMED(FLargeMemoryWriterTest, "System::Core::Serialization::LargeMemoryWriter", "[ApplicationContextMask][SmokeFilter]")
+{
+	SECTION("Preallocated bytes are not written data")
+	{
+		FLargeMemoryWriter Writer(1024);
+		CHECK(Writer.TotalSize() == 0);
+
+		uint32 Value = 0x12345678;
+		Writer << Value;
+		CHECK(Writer.TotalSize() == sizeof(Value));
+		CHECK(FMemory::Memcmp(Writer.GetData(), &Value, sizeof(Value)) == 0);
+	}
+
+	SECTION("Preallocation above the minimum buffer size is not written data")
+	{
+		const int64 PreAllocatedBytes = 256 * 1024;
+		FLargeMemoryWriter Writer(PreAllocatedBytes);
+		CHECK(Writer.TotalSize() == 0);
+		CHECK(Writer.GetView().GetSize() == 0);
+
+		uint32 Value = 0x12345678;
+		const int64 ValueBytes = sizeof(Value);
+		Writer << Value;
+		CHECK(Writer.TotalSize() == ValueBytes);
+		CHECK(Writer.GetView().GetSize() == sizeof(Value));
+		CHECK(FMemory::Memcmp(Writer.GetData(), &Value, sizeof(Value)) == 0);
+	}
+
+	SECTION("Writing past the preallocated bytes keeps the written data")
+	{
+		const int64 PreAllocatedBytes = 128 * 1024;
+		const int32 SourceBytes = 512 * 1024;
+		const int32 ChunkBytes = 48 * 1024;
+
+		TArray<uint8> Source;
+		Source.SetNumUninitialized(SourceBytes);
+		for (int32 SourceIndex = 0; SourceIndex < SourceBytes; ++SourceIndex)
+		{
+			Source[SourceIndex] = static_cast<uint8>(SourceIndex % 251);
+		}
+
+		FLargeMemoryWriter Writer(PreAllocatedBytes);
+		for (int32 SourceOffset = 0; SourceOffset < SourceBytes; SourceOffset += ChunkBytes)
+		{
+			Writer.Serialize(Source.GetData() + SourceOffset, FMath::Min(ChunkBytes, SourceBytes - SourceOffset));
+		}
+
+		CHECK(Writer.TotalSize() == static_cast<int64>(SourceBytes));
+		CHECK(Writer.Tell() == static_cast<int64>(SourceBytes));
+		CHECK(FMemory::Memcmp(Writer.GetData(), Source.GetData(), SourceBytes) == 0);
+	}
+
+	SECTION("Preallocated FLargeMemoryData holds no data until written")
+	{
+		FLargeMemoryData Data(256 * 1024);
+		CHECK(Data.HasData());
+		CHECK(Data.GetSize() == 0);
+
+		uint8 ReadByte = 0;
+		CHECK_FALSE(Data.Read(&ReadByte, 0, sizeof(ReadByte)));
+
+		uint32 Value = 0x12345678;
+		const int64 ValueBytes = sizeof(Value);
+		Data.Append(&Value, ValueBytes);
+		CHECK(Data.GetSize() == ValueBytes);
+
+		uint32 ReadValue = 0;
+		CHECK(Data.Read(&ReadValue, 0, ValueBytes));
+		CHECK(ReadValue == Value);
+		CHECK_FALSE(Data.Read(&ReadByte, ValueBytes, sizeof(ReadByte)));
 	}
 }
 

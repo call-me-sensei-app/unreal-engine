@@ -147,14 +147,20 @@ bool UCommonBoundActionBar::IsSafeToUpdateDisplay() const
 
 void UCommonBoundActionBar::HandleDeferredDisplayUpdate()
 {
+	// The deferred ticker can fire after our world (and game instance) has been torn down while this widget is still alive
+	const UGameInstance* GameInstance = GetGameInstance();
+	if (!GameInstance)
+	{
+		bIsRefreshQueued = false;
+		return;
+	}
+
 	ActionBarUpdateBegin();
 	
 	bIsRefreshQueued = false;
 
 	ResetInternal();
 
-	const UGameInstance* GameInstance = GetGameInstance();
-	check(GameInstance);
 	const ULocalPlayer* OwningLocalPlayer = GetOwningLocalPlayer();
 
 	// Sort the player list so our owner is at the end
@@ -162,7 +168,8 @@ void UCommonBoundActionBar::HandleDeferredDisplayUpdate()
 	SortedPlayers.StableSort(
 		[&OwningLocalPlayer](const ULocalPlayer& PlayerA, const ULocalPlayer& PlayerB)
 		{
-			return &PlayerA != OwningLocalPlayer;
+			// Strict weak ordering: only non-owners sort before the owner
+			return &PlayerA != OwningLocalPlayer && &PlayerB == OwningLocalPlayer;
 		});
 
 	for (const ULocalPlayer* LocalPlayer : SortedPlayers)
@@ -288,24 +295,25 @@ void UCommonBoundActionBar::HandleDeferredDisplayUpdate()
 							bool bIsValidActionA = LegacyDataA || InputActionA;
 							bool bIsValidActionB = LegacyDataB || InputActionB;
 
-							if (ensureMsgf(bIsValidActionA, TEXT("Binding is invalid: %s"), *BindingA->ToDebugString())
-								&& ensureMsgf(bIsValidActionB, TEXT("Binding is invalid: %s"), *BindingB->ToDebugString()))
+							ensureMsgf(bIsValidActionA, TEXT("Binding is invalid: %s"), *BindingA->ToDebugString());
+							ensureMsgf(bIsValidActionB, TEXT("Binding is invalid: %s"), *BindingB->ToDebugString());
+
+							// Every pair compares the same keys (back last, then priority, then handle) to keep a strict weak ordering.
+							// A binding with neither data nor input action (bound by tag only) is not back and has priority 0.
+							bool bAIsBack = IsKeyBackAction(LegacyDataA, InputActionA);
+							bool bBIsBack = IsKeyBackAction(LegacyDataB, InputActionB);
+
+							if (bAIsBack != bBIsBack)
 							{
-								bool bAIsBack = IsKeyBackAction(LegacyDataA, InputActionA);
-								bool bBIsBack = IsKeyBackAction(LegacyDataB, InputActionB);
+								return bBIsBack;
+							}
 
-								if (bAIsBack && !bBIsBack)
-								{
-									return false;
-								}
+							int32 NavBarPriorityA = GetNavBarPriority(LegacyDataA, InputActionA);
+							int32 NavBarPriorityB = GetNavBarPriority(LegacyDataB, InputActionB);
 
-								int32 NavBarPriorityA = GetNavBarPriority(LegacyDataA, InputActionA);
-								int32 NavBarPriorityB = GetNavBarPriority(LegacyDataB, InputActionB);
-
-								if (NavBarPriorityA != NavBarPriorityB)
-								{
-									return NavBarPriorityA < NavBarPriorityB;
-								}
+							if (NavBarPriorityA != NavBarPriorityB)
+							{
+								return NavBarPriorityA < NavBarPriorityB;
 							}
 
 							return GetTypeHash(BindingA->Handle) < GetTypeHash(BindingB->Handle);

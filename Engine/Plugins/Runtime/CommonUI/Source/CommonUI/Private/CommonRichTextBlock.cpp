@@ -87,7 +87,9 @@ public:
 			RunInfo.MetaData.Add(Pair.Key, OriginalText.Mid(Pair.Value.BeginIndex, Pair.Value.EndIndex - Pair.Value.BeginIndex));
 		}
 
-		FTextBlockStyle TextStyle = Owner->GetCurrentDefaultTextStyle();
+		// The owning widget is only weakly referenced; the text layout may be re-created after it has been destroyed
+		const UCommonRichTextBlock* OwnerPtr = Owner.Get();
+		FTextBlockStyle TextStyle = OwnerPtr ? OwnerPtr->GetCurrentDefaultTextStyle() : FTextBlockStyle::GetDefault();
 		for (const auto& TagValuePair : RunInfo.MetaData)
 		{
 			const FString& Tag = TagValuePair.Key;
@@ -131,7 +133,7 @@ public:
 			float Scale = 1.0f;
 			if (CommonUIUtils::ShouldDisplayMobileUISizes())
 			{
-				Scale = Owner->GetMobileTextBlockScale();
+				Scale = OwnerPtr ? OwnerPtr->GetMobileTextBlockScale() : 1.0f;
 			}
 			else if (CommonUIUtils::UISmallTextScaling > 0.0f)
 			{
@@ -354,19 +356,22 @@ protected:
 		
 		FString InlineIconEntryName = RunInfo.Name.ToLower();
 		const FInlineIconEntry* InlineIconEntry = InlineIconsByTag.Find(InlineIconEntryName);
+		// Without the owner (destroyed while the text layout lives on), still create the icon using the class defaults
+		const UCommonRichTextBlock* OwnerPtr = Owner.IsValid() ? Owner.Get() : GetDefault<UCommonRichTextBlock>();
 		if (ensure(InlineIconEntry))
 		{
 			// Real money symbols are within fonts and will never have an icon, so we force text only mode now 
 			// to make sure we don't have an errant icon potentially appear (or a pink error box in non-shipping)
 			// Ideally, this could be more data-driven, but that would be overkill for what is currently a singleton use case
-			ERichTextInlineIconDisplayMode EntryDisplayMode = InlineIconEntryName == TEXT("cash") ? ERichTextInlineIconDisplayMode::TextOnly : Owner->InlineIconDisplayMode;
+			ERichTextInlineIconDisplayMode EntryDisplayMode =
+				InlineIconEntryName == TEXT("cash") ? ERichTextInlineIconDisplayMode::TextOnly : OwnerPtr->InlineIconDisplayMode;
 
 			// Note: Icon may not be tinted same color as text, for now must be addressed in game
 			return SNew(SCommonInlineIcon, *InlineIconEntry, ModifiedTextStyle)
 				.DisplayMode(EntryDisplayMode)
 				.IconScale(IconScale)
-				.bTintIcon(Owner->bTintInlineIcon)
-				.TransformPolicy(Owner->GetTextTransformPolicy());
+				.bTintIcon(OwnerPtr->bTintInlineIcon)
+				.TransformPolicy(OwnerPtr->GetTextTransformPolicy());
 		}
 		return TSharedPtr<SWidget>();
 	}

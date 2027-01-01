@@ -148,7 +148,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AnimationBlueprintLibrary|Additive")
 	static UE_API void GetAdditiveAnimationType(const UAnimSequence* AnimationSequence, TEnumAsByte<enum EAdditiveAnimationType>& AdditiveAnimationType);
 
-	/** Sets the Additive Animation type for the given Animation Sequence */
+	/**
+	 * Sets the Additive Animation type for the given Animation Sequence.
+	 * An additive sequence with the base pose type None uses the reference pose instead. The base pose animation is cleared
+	 * when the sequence is not additive or its base pose type does not use one, so setting the type to No Additive and back
+	 * loses the base pose animation. If the settings change, it marks the package dirty and compresses the sequence again.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "AnimationBlueprintLibrary|Additive")
 	static UE_API void SetAdditiveAnimationType(UAnimSequence* AnimationSequence, const TEnumAsByte<enum EAdditiveAnimationType> AdditiveAnimationType);
 
@@ -156,7 +161,12 @@ public:
 	UFUNCTION(BlueprintPure, Category = "AnimationBlueprintLibrary|Additive")
 	static UE_API void GetAdditiveBasePoseType(const UAnimSequence* AnimationSequence, TEnumAsByte<enum EAdditiveBasePoseType>& AdditiveBasePoseType);
 
-	/** Sets the Additive Base Pose type for the given Animation Sequence */
+	/**
+	 * Sets the Additive Base Pose type for the given Animation Sequence.
+	 * On an additive sequence, the type None becomes the reference pose. The base pose animation is cleared when the sequence
+	 * is not additive or the new base pose type does not use one, so set the Additive Animation type first. If the settings
+	 * change, it marks the package dirty and compresses the sequence again.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "AnimationBlueprintLibrary|Additive")
 	static UE_API void SetAdditiveBasePoseType(UAnimSequence* AnimationSequence, const TEnumAsByte<enum EAdditiveBasePoseType> AdditiveBasePoseType);
 

@@ -181,7 +181,7 @@ void SCommonButton::SetIsInteractionEnabled(bool bInIsInteractionEnabled)
 
 	bIsInteractionEnabled = bInIsInteractionEnabled;
 
-	// If the hover state changed due to an intractability change, trigger external logic accordingly.
+	// If the hover state changed due to an interactability change, trigger external logic accordingly.
 	const bool bIsHoveredNow = bHovered && bInIsInteractionEnabled;
 	if (bWasHovered != bIsHoveredNow)
 	{

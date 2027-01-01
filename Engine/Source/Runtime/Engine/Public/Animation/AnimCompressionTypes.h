@@ -346,6 +346,26 @@ private:
 typedef TSharedPtr<FCompressibleAnimData, ESPMode::ThreadSafe> FCompressibleAnimPtr;
 typedef TSharedRef<FCompressibleAnimData, ESPMode::ThreadSafe> FCompressibleAnimRef;
 
+#if WITH_DEV_AUTOMATION_TESTS
+class UAnimSequence;
+
+namespace UE::Anim::Compression::Private
+{
+	using FFetchDataTestHook = void (*)(const UAnimSequence& AnimSequence);
+
+	/**
+	 * Test-only. Sets a function that FCompressibleAnimData::FetchData calls on the compression worker, after its cancellation
+	 * check and before it reads the additive settings of the sequence, so that a test can hold a worker there.
+	 * - It runs for every sequence whose request reaches that point, on any compression worker, and can run on several workers
+	 *   at the same time. Compare the sequence with the one the test holds.
+	 * - It runs while the worker holds FGCScopeGuard, so it must not wait for the game thread or for a garbage collection.
+	 * - There is one slot: a second call replaces the first function. Pass nullptr to remove it on every exit path of the test.
+	 *   Removing it does not wait for a worker that is already in the function.
+	 */
+	ENGINE_API void SetFetchDataHookForTesting(FFetchDataTestHook TestHook);
+}
+#endif
+
 #endif // WITH_EDITOR
 
 // Wrapper Code

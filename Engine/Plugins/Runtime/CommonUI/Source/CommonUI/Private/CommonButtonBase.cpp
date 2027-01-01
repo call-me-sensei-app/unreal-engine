@@ -289,7 +289,7 @@ TSharedRef<SWidget> UCommonButtonInternalBase::RebuildWidget()
 		.OnSlateButtonDragEnter(BIND_UOBJECT_DELEGATE(FOnDragEnter, SlateHandleDragEnterOverride))
 		.OnSlateButtonDragLeave(BIND_UOBJECT_DELEGATE(FOnDragLeave, SlateHandleDragLeaveOverride))
 		.OnSlateButtonDragOver(BIND_UOBJECT_DELEGATE(FOnDragOver, SlateHandleDragOverOverride))
-		.OnSlateButtonDrop(BIND_UOBJECT_DELEGATE(FOnDrop, SlateHandleDrop))
+		.OnSlateButtonDrop(BIND_UOBJECT_DELEGATE(FOnDrop, SlateHandleDropOverride))
 		.ButtonStyle(&GetStyle())
 		.ClickMethod(GetClickMethod())
 		.TouchMethod(GetTouchMethod())
@@ -969,7 +969,7 @@ bool UCommonButtonBase::NativeOnHoldProgressRollback(float DeltaTime)
 	if (HoldTime > UE_SMALL_NUMBER && HoldRollbackTime > UE_SMALL_NUMBER)
 	{
 		const float HoldRollbackMultiplier = HoldTime / HoldRollbackTime;
-		CurrentHoldTime = FMath::Clamp(CurrentHoldTime - (DeltaTime * HoldRollbackMultiplier), 0.f, HoldRollbackTime);
+		CurrentHoldTime = FMath::Clamp(CurrentHoldTime - (DeltaTime * HoldRollbackMultiplier), 0.f, HoldTime);
 		CurrentHoldProgress = FMath::Clamp(CurrentHoldTime / HoldTime, 0.f, 1.f);
 		NativeOnActionProgress(CurrentHoldProgress);
 		if (CurrentHoldProgress <= 0.f)

@@ -16,6 +16,7 @@
 #include "RigEditor/IKRigStructViewer.h"
 #include "Framework/Commands/GenericCommands.h"
 #include "Widgets/Input/SSearchBox.h"
+#include "Widgets/Input/SEditableTextBox.h"
 #include "Widgets/Text/SInlineEditableTextBlock.h"
 
 #define LOCTEXT_NAMESPACE "SIKRetargetOverrideManager"
@@ -24,6 +25,113 @@ static const FName OverrideSetActiveColumn(TEXT("OverrideSetActive"));
 static const FName OverrideSetNameColumn(TEXT("OverrideSetName"));
 static const FName OverrideSetOpsColumn(TEXT("NumOps"));
 static const FName OverrideSetOverridesColumn(TEXT("NumOverrides"));
+
+namespace IKRetargetOverrideManagerPrivate
+{
+	// True if RenameRetargetOverrideSet would strip this character (SlugStringForValidName removes INVALID_OBJECTNAME_CHARACTERS)
+	bool IsInvalidNameCharacter(const TCHAR InCharacter)
+	{
+		return InCharacter != TEXT('\0') && FCString::Strchr(INVALID_OBJECTNAME_CHARACTERS, InCharacter) != nullptr;
+	}
+
+	// The characters in InName that RenameRetargetOverrideSet would strip, each listed once
+	TArray<TCHAR> FindInvalidNameCharacters(const FString& InName)
+	{
+		TArray<TCHAR> InvalidCharacters;
+		for (const TCHAR Character : InName)
+		{
+			if (IsInvalidNameCharacter(Character))
+			{
+				InvalidCharacters.AddUnique(Character);
+			}
+		}
+		return InvalidCharacters;
+	}
+
+	// True if RenameRetargetOverrideSet would trim whitespace from the start or end of the name
+	bool HasWhitespaceAtEnds(const FString& InName)
+	{
+		return !InName.IsEmpty() && (FChar::IsWhitespace(InName[0]) || FChar::IsWhitespace(InName[InName.Len() - 1]));
+	}
+
+	// True if RenameRetargetOverrideSet would change the name before using it
+	bool WouldRenameChangeName(const FString& InName)
+	{
+		return !FindInvalidNameCharacters(InName).IsEmpty() || HasWhitespaceAtEnds(InName);
+	}
+
+	FText MakeInvalidNameCharactersError(const TArray<TCHAR>& InInvalidCharacters)
+	{
+		FString ListedCharacters;
+		bool bHasWhitespace = false;
+		for (const TCHAR Character : InInvalidCharacters)
+		{
+			if (FChar::IsWhitespace(Character))
+			{
+				bHasWhitespace = true;
+				continue;
+			}
+			if (!ListedCharacters.IsEmpty())
+			{
+				ListedCharacters.AppendChar(TEXT(' '));
+			}
+			ListedCharacters.AppendChar(Character);
+		}
+
+		if (!bHasWhitespace)
+		{
+			return FText::Format(LOCTEXT("OverrideSetNameInvalidCharacters", "Override set names can't contain these characters: {0}"), FText::FromString(ListedCharacters));
+		}
+		if (ListedCharacters.IsEmpty())
+		{
+			return LOCTEXT("OverrideSetNameWhitespace", "Override set names can't contain spaces or tabs.");
+		}
+		return FText::Format(LOCTEXT("OverrideSetNameWhitespaceAndInvalidCharacters", "Override set names can't contain spaces, tabs or these characters: {0}"), FText::FromString(ListedCharacters));
+	}
+
+	// Inline name editor that puts the real name back when Enter is pressed on a name RenameRetargetOverrideSet would
+	// change. Other refused names keep the box open with the error, like the base SInlineEditableTextBlock.
+	class SOverrideSetNameTextBlock : public SInlineEditableTextBlock
+	{
+	public:
+		void Construct(const FArguments& InArgs)
+		{
+			SInlineEditableTextBlock::Construct(InArgs);
+
+			// The text box's GetText() returns the bound name, not what's being typed, so keep the typed text from the
+			// verify callback, which the base class calls with it on every change
+			PanelOnVerifyTextChanged = InArgs._OnVerifyTextChanged;
+			SetOnVerifyTextChanged(FOnVerifyTextChanged::CreateSP(this, &SOverrideSetNameTextBlock::HandleVerifyTextChanged));
+
+			if (TextBox.IsValid())
+			{
+				TextBox->SetOnKeyDownHandler(FOnKeyDown::CreateSP(this, &SOverrideSetNameTextBlock::HandleTextBoxKeyDown));
+			}
+		}
+
+	private:
+		bool HandleVerifyTextChanged(const FText& InText, FText& OutErrorMessage)
+		{
+			TypedText = InText.ToString();
+			return !PanelOnVerifyTextChanged.IsBound() || PanelOnVerifyTextChanged.Execute(InText, OutErrorMessage);
+		}
+
+		FReply HandleTextBoxKeyDown(const FGeometry& InGeometry, const FKeyEvent& InKeyEvent)
+		{
+			if (InKeyEvent.GetKey() == EKeys::Enter && IsInEditMode() && WouldRenameChangeName(TypedText))
+			{
+				CancelEditMode();
+				return FReply::Handled();
+			}
+			return FReply::Unhandled();
+		}
+
+		FOnVerifyTextChanged PanelOnVerifyTextChanged;
+
+		// the text in the box while editing, as last passed to the verify callback
+		FString TypedText;
+	};
+}
 
 FIKRetargetOverrideSetElement::FIKRetargetOverrideSetElement(
 	const FName& InName,
@@ -133,7 +241,7 @@ TSharedRef<SWidget> SIKRetargetOverrideSetRow::GenerateWidgetForColumn(const FNa
 		.AutoWidth()
 		.VAlign(VAlign_Center)
 		[
-			SAssignNew(InlineTextBlock, SInlineEditableTextBlock)
+			SAssignNew(InlineTextBlock, IKRetargetOverrideManagerPrivate::SOverrideSetNameTextBlock)
 			.Text(this, &SIKRetargetOverrideSetRow::GetItemText)
 			.OnVerifyTextChanged(this, &SIKRetargetOverrideSetRow::OnVerifyTextChanged)
 			.OnTextCommitted(this, &SIKRetargetOverrideSetRow::OnTextCommitted)
@@ -215,18 +323,76 @@ FText SIKRetargetOverrideSetRow::GetItemText() const
 
 bool SIKRetargetOverrideSetRow::OnVerifyTextChanged(const FText& InNewText, FText& OutErrorMessage)
 {
-	if (InNewText.IsEmpty())
+	const TSharedPtr<FIKRetargetOverrideSetElement> Element = WeakTreeElement.Pin();
+	const TSharedPtr<FIKRetargetEditorController> Controller = EditorController.Pin();
+	if (!Element.IsValid() || !Controller.IsValid() || !Controller->AssetController)
 	{
-	   OutErrorMessage = LOCTEXT("OverrideSetNameEmpty", "New override set name cannot be empty.");
-	   return false;
+		return true;
 	}
 
-	FName NewName = FName(*InNewText.ToString());
-	FRetargetOverrideSet* ExistingSet = EditorController.Pin()->AssetController->FindOverrideSet(NewName);
-	if (ExistingSet)
+	const FString NewNameString = InNewText.ToString();
+	if (NewNameString.IsEmpty())
 	{
-	   OutErrorMessage = LOCTEXT("OverrideSetNameNotUnique", "New override set name already in use.");
-	   return false;
+		OutErrorMessage = LOCTEXT("OverrideSetNameEmpty", "New override set name cannot be empty.");
+		return false;
+	}
+
+	// the set's own name is never an error, even one Python or Blueprint created with characters the rename would strip,
+	// or one longer than NAME_SIZE because of its number suffix (a duplicate of a 1,023-character name); committing it
+	// changes nothing. Compared as text, so no FName is made before the length check.
+	if (NewNameString.Equals(Element->Name.ToString(), ESearchCase::CaseSensitive))
+	{
+		return true;
+	}
+
+	// FName asserts when the part of a name before its _<number> suffix is NAME_SIZE characters or more, so check
+	// before making one. This counts the whole name, suffix included, so it's stricter than FName, the same as the
+	// Variables panel. A set already named longer than this (a duplicate of a 1,023-character name) is its own name
+	// above and isn't refused.
+	if (NewNameString.Len() >= NAME_SIZE)
+	{
+		OutErrorMessage = FText::Format(LOCTEXT("OverrideSetNameTooLong", "Override set names can't be longer than {0} characters."),
+			FText::AsNumber(NAME_SIZE - 1));
+		return false;
+	}
+
+	const FName NewName(*NewNameString);
+
+	// RenameRetargetOverrideSet would strip these, so refuse them here instead (UI only; Python is unchanged)
+	const TArray<TCHAR> InvalidCharacters = IKRetargetOverrideManagerPrivate::FindInvalidNameCharacters(NewNameString);
+	if (!InvalidCharacters.IsEmpty())
+	{
+		OutErrorMessage = IKRetargetOverrideManagerPrivate::MakeInvalidNameCharactersError(InvalidCharacters);
+		return false;
+	}
+
+	// RenameRetargetOverrideSet would trim these
+	if (IKRetargetOverrideManagerPrivate::HasWhitespaceAtEnds(NewNameString))
+	{
+		OutErrorMessage = LOCTEXT("OverrideSetNameWhitespaceAtEnds", "Override set names can't start or end with whitespace.");
+		return false;
+	}
+
+	// FName reads an underscore and a number with no name before it (_1, but not _01) as None, the same as None itself
+	if (NewName.IsNone())
+	{
+		OutErrorMessage = NewNameString.Equals(TEXT("None"), ESearchCase::IgnoreCase)
+			? LOCTEXT("OverrideSetNameNone", "None is not a valid override set name.")
+			: LOCTEXT("OverrideSetNameUnderscoreNumber", "Override set names can't be just an underscore and a number.");
+		return false;
+	}
+
+	if (NewName == Element->Name)
+	{
+		OutErrorMessage = FText::Format(LOCTEXT("OverrideSetNameCaseOnly", "{0} only changes the case of {1}, and override set names ignore case."),
+			FText::FromName(NewName), FText::FromName(Element->Name));
+		return false;
+	}
+
+	if (Controller->AssetController->FindOverrideSet(NewName))
+	{
+		OutErrorMessage = LOCTEXT("OverrideSetNameNotUnique", "New override set name already in use.");
+		return false;
 	}
 
 	return true;
@@ -234,12 +400,27 @@ bool SIKRetargetOverrideSetRow::OnVerifyTextChanged(const FText& InNewText, FTex
 
 void SIKRetargetOverrideSetRow::OnTextCommitted(const FText& InText, ETextCommit::Type CommitInfo)
 {
-	if (WeakTreeElement.IsValid())
+	const TSharedPtr<FIKRetargetOverrideSetElement> Element = WeakTreeElement.Pin();
+	const TSharedPtr<FIKRetargetEditorController> Controller = EditorController.Pin();
+	if (!Element.IsValid() || !Controller.IsValid() || !Controller->AssetController)
 	{
-		const FName OldName = WeakTreeElement.Pin()->Name;
-		const FName NewName = FName(*InText.ToString());
-		EditorController.Pin()->AssetController->RenameRetargetOverrideSet(OldName, NewName);
+		return;
 	}
+
+	// Escape and refused names commit the current name, which changes nothing
+	FText ErrorMessage;
+	if (CommitInfo == ETextCommit::OnCleared || !OnVerifyTextChanged(InText, ErrorMessage))
+	{
+		return;
+	}
+
+	const FString NewNameString = InText.ToString();
+	if (NewNameString.Equals(Element->Name.ToString(), ESearchCase::CaseSensitive))
+	{
+		return;
+	}
+
+	Controller->AssetController->RenameRetargetOverrideSet(Element->Name, FName(*NewNameString));
 }
 
 ECheckBoxState SIKRetargetOverrideSetRow::IsOverrideSetActive() const

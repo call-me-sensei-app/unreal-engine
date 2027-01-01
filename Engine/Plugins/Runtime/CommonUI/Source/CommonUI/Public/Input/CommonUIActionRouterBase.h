@@ -416,6 +416,8 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	};
 	UE_API FPendingWidgetRegistration& GetOrCreatePendingRegistration(const UWidget& Widget);
 	TArray<FPendingWidgetRegistration> PendingWidgetRegistrations;
+	/** The registrations RefreshBoundActions is processing; nothing adds to it, so its entries stay put while their bindings register. */
+	TArray<FPendingWidgetRegistration> RefreshingWidgetRegistrations;
 	
 	TArray<TWeakObjectPtr<UCommonActivatableWidget>> RebuiltWidgetsPendingNodeAssignment;
 	TSet<TWeakPtr<FActivatableTreeRoot>> ActiveActionDomainRootsPendingPaint;

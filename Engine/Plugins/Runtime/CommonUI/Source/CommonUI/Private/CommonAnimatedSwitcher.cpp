@@ -26,6 +26,11 @@ void UCommonAnimatedSwitcher::ReleaseSlateResources(bool bReleaseChildren)
 	bSetOnce = false;
 
 	MyOverlay.Reset();
+	// The released Slate switcher can still finish its transition without reaching this guard, so don't leave it blocking input.
+	if (MyInputGuard.IsValid())
+	{
+		MyInputGuard->SetVisibility(EVisibility::Collapsed);
+	}
 	MyInputGuard.Reset();
 	MyAnimatedSwitcher.Reset();
 }
@@ -146,8 +151,12 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 void UCommonAnimatedSwitcher::HandleSlateIsTransitioningChanged(bool bIsTransitioning)
 {
-	// While the switcher is transitioning, put up the guard to intercept all input
-	MyInputGuard->SetVisibility(bIsTransitioning ? EVisibility::Visible : EVisibility::Collapsed);
+	// While the switcher is transitioning, put up the guard to intercept all input.
+	// The Slate switcher can outlive ReleaseSlateResources, so the guard may be gone.
+	if (MyInputGuard.IsValid())
+	{
+		MyInputGuard->SetVisibility(bIsTransitioning ? EVisibility::Visible : EVisibility::Collapsed);
+	}
 
 	OnTransitioningChanged.Broadcast(bIsTransitioning);
 }

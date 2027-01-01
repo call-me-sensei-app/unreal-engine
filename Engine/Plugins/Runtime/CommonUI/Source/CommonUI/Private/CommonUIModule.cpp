@@ -111,6 +111,7 @@ void FCommonUIModule::ShutdownModule()
 	{
 		SettingsModule->UnregisterSettings("Project", "Plugins", "CommonUI");
 		SettingsModule->UnregisterSettings("Project", "Plugins", "CommonUIEditor");
+		SettingsModule->UnregisterSettings("Project", "Plugins", "CommonUIInputSettings");
 	}
 
 	if (!GExitPurge) // If GExitPurge Object is already gone

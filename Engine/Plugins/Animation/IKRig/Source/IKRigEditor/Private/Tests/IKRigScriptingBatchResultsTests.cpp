@@ -649,4 +649,54 @@ bool FIKRigBatchRetargetUnmountedTargetTest::RunTest(const FString& Parameters)
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FIKRigBatchRetargetAdditiveSettingsTest, "Animation.IKRig.Scripting.BatchRetarget.CopyKeepsAdditiveSettingsAndCompresses", EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FIKRigBatchRetargetAdditiveSettingsTest::RunTest(const FString& Parameters)
+{
+	using namespace UE::IKRigEditor::Tests;
+	ExpectRefusalWarnings(*this);
+	ExpectBatchResultsWarnings(*this);
+	FScopedTestMount Mount;
+
+	FTestRetargeter Fixture;
+	if (!TestNotNull(TEXT("Retargeter controller"), Fixture.Controller))
+	{
+		return false;
+	}
+	Fixture.Controller->AddRetargetOp(FIKRetargetPinBoneOp::StaticStruct());
+	FScopedNonTransientTargetMesh NonTransientTarget(Fixture.Target.Mesh.Get());
+
+	// The batch clears the additive settings of the copy before it retargets it, and restores them after. Both changes
+	// wait for the compression in flight, which reads the additive settings.
+	TStrongObjectPtr<UAnimSequence> BaseSequence(MakeSequence(Fixture.Source.Skeleton.Get()));
+	TStrongObjectPtr<UAnimSequence> Sequence(MakeSequence(Fixture.Source.Skeleton.Get()));
+	Sequence->SetAdditiveSettings(AAT_LocalSpaceBase, ABPT_AnimFrame, 1, BaseSequence.Get());
+
+	FIKRetargetBatchOperationInputs Inputs = MakeBatchInputs(Fixture, { FAssetData(Sequence.Get()) });
+	Inputs.bRetainAdditiveFlags = true;
+
+	TArray<FIKRetargetBatchAssetResult> Results;
+	const FString Raised = CaptureScriptErrors([&]() { Results = UIKRetargetBatchOperation::RunBatchRetargetWithResults(Inputs); });
+	TestRaisedNothing(*this, TEXT("A batch of an additive sequence raises nothing"), Raised);
+	if (!TestEqual(TEXT("One result"), Results.Num(), 1) || !TestEqual(TEXT("The sequence is retargeted"), Results[0].Status, EIKRetargetBatchAssetStatus::Retargeted))
+	{
+		return false;
+	}
+
+	UAnimSequence* Copy = Cast<UAnimSequence>(Results[0].RetargetedAsset.GetAsset());
+	if (!TestNotNull(TEXT("The copy is an animation sequence"), Copy))
+	{
+		return false;
+	}
+
+	TestEqual(TEXT("The copy keeps AdditiveAnimType"), static_cast<int32>(Copy->AdditiveAnimType.GetValue()), static_cast<int32>(AAT_LocalSpaceBase));
+	TestEqual(TEXT("The copy keeps RefPoseType"), static_cast<int32>(Copy->RefPoseType.GetValue()), static_cast<int32>(ABPT_AnimFrame));
+	TestEqual(TEXT("The copy keeps RefFrameIndex"), Copy->RefFrameIndex, 1);
+	TestTrue(TEXT("The copy keeps its base sequence"), Copy->RefPoseSeq.Get() == BaseSequence.Get());
+
+	Copy->WaitOnExistingCompression();
+	TestTrue(TEXT("The copy has valid compressed data"), Copy->IsCompressedDataValid());
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS

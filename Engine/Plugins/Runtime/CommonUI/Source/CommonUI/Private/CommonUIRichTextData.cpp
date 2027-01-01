@@ -15,6 +15,11 @@ UCommonUIRichTextData* UCommonUIRichTextData::Get()
 
 const FRichTextIconData* UCommonUIRichTextData::FindIcon(const FName& InKey)
 {
+	if (!InlineIconSet)
+	{
+		return nullptr;
+	}
+
 	FString ContextString = TEXT("UCommonUIRichTextData::FindIcon");
 	return InlineIconSet->FindRow<FRichTextIconData>(InKey, ContextString);
 }

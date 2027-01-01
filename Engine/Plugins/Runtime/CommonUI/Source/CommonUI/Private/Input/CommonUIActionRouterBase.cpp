@@ -479,9 +479,15 @@ void UCommonUIActionRouterBase::UnregisterScrollRecipient(const UWidget& Scrolla
 	{
 		OwnerNode->RemoveScrollRecipient(ScrollableWidget);
 	}
-	else if (FPendingWidgetRegistration* PendingRegistration = PendingWidgetRegistrations.FindByKey(ScrollableWidget))
+
+	// Always cleared: UCommonUserWidget::OnWidgetRebuilt registers without an owning node widget even when the unregister passes one
+	if (FPendingWidgetRegistration* PendingRegistration = PendingWidgetRegistrations.FindByKey(ScrollableWidget))
 	{
 		PendingRegistration->bIsScrollRecipient = false;
+	}
+	if (FPendingWidgetRegistration* RefreshingRegistration = RefreshingWidgetRegistrations.FindByKey(ScrollableWidget))
+	{
+		RefreshingRegistration->bIsScrollRecipient = false;
 	}
 }
 
@@ -839,19 +845,31 @@ void UCommonUIActionRouterBase::NotifyUserWidgetConstructed(const UCommonUserWid
 void UCommonUIActionRouterBase::NotifyUserWidgetDestructed(const UCommonUserWidget& Widget)
 {
 	const int32 PendingRegistrationIdx = PendingWidgetRegistrations.IndexOfByKey(Widget);
-	if (PendingRegistrationIdx == INDEX_NONE)
+	const bool bWasPending = PendingRegistrationIdx != INDEX_NONE;
+	if (bWasPending)
 	{
-		// The widget wasn't pending registration, so the bindings need to be removed
+		PendingWidgetRegistrations.RemoveAt(PendingRegistrationIdx);
+	}
+
+	// RefreshBoundActions may be registering this widget's bindings: it holds a reference to the entry, so empty it rather than remove it
+	FPendingWidgetRegistration* RefreshingRegistration = RefreshingWidgetRegistrations.FindByKey(Widget);
+	const bool bWasRefreshing = RefreshingRegistration != nullptr;
+	if (RefreshingRegistration)
+	{
+		RefreshingRegistration->ActionBindings.Reset();
+		RefreshingRegistration->bIsScrollRecipient = false;
+		RefreshingRegistration->InputPreProcessors.Reset();
+	}
+
+	if (!bWasPending || bWasRefreshing)
+	{
+		// Some or all of the widget's bindings are registered, so they need to be removed
 		// Not worth splitting out which bindings are persistent vs. normal, just have both collections try to remove all the bindings on the widget
 		PersistentActions->RemoveBindings(Widget.GetActionBindings());
 		if (FActivatableTreeNodePtr OwnerNode = FindOwningNode(Widget))
 		{
 			OwnerNode->RemoveBindings(Widget.GetActionBindings());
 		}
-	}
-	else
-	{
-		PendingWidgetRegistrations.RemoveAt(PendingRegistrationIdx);
 	}
 }
 
@@ -888,9 +906,17 @@ void UCommonUIActionRouterBase::RemoveBinding(FUIActionBindingHandle Handle)
 		{
 			Binding->OwningCollection.Pin()->RemoveBinding(Handle);
 		}
-		else if (FPendingWidgetRegistration* PendingRegistration = PendingWidgetRegistrations.FindByKey(Binding->BoundWidget.Get()))
+		else
 		{
-			PendingRegistration->ActionBindings.Remove(Handle);
+			if (FPendingWidgetRegistration* PendingRegistration = PendingWidgetRegistrations.FindByKey(Binding->BoundWidget.Get()))
+			{
+				PendingRegistration->ActionBindings.Remove(Handle);
+			}
+			// The refresh in progress registers its entries' bindings after re-checking them, so it skips a binding removed here
+			if (FPendingWidgetRegistration* RefreshingRegistration = RefreshingWidgetRegistrations.FindByKey(Binding->BoundWidget.Get()))
+			{
+				RefreshingRegistration->ActionBindings.Remove(Handle);
+			}
 		}
 	}
 }
@@ -1161,8 +1187,17 @@ bool UCommonUIActionRouterBase::ProcessInputOnActionDomains(ECommonInputMode Act
 		bool bInputEventHandledInDomain = false;
 		bool bDomainHadActiveRoots = false;
 
-		for (const FActivatableTreeRootRef& RootNode : SortedRootList->GetRootList())
+		// Iterate a weak copy: action handlers can release root widgets, which removes them from this list while we loop
+		const TArray<TWeakPtr<FActivatableTreeRoot>> RootsToProcess(SortedRootList->GetRootList());
+		for (const TWeakPtr<FActivatableTreeRoot>& WeakRootNode : RootsToProcess)
 		{
+			const FActivatableTreeRootPtr RootNode = WeakRootNode.Pin();
+			const FActionDomainSortedRootList* LiveRootList = ActionDomainRootNodes.Find(ActionDomain);
+			if (!RootNode || !LiveRootList || !LiveRootList->Contains(RootNode.ToSharedRef()))
+			{
+				continue;
+			}
+
 			if (RootNode->IsWidgetActivated())
 			{
 				bool bInputEventHandled = RootNode->ProcessNormalInput(ActiveInputMode, Key, InputEvent, UserIndex);
@@ -1209,8 +1244,17 @@ EProcessHoldActionResult UCommonUIActionRouterBase::ProcessHoldInputOnActionDoma
 		bool bInputEventHandledInDomain = false;
 		bool bDomainHadActiveRoots = false;
 
-		for (const FActivatableTreeRootRef& RootNode : SortedRootList->GetRootList())
+		// Iterate a weak copy: action handlers can release root widgets, which removes them from this list while we loop
+		const TArray<TWeakPtr<FActivatableTreeRoot>> RootsToProcess(SortedRootList->GetRootList());
+		for (const TWeakPtr<FActivatableTreeRoot>& WeakRootNode : RootsToProcess)
 		{
+			const FActivatableTreeRootPtr RootNode = WeakRootNode.Pin();
+			const FActionDomainSortedRootList* LiveRootList = ActionDomainRootNodes.Find(ActionDomain);
+			if (!RootNode || !LiveRootList || !LiveRootList->Contains(RootNode.ToSharedRef()))
+			{
+				continue;
+			}
+
 			if (RootNode->IsReceivingInput() && HoldActionResult == EProcessHoldActionResult::Unhandled)
 			{
 				HoldActionResult = RootNode->ProcessHoldInput(ActiveInputMode, Key, InputEvent, UserIndex);
@@ -1396,8 +1440,16 @@ void UCommonUIActionRouterBase::RefreshRootNodes()
 	
 void UCommonUIActionRouterBase::RefreshBoundActions()
 {
-	// Now, we account for all the widgets that would like their actions bound
-	for (const FPendingWidgetRegistration& PendingRegistration : PendingWidgetRegistrations)
+	// A nested refresh would overwrite the entries being iterated: they stay pending until the next one
+	if (!ensure(RefreshingWidgetRegistrations.IsEmpty()))
+	{
+		return;
+	}
+
+	// Take the list first: OnBoundActionsUpdated listeners can add registrations, which wait for the next refresh
+	RefreshingWidgetRegistrations = MoveTemp(PendingWidgetRegistrations);
+	PendingWidgetRegistrations.Reset();
+	for (const FPendingWidgetRegistration& PendingRegistration : RefreshingWidgetRegistrations)
 	{
 		const UWidget* Widget = PendingRegistration.Widget.Get();
 		if (Widget && Widget->GetCachedWidget().IsValid())
@@ -1424,8 +1476,7 @@ void UCommonUIActionRouterBase::RefreshBoundActions()
 			}
 		}
 	}
-
-	PendingWidgetRegistrations.Reset();
+	RefreshingWidgetRegistrations.Reset();
 }
 
 void UCommonUIActionRouterBase::AssembleTreeRecursive(const FActivatableTreeNodeRef& CurNode, TMap<UCommonActivatableWidget*, TArray<UCommonActivatableWidget*>>& WidgetsByDirectParent)
@@ -1877,8 +1928,15 @@ bool UCommonUIActionRouterBase::IsPendingTreeChange() const
 
 void UCommonUIActionRouterBase::RegisterWidgetBindings(const FActivatableTreeNodePtr& TreeNode, const TArray<FUIActionBindingHandle>& BindingHandles)
 {
-	for (FUIActionBindingHandle Handle : BindingHandles)
+	// Iterate a copy: AddBinding broadcasts OnBoundActionsUpdated, whose listeners can change this widget's binding list
+	const TArray<FUIActionBindingHandle> BindingHandlesToRegister = BindingHandles;
+	for (FUIActionBindingHandle Handle : BindingHandlesToRegister)
 	{
+		if (!BindingHandles.Contains(Handle))
+		{
+			continue;
+		}
+
 		if (TSharedPtr<FUIActionBinding> Binding = FUIActionBinding::FindBinding(Handle))
 		{
 			if (Binding->bIsPersistent)
@@ -1939,10 +1997,11 @@ void UCommonUIActionRouterBase::SetActiveRoot(FActivatableTreeRootPtr NewActiveR
 	if (bForceResetActiveRoot || !bIsActivatableTreeEnabled)
 	{
 		// Never activate a root while dormant or the tree is disabled
+		const bool bWasForceReset = bForceResetActiveRoot;
 		bForceResetActiveRoot = false;
 		ActiveRootNode.Reset();
 
-		if (bForceResetActiveRoot || bResetUIInputConfigOnActivatableTreeDeactivation)
+		if (bWasForceReset || bResetUIInputConfigOnActivatableTreeDeactivation)
 		{
 			// Reset the input config when dormant so we don't get stuck in a non-default input mode when layout is dormant
 			SetActiveUIInputConfig(FUIInputConfig(ECommonInputMode::All, EMouseCaptureMode::NoCapture));

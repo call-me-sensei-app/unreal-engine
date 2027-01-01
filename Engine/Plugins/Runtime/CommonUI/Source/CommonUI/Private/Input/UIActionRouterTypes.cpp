@@ -394,7 +394,8 @@ FUIActionBindingHandle FUIActionBinding::TryCreate(const UWidget& InBoundWidget,
 	}
 	else if (UserIndex == INDEX_NONE)
 	{
-		UE_LOGF(LogUIActionRouter, Error, "Cannot bind widget [%ls] to action [%ls] [%ls] - invalid UserIndex.", *BindActionName.ToString(), InputEventToString(BindArgs.KeyEvent), *InBoundWidget.GetName());
+		UE_LOGF(LogUIActionRouter, Error, "Cannot bind widget [%ls] to action [%ls] [%ls] - invalid UserIndex.",
+			*InBoundWidget.GetName(), *BindActionName.ToString(), InputEventToString(BindArgs.KeyEvent));
 		return FUIActionBindingHandle();
 	}
 	
@@ -810,8 +811,15 @@ FActionRouterBindingCollection::FActionRouterBindingCollection(UCommonUIActionRo
 
 EProcessHoldActionResult FActionRouterBindingCollection::ProcessHoldInput(ECommonInputMode ActiveInputMode, FKey Key, EInputEvent InputEvent, int32 UserIndex) const
 {
-	for (FUIActionBindingHandle BindingHandle : ActionBindings)
+	// Iterate a copy: action handlers of non-consuming bindings can add or remove bindings on this collection while we loop
+	const TArray<FUIActionBindingHandle> BindingsToProcess = ActionBindings;
+	for (FUIActionBindingHandle BindingHandle : BindingsToProcess)
 	{
+		if (!ActionBindings.Contains(BindingHandle))
+		{
+			continue;
+		}
+
 		if (TSharedPtr<FUIActionBinding> Binding = FUIActionBinding::FindBinding(BindingHandle))
 		{
 			if (Binding->UserIndex == UserIndex && (ActiveInputMode == ECommonInputMode::All || ActiveInputMode == Binding->InputMode))
@@ -921,8 +929,15 @@ EProcessHoldActionResult FActionRouterBindingCollection::ProcessHoldInput(ECommo
 
 bool FActionRouterBindingCollection::ProcessNormalInput(ECommonInputMode ActiveInputMode, FKey Key, EInputEvent InputEvent, int32 UserIndex) const
 {
-	for (FUIActionBindingHandle BindingHandle : ActionBindings)
+	// Iterate a copy: action handlers of non-consuming bindings can add or remove bindings on this collection while we loop
+	const TArray<FUIActionBindingHandle> BindingsToProcess = ActionBindings;
+	for (FUIActionBindingHandle BindingHandle : BindingsToProcess)
 	{
+		if (!ActionBindings.Contains(BindingHandle))
+		{
+			continue;
+		}
+
 		if (TSharedPtr<FUIActionBinding> Binding = FUIActionBinding::FindBinding(BindingHandle))
 		{
 			if (Binding->UserIndex == UserIndex && (ActiveInputMode == ECommonInputMode::All || ActiveInputMode == Binding->InputMode))
@@ -1019,7 +1034,9 @@ bool FActionRouterBindingCollection::IsWidgetReachableForInput(const UWidget* Wi
 
 void FActionRouterBindingCollection::RemoveBindings(const TArray<FUIActionBindingHandle>& WidgetBindings)
 {
-	for (FUIActionBindingHandle BindingToRemove : WidgetBindings)
+	// Iterate a copy: WidgetBindings can be a widget's live binding list, which OnBoundActionsUpdated listeners can change
+	const TArray<FUIActionBindingHandle> BindingsToRemove = WidgetBindings;
+	for (FUIActionBindingHandle BindingToRemove : BindingsToRemove)
 	{
 		RemoveBinding(BindingToRemove);
 	}
@@ -1046,11 +1063,6 @@ void FActionRouterBindingCollection::AddBinding(FUIActionBinding& Binding)
 
 		Binding.OwningCollection = AsShared();
 
-		if (Binding.HoldMappings.Num() > 0)
-		{
-			++HoldBindingsCount;
-		}
-
 		if (IsReceivingInput())
 		{
 			GetActionRouter().OnBoundActionsUpdated().Broadcast();
@@ -1065,12 +1077,6 @@ void FActionRouterBindingCollection::RemoveBinding(FUIActionBindingHandle Bindin
 		if (TSharedPtr<FUIActionBinding> UIBinding = FUIActionBinding::FindBinding(BindingHandle))
 		{
 			UIBinding->OwningCollection.Reset();
-
-			if (UIBinding->HoldMappings.Num() > 0)
-			{
-				--HoldBindingsCount;
-				ensure(HoldBindingsCount >= 0);
-			}
 		}
 
 		if (IsReceivingInput())
@@ -1078,6 +1084,22 @@ void FActionRouterBindingCollection::RemoveBinding(FUIActionBindingHandle Bindin
 			GetActionRouter().OnBoundActionsUpdated().Broadcast();
 		}
 	}
+}
+
+bool FActionRouterBindingCollection::HasHoldBindings() const
+{
+	for (const FUIActionBindingHandle& BindingHandle : ActionBindings)
+	{
+		if (TSharedPtr<const FUIActionBinding> UIBinding = FUIActionBinding::FindBinding(BindingHandle))
+		{
+			// A hold can still be active after dynamically resolved hold mappings were rebuilt for another key
+			if (UIBinding->HoldMappings.Num() > 0 || UIBinding->IsHoldActive())
+			{
+				return true;
+			}
+		}
+	}
+	return false;
 }
 
 int32 FActionRouterBindingCollection::GetOwnerControllerId() const
@@ -1167,12 +1189,22 @@ EProcessHoldActionResult FActivatableTreeNode::ProcessHoldInput(ECommonInputMode
 {
 	if (IsReceivingInput())
 	{
-		for (const FActivatableTreeNodeRef& ChildNode : Children)
+		// Iterate a copy: action handlers can add or remove child nodes while we loop.
+		// The copy is released before this node's own bindings run, so a child removed by a handler is destroyed (and deactivated) first.
 		{
-			EProcessHoldActionResult ChildResult = ChildNode->ProcessHoldInput(ActiveInputMode, Key, InputEvent, UserIndex);
-			if (ChildResult != EProcessHoldActionResult::Unhandled)
+			const TArray<FActivatableTreeNodeRef> ChildrenToProcess = Children;
+			for (const FActivatableTreeNodeRef& ChildNode : ChildrenToProcess)
 			{
-				return ChildResult;
+				if (!Children.Contains(ChildNode))
+				{
+					continue;
+				}
+
+				EProcessHoldActionResult ChildResult = ChildNode->ProcessHoldInput(ActiveInputMode, Key, InputEvent, UserIndex);
+				if (ChildResult != EProcessHoldActionResult::Unhandled)
+				{
+					return ChildResult;
+				}
 			}
 		}
 		return FActionRouterBindingCollection::ProcessHoldInput(ActiveInputMode, Key, InputEvent, UserIndex);
@@ -1184,11 +1216,21 @@ bool FActivatableTreeNode::ProcessNormalInput(ECommonInputMode ActiveInputMode, 
 {
 	if (IsReceivingInput())
 	{
-		for (const FActivatableTreeNodeRef& ChildNode : Children)
+		// Iterate a copy: action handlers can add or remove child nodes while we loop.
+		// The copy is released before this node's own bindings run, so a child removed by a handler is destroyed (and deactivated) first.
 		{
-			if (ChildNode->ProcessNormalInput(ActiveInputMode, Key, InputEvent, UserIndex))
+			const TArray<FActivatableTreeNodeRef> ChildrenToProcess = Children;
+			for (const FActivatableTreeNodeRef& ChildNode : ChildrenToProcess)
 			{
-				return true;
+				if (!Children.Contains(ChildNode))
+				{
+					continue;
+				}
+
+				if (ChildNode->ProcessNormalInput(ActiveInputMode, Key, InputEvent, UserIndex))
+				{
+					return true;
+				}
 			}
 		}
 		return FActionRouterBindingCollection::ProcessNormalInput(ActiveInputMode, Key, InputEvent, UserIndex);
@@ -1809,7 +1851,9 @@ void FActivatableTreeRoot::ApplyLeafmostNodeConfig(bool bAttemptRetainFocus)
 		}
 		else
 		{
-			UE_LOGF(LogUIActionRouter, Log, "Didn't apply input config for leaf-most node [%ls] because it's not receiving input right now", *PinnedLeafmostNode->GetWidget()->GetName());
+			// The node may have stopped receiving input because its widget is gone, so the widget can be null here
+			UE_LOGF(LogUIActionRouter, Log, "Didn't apply input config for leaf-most node [%ls] because it's not receiving input right now",
+				*GetNameSafe(PinnedLeafmostNode->GetWidget()));
 		}
 	}
 }

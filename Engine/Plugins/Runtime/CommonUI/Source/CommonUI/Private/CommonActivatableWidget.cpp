@@ -201,12 +201,14 @@ void UCommonActivatableWidget::ClearActiveHoldInputs()
 		TSharedPtr<FActivatableTreeNode> Node = InputTreeNode.Pin();
 		if (Node->HasHoldBindings())
 		{
-			const TArray<FUIActionBindingHandle>& NodeActionBindings = Node->GetActionBindings();
+			// Iterate a copy: the progress callbacks can unregister bindings, which removes them from the node while we loop
+			const TArray<FUIActionBindingHandle> NodeActionBindings = Node->GetActionBindings();
 			for (const FUIActionBindingHandle& Handle : NodeActionBindings)
 			{
 				const TSharedPtr<FUIActionBinding>& UIActionBinding = FUIActionBinding::FindBinding(Handle);
 				if (UIActionBinding.IsValid() && UIActionBinding->IsHoldActive())
 				{
+					// Holds started under this node end with it, even for bindings a callback moved or removed meanwhile
 					UIActionBinding->CancelHold();
 					UIActionBinding->OnHoldActionProgressed.Broadcast(0.0f);
 				}

@@ -328,7 +328,8 @@ void UAnimationBlueprintLibrary::SetAdditiveAnimationType(UAnimSequence* Animati
 {
 	if (AnimationSequence)
 	{
-		AnimationSequence->AdditiveAnimType = AdditiveAnimationType;
+		// The setter waits for the compression in flight, which reads the additive settings, and compresses again
+		AnimationSequence->SetAdditiveSettings(AdditiveAnimationType, AnimationSequence->RefPoseType, AnimationSequence->RefFrameIndex, AnimationSequence->RefPoseSeq);
 	}
 	else
 	{
@@ -352,7 +353,8 @@ void UAnimationBlueprintLibrary::SetAdditiveBasePoseType(UAnimSequence* Animatio
 {
 	if (AnimationSequence)
 	{
-		AnimationSequence->RefPoseType = AdditiveBasePoseType;
+		// The setter waits for the compression in flight, which reads the additive settings, and compresses again
+		AnimationSequence->SetAdditiveSettings(AnimationSequence->AdditiveAnimType, AdditiveBasePoseType, AnimationSequence->RefFrameIndex, AnimationSequence->RefPoseSeq);
 	}
 	else
 	{

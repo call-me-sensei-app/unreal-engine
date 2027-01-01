@@ -40,6 +40,7 @@ public:
 		, OwningWidget(Other.OwningWidget)
 	    , WidgetClass(Other.WidgetClass)
 	    , OuterGetter(MoveTemp(Other.OuterGetter))
+		, bTrackActiveWidgets(Other.bTrackActiveWidgets)
 	{
 		Other.ActiveWidgets.Empty();
 		Other.InactiveWidgets.Empty();
@@ -279,7 +280,7 @@ private:
 	TWeakObjectPtr<UWidget> OwningWidget;
 	TSubclassOf<WidgetType>	WidgetClass;
 	TFunction<UObject*(void)>	OuterGetter;
-	bool	bTrackActiveWidgets;
+	bool	bTrackActiveWidgets = false;
 };
 
 using FUserWidgetFactory = TWidgetFactory<UUserWidget>;

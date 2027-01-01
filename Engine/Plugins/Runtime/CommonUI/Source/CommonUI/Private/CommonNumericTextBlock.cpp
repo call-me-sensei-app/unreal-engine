@@ -396,8 +396,19 @@ void UCommonNumericTextBlock::UpdateSizeInterpolation()
 {
 	// Calculate the width the text block would have if not for the forced minimum.
 	SetMinDesiredWidth(0);
-	const TSharedRef<STextBlock> UnderlyingWidget = StaticCastSharedRef<STextBlock>(TakeWidget());
-	const int32 TargetDesiredWidth = UnderlyingWidget->ComputeDesiredSize(FSlateApplication::Get().GetApplicationScale()).X;
+	// TakeWidget() builds MyTextBlock; measure it directly because TakeWidget() returns an STextScroller when a scroll style is set.
+	TakeWidget();
+	// Without the text block (released while the Slate widget is retained elsewhere), keep the initial width.
+	// Measure through a local reference: code run by the measure can release this widget's Slate resources.
+	const TSharedPtr<STextBlock> TextBlock = MyTextBlock;
+	const int32 TargetDesiredWidth = TextBlock.IsValid()
+		? TextBlock->ComputeDesiredSize(FSlateApplication::Get().GetApplicationScale()).X
+		: SizeInterpolationState.InitialWidth;
+	// A callback run by the measure (e.g. a font load completing) can end the size interpolation; it then owns the minimum width
+	if (CurrentInterpolationState != EInterpolationState::SizeInterpolation)
+	{
+		return;
+	}
 
 	// Set text block's minimum desired width based on "ease out" interpolation.
 	const float Alpha = FMath::Clamp(InterpolationState.ElapsedStateDuration / SizeInterpolationState.Duration, 0.0f, 1.0f);

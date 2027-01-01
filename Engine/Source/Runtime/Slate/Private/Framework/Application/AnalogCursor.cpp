@@ -154,8 +154,12 @@ bool FAnalogCursor::HandleAnalogInputEvent(FSlateApplication& SlateApp, const FA
 		{
 			return false;
 		}
+
+		return true;
 	}
-	return true;
+
+	// Analog input of a user this cursor does not own is not ours to consume (matches HandleKeyDownEvent/HandleKeyUpEvent).
+	return false;
 }
 
 bool FAnalogCursor::HandleMouseMoveEvent(FSlateApplication& SlateApp, const FPointerEvent& MouseEvent)
@@ -299,7 +303,8 @@ FVector2D FAnalogCursor::CalculateTickedCursorPosition(const float DeltaTime, FS
 
 	if (AnalogValsSize > 0.0f)
 	{
-		const float TargetSize = FMath::Max(AnalogValsSize - DeadZone, 0.0f) / (1.0f - DeadZone);
+		// A dead zone covering the whole stick range (>= 1) would divide by zero or flip the direction; treat it as no movement.
+		const float TargetSize = DeadZone < 1.0f ? FMath::Max(AnalogValsSize - DeadZone, 0.0f) / (1.0f - DeadZone) : 0.0f;
 		AdjAnalogVals /= AnalogValsSize;
 		AdjAnalogVals *= TargetSize;
 	}

@@ -29,7 +29,24 @@
 #include "Animation/AttributesRuntime.h"
 #include "UObject/Package.h"
 
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
+#include <atomic>
+#endif
+
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AnimCompressionTypes)
+
+#if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
+namespace UE::Anim::Compression::Private
+{
+	// Read on compression workers and written by a test on the game thread
+	static std::atomic<FFetchDataTestHook> GFetchDataTestHook = nullptr;
+
+	void SetFetchDataHookForTesting(FFetchDataTestHook TestHook)
+	{
+		GFetchDataTestHook.store(TestHook);
+	}
+}
+#endif
 
 static FString GCompressionJsonOutput;
 static FAutoConsoleVariableRef CVarCompressionJsonOutput(
@@ -1009,6 +1026,13 @@ bool FCompressibleAnimData::FetchData(const ITargetPlatform* InPlatform)
 		UE_LOGF(LogAnimation, Display, "Invalid Skeleton while trying to fetch to-compress animation data - skipping %ls.", *AnimSequence->GetPathName());
 		return false;
 	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	if (const UE::Anim::Compression::Private::FFetchDataTestHook TestHook = UE::Anim::Compression::Private::GFetchDataTestHook.load())
+	{
+		TestHook(*AnimSequence);
+	}
+#endif
 
 	// The codecs rely on bIsValidAdditive to tell whether the additive base is baked into the raw data built below. So the bake
 	// uses the additive settings of this request, which its key includes, and not the current settings of the sequence: these

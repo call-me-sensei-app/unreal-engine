@@ -19,6 +19,7 @@ static FAutoConsoleVariableRef CPooledLargeMemoryData_MaxPoolLength(
 
 );
 static constexpr int64 GPooledLargeMemoryData_MaxElementSize = 128 * 1024;
+static constexpr int64 GLargeMemoryData_MinBufferSize = 64 * 1024;
 
 /*----------------------------------------------------------------------------
 	FLargeMemoryData
@@ -26,10 +27,10 @@ static constexpr int64 GPooledLargeMemoryData_MaxElementSize = 128 * 1024;
 
 FLargeMemoryData::FLargeMemoryData(const int64 PreAllocateBytes)
 	: Data(nullptr)
-	, NumBytes(FMath::Max<int64>(0, PreAllocateBytes))
+	, NumBytes(0)
 	, MaxBytes(0)
 {
-	GrowBuffer();
+	Reserve(FMemory::QuantizeSize(FMath::Max<int64>(GLargeMemoryData_MinBufferSize, PreAllocateBytes)));
 }
 
 FLargeMemoryData::~FLargeMemoryData()
@@ -108,7 +109,7 @@ void FLargeMemoryData::Reserve(int64 NewMax)
 void FLargeMemoryData::GrowBuffer()
 {
 	// Allocate slack proportional to the buffer size. Min 64 KB
-	MaxBytes = FMath::Max<int64>(64 * 1024, FMemory::QuantizeSize(NumBytes + 3 * NumBytes / 8 + 16));
+	MaxBytes = FMath::Max<int64>(GLargeMemoryData_MinBufferSize, FMemory::QuantizeSize(NumBytes + 3 * NumBytes / 8 + 16));
 
 	if (Data)
 	{

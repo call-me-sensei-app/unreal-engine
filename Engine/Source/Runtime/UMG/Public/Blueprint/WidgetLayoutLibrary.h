@@ -246,4 +246,13 @@ public:
 	 */
 	UFUNCTION(BlueprintPure, Category = "Design Time", meta = (DefaultToSelf = "Widget"))
 	static UMG_API FWidgetDesignTimeInfo GetDesignTimeInfo(const UWidget* Widget);
+
+	/**
+	 * True while a visible window's invalidation root has the widget on screen, directly or through a nested root
+	 * such as a retainer. Such a widget may not paint every frame.
+	 * False for a widget whose outermost root is not a visible window, so combine this with your own paint signal.
+	 * Can stay true for a widget a panel stopped painting when the root last rebuilt, until the widget paints again.
+	 * Opacity and widgets drawn on top are not considered.
+	 */
+	static UMG_API bool IsDrawnByInvalidationRoot(const UWidget* Widget);
 };

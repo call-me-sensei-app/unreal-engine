@@ -529,7 +529,10 @@ PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			GET_MEMBER_NAME_CHECKED(UTextBlock, AutoWrapText),
 		};
 
-		return !InvalidPropertiesInSimpleMode.Contains(InProperty->GetFName());
+		if (InvalidPropertiesInSimpleMode.Contains(InProperty->GetFName()))
+		{
+			return false;
+		}
 	}
 
 	return Super::CanEditChange(InProperty);

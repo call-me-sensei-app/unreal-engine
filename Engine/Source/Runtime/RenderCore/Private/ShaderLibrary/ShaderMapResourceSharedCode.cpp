@@ -20,6 +20,7 @@ FShaderMapResource_SharedCode::FShaderMapResource_SharedCode(FShaderLibraryInsta
 	, LibraryInstance(InLibraryInstance)
 	, ShaderMapIndex(InShaderMapIndex)
 	, bEntireShaderMapPreloaded(false)
+	, ShaderMapHash(InLibraryInstance->Library->GetShaderMapHash(InShaderMapIndex))
 {
 	if (UE::ShaderLibrary::Private::GShaderMapResourceRef)
 	{
@@ -88,7 +89,7 @@ uint32 FShaderMapResource_SharedCode::GetShaderSizeBytes(int32 ShaderIndex) cons
 
 FShaderHash FShaderMapResource_SharedCode::GetShaderMapHash() const
 {
-	return LibraryInstance->Library->GetShaderMapHash(ShaderMapIndex);
+	return ShaderMapHash;
 }
 
 bool FShaderMapResource_SharedCode::IsResolved() const
@@ -244,11 +245,10 @@ void FShaderMapResource_SharedCode::ReleaseRHI()
 
 	if (GetNumRefs() > 0)
 	{
-		// Only print the shadermap index, not the hash since we cannot access it from the library anymore
 		ensureMsgf(false, TEXT("FShaderMapResource_SharedCode::ReleaseRHI is still referenced (Refcount=%d, Owner='%s')"), GetNumRefs(), *GetOwnerName().ToString());
 		UE_LOGF(LogShaderLibrary, Warning, "FShaderMapResource_SharedCode::ReleaseRHI is still referenced (Refcount=%d, ShaderMapHash='%ls', ShaderMapIndex=%d, Library='%ls', Owner='%ls')"
 			, GetNumRefs()
-			, LibraryInstance ? *LexToString(GetShaderMapHash()) : TEXT("<Null>")
+			, *LexToString(GetShaderMapHash())
 			, ShaderMapIndex
 			, LibraryInstance ? *LibraryInstance->Library->GetName() : TEXT("<Null>")
 			, *GetOwnerName().ToString()
@@ -264,15 +264,13 @@ void FShaderMapResource_SharedCode::ReleaseRHI()
 
 bool FShaderMapResource_SharedCode::TryRelease()
 {
-	// TryRemoveResource returns false for detached resources (LibraryInstance set but its Resources[ShaderMapIndex]
-	// is occupied by a different resource). The library still cannot reach us in that case, so cleanup is safe and
-	// we must return true unconditionally - returning TryRemoveResource's result would leak detached resources at
-	// refs=0 by suppressing BeginCleanup in the base class Release().
-	if (LibraryInstance)
+	if (FShaderLibraryInstance* LocalLibraryInstance = LibraryInstance)
 	{
-		LibraryInstance->TryRemoveResource(this);
+		// False when this release lost a race (resurrection, or an already-approved racing release) - see
+		// FShaderLibraryInstance::TryRemoveResource for the contract.
+		return LocalLibraryInstance->TryRemoveResource(this);
 	}
-	return true;
+	return GetNumRefs() == 0 && !bReleaseClaimed.exchange(true);
 }
 
 FString FShaderMapResource_SharedCode::GetFriendlyName() const

@@ -44,6 +44,11 @@
 	#define UE_SLATE_WITH_DYNAMIC_INVALIDATION WITH_EDITOR
 #endif
 
+/** Lets a window or invalidation panel turn on global invalidation for its widgets while Slate.EnableGlobalInvalidation is off, for Play-in-Editor. Used as a constant, so the checks fold away when it is 0. */
+#ifndef UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION
+	#define UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION WITH_EDITOR
+#endif
+
 // HOW TO GET AN IN-DEPTH PERFORMANCE ANALYSIS OF SLATE
 //
 // Step 1)

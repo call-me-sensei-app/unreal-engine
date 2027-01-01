@@ -173,10 +173,12 @@ bool UBackgroundBlur::GetOverrideAutoRadiusCalculation() const
 void UBackgroundBlur::SetBlurRadius(int32 InBlurRadius)
 {
 	BlurRadius = InBlurRadius;
+	// Setting an explicit radius always enables the override, whether or not the Slate widget exists yet,
+	// so that SynchronizeProperties does not discard the radius when the widget is (re)built.
+	bOverrideAutoRadiusCalculation = true;
 	if (MyBackgroundBlur.IsValid())
 	{
 		MyBackgroundBlur->SetBlurRadius(InBlurRadius);
-		bOverrideAutoRadiusCalculation = true;
 	}
 }
 

@@ -14,6 +14,7 @@
 #include "GameMapsSettings.h"
 #include "Input/HittestGrid.h"
 #include "Widgets/LayerManager/STooltipPresenter.h"
+#include "Widgets/SInvalidationPanel.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SDPIScaler.h"
 #include "Widgets/Layout/SPopup.h"
@@ -757,6 +758,23 @@ void SGameLayerManager::SetWindowTitleBarVisibility(bool bIsVisible)
 TSharedRef<SWidget> SGameLayerManager::AsWidget()
 {
 	return AsShared();
+}
+
+void SGameLayerManager::ForceGlobalInvalidation()
+{
+#if UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION
+	if (GlobalInvalidationPanel)
+	{
+		return;
+	}
+
+	// The panel is an invalidation root of its own, nested in a window that is not one.
+	const TSharedRef<SWidget> Content = ChildSlot.GetWidget();
+	ChildSlot[SNullWidget::NullWidget];
+	GlobalInvalidationPanel = SNew(SInvalidationPanel)[Content];
+	GlobalInvalidationPanel->SetGlobalInvalidationRoot(true);
+	ChildSlot[GlobalInvalidationPanel.ToSharedRef()];
+#endif
 }
 
 bool SGameLayerManager::CustomPrepass(float LayoutScaleMultiplier)

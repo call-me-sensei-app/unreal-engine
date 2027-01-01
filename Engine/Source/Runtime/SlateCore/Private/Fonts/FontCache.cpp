@@ -1323,6 +1323,24 @@ static float CeilSdfHalfSpread(float InEmSpread, float Ppem)
 	return PixelSpread/Ppem;
 }
 
+static FSlateSdfGenerator::ERequestResponse RespawnSdfGlyph(FSlateSdfGenerator& SdfGenerator, const FSdfGlyphEntryKey& GlyphKey, const FSdfGlyphFontAtlasData& GlyphAtlasData)
+{
+	FSlateSdfGenerator::FRequestDescriptor SdfRequestDescriptor = {
+		GlyphKey.FontFace,
+		GlyphKey.GlyphIndex,
+		GlyphKey.AtlasContentType == ESlateFontAtlasContentType::Msdf ? FSlateSdfGenerator::ESdfType::MultichannelAndSimple : FSlateSdfGenerator::ESdfType::Simple,
+		GlyphAtlasData.EmOuterSpread,
+		GlyphAtlasData.EmInnerSpread,
+		GlyphKey.Ppem
+	};
+	FSlateSdfGenerator::FRequestOutputInfo SdfRequestInfo = {};
+	SdfRequestInfo.ImageWidth = GlyphAtlasData.USize;
+	SdfRequestInfo.ImageHeight = GlyphAtlasData.VSize;
+	SdfRequestInfo.BearingX = GlyphAtlasData.HorizontalOffset;
+	SdfRequestInfo.BearingY = GlyphAtlasData.VerticalOffset;
+	return SdfGenerator.Respawn(SdfRequestDescriptor, SdfRequestInfo);
+}
+
 FSdfGlyphFontAtlasData FSlateFontCache::GetSdfGlyphFontAtlasData(const FShapedGlyphEntry& InShapedGlyph, const FFontOutlineSettings& InOutlineSettings)
 {
 	LLM_SCOPE_BYTAG(UI_Text);
@@ -1374,20 +1392,7 @@ FSdfGlyphFontAtlasData FSlateFontCache::GetSdfGlyphFontAtlasData(const FShapedGl
 	auto TryRespawn = [&](const FSdfGlyphFontAtlasData& GlyphAtlasData) -> bool
 	{
 		const FSdfGlyphEntryKey GlyphKey(InShapedGlyph.FontFaceData->FontFace, InShapedGlyph.GlyphIndex, AtlasType, SdfPpem, GlyphAtlasData.EmOuterSpread, GlyphAtlasData.EmInnerSpread);
-		FSlateSdfGenerator::FRequestDescriptor SdfRequestDescriptor = { 
-			GlyphKey.FontFace,
-			GlyphKey.GlyphIndex,
-			SdfType,
-			GlyphAtlasData.EmOuterSpread,
-			GlyphAtlasData.EmInnerSpread,
-			GlyphKey.Ppem
-		};
-		FSlateSdfGenerator::FRequestOutputInfo SdfRequestInfo = {};
-		SdfRequestInfo.ImageWidth = GlyphAtlasData.USize;
-		SdfRequestInfo.ImageHeight = GlyphAtlasData.VSize;
-		SdfRequestInfo.BearingX = GlyphAtlasData.HorizontalOffset;
-		SdfRequestInfo.BearingY = GlyphAtlasData.VerticalOffset;
-		const FSlateSdfGenerator::ERequestResponse RespawnStatus = SdfGenerator->Respawn(SdfRequestDescriptor, SdfRequestInfo);
+		const FSlateSdfGenerator::ERequestResponse RespawnStatus = RespawnSdfGlyph(*SdfGenerator, GlyphKey, GlyphAtlasData);
 		check(RespawnStatus != FSlateSdfGenerator::ERequestResponse::BAD_REQUEST);
 		return RespawnStatus == FSlateSdfGenerator::ERequestResponse::SUCCESS;
 	};
@@ -1488,6 +1493,10 @@ FSdfGlyphFontAtlasData FSlateFontCache::GetSdfGlyphFontAtlasData(const FShapedGl
 			return { };
 		case FSlateSdfGenerator::ERequestResponse::PLACEHOLDER_ONLY:
 			NewAtlasData->bPendingRespawn = !bPlaceholderOnly;
+			if (NewAtlasData->bPendingRespawn)
+			{
+				SdfGlyphsPendingRespawn.Emplace(GlyphKey, EmOuterSpread, EmInnerSpread);
+			}
 			break;
 		case FSlateSdfGenerator::ERequestResponse::BAD_REQUEST:
 		default:
@@ -1921,6 +1930,26 @@ void FSlateFontCache::UpdateCache()
 				}
 			}
 		);
+
+		// A glyph that only got a placeholder is otherwise retried only when text that uses it is batched again.
+		// Text drawn from cached batches is never batched again, so retry here.
+		// Oldest first, so a glyph cannot wait behind ones that asked later.
+		int32 NumRetried = 0;
+		for (; NumRetried < SdfGlyphsPendingRespawn.Num(); ++NumRetried)
+		{
+			const FSdfGlyphTaskKey& TaskKey = SdfGlyphsPendingRespawn[NumRetried];
+			const TSharedRef<FSdfGlyphFontAtlasData>* PendingAtlasData = SdfTaskToAtlasData.Find(TaskKey);
+			if (PendingAtlasData && (*PendingAtlasData)->bPendingRespawn)
+			{
+				const FSlateSdfGenerator::ERequestResponse RespawnStatus = RespawnSdfGlyph(*SdfGenerator, TaskKey.SdfGlyphEntryKey, **PendingAtlasData);
+				if (RespawnStatus == FSlateSdfGenerator::ERequestResponse::BUSY)
+				{
+					break;
+				}
+				(*PendingAtlasData)->bPendingRespawn = RespawnStatus != FSlateSdfGenerator::ERequestResponse::SUCCESS;
+			}
+		}
+		SdfGlyphsPendingRespawn.RemoveAt(0, NumRetried, EAllowShrinking::No);
 	}
 	auto UpdateFontAtlasTextures = [this](const TArray<uint8>& FontAtlasIndices)
 	{
@@ -2011,6 +2040,7 @@ void FSlateFontCache::FlushData()
 	ShapedGlyphToAtlasData.Empty();
 	SdfGlyphToAtlasData.Empty();
 	SdfTaskToAtlasData.Empty();
+	SdfGlyphsPendingRespawn.Empty();
 }
 
 SIZE_T FSlateFontCache::GetFontDataAssetResidentMemory(const UObject* FontDataAsset) const

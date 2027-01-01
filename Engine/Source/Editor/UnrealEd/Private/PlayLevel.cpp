@@ -3211,6 +3211,13 @@ UGameInstance* UEditorEngine::CreateInnerProcessPIEGameInstance(FRequestPlaySess
 				TSharedPtr<IAssetViewport> LevelViewportRef = SlatePlayInEditorSession.DestinationSlateViewport.Pin();
 				LevelViewportRef->StartPlayInEditorSession(ViewportClient, InParams.WorldType == EPlaySessionWorldType::SimulateInEditor);
 
+				// The level editor window does not use global invalidation, so the game widgets get a root of their own.
+				const TSharedPtr<IGameLayerManager> GameLayerManager = ViewportClient->GetGameLayerManager();
+				if (GameLayerManager && InParams.EditorPlaySettings->bUseSlateGlobalInvalidation && InParams.WorldType == EPlaySessionWorldType::PlayInEditor)
+				{
+					GameLayerManager->ForceGlobalInvalidation();
+				}
+
 				// We count this as a viewport being created so that subsequent clients won't think they're the 'first' and use the wrong setting.
 				PlayInEditorSessionInfo->NumViewportInstancesCreated++;
 			}
@@ -3427,6 +3434,7 @@ TSharedRef<SPIEViewport> UEditorEngine::GeneratePIEViewportWindow(const FRequest
 			.AdjustInitialSizeAndPositionForDPIScale(false);
 
 		PieWindow->SetAllowFastUpdate(true);
+		PieWindow->SetForceGlobalInvalidation(InSessionParams.EditorPlaySettings->bUseSlateGlobalInvalidation);
 	}
 
 	// Setup a delegate for switching to the play world on slate input events, drawing and ticking

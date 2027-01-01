@@ -463,13 +463,23 @@ void UWidgetTree::FixupOrphanedWidgetNames()
         {
 			// Rename whichever widget is not already referenced 
             UWidget* WidgetToRename = ReferencedWidgets.Contains(Widget) ? *ExistingWidget : Widget;
-            const FName NewName = MakeUniqueObjectName(WidgetToRename->GetOuter(), WidgetToRename->GetClass(), Name);
+            FName NewName = MakeUniqueObjectName(WidgetToRename->GetOuter(), WidgetToRename->GetClass(), Name);
+			// MakeUniqueObjectName is only unique within the outer, but the tree also holds widgets of other outers (e.g. named slot content):
+			// skip the names another widget of the tree already uses, while keeping the name unique within the outer.
+			while (NameToWidgetMap.Contains(NewName) || StaticFindObjectFast(nullptr, WidgetToRename->GetOuter(), NewName))
+			{
+				NewName.SetNumber(NewName.GetNumber() + 1);
+			}
 
 			UE_LOGF(LogUMG, Warning, "WidgetTree(%ls) Contain duplicate FName (%ls). Referencing both '%ls' and '%ls'", *GetPathName(), *Name.ToString(), *((*ExistingWidget)->GetPathName()), *Widget->GetPathName());
 			UE_LOGF(LogUMG, Warning, "Renaming '%ls' to '%ls'", *WidgetToRename->GetName(), *NewName.ToString());
 
+			// The widget that keeps the original name; read it before Add() can invalidate ExistingWidget.
+			UWidget* const WidgetKeepingName = (WidgetToRename == Widget) ? *ExistingWidget : Widget;
+
 			WidgetToRename->Rename(*NewName.ToString(), nullptr, REN_DoNotDirty);
-			NameToWidgetMap[NewName] = Widget;
+			NameToWidgetMap.Add(Name, WidgetKeepingName);
+			NameToWidgetMap.Add(NewName, WidgetToRename);
         }
         else
         {

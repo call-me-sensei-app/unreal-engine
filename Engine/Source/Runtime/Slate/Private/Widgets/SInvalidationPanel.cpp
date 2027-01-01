@@ -91,6 +91,9 @@ SInvalidationPanel::SInvalidationPanel()
 #endif
 	, bPaintedSinceLastPrepass(true)
 	, bWasCachable(false)
+	, bUnderForcedGlobalInvalidation(false)
+	, bPaintedUnderForcedGlobalInvalidation(false)
+	, bGlobalInvalidationRoot(false)
 {
 	bHasCustomPrepass = true;
 	SetInvalidationRootWidget(*this);
@@ -177,7 +180,7 @@ bool SInvalidationPanel::GetCanCache() const
 		return false;
 	}
 #endif
-	return bCanCache && !GSlateEnableGlobalInvalidation && bInvalidationPanelsEnabled;
+	return bCanCache && !GSlateEnableGlobalInvalidation && !(UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bUnderForcedGlobalInvalidation) && bInvalidationPanelsEnabled;
 }
 
 void SInvalidationPanel::OnGlobalInvalidationToggled(bool bGlobalInvalidationEnabled)
@@ -242,6 +245,15 @@ void SInvalidationPanel::SetCanCache(bool InCanCache)
 		bCanCache = InCanCache;
 		SetVolatilePrepass(GetCanCache());
 		InvalidateRootChildOrder();
+	}
+}
+
+void SInvalidationPanel::SetGlobalInvalidationRoot(bool bInGlobalInvalidationRoot)
+{
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bGlobalInvalidationRoot != bInGlobalInvalidationRoot)
+	{
+		bGlobalInvalidationRoot = bInGlobalInvalidationRoot;
+		OnGlobalInvalidationToggled(GSlateEnableGlobalInvalidation);
 	}
 }
 
@@ -324,6 +336,17 @@ int32 SInvalidationPanel::OnPaint( const FPaintArgs& Args, const FGeometry& Allo
 	bPaintedSinceLastPrepass = true;
 	SInvalidationPanel* MutableThis = const_cast<SInvalidationPanel*>(this);
 
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION)
+	{
+		// A window or panel above can turn on global invalidation for its widgets. Only the paint args tell the panel,
+		// so paint records it and asks for a prepass, which applies it outside of paint.
+		bPaintedUnderForcedGlobalInvalidation = Args.IsGlobalInvalidationActive() && !GSlateEnableGlobalInvalidation;
+		if (bPaintedUnderForcedGlobalInvalidation != bUnderForcedGlobalInvalidation)
+		{
+			MutableThis->Invalidate(EInvalidateWidgetReason::Prepass);
+		}
+	}
+
 	bool bCanCacheThisFrame;
 	{
 #if UE_SLATE_TRACE_ENABLED && UE_SLATE_WITH_DYNAMIC_INVALIDATION
@@ -352,6 +375,10 @@ int32 SInvalidationPanel::OnPaint( const FPaintArgs& Args, const FGeometry& Allo
 		HittestGrid->SetOwner(this);
 		HittestGrid->SetCullingRect(MyCullingRect);
 		FPaintArgs NewArgs = Args.WithNewHitTestGrid(HittestGrid.Get());
+		if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bGlobalInvalidationRoot)
+		{
+			NewArgs.ActivateGlobalInvalidation();
+		}
 
 		// Copy the current user index into the new grid since nested hit test grids should inherit their parents user id
 		NewArgs.GetHittestGrid().SetUserIndex(Args.RootGrid.GetUserIndex());
@@ -406,6 +433,32 @@ void SInvalidationPanel::SetContent(const TSharedRef< SWidget >& InContent)
 
 bool SInvalidationPanel::CustomPrepass(float LayoutScaleMultiplier)
 {
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bUnderForcedGlobalInvalidation != bPaintedUnderForcedGlobalInvalidation)
+	{
+		bUnderForcedGlobalInvalidation = bPaintedUnderForcedGlobalInvalidation;
+		OnGlobalInvalidationToggled(GSlateEnableGlobalInvalidation);
+		// The panel starts or stops caching, so the invalidation root above it must rebuild the panel in its widget list,
+		// and must drop the hit test grid that the panel added to it while caching.
+		FSlateInvalidationRoot* Root = GetProxyHandle().GetInvalidationRootHandle().GetInvalidationRoot();
+		if (Root)
+		{
+			Root->GetHittestGrid()->RemoveGrid(this);
+		}
+		// A rebuild from the parent also refreshes the panel's own entry. It needs a parent in the same list that is not a root itself:
+		// a root parent does not rebuild its children from a child order change.
+		const TSharedPtr<SWidget> Parent = GetParentWidget();
+		const FSlateInvalidationRoot* ParentRoot = Parent && Parent->GetProxyHandle().IsValid(Parent.Get()) ? Parent->GetProxyHandle().GetInvalidationRootHandle().GetInvalidationRoot() : nullptr;
+		const bool bRebuildFromParent = Root && ParentRoot == Root && !Parent->Advanced_IsInvalidationRoot();
+		SWidget* WidgetToRebuild = bRebuildFromParent ? Parent.Get() : this;
+		WidgetToRebuild->Invalidate(EInvalidateWidgetReason::ChildOrder);
+	}
+
+	// A panel that knew it was forced before it was listed still has the volatile prepass it was made with.
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bUnderForcedGlobalInvalidation && HasAnyUpdateFlags(EWidgetUpdateFlags::NeedsVolatilePrepass))
+	{
+		SetVolatilePrepass(false);
+	}
+
 	bPaintedSinceLastPrepass = false;
 
 	if (GetCanCache())
@@ -446,7 +499,29 @@ bool SInvalidationPanel::CustomPrepass(float LayoutScaleMultiplier)
 
 bool SInvalidationPanel::Advanced_IsInvalidationRoot() const
 {
+	// A new panel under a root that forces global invalidation must not be listed as a caching root. The widget list asks this first,
+	// so the panel asks that root: its parent when the parent is a root, else the root of the parent's list.
+	// A panel that already painted as a caching root has its own widget list, so it changes through its prepass instead, which clears that list.
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && !bUnderForcedGlobalInvalidation && !bWasCachable)
+	{
+		const TSharedPtr<SWidget> Parent = GetParentWidget();
+		const FSlateInvalidationRoot* Root = Parent ? Parent->Advanced_AsInvalidationRoot() : nullptr;
+		if (!Root && Parent && Parent->GetProxyHandle().IsValid(Parent.Get()))
+		{
+			Root = Parent->GetProxyHandle().GetInvalidationRootHandle().GetInvalidationRoot();
+		}
+		if (Root && Root->IsForcingGlobalInvalidation() && !GSlateEnableGlobalInvalidation)
+		{
+			bUnderForcedGlobalInvalidation = true;
+			bPaintedUnderForcedGlobalInvalidation = true;
+		}
+	}
 	return GetCanCache();
+}
+
+bool SInvalidationPanel::IsForcingGlobalInvalidation() const
+{
+	return UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bGlobalInvalidationRoot;
 }
 
 const FSlateInvalidationRoot* SInvalidationPanel::Advanced_AsInvalidationRoot() const

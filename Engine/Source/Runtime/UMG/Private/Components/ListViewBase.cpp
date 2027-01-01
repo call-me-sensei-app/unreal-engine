@@ -114,9 +114,9 @@ ESlateVisibility UListViewBase::GetScrollbarVisibility() const
 
 void  UListViewBase::SetAllowOverScroll(bool NewAllowOverscroll)
 {
+	AllowOverscroll = NewAllowOverscroll;
 	if (MyTableViewBase)
 	{
-		AllowOverscroll = NewAllowOverscroll;
 		MyTableViewBase->SetAllowOverscroll(AllowOverscroll ? EAllowOverscroll::Yes : EAllowOverscroll::No);
 	}
 }
@@ -339,16 +339,54 @@ void UListViewBase::FinishGeneratingEntry(UUserWidget& GeneratedEntry)
 void UListViewBase::HandleAnnounceGeneratedEntries()
 {
 	EntryGenAnnouncementDelegateHandle.Reset();
-	for (TWeakObjectPtr<UUserWidget> EntryWidget : GeneratedEntriesToAnnounce)
+
+	// Entries queued during the broadcasts wait for the announcement that FinishGeneratingEntry schedules.
+	const TArray<TWeakObjectPtr<UUserWidget>> EntriesQueuedBefore = GeneratedEntriesToAnnounce;
+	// Broadcasts can change the queue, so each entry stays at the front until its broadcasts end.
+	while (GeneratedEntriesToAnnounce.Num() > 0)
 	{
-		if (EntryWidget.IsValid())
+		const TWeakObjectPtr<UUserWidget> EntryWidget = GeneratedEntriesToAnnounce[0];
+		// Compare by identity: stale weak pointers compare equal with ==.
+		const bool bQueuedBefore = EntriesQueuedBefore.ContainsByPredicate([&EntryWidget](const TWeakObjectPtr<UUserWidget>& QueuedEntry)
+		{
+			return QueuedEntry.HasSameIndexAndSerialNumber(EntryWidget);
+		});
+		if (!bQueuedBefore)
+		{
+			break;
+		}
+
+		// The entry was released during its broadcasts if it is no longer at the front: it then gets no further notification.
+		const auto IsEntryStillPending = [this, &EntryWidget]()
+		{
+			return EntryWidget.IsValid() && GeneratedEntriesToAnnounce.Num() > 0 && GeneratedEntriesToAnnounce[0].HasSameIndexAndSerialNumber(EntryWidget);
+		};
+
+		if (IsEntryStillPending())
 		{
 			OnEntryWidgetGenerated().Broadcast(*EntryWidget);
+		}
+		if (IsEntryStillPending())
+		{
 			NativeOnEntryGenerated(EntryWidget.Get());
+		}
+		if (IsEntryStillPending())
+		{
 			BP_OnEntryGenerated.Broadcast(EntryWidget.Get());
 		}
+
+		if (GeneratedEntriesToAnnounce.Num() > 0 && GeneratedEntriesToAnnounce[0].HasSameIndexAndSerialNumber(EntryWidget))
+		{
+			GeneratedEntriesToAnnounce.RemoveAt(0);
+		}
 	}
-	GeneratedEntriesToAnnounce.Empty();
+
+	// An announcement scheduled during the broadcasts has nothing left to announce if the queue is empty.
+	if (GeneratedEntriesToAnnounce.IsEmpty() && EntryGenAnnouncementDelegateHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(EntryGenAnnouncementDelegateHandle);
+		EntryGenAnnouncementDelegateHandle.Reset();
+	}
 
 	NativeOnEntriesGenerated();
 	BP_OnEntriesGenerated.Broadcast(GetDisplayedEntryWidgets().Num());

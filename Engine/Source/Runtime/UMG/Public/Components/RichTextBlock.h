@@ -55,7 +55,7 @@ protected:
 	UPROPERTY(EditAnywhere, Category = Appearance)
 	TArray<TSubclassOf<URichTextBlockDecorator>> DecoratorClasses;
 
-	UE_DEPRECATED(5.2, "Direct access to TextOverflowPolicy is deprecated. Please use the getter or setter.")
+	UE_DEPRECATED(5.2, "Direct access to DefaultTextStyleOverride is deprecated. Please use the getter or setter.")
 	/** Text style to apply by default to text in this block */
 	UPROPERTY(EditAnywhere, Category = Appearance, BlueprintSetter = "SetDefaultTextStyle", Setter = "SetDefaultTextStyle", Getter, meta = (EditCondition = bOverrideDefaultStyle))
 	FTextBlockStyle DefaultTextStyleOverride;
@@ -259,4 +259,9 @@ protected:
 	TArray<TObjectPtr<URichTextBlockDecorator>> InstanceDecorators;
 	TSharedPtr<class FSlateStyleSet> StyleInstance;
 	TSharedPtr<SRichTextBlock> MyRichTextBlock;
+
+private:
+	/** Decorators replaced by SetDecorators while the Slate widget exists, which its text layout can use until it is regenerated. Emptied when the Slate widget is released. */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<URichTextBlockDecorator>> ReplacedInstanceDecorators;
 };

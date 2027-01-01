@@ -312,23 +312,9 @@ UMG_API void SPostBufferUpdate::ReleasePostBufferUpdater()
 int32 SPostBufferUpdate::OnPaint( const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled ) const
 {
 #if !UE_SERVER
-	FSlateRect RenderBoundingRect = AllottedGeometry.GetRenderBoundingRect();
-	FPaintGeometry PaintGeometry(RenderBoundingRect.GetTopLeft(), RenderBoundingRect.GetSize(), AllottedGeometry.GetAccumulatedLayoutTransform().GetScale());
-
 	if (PostBufferUpdater && bUsePaintGeometry)
 	{
-		PaintGeometry.CommitTransformsIfUsingLegacyConstructor();
-
-		TWeakPtr<FPostBufferUpdater> TempWeakPostBufferUpdater = PostBufferUpdater;
-
-		ENQUEUE_RENDER_COMMAND(FUpdateValuesRenderThreadFX_PaintGeometry)([TempWeakPostBufferUpdater, PaintGeometry](FRHICommandListImmediate& RHICmdList)
-		{
-			if (TSharedPtr<FPostBufferUpdater> PinnedPostBufferUpdater = TempWeakPostBufferUpdater.Pin())
-			{
-				PinnedPostBufferUpdater->PaintGeometry_Renderthread = PaintGeometry;
-				PinnedPostBufferUpdater->bUsePaintGeometry_Renderthread = true;
-			}
-		});
+		SendPaintGeometry(AllottedGeometry);
 	}
 
 	FSlateDrawElement::MakeCustom(OutDrawElements, LayerId, PostBufferUpdater);
@@ -337,6 +323,40 @@ int32 SPostBufferUpdate::OnPaint( const FPaintArgs& Args, const FGeometry& Allot
 	// Increment LayerId to ensure items afterwards are not processed
 	return ++LayerId;
 }
+
+void SPostBufferUpdate::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
+{
+#if !UE_SERVER
+	// A widget drawn from an invalidation cache is not repainted when a parent moves it by render transform.
+	// The drawer still needs the new rectangle.
+	const FGeometry& PaintSpaceGeometry = GetPaintSpaceGeometry();
+	if (PostBufferUpdater && bUsePaintGeometry && GetPersistentState().CachedElementHandle.IsValid()
+		&& PaintSpaceGeometry.GetRenderBoundingRect() != SentRenderBoundingRect)
+	{
+		SendPaintGeometry(PaintSpaceGeometry);
+	}
+#endif // !UE_SERVER
+}
+
+#if !UE_SERVER
+void SPostBufferUpdate::SendPaintGeometry(const FGeometry& PaintSpaceGeometry) const
+{
+	SentRenderBoundingRect = PaintSpaceGeometry.GetRenderBoundingRect();
+	FPaintGeometry PaintGeometry(SentRenderBoundingRect.GetTopLeft(), SentRenderBoundingRect.GetSize(), PaintSpaceGeometry.GetAccumulatedLayoutTransform().GetScale());
+	PaintGeometry.CommitTransformsIfUsingLegacyConstructor();
+
+	TWeakPtr<FPostBufferUpdater> TempWeakPostBufferUpdater = PostBufferUpdater;
+
+	ENQUEUE_RENDER_COMMAND(FUpdateValuesRenderThreadFX_PaintGeometry)([TempWeakPostBufferUpdater, PaintGeometry](FRHICommandListImmediate& RHICmdList)
+	{
+		if (TSharedPtr<FPostBufferUpdater> PinnedPostBufferUpdater = TempWeakPostBufferUpdater.Pin())
+		{
+			PinnedPostBufferUpdater->PaintGeometry_Renderthread = PaintGeometry;
+			PinnedPostBufferUpdater->bUsePaintGeometry_Renderthread = true;
+		}
+	});
+}
+#endif // !UE_SERVER
 
 FVector2D SPostBufferUpdate::ComputeDesiredSize(float LayoutScaleMultiplier) const
 {

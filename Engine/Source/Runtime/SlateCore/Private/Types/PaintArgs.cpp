@@ -15,6 +15,7 @@ FPaintArgs::FPaintArgs(const SWidget* PaintParent, FHittestGrid& InRootHittestGr
 	, DeltaTime(InDeltaTime)
 	, bInheritedHittestability(true)
 	, bDeferredPainting(false)
+	, bGlobalInvalidationActive(false)
 {
 }
 

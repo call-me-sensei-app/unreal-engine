@@ -303,21 +303,34 @@ bool FShaderLibraryInstance::HasAnyShaderRHICreated() const
 
 bool FShaderLibraryInstance::TryRemoveResource(FShaderMapResource_SharedCode* Resource, bool bForceRemoval)
 {
-	if (Resource->GetNumRefs() == 0 || bForceRemoval)
-	{
-		FRWScopeLock Locker(ResourceLock, SLT_Write);
+	FRWScopeLock Locker(ResourceLock, SLT_Write);
 
-		// If this resource is not registered in this library instance, it must have been transferred from another library for a slot that was already occupied
-		const int32 ShaderMapIndex = Resource->ShaderMapIndex;
-		if (Resources[ShaderMapIndex] == Resource)
+	if (!bForceRemoval)
+	{
+		// Refcount check is only conclusive under the write lock, which excludes handouts under ResourceLock
+		// (GetResource / AddResource).
+		if (Resource->GetNumRefs() > 0)
 		{
-			Resources[ShaderMapIndex] = nullptr;
-			return true;
+			// Resurrected: a lookup re-referenced the resource after the caller's decrement-to-zero.
+			// The new holder owns the eventual release.
+			return false;
+		}
+		// Single atomic claim (bForceRemoval must not claim: its return value is ignored and the real
+		// release is still owed). No handout can follow - the slot is cleared below or already re-occupied.
+		if (Resource->bReleaseClaimed.exchange(true))
+		{
+			return false;
 		}
 	}
 
-	// Another thread found the resource after ref-count was decremented to zero
-	return false;
+	// If this resource is not registered in this library instance, it must have been transferred from another library for a slot that was already occupied
+	const int32 ShaderMapIndex = Resource->ShaderMapIndex;
+	if (Resources[ShaderMapIndex] == Resource)
+	{
+		Resources[ShaderMapIndex] = nullptr;
+	}
+
+	return true;
 }
 
 TRefCountPtr<FRHIShader> FShaderLibraryInstance::GetOrCreateShader(int32 ShaderIndex, bool bRequired)

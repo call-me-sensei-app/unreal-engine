@@ -734,6 +734,15 @@ void SWindow::SetAllowFastUpdate(bool bInAllowFastUpdate)
 	}
 }
 
+void SWindow::SetForceGlobalInvalidation(bool bInForceGlobalInvalidation)
+{
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bForceGlobalInvalidation != bInForceGlobalInvalidation)
+	{
+		bForceGlobalInvalidation = bInForceGlobalInvalidation;
+		InvalidateRootChildOrder();
+	}
+}
+
 
 void SWindow::Tick( const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime )
 {
@@ -1117,12 +1126,17 @@ void SWindow::StartMorph()
 
 bool SWindow::Advanced_IsInvalidationRoot() const
 {
-	return bAllowFastUpdate && GSlateEnableGlobalInvalidation;
+	return bAllowFastUpdate && (GSlateEnableGlobalInvalidation || (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bForceGlobalInvalidation));
 }
 
 const FSlateInvalidationRoot* SWindow::Advanced_AsInvalidationRoot() const
 {
 	return Advanced_IsInvalidationRoot() ? this : nullptr;
+}
+
+bool SWindow::IsForcingGlobalInvalidation() const
+{
+	return UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bAllowFastUpdate && bForceGlobalInvalidation;
 }
 
 void SWindow::ProcessWindowInvalidation()
@@ -2055,6 +2069,7 @@ SWindow::SWindow()
 	, bShouldPreserveAspectRatio( false )
 	, bManualManageDPI( false )
 	, bAllowFastUpdate( false )
+	, bForceGlobalInvalidation( false )
 	, bAcceptsInput( true )
 	, WindowActivationPolicy( EWindowActivationPolicy::Always )
 	, InitialDesiredScreenPosition( FVector2f::ZeroVector )
@@ -2129,6 +2144,10 @@ int32 SWindow::PaintWindow( double CurrentTime, float DeltaTime, FSlateWindowEle
 
 
 	FPaintArgs PaintArgs(nullptr, GetHittestGrid(), GetPositionInScreen(), CurrentTime, DeltaTime);
+	if (UE_SLATE_WITH_FORCED_GLOBAL_INVALIDATION && bAllowFastUpdate && bForceGlobalInvalidation)
+	{
+		PaintArgs.ActivateGlobalInvalidation();
+	}
 
 	FSlateInvalidationContext Context(OutDrawElements, InWidgetStyle);
 	Context.bParentEnabled = bParentEnabled;

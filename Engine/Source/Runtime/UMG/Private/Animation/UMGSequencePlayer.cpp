@@ -20,9 +20,13 @@ UUMGSequencePlayer::UUMGSequencePlayer(const FObjectInitializer& ObjectInitializ
 
 void UUMGSequencePlayer::InitSequencePlayer(FWidgetAnimationState& InState)
 {
-	WidgetAnimationHandle = InState.GetAnimationHandle();
-
-	RootTemplateInstance.Initialize(InState.GetSharedPlaybackState().ToSharedRef());
+	// The legacy player can be lazily created after the state has been torn down (e.g. through FWidgetAnimationHandle::GetSequencePlayer).
+	// It then keeps an unset handle, so every wrapper call is a no-op.
+	if (TSharedPtr<UE::MovieScene::FSharedPlaybackState> SharedPlaybackState = InState.GetSharedPlaybackState())
+	{
+		WidgetAnimationHandle = InState.GetAnimationHandle();
+		RootTemplateInstance.Initialize(SharedPlaybackState.ToSharedRef());
+	}
 }
 
 void UUMGSequencePlayer::InitSequencePlayer(UWidgetAnimation& InAnimation, UUserWidget& InUserWidget)
@@ -59,7 +63,7 @@ void UUMGSequencePlayer::PlayTo(float StartAtTime, float EndAtTime, int32 InNumL
 	{
 		FWidgetAnimationStatePlayParams PlayParams;
 		PlayParams.StartAtTime = StartAtTime;
-		PlayParams.EndOffset = EndAtTime;
+		PlayParams.EndAtTime = EndAtTime;
 		PlayParams.NumLoopsToPlay = InNumLoopsToPlay;
 		PlayParams.PlayMode = InPlayMode;
 		PlayParams.PlaybackSpeed = InPlaybackSpeed;
@@ -206,7 +210,10 @@ IMovieScenePlaybackClient* UUMGSequencePlayer::GetPlaybackClient()
 {
 	if (FWidgetAnimationState* AnimState = WidgetAnimationHandle.GetAnimationState())
 	{
-		return AnimState->GetSharedPlaybackState()->FindCapability<IMovieScenePlaybackClient>();
+		if (TSharedPtr<UE::MovieScene::FSharedPlaybackState> SharedPlaybackState = AnimState->GetSharedPlaybackState())
+		{
+			return SharedPlaybackState->FindCapability<IMovieScenePlaybackClient>();
+		}
 	}
 	return nullptr;
 }
@@ -215,9 +222,12 @@ FMovieSceneSpawnRegister& UUMGSequencePlayer::GetSpawnRegister()
 {
 	if (FWidgetAnimationState* AnimState = WidgetAnimationHandle.GetAnimationState())
 	{
-		if (FMovieSceneSpawnRegister* SpawnRegister = AnimState->GetSharedPlaybackState()->FindCapability<FMovieSceneSpawnRegister>())
+		if (TSharedPtr<UE::MovieScene::FSharedPlaybackState> SharedPlaybackState = AnimState->GetSharedPlaybackState())
 		{
-			return *SpawnRegister;
+			if (FMovieSceneSpawnRegister* SpawnRegister = SharedPlaybackState->FindCapability<FMovieSceneSpawnRegister>())
+			{
+				return *SpawnRegister;
+			}
 		}
 	}
 	return IMovieScenePlayer::GetSpawnRegister();

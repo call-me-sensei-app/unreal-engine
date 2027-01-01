@@ -640,7 +640,12 @@ void FShaderMapResource::Release()
 
 void FShaderMapResource::InitSortKeys()
 {
-	SortKeys.SetNumUninitialized(NumRHIShaders);
+	if (NumRHIShaders == 0)
+	{
+		return;
+	}
+
+	SortKeys = MakeUniqueForOverwrite<uint32[]>(NumRHIShaders);
 	
 	for (int32 i = 0; i < static_cast<int32>(NumRHIShaders); ++i)
 	{

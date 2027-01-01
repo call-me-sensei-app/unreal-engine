@@ -26,6 +26,10 @@ void FUserWidgetPool::SetDefaultPlayerController(APlayerController* InDefaultPla
 
 void FUserWidgetPool::RebuildWidgets()
 {
+	// Active widgets are UPROPERTY references and can be nulled by GC if a widget was marked as garbage.
+	// Drop those entries (keeping the order of the others), so a later ReleaseAll cannot move them to the inactive widgets that instances are taken from.
+	ActiveWidgets.RemoveAll([](const TObjectPtr<UUserWidget>& Widget) { return Widget == nullptr; });
+
 	for (UUserWidget* Widget : ActiveWidgets)
 	{
 		CachedSlateByWidgetObject.Add(Widget, Widget->TakeWidget());

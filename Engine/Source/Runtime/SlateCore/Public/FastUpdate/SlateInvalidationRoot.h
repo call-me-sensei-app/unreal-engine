@@ -104,6 +104,9 @@ public:
 
 	/** @return the HittestGrid of the InvalidationRoot. */
 	FHittestGrid* GetHittestGrid() const { return RootHittestGrid; }
+
+	/** True if this root turns on global invalidation for its widgets while Slate.EnableGlobalInvalidation is off. */
+	virtual bool IsForcingGlobalInvalidation() const { return false; }
 	/** @return the cached draw elements for this window and its widget hierarchy. */
 	FSlateCachedElementData& GetCachedElements() { return *CachedElementData; }
 	/** @return the cached draw elements for this window and its widget hierarchy. */

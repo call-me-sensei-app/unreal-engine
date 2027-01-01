@@ -233,6 +233,10 @@ public:
 	UPROPERTY(config, EditAnywhere, Category=PlayInEditor)
 	bool UseMouseForTouch;
 
+	/** Runs the game UI of Play-in-Editor on Slate global invalidation, as a cooked game with Slate.EnableGlobalInvalidation on does. Other editor windows are not affected. */
+	UPROPERTY(config, EditAnywhere, Category=PlayInEditor)
+	bool bUseSlateGlobalInvalidation = false;
+
 protected:
 	
 	UPROPERTY(config, EditAnywhere, Category=PlayInEditor, meta = (InlineEditConditionToggle))

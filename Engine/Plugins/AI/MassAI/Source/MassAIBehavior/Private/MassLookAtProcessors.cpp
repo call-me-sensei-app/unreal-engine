@@ -743,7 +743,7 @@ UMassLookAtRequestDeinitializer::UMassLookAtRequestDeinitializer()
 
 void UMassLookAtRequestDeinitializer::ConfigureQueries(const TSharedRef<FMassEntityManager>& EntityManager)
 {
-	Query.AddRequirement<FMassLookAtRequestFragment>(EMassFragmentAccess::ReadOnly);
+	Query.AddRequirement<FMassLookAtRequestFragment>(EMassFragmentAccess::None);
 	ProcessorRequirements.AddSubsystemRequirement<UMassLookAtSubsystem>(EMassFragmentAccess::ReadWrite);
 }
 

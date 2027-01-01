@@ -665,7 +665,10 @@ void UWidgetBlueprintLibrary::GetSafeZonePadding(const UObject* WorldContextObje
 	SafePadding.Z = PaddingSize.Right;
 	SafePadding.W = PaddingSize.Bottom;
 	FVector2D padding(FMath::Max(SafePadding.Z, SafePadding.X), FMath::Max(SafePadding.W, SafePadding.Y));
-	SafePaddingScale = padding / ViewportSize;
+	// The viewport size is zero while the window is minimized; avoid producing NaN/Inf.
+	SafePaddingScale = FVector2D(
+		FMath::IsNearlyZero(ViewportSize.X) ? 0.0 : padding.X / ViewportSize.X,
+		FMath::IsNearlyZero(ViewportSize.Y) ? 0.0 : padding.Y / ViewportSize.Y);
 	SpillOverPadding = SafePadding;
 }
 
@@ -726,11 +729,14 @@ static void OnGameWindowCloseButtonClickedSimpleDelegate()
 	}
 	else
 	{
-		UGameEngine* GameEngine = Cast<UGameEngine>(GEngine);
-		TSharedPtr<SWindow> GameViewportWindow = GameEngine->GameViewportWindow.Pin();
-		if (GameViewportWindow.IsValid())
+		// GEngine is not a UGameEngine in editor builds (PIE), so the cast can fail.
+		if (UGameEngine* GameEngine = Cast<UGameEngine>(GEngine))
 		{
-			GameViewportWindow->RequestDestroyWindow();
+			TSharedPtr<SWindow> GameViewportWindow = GameEngine->GameViewportWindow.Pin();
+			if (GameViewportWindow.IsValid())
+			{
+				GameViewportWindow->RequestDestroyWindow();
+			}
 		}
 	}
 }

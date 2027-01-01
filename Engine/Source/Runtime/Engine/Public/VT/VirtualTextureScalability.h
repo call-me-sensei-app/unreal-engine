@@ -17,6 +17,8 @@ namespace VirtualTextureScalability
 	ENGINE_API int32 GetMaxContinuousUpdatesPerFrame();
 	/** Get max time in seconds to spend in a single time slice of the gather page requests task. */
 	ENGINE_API float GetMaxGatherTimePerFrame();
+	/** Get the time in seconds that the virtual texture update may use each frame (r.VT.UpdateWindowMs), 0 for no limit. */
+	ENGINE_API float GetUpdateWindowTime();
 	/** Get max time in seconds to spend in a single time slice of the submit page requests task. */
 	ENGINE_API float GetMaxSubmitTimePerFrame();
 	/** Get max allocated virtual textures to release per frame. */

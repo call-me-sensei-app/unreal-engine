@@ -654,13 +654,13 @@ void UTransformableControlHandle::RegisterDelegates()
 
 #if WITH_EDITOR
 	FCoreUObjectDelegates::OnObjectsReplaced.AddUObject(this, &UTransformableControlHandle::OnObjectsReplaced);
-#endif
 
 	// make sure the CR is loaded so that we can register delegates
-	if (ControlRig.IsPending())
+	if (ControlRig.IsPending() && !IsInAsyncLoadingThread())
 	{
 		ControlRig.LoadSynchronous();
 	}
+#endif
 	
 	if (ControlRig.IsValid())
 	{
@@ -827,7 +827,7 @@ void UTransformableControlHandle::OnControlModified(
 
 void UTransformableControlHandle::UpdateControlRig(UControlRig* InControlRig)
 {
-	if (InControlRig && InControlRig != ControlRig)
+	if (InControlRig && (InControlRig != ControlRig || !InControlRig->ControlRigBound().IsBoundToObject(this)))
 	{
 		UnregisterDelegates();
 		ControlRig = InControlRig;
@@ -1009,9 +1009,13 @@ void UTransformableControlHandle::ResolveBoundObjects(FMovieSceneSequenceID Loca
 {
 	if (UControlRig* InControlRig = Cast<UControlRig>(SubObject))
 	{
-		// nothing to do
+		// nothing to do unless delegates were deferred while ControlRig was unloaded
 		if (ControlRig == InControlRig)
 		{
+			if (!InControlRig->ControlRigBound().IsBoundToObject(this))
+			{
+				RegisterDelegates();
+			}
 			return;
 		}
 

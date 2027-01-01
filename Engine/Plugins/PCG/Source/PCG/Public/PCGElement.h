@@ -114,9 +114,19 @@ struct FPCGInitializeElementParams
 		check(InputData);
 	}
 	
+	/** Allow InitFromParams to consume the input collection. The caller must keep it alive until Initialize returns. */
+	static FPCGInitializeElementParams ForInputTransfer(
+		FPCGDataCollection& InInputData, TWeakInterfacePtr<IPCGGraphExecutionSource> InExecutionSource, const UPCGNode* InNode);
+
+	/** Copies the inputs or consumes the collection passed to ForInputTransfer. Transferred inputs are single-use. */
+	void SetupInputData(FPCGDataCollection& OutInputData) const;
+
 	const FPCGDataCollection* InputData;
 	TWeakInterfacePtr<IPCGGraphExecutionSource> ExecutionSource;
 	const UPCGNode* Node;
+
+private:
+	FPCGDataCollection* InputDataToMove = nullptr;
 };
 
 struct FPCGGetDependenciesCrcParams

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "Chaos/PBDSuspensionConstraints.h"
+#include "Async/UniqueLock.h"
 #include "Chaos/Collision/PBDCollisionSolver.h"
 #include "Chaos/Island/IslandManager.h"
 #include "Chaos/DebugDrawQueue.h"
@@ -91,6 +92,11 @@ namespace Chaos
 				ConstrainedParticles[ConstraintIndex]->RemoveConstraintHandle(ConstraintHandle);
 			}
 
+			if (GroundParticles[ConstraintIndex])
+			{
+				GroundParticles[ConstraintIndex]->RemoveConstraintHandle(ConstraintHandle);
+			}
+
 			// Release the handle for the freed constraint
 			HandleAllocator.FreeHandle(ConstraintHandle);
 			Handles[ConstraintIndex] = nullptr;
@@ -120,21 +126,90 @@ namespace Chaos
 	{
 		for (FGeometryParticleHandle* RemovedParticle : RemovedParticles)
 		{
+			// SetGroundParticle edits the ground's ParticleConstraints(), so it can't run while that list is being iterated
+			TArray<int32, TInlineAllocator<4>> ConstraintsWithRemovedGround;
 			for (FConstraintHandle* ConstraintHandle : RemovedParticle->ParticleConstraints())
 			{
+				// Another container may hold a handle of the same type on this particle
+				if (ConstraintHandle->GetContainerId() != ContainerId)
+				{
+					continue;
+				}
+
 				if (FPBDSuspensionConstraintHandle* SuspensionHandle = ConstraintHandle->As<FPBDSuspensionConstraintHandle>())
 				{
-					SuspensionHandle->SetEnabled(false); // constraint lifespan is managed by the proxy
-
-					int ConstraintIndex = SuspensionHandle->GetConstraintIndex();
-					if (ConstraintIndex != INDEX_NONE)
+					const int32 ConstraintIndex = SuspensionHandle->GetConstraintIndex();
+					if (ConstraintIndex == INDEX_NONE)
 					{
-						if (ConstrainedParticles[ConstraintIndex] == RemovedParticle)
-						{
-							ConstrainedParticles[ConstraintIndex] = nullptr;
-							GroundParticles[ConstraintIndex] = nullptr;
-						}
+						SuspensionHandle->SetEnabled(false);
 					}
+					else if (ConstrainedParticles[ConstraintIndex] == RemovedParticle)
+					{
+						SuspensionHandle->SetEnabled(false); // constraint lifespan is managed by the proxy
+						ConstrainedParticles[ConstraintIndex] = nullptr;
+						SetGroundParticle(ConstraintIndex, nullptr);
+					}
+					else if (GroundParticles[ConstraintIndex] == RemovedParticle)
+					{
+						// Losing the ground doesn't end the constraint: the vehicle finds a new ground on its next wheel trace
+						ConstraintsWithRemovedGround.Add(ConstraintIndex);
+					}
+				}
+			}
+
+			for (const int32 ConstraintIndex : ConstraintsWithRemovedGround)
+			{
+				SetGroundParticle(ConstraintIndex, nullptr);
+			}
+		}
+	}
+
+	void FPBDSuspensionConstraints::OnDisableParticle(FGeometryParticleHandle* DisabledParticle)
+	{
+		TArray<int32, TInlineAllocator<4>> ConstraintsWithDisabledGround;
+		for (FConstraintHandle* ConstraintHandle : DisabledParticle->ParticleConstraints())
+		{
+			if (ConstraintHandle->GetContainerId() != ContainerId)
+			{
+				continue;
+			}
+
+			if (FPBDSuspensionConstraintHandle* SuspensionHandle = ConstraintHandle->As<FPBDSuspensionConstraintHandle>())
+			{
+				const int32 ConstraintIndex = SuspensionHandle->GetConstraintIndex();
+				if ((ConstraintIndex != INDEX_NONE) && (GroundParticles[ConstraintIndex] == DisabledParticle))
+				{
+					ConstraintsWithDisabledGround.Add(ConstraintIndex);
+				}
+				else if (SuspensionHandle->IsEnabled())
+				{
+					SuspensionHandle->SetEnabled(false);
+				}
+			}
+		}
+
+		// Clearing the ground also drops the constraint from the ground's list, so re-enabling the ground won't touch it
+		for (const int32 ConstraintIndex : ConstraintsWithDisabledGround)
+		{
+			SetGroundParticle(ConstraintIndex, nullptr);
+		}
+	}
+
+	void FPBDSuspensionConstraints::OnEnableParticle(FGeometryParticleHandle* EnabledParticle)
+	{
+		for (FConstraintHandle* ConstraintHandle : EnabledParticle->ParticleConstraints())
+		{
+			if (ConstraintHandle->GetContainerId() != ContainerId)
+			{
+				continue;
+			}
+
+			if (FPBDSuspensionConstraintHandle* SuspensionHandle = ConstraintHandle->As<FPBDSuspensionConstraintHandle>())
+			{
+				const int32 ConstraintIndex = SuspensionHandle->GetConstraintIndex();
+				if ((ConstraintIndex != INDEX_NONE) && (ConstrainedParticles[ConstraintIndex] == EnabledParticle) && !SuspensionHandle->IsEnabled())
+				{
+					SuspensionHandle->SetEnabled(true);
 				}
 			}
 		}
@@ -166,15 +241,33 @@ namespace Chaos
 	{
 		if (GroundParticles.IsValidIndex(ConstraintIndex))
 		{
-			if (GroundParticles[ConstraintIndex] != InGroundParticle)
+			if (InGroundParticle == ConstrainedParticles[ConstraintIndex])
+			{
+				InGroundParticle = nullptr;
+			}
+
+			FGeometryParticleHandle* PreviousGroundParticle = GroundParticles[ConstraintIndex];
+			if (PreviousGroundParticle != InGroundParticle)
 			{
 				if (FConstraintContainerHandle* Constraint = GetConstraintHandle(ConstraintIndex))
 				{
 					Constraint->SetGroundParticleChanged();
-				}
-			}
 
-			GroundParticles[ConstraintIndex] = InGroundParticle;
+					// The ground holds the constraint so that DisconnectConstraints and OnDisableParticle find it when the ground goes away.
+					// Vehicles sharing a ground can get here at the same time from the parallel vehicle update.
+					UE::TUniqueLock<UE::FMutex> Lock(GroundParticleConstraintsMutex);
+					if (PreviousGroundParticle)
+					{
+						PreviousGroundParticle->RemoveConstraintHandle(Constraint);
+					}
+					if (InGroundParticle)
+					{
+						InGroundParticle->AddConstraintHandle(Constraint);
+					}
+				}
+
+				GroundParticles[ConstraintIndex] = InGroundParticle;
+			}
 		}
 	}
 

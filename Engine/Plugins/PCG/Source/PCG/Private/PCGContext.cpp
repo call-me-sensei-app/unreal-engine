@@ -72,7 +72,7 @@ FPCGContextHandle::~FPCGContextHandle()
 void FPCGContext::InitFromParams(const FPCGInitializeElementParams& InParams)
 {
 	ExecutionSource = InParams.ExecutionSource;
-	InputData = *InParams.InputData;
+	InParams.SetupInputData(InputData);
 	Node = InParams.Node;
 
 PRAGMA_DISABLE_DEPRECATION_WARNINGS

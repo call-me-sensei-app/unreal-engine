@@ -354,4 +354,142 @@ namespace ChaosTest {
 		SUCCEED();
 	}
 
+	/**
+	 * The suspension registers itself in its ground particle's ParticleConstraints(), so removing or disabling
+	 * the ground clears the constraint's ground instead of leaving it pointing at a destroyed particle.
+	 */
+	class SuspensionGroundParticleTest : public ::testing::Test
+	{
+	protected:
+		SuspensionGroundParticleTest()
+			: Particles(UniqueIndices)
+			, Evolution(Particles, PhysicalMaterials)
+			, SuspensionConstraints(Evolution.GetSuspensionConstraints())
+		{
+			InitEvolutionSettings(Evolution);
+
+			TArray<FPBDRigidParticleHandle*> DynamicParticles = Evolution.CreateDynamicParticles(3);
+			for (FPBDRigidParticleHandle* Particle : DynamicParticles)
+			{
+				Evolution.EnableParticle(Particle);
+			}
+			VehicleParticle = DynamicParticles[0];
+			GroundParticleA = DynamicParticles[1];
+			GroundParticleB = DynamicParticles[2];
+
+			Constraint = SuspensionConstraints.AddConstraint(VehicleParticle, FVec3(0), FPBDSuspensionSettings());
+
+			// FSuspensionConstraintPhysicsProxy registers the vehicle side when it creates the constraint
+			VehicleParticle->AddConstraintHandle(Constraint);
+		}
+
+		virtual ~SuspensionGroundParticleTest() override
+		{
+			// The container only frees handles in RemoveConstraint, which the proxy normally calls
+			if (Constraint)
+			{
+				SuspensionConstraints.RemoveConstraint(Constraint->GetConstraintIndex());
+			}
+		}
+
+		bool IsRegisteredOn(const FGeometryParticleHandle* Particle) const
+		{
+			return Particle->ParticleConstraints().Contains(Constraint);
+		}
+
+		FParticleUniqueIndicesMultithreaded UniqueIndices;
+		FPBDRigidsSOAs Particles;
+		THandleArray<FChaosPhysicsMaterial> PhysicalMaterials;
+		FPBDRigidsEvolutionGBF Evolution;
+		FPBDSuspensionConstraints& SuspensionConstraints;
+
+		FPBDSuspensionConstraintHandle* Constraint = nullptr;
+		FPBDRigidParticleHandle* VehicleParticle = nullptr;
+		FPBDRigidParticleHandle* GroundParticleA = nullptr;
+		FPBDRigidParticleHandle* GroundParticleB = nullptr;
+	};
+
+	TEST_F(SuspensionGroundParticleTest, GroundChangeMovesRegistration)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		EXPECT_TRUE(IsRegisteredOn(GroundParticleA));
+
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleB);
+		EXPECT_FALSE(IsRegisteredOn(GroundParticleA));
+		EXPECT_TRUE(IsRegisteredOn(GroundParticleB));
+
+		SuspensionConstraints.SetGroundParticle(0, nullptr);
+		EXPECT_FALSE(IsRegisteredOn(GroundParticleB));
+		EXPECT_TRUE(IsRegisteredOn(VehicleParticle));
+	}
+
+	TEST_F(SuspensionGroundParticleTest, DestroyedGroundIsCleared)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		Evolution.DestroyParticle(GroundParticleA);
+
+		EXPECT_EQ(Constraint->GetGroundParticle(), nullptr);
+		EXPECT_EQ(Constraint->GetVehicleParticle(), VehicleParticle);
+		EXPECT_TRUE(Constraint->IsEnabled());
+		EXPECT_TRUE(IsRegisteredOn(VehicleParticle));
+	}
+
+	TEST_F(SuspensionGroundParticleTest, DestroyedVehicleDropsGroundRegistration)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		Evolution.DestroyParticle(VehicleParticle);
+
+		EXPECT_FALSE(Constraint->IsEnabled());
+		EXPECT_EQ(Constraint->GetVehicleParticle(), nullptr);
+		EXPECT_EQ(Constraint->GetGroundParticle(), nullptr);
+		EXPECT_FALSE(IsRegisteredOn(GroundParticleA));
+	}
+
+	TEST_F(SuspensionGroundParticleTest, DisabledGroundIsClearedAndConstraintStaysEnabled)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		Evolution.DisableParticle(GroundParticleA);
+
+		EXPECT_EQ(Constraint->GetGroundParticle(), nullptr);
+		EXPECT_TRUE(Constraint->IsEnabled());
+		EXPECT_FALSE(IsRegisteredOn(GroundParticleA));
+
+		// Re-enabling the old ground must not bring it back as the ground
+		Evolution.EnableParticle(GroundParticleA);
+		EXPECT_EQ(Constraint->GetGroundParticle(), nullptr);
+		EXPECT_TRUE(Constraint->IsEnabled());
+	}
+
+	TEST_F(SuspensionGroundParticleTest, EnablingGroundDoesNotReEnableConstraint)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		Constraint->SetEnabled(false);
+
+		SuspensionConstraints.OnEnableParticle(GroundParticleA);
+		EXPECT_FALSE(Constraint->IsEnabled());
+		EXPECT_EQ(Constraint->GetGroundParticle(), GroundParticleA);
+	}
+
+	TEST_F(SuspensionGroundParticleTest, DisabledVehicleDisablesConstraintAndKeepsGround)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+
+		Evolution.DisableParticle(VehicleParticle);
+		EXPECT_FALSE(Constraint->IsEnabled());
+		EXPECT_EQ(Constraint->GetGroundParticle(), GroundParticleA);
+
+		Evolution.EnableParticle(VehicleParticle);
+		EXPECT_TRUE(Constraint->IsEnabled());
+	}
+
+	TEST_F(SuspensionGroundParticleTest, RemovedConstraintDropsGroundRegistration)
+	{
+		SuspensionConstraints.SetGroundParticle(0, GroundParticleA);
+		SuspensionConstraints.RemoveConstraint(0);
+		Constraint = nullptr;
+
+		EXPECT_TRUE(GroundParticleA->ParticleConstraints().IsEmpty());
+		EXPECT_TRUE(VehicleParticle->ParticleConstraints().IsEmpty());
+	}
+
 }

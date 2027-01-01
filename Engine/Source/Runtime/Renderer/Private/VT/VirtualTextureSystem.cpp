@@ -11,8 +11,10 @@
 #include "Materials/MaterialRenderProxy.h"
 #include "MaterialShared.h"
 #include "PostProcess/SceneRenderTargets.h"
+#include "ProfilingDebugging/CountersTrace.h"
 #include "ProfilingDebugging/CsvProfiler.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include <atomic>
 #include "RendererOnScreenNotification.h"
 #include "ScenePrivate.h"
 #include "SceneRenderBuilder.h"
@@ -35,6 +37,23 @@
 #define LOCTEXT_NAMESPACE "VirtualTexture"
 
 CSV_DEFINE_CATEGORY(VirtualTexturing, (!UE_BUILD_SHIPPING));
+
+TRACE_DECLARE_INT_COUNTER(VTGatherPagesCut, TEXT("VirtualTexturing/Gather/PagesCut"));
+TRACE_DECLARE_INT_COUNTER(VTPendingProduceTiles, TEXT("VirtualTexturing/PendingProduce/Tiles"));
+TRACE_DECLARE_INT_COUNTER(VTPendingProduceAdded, TEXT("VirtualTexturing/PendingProduce/Added"));
+TRACE_DECLARE_INT_COUNTER(VTPendingProduceDropped, TEXT("VirtualTexturing/PendingProduce/Dropped"));
+TRACE_DECLARE_INT_COUNTER(VTContinuousUpdatesUsed, TEXT("VirtualTexturing/Submit/ContinuousUpdatesUsed"));
+TRACE_DECLARE_INT_COUNTER(VTGeneratedPagesBudget, TEXT("VirtualTexturing/Submit/GeneratedPagesBudget"));
+TRACE_DECLARE_INT_COUNTER(VTGeneratedPagesUsed, TEXT("VirtualTexturing/Submit/GeneratedPagesUsed"));
+TRACE_DECLARE_INT_COUNTER(VTSubmitDeadlineSkipped, TEXT("VirtualTexturing/Submit/DeadlineSkipped"));
+TRACE_DECLARE_FLOAT_COUNTER(VTSubmitReserveMs, TEXT("VirtualTexturing/Submit/ReserveMs"));
+TRACE_DECLARE_FLOAT_COUNTER(VTSubmitEssentialMs, TEXT("VirtualTexturing/Submit/EssentialMs"));
+TRACE_DECLARE_FLOAT_COUNTER(VTUpdateLaunchToEndMs, TEXT("VirtualTexturing/Update/LaunchToEndMs"));
+TRACE_DECLARE_FLOAT_COUNTER(VTUpdateWindowMs, TEXT("VirtualTexturing/Update/WindowMs"));
+TRACE_DECLARE_INT_COUNTER(VTUpdateOverWindow, TEXT("VirtualTexturing/Update/OverWindow"));
+TRACE_DECLARE_INT_COUNTER(VTUpdateLateLockedTiles, TEXT("VirtualTexturing/Update/LateLockedTiles"));
+TRACE_DECLARE_INT_COUNTER(VTUpdateLatePackedTiles, TEXT("VirtualTexturing/Update/LatePackedTiles"));
+TRACE_DECLARE_FLOAT_COUNTER(VTUpdateEndSubmitMs, TEXT("VirtualTexturing/Update/EndSubmitMs"));
 
 DECLARE_CYCLE_STAT(TEXT("VirtualTextureSystem Update"), STAT_VirtualTextureSystem_Update, STATGROUP_VirtualTexturing);
 
@@ -171,6 +190,14 @@ static TAutoConsoleVariable<int32> CVarVTSortTileRequestsByPriority(
 	ECVF_RenderThreadSafe
 );
 
+/**
+ * Pending tiles older than this are forgotten. It must stay below the transcode cache's retire age (r.VT.TranscodeRetireAge, 60): a tile still listed
+ * after its task was retired would be asked for again and start a new transcode instead of producing the finished one.
+ */
+static constexpr uint32 PendingProduceMaxAge = 50u;
+/** Request count of a pending tile, so that it sorts ahead of every new streaming request and behind the locked tiles. */
+static constexpr uint16 PendingProduceRequestCount = MAX_uint16 - 1u;
+
 static bool ShouldSyncProduceLockedTiles()
 {
 #if WITH_EDITOR
@@ -217,6 +244,7 @@ FVirtualTextureUpdateSettings::FVirtualTextureUpdateSettings()
 	MaxGatherTime = VirtualTextureScalability::GetMaxGatherTimePerFrame();
 	MaxSubmitTime = VirtualTextureScalability::GetMaxSubmitTimePerFrame();
 	MinSubmitAsyncEarlyOutTime = GetMinSubmitAsyncEarlyOutTime();
+	MaxUpdateWindowTime = VirtualTextureScalability::GetUpdateWindowTime();
 }
 
 FVirtualTextureUpdateSettings::FVirtualTextureUpdateSettings(FViewFamilyInfo const& InViewFamily)
@@ -227,6 +255,7 @@ FVirtualTextureUpdateSettings::FVirtualTextureUpdateSettings(FViewFamilyInfo con
 		EnableThrottling(false);
 	}
 	PlaybackViewSize = InViewFamily.SceneTexturesConfig.Extent;
+	bAdaptiveUpdateWindow = InViewFamily.bIsMainViewFamily && HasUpdateWindow();
 }
 
 static FORCEINLINE uint32 EncodePage(uint32 ID, uint32 vLevel, uint32 vTileX, uint32 vTileY)
@@ -267,7 +296,37 @@ struct FGatherRequestsParameters
 	bool bForceContinuousUpdate = false;
 	bool bEnableLoadRequests = false;
 	float TimeBudget = 0.0f;
+	double LoadRequestEndSeconds = 0.0;
 };
+
+namespace UE::VirtualTextureUpdate
+{
+	/** When submit stops taking requests that can wait for a later frame. Times are FPlatformTime::Seconds values, 0 for none. */
+	struct FSubmitDeadline
+	{
+		/** Requests are skipped after this time. */
+		double EndSeconds = 0.0;
+		/** Requests are skipped after this time once EarlyOutRequested is set, which the render thread does when it starts to wait. */
+		double EarlyOutSeconds = 0.0;
+		std::atomic<bool> const* EarlyOutRequested = nullptr;
+		/** Only streaming requests are skipped. Generated pages are limited by their count instead. */
+		bool bStreamingOnly = false;
+	};
+}
+
+static bool IsDeadlinePassed(UE::VirtualTextureUpdate::FSubmitDeadline const& InDeadline)
+{
+	if (InDeadline.EndSeconds <= 0.0 && InDeadline.EarlyOutSeconds <= 0.0)
+	{
+		return false;
+	}
+	const double CurrentTime = FPlatformTime::Seconds();
+	if (InDeadline.EndSeconds > 0.0 && CurrentTime > InDeadline.EndSeconds)
+	{
+		return true;
+	}
+	return InDeadline.EarlyOutSeconds > 0.0 && CurrentTime > InDeadline.EarlyOutSeconds && InDeadline.EarlyOutRequested != nullptr && InDeadline.EarlyOutRequested->load(std::memory_order_relaxed);
+}
 
 static FVirtualTextureSystem* GVirtualTextureSystem = nullptr;
 
@@ -1318,10 +1377,10 @@ void FVirtualTextureSystem::LoadPendingTiles(FRDGBuilder& GraphBuilder, ERHIFeat
 		RequestList->Initialize();
 
 		GatherLockedTileRequests(RequestList);
-		GatherRequests(RequestList, UniquePageList, Frame, Allocator, Settings);
+		GatherRequests(RequestList, UniquePageList, Frame, Allocator, Settings, 0.0);
 		// No need to sort requests, since we're submitting all of them here (no throttling)
 		AllocateResources(GraphBuilder);
-		SubmitRequests(GraphBuilder.RHICmdList, FeatureLevel, Allocator, Settings, RequestList);
+		SubmitRequests(GraphBuilder.RHICmdList, FeatureLevel, Allocator, Settings, RequestList, UE::VirtualTextureUpdate::FSubmitDeadline());
 		FinalizeRequests(GraphBuilder, nullptr);
 
 		// Swap any failed tile locks to be picked up by next BeginUpdate()
@@ -1498,7 +1557,7 @@ void FVirtualTextureSystem::FeedbackAnalysisTask(const FFeedbackAnalysisParamete
 	}
 }
 
-void FVirtualTextureSystem::GatherRequests(FUniqueRequestList* MergedRequestList, const FUniquePageList* UniquePageList, uint32 FrameRequested, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings)
+void FVirtualTextureSystem::GatherRequests(FUniqueRequestList* MergedRequestList, const FUniquePageList* UniquePageList, uint32 FrameRequested, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, double InLoadRequestEndSeconds)
 {
 	FGatherRequestsParameters Parameters;
 	Parameters.UniquePageList = UniquePageList;
@@ -1509,6 +1568,7 @@ void FVirtualTextureSystem::GatherRequests(FUniqueRequestList* MergedRequestList
 	Parameters.bForceContinuousUpdate = Settings.bForceContinuousUpdate;
 	Parameters.bEnableLoadRequests = Settings.bEnableFeedbackProduce;
 	Parameters.TimeBudget = Settings.MaxGatherTime;
+	Parameters.LoadRequestEndSeconds = InLoadRequestEndSeconds;
 
 	GatherRequestsTask(Parameters);
 }
@@ -1562,13 +1622,35 @@ void FVirtualTextureSystem::GatherRequestsTask(const FGatherRequestsParameters& 
 	const bool bForceContinuousUpdate = Parameters.bForceContinuousUpdate;
 	const double TimeSliceEnd = Parameters.TimeBudget > 0 ? FPlatformTime::Seconds() + Parameters.TimeBudget : 0;
 
+	// After the deadline for new requests every page still gets its resident lookup, which touches its resident layers (a visible page that is not
+	// touched ages out of the LRU and is evicted). The rest of the page, nearest resident fallback, mapping and load requests, waits for a later frame:
+	// it is most of the gather time, and the page comes back in later feedback.
+	bool bLoadRequestsCut = false;
+	static constexpr uint32 PagesPerTimeCheck = 16u;
+
 	uint32 NumRequestsPages = 0u;
 	uint32 NumResidentPages = 0u;
 	uint32 NumNonResidentPages = 0u;
 	uint32 NumPrefetchPages = 0u;
+	// Pages gathered after the deadline for new requests: only their resident layers are touched, they are not mapped or loaded.
+	uint32 NumPagesCut = 0u;
 
-	for (uint32 i = PageStartIndex; (i < PageEndIndex) && (TimeSliceEnd == 0 || FPlatformTime::Seconds() < TimeSliceEnd); ++i)
+	for (uint32 i = PageStartIndex; i < PageEndIndex; ++i)
 	{
+		if (((i - PageStartIndex) % PagesPerTimeCheck) == 0u && (TimeSliceEnd != 0 || (Parameters.LoadRequestEndSeconds > 0.0 && !bLoadRequestsCut)))
+		{
+			const double Now = FPlatformTime::Seconds();
+			if (TimeSliceEnd != 0 && Now >= TimeSliceEnd)
+			{
+				break;
+			}
+			if (Parameters.LoadRequestEndSeconds > 0.0 && Now >= Parameters.LoadRequestEndSeconds)
+			{
+				bLoadRequestsCut = true;
+				bGatherCutAtStart |= (i == PageStartIndex);
+			}
+		}
+
 		const uint32 PageEncoded = UniquePageList->GetPage(i);
 		const uint32 PageCount = UniquePageList->GetCount(i);
 
@@ -1648,6 +1730,12 @@ void FVirtualTextureSystem::GatherRequestsTask(const FGatherRequestsParameters& 
 					PageTableLayersToLoad[NumPageTableLayersToLoad++] = PageTableLayerIndex;
 				}
 			}
+		}
+
+		if (bLoadRequestsCut)
+		{
+			++NumPagesCut;
+			continue;
 		}
 
 		if (NumPageTableLayersToLoad == 0u)
@@ -1948,6 +2036,8 @@ void FVirtualTextureSystem::GatherRequestsTask(const FGatherRequestsParameters& 
 	INC_DWORD_STAT_BY(STAT_NumPageVisibleResident, NumResidentPages);
 	INC_DWORD_STAT_BY(STAT_NumPageVisibleNotResident, NumNonResidentPages);
 	INC_DWORD_STAT_BY(STAT_NumPagePrefetch, NumPrefetchPages);
+
+	TRACE_COUNTER_SET(VTGatherPagesCut, NumPagesCut);
 }
 
 void FVirtualTextureSystem::GetContinuousUpdatesToProduce(FUniqueRequestList const* RequestList, int32 MaxTilesToProduce, int32 MaxContinuousUpdates)
@@ -2169,6 +2259,89 @@ int32 FVirtualTextureSystem::SubmitRequestsFromLocalTileRequests(FConcurrentLine
 	return NumPagesProduced;
 }
 
+// Global flag used to request early out of work inside SubmitRequests.
+// Written on the render thread while the async update task reads it. It is only a hint, so relaxed ordering is enough.
+static std::atomic<bool> GAsyncTaskEarlyOut = false;
+
+/** The legacy time limits, measured from now. Used when the update has no window. */
+static UE::VirtualTextureUpdate::FSubmitDeadline MakeLegacySubmitDeadline(FVirtualTextureUpdateSettings const& InSettings, std::atomic<bool> const* InEarlyOutRequested)
+{
+	const double Now = FPlatformTime::Seconds();
+	UE::VirtualTextureUpdate::FSubmitDeadline Deadline;
+	Deadline.EndSeconds = InSettings.MaxSubmitTime > 0.0f ? Now + InSettings.MaxSubmitTime : 0.0;
+	Deadline.EarlyOutSeconds = InSettings.MinSubmitAsyncEarlyOutTime > 0.0f ? Now + InSettings.MinSubmitAsyncEarlyOutTime : 0.0;
+	Deadline.EarlyOutRequested = InEarlyOutRequested;
+	return Deadline;
+}
+
+/**
+ * Adds a load request, before the sort and throttle, for each streaming tile that came back pending in an earlier update and is not resident yet.
+ * The producer answers from its finished data, so the page is produced without waiting for the tile to be requested again. No page table mapping is
+ * added, the next request for the tile finds the page resident and maps it.
+ */
+void FVirtualTextureSystem::AddPendingProduceRequests(FVirtualTextureUpdater const& InUpdater)
+{
+	if (!InUpdater.Settings.HasUpdateWindow())
+	{
+		return;
+	}
+	TRACE_CPUPROFILER_EVENT_SCOPE(AddPendingProduceRequests);
+
+	FUniqueRequestList* RequestList = InUpdater.MergedRequestList;
+	uint32 NumAdded = 0u;
+	uint32 NumDropped = 0u;
+	for (auto It = PendingProduceTiles.CreateIterator(); It; ++It)
+	{
+		FPendingProduceTile& Pending = It.Value();
+		const uint32 Age = Frame - Pending.FrameRequested;
+		if (Age == 0u)
+		{
+			continue;
+		}
+		const FVirtualTextureLocalTile Tile = Pending.Request.GetTile();
+		FVirtualTextureProducer* Producer = Producers.FindProducer(Tile.GetProducerHandle());
+		if (Age > PendingProduceMaxAge || Producer == nullptr)
+		{
+			It.RemoveCurrent();
+			++NumDropped;
+			continue;
+		}
+
+		// SubmitRequests takes every group outside the mask as resident. A group that was resident when the tile went pending can have been evicted
+		// since, so the mask is built again from what is resident now, and the resident groups are touched so that this update keeps them.
+		uint8 GroupMask = 0u;
+		for (uint32 GroupIndex = 0u; GroupIndex < Producer->GetNumPhysicalGroups(); ++GroupIndex)
+		{
+			FTexturePagePool& PagePool = Producer->GetPhysicalSpaceForPhysicalGroup(GroupIndex)->GetPagePool();
+			const uint32 pAddress = PagePool.FindPageAddress(Tile.GetProducerHandle(), (uint8)GroupIndex, Tile.Local_vAddress, Tile.Local_vLevel);
+			if (pAddress == ~0u)
+			{
+				GroupMask |= (uint8)(1u << GroupIndex);
+			}
+			else
+			{
+				PagePool.UpdateUsage(Frame, (uint16)pAddress);
+			}
+		}
+		if (GroupMask == 0u)
+		{
+			It.RemoveCurrent();
+			continue;
+		}
+
+		// When the request list is full the tile stays pending for a later update.
+		const bool bStreamingRequest = true;
+		if (RequestList->AddLoadRequest(Pending.Request, GroupMask, PendingProduceRequestCount, bStreamingRequest) != 0xffff)
+		{
+			++NumAdded;
+		}
+	}
+
+	TRACE_COUNTER_SET(VTPendingProduceTiles, PendingProduceTiles.Num());
+	TRACE_COUNTER_SET(VTPendingProduceAdded, NumAdded);
+	TRACE_COUNTER_SET(VTPendingProduceDropped, NumDropped);
+}
+
 void FVirtualTextureSystem::SubmitThrottledRequests(FRHICommandList& RHICmdList, FVirtualTextureUpdater* Updater, EUpdatePhase UpdatePhase)
 {
 	const FVirtualTextureUpdateSettings& Settings   = Updater->Settings;
@@ -2176,6 +2349,24 @@ void FVirtualTextureSystem::SubmitThrottledRequests(FRHICommandList& RHICmdList,
 	FConcurrentLinearBulkObjectAllocator& Allocator = Updater->Allocator;
 	FUniqueRequestList* MergedRequestList           = Updater->MergedRequestList;
 	const bool bSortByPriority = CVarVTSortTileRequestsByPriority.GetValueOnRenderThread() != 0;
+	// With a window and the async task, the continuous updates are produced in the Begin phase, by the update task, from what the generated budget leaves.
+	const bool bFrameRequestsInTask = Updater->bAsyncTaskAllowed && Settings.HasUpdateWindow();
+
+	// Produces mapped tiles that ask for a continuous update again, up to what is left of the page budget for runtime generated pages.
+	auto ProduceContinuousUpdates = [this, &RHICmdList, Updater, &Settings, FeatureLevel, &Allocator, MergedRequestList]()
+	{
+		// Don't take streaming page budget into account since they async load and likely won't be produced this frame.
+		// Also we expect only runtime generated pages to need continous updates (since continuous updates are there to handle stale pages coming from rendering before ready etc).
+		GetContinuousUpdatesToProduce(MergedRequestList, Updater->PageUploadBudgetRVT, Settings.MaxContinuousUpdates);
+		int32 NumPagesProduced = SubmitRequestsFromLocalTileRequests(Allocator, RHICmdList, TransientCollectedTilesToProduce, ContinuousUpdateTilesToProduce, EVTProducePageFlags::ContinuousUpdate, FeatureLevel, 0);
+		Updater->PageUploadBudgetRVT = FMath::Max(Updater->PageUploadBudgetRVT - NumPagesProduced, 0);
+
+		INC_DWORD_STAT_BY(STAT_NumContinuousPageUpdate, ContinuousUpdateTilesToProduce.Num());
+		ContinuousUpdateTilesToProduce.Reset();
+		TransientCollectedTilesToProduce.Reset();
+
+		TRACE_COUNTER_SET(VTContinuousUpdatesUsed, NumPagesProduced);
+	};
 
 	if (MergedRequestList->GetNumAdaptiveAllocationRequests() > 0)
 	{
@@ -2194,6 +2385,8 @@ void FVirtualTextureSystem::SubmitThrottledRequests(FRHICommandList& RHICmdList,
 		MappedTilesToProduce.Reset();
 		MappedTilesToProduce.Append(TransientCollectedTilesToProduce);
 		TransientCollectedTilesToProduce.Reset();
+
+		AddPendingProduceRequests(*Updater); // Before the sort: it reallocates the request arrays at the sorted size
 	}
 
 	{
@@ -2217,30 +2410,56 @@ void FVirtualTextureSystem::SubmitThrottledRequests(FRHICommandList& RHICmdList,
 	}
 
 	// If we have any remaining page budget then use it to add continuous updates.
-	if (UpdatePhase == EUpdatePhase::End)
+	if (UpdatePhase == EUpdatePhase::End && !bFrameRequestsInTask)
 	{
-		// Don't take streaming page budget into account since they async load and likely won't be produced this frame.
-		// Also we expect only runtime generated pages to need continous updates (since continuous updates are there to handle stale pages coming from rendering before ready etc).
-		GetContinuousUpdatesToProduce(MergedRequestList, Updater->PageUploadBudgetRVT, Settings.MaxContinuousUpdates);
-		int32 NumPagesProduced = SubmitRequestsFromLocalTileRequests(Allocator, RHICmdList, TransientCollectedTilesToProduce, ContinuousUpdateTilesToProduce, EVTProducePageFlags::ContinuousUpdate, FeatureLevel, 0);
-		Updater->PageUploadBudgetRVT = FMath::Max(Updater->PageUploadBudgetRVT - NumPagesProduced, 0);
+		ProduceContinuousUpdates();
+	}
 
-		INC_DWORD_STAT_BY(STAT_NumContinuousPageUpdate, ContinuousUpdateTilesToProduce.Num());
-		ContinuousUpdateTilesToProduce.Reset();
-		TransientCollectedTilesToProduce.Reset();
+	// The Submit of the update task runs against the window and only skips streaming requests, generated pages are limited by their count.
+	// No early out in window mode: the window already ends the work, and cutting at the floor whenever the render thread waits halved production.
+	// In window mode the Submit of the End phase runs on the render thread after the wait and takes what arrived during the frame, so it has no deadline to drop work by.
+	UE::VirtualTextureUpdate::FSubmitDeadline Deadline;
+	if (Updater->WindowEndSeconds <= 0.0)
+	{
+		Deadline = MakeLegacySubmitDeadline(Settings, &GAsyncTaskEarlyOut);
+	}
+	else if (UpdatePhase == EUpdatePhase::Begin)
+	{
+		Deadline.EndSeconds = Updater->WindowEndSeconds;
+		Deadline.bStreamingOnly = true;
 	}
 
 	// Submit the merged, sorted and throttled page load requests.
-	SubmitRequests(RHICmdList, FeatureLevel, Allocator, Settings, MergedRequestList);
+	const float SubmitEssentialSeconds = SubmitRequests(RHICmdList, FeatureLevel, Allocator, Settings, MergedRequestList, Deadline);
+
+	if (UpdatePhase == EUpdatePhase::Begin)
+	{
+		if (Settings.bAdaptiveUpdateWindow && Updater->WindowEndSeconds > 0.0)
+		{
+			UpdateBudgetState.SubmitEssentialSeconds = UE::VirtualTextureUpdate::SmoothValue(UpdateBudgetState.SubmitEssentialSeconds, SubmitEssentialSeconds, UpdateBudgetState.bHasSubmitEssentialSeconds);
+			UpdateBudgetState.bHasSubmitEssentialSeconds = true;
+			TRACE_COUNTER_SET(VTSubmitReserveMs, (Updater->WindowEndSeconds - Updater->GatherEndSeconds) * 1000.0);
+			TRACE_COUNTER_SET(VTSubmitEssentialMs, SubmitEssentialSeconds * 1000.0f);
+			TRACE_COUNTER_SET(VTGeneratedPagesBudget, Updater->GeneratedPageBudget);
+			TRACE_COUNTER_SET(VTGeneratedPagesUsed, Updater->GeneratedPageBudget - Updater->PageUploadBudgetRVT);
+		}
+
+		if (bFrameRequestsInTask)
+		{
+			ProduceContinuousUpdates();
+		}
+	}
 }
 
-// Global flag used to request early out of work inside SubmitRequests.
-volatile bool GAsyncTaskEarlyOut = false;
-
-void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeatureLevel::Type FeatureLevel, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, FUniqueRequestList* RequestList)
+float FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeatureLevel::Type FeatureLevel, FConcurrentLinearBulkObjectAllocator& Allocator, FVirtualTextureUpdateSettings const& Settings, FUniqueRequestList* RequestList, UE::VirtualTextureUpdate::FSubmitDeadline const& InDeadline)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FVirtualTextureSystem::SubmitRequests);
 	LLM_SCOPE(ELLMTag::VirtualTextureSystem);
+	const uint64 StartCycles = FPlatformTime::Cycles64();
+	// Time spent asking producers for new streaming tiles that could wait for a later frame. The rest of the Submit is essential, see FUpdateBudgetState.
+	uint64 DeferrableCycles = 0u;
+	// Null without an update window: pending tiles are only kept to produce them once their data is ready.
+	TMap<uint64, FPendingProduceTile>* PendingProduceTilesToUpdate = Settings.HasUpdateWindow() ? &PendingProduceTiles : nullptr;
 
 	// Allocate space to hold the physical address we allocate for each page load (1 page per layer per request)
 	uint32* RequestPhysicalAddress = Allocator.MallocAndMemsetArray<uint32>(RequestList->GetNumLoadRequests() * VIRTUALTEXTURE_SPACE_MAXLAYERS, 0xFF);
@@ -2267,9 +2486,6 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 
 		const uint32 MaxPagesProduced = Settings.MaxPagesProduced;
 		const uint32 PageFreeThreshold = VirtualTextureScalability::GetPageFreeThreshold();
-		const double StartTime = FPlatformTime::Seconds();
-		const double TimeSliceEarlyOut = Settings.MinSubmitAsyncEarlyOutTime > 0 ? StartTime + Settings.MinSubmitAsyncEarlyOutTime : 0;
-		const double TimeSliceEnd = Settings.MaxSubmitTime > 0 ? StartTime + Settings.MaxSubmitTime : 0;
 		
 		uint32 NumPagesPending = 0u;
 		uint32 NumPagesThrottled = 0u;
@@ -2278,17 +2494,18 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 		uint32 NumPagesProduced = 0u;
 		uint32 NumPagesFailAllocate = 0u;
 		uint32 NumStacksProduced = 0u;
+		uint32 NumPagesDeadlineSkipped = 0u;
 
 		for (uint32 RequestIndex = 0u; RequestIndex < RequestList->GetNumLoadRequests(); ++RequestIndex)
 		{
 			const bool bLockTile = RequestList->IsLocked(RequestIndex);
 			const bool bForceProduceTile = Settings.bSyncProduceAllTiles || (bLockTile && Settings.bSyncProduceLockedTiles);
 
-			// Always process locked tiles but skip work if we have run past our time slice or have been asked to early out.
-			const double CurrentTime = FPlatformTime::Seconds();
-			if (!bLockTile && ((GAsyncTaskEarlyOut && TimeSliceEarlyOut > 0 && CurrentTime > TimeSliceEarlyOut) || (TimeSliceEnd > 0 && CurrentTime > TimeSliceEnd)))
+			// Locked tiles are always processed. Other tiles are skipped once the deadline has passed, except generated pages in window mode, which are limited by their count.
+			const bool bCanSkip = !bLockTile && (!InDeadline.bStreamingOnly || RequestList->IsStreaming(RequestIndex));
+			if (bCanSkip && IsDeadlinePassed(InDeadline))
 			{
-				NumPagesThrottled++;
+				NumPagesDeadlineSkipped++;
 				continue;
 			}
 			
@@ -2307,7 +2524,21 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 			}
 
 			const EVTRequestPagePriority Priority = bLockTile || Settings.bSyncProduceAllTiles ? EVTRequestPagePriority::High : EVTRequestPagePriority::Normal;
+			const uint64 RequestStartCycles = FPlatformTime::Cycles64();
 			FVTRequestPageResult RequestPageResult = Producer.GetVirtualTexture()->RequestPageData(RHICmdList, ProducerHandle, ProducerTextureLayerMask, TileToLoad.Local_vLevel, TileToLoad.Local_vAddress, Priority);
+			const uint64 RequestCycles = FPlatformTime::Cycles64() - RequestStartCycles;
+
+			// Asking for a new streaming tile can wait for a later frame, so it is not part of the essential time that the reserve keeps for this work.
+			if (!bLockTile && RequestList->IsStreaming(RequestIndex))
+			{
+				FPendingProduceTile const* AlreadyPending = PendingProduceTilesToUpdate != nullptr ? PendingProduceTilesToUpdate->Find(TileToLoad.PackedValue) : nullptr;
+				const bool bNewPending = RequestPageResult.Status == EVTRequestPageStatus::Pending && (AlreadyPending == nullptr || AlreadyPending->GroupMask == 0u);
+				if (RequestPageResult.Status == EVTRequestPageStatus::Saturated || bNewPending)
+				{
+					DeferrableCycles += RequestCycles;
+				}
+			}
+
 			if (RequestPageResult.Status == EVTRequestPageStatus::Pending)
 			{
 				if (bForceProduceTile)
@@ -2319,6 +2550,18 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 				else
 				{
 					NumPagesPending++;
+					// Only streaming tiles without a lock: a merged request must keep its streaming flag, generated pages are produced the frame they are admitted,
+					// and a locked tile that is not loaded is requested again by its lock.
+					if (PendingProduceTilesToUpdate != nullptr && !bLockTile && RequestList->IsStreaming(RequestIndex))
+					{
+						FPendingProduceTile& Pending = PendingProduceTilesToUpdate->FindOrAdd(TileToLoad.PackedValue);
+						if (Pending.GroupMask == 0u)
+						{
+							Pending.Request = RequestList->GetLoadRequest(RequestIndex);
+							Pending.FrameRequested = Frame;
+						}
+						Pending.GroupMask |= (uint8)ProducerPhysicalGroupMask;
+					}
 				}
 			}
 
@@ -2434,6 +2677,10 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 
 					bTileLoaded = true;
 					++NumStacksProduced;
+					if (PendingProduceTilesToUpdate != nullptr)
+					{
+						PendingProduceTilesToUpdate->Remove(TileToLoad.PackedValue);
+					}
 				}
 				else
 				{
@@ -2505,6 +2752,8 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 		INC_DWORD_STAT_BY(STAT_NumPagesSaturated, NumPagesSaturated);
 		INC_DWORD_STAT_BY(STAT_NumPagesInvalid, NumPagesInvalid);
 		INC_DWORD_STAT_BY(STAT_NumPagesFailAllocate, NumPagesFailAllocate);
+
+		TRACE_COUNTER_SET(VTSubmitDeadlineSkipped, NumPagesDeadlineSkipped);
 	}
 
 	{
@@ -2561,6 +2810,9 @@ void FVirtualTextureSystem::SubmitRequests(FRHICommandList& RHICmdList, ERHIFeat
 
 		AllocatedVTsToMap.Shrink();
 	}
+
+	const uint64 TotalCycles = FPlatformTime::Cycles64() - StartCycles;
+	return (float)FPlatformTime::ToSeconds64(TotalCycles > DeferrableCycles ? TotalCycles - DeferrableCycles : 0u);
 }
 
 void FVirtualTextureSystem::FinalizeRequests(FRDGBuilder& GraphBuilder, ISceneRenderer* SceneRenderer)
@@ -2658,7 +2910,7 @@ void FVirtualTextureSystem::AllocateResources(FRDGBuilder& GraphBuilder)
 	}
 }
 
-void FVirtualTextureSystem::GatherFeedbackRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const FVirtualTextureUpdateSettings& Settings, const FVirtualTextureFeedback::FMapResult& FeedbackResult, FUniqueRequestList* MergedRequestList)
+void FVirtualTextureSystem::GatherFeedbackRequests(FConcurrentLinearBulkObjectAllocator& Allocator, const FVirtualTextureUpdateSettings& Settings, const FVirtualTextureFeedback::FMapResult& FeedbackResult, FUniqueRequestList* MergedRequestList, double InLoadRequestEndSeconds)
 {
 	FUniquePageList* MergedUniquePageList = Allocator.Create<FUniquePageList>();
 	MergedUniquePageList->Initialize();
@@ -2709,7 +2961,7 @@ void FVirtualTextureSystem::GatherFeedbackRequests(FConcurrentLinearBulkObjectAl
 	}
 
 	// If we are time slicing GatherRequests then sort the pages to ensure that we only skip lower priority work.
-	if (Settings.MaxGatherTime > 0)
+	if (Settings.MaxGatherTime > 0 || InLoadRequestEndSeconds > 0.0)
 	{
 		SCOPE_CYCLE_COUNTER(STAT_ProcessRequests_Sort);
 		MergedUniquePageList->SortPages();
@@ -2719,7 +2971,7 @@ void FVirtualTextureSystem::GatherFeedbackRequests(FConcurrentLinearBulkObjectAl
 	static uint32 PendingFrameDelay = 3u;
 	if (Frame >= PendingFrameDelay)
 	{
-		GatherRequests(MergedRequestList, MergedUniquePageList, Frame - PendingFrameDelay, Allocator, Settings);
+		GatherRequests(MergedRequestList, MergedUniquePageList, Frame - PendingFrameDelay, Allocator, Settings, InLoadRequestEndSeconds);
 	}
 }
 
@@ -2785,7 +3037,7 @@ void FVirtualTextureSystem::GatherPackedTileRequests(FConcurrentLinearBulkObject
 		{
 			RequestedPageList->Add(Tile, 0xffff);
 		}
-		GatherRequests(MergedRequestList, RequestedPageList, Frame, Allocator, Settings);
+		GatherRequests(MergedRequestList, RequestedPageList, Frame, Allocator, Settings, 0.0);
 	}
 }
 
@@ -2809,6 +3061,17 @@ void FVirtualTextureSystem::BeginUpdate(FRDGBuilder& GraphBuilder, FVirtualTextu
 		Updater->FeedbackMapResult = GVirtualTextureFeedback.Map(GraphBuilder.RHICmdList);
 	}
 
+	if (Updater->Settings.HasUpdateWindow())
+	{
+		// Without the async task the update runs here on the render thread, and the max window is simply the time it may take.
+		const bool bAdaptive = Updater->bAsyncTaskAllowed && Updater->Settings.bAdaptiveUpdateWindow;
+		const float Window = bAdaptive ? UE::VirtualTextureUpdate::ComputeUpdateWindow(UpdateBudgetState.GetIntervals(), Updater->Settings.MaxUpdateWindowTime) : Updater->Settings.MaxUpdateWindowTime;
+		Updater->LaunchSeconds = FPlatformTime::Seconds();
+		Updater->WindowSeconds = Window;
+		Updater->WindowEndSeconds = Updater->LaunchSeconds + Window;
+		Updater->GatherEndSeconds = Updater->WindowEndSeconds - UE::VirtualTextureUpdate::ComputeSubmitReserve(UpdateBudgetState.SubmitEssentialSeconds, Window);
+	}
+
 	Updater->AsyncTask = GraphBuilder.AddCommandListSetupTask([this, Updater, &Allocator = Updater->Allocator, Settings = Updater->Settings, FeedbackResult = Updater->FeedbackMapResult](FRHICommandList& RHICmdList)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FVirtualTextureSystem::GatherAndSubmitRequests);
@@ -2816,16 +3079,31 @@ void FVirtualTextureSystem::BeginUpdate(FRDGBuilder& GraphBuilder, FVirtualTextu
 		Updater->MergedRequestList = Allocator.Create<FUniqueRequestList>(Allocator);
 		Updater->MergedRequestList->Initialize();
 
-		GatherFeedbackRequests(Allocator, Settings, FeedbackResult, Updater->MergedRequestList);
+		// Explicit requests (locked and packed tiles) are never cut, only pages from feedback, which come back in a later frame.
+		const bool bHasPlaybackPages = Settings.bEnablePlayback && PageRequestPlaybackBuffer.Num() > 0;
+		const double LoadRequestEndSeconds = UE::VirtualTextureUpdate::ComputeGatherLoadRequestEnd(Updater->WindowEndSeconds, Updater->GatherEndSeconds, bHasPlaybackPages);
+		GatherFeedbackRequests(Allocator, Settings, FeedbackResult, Updater->MergedRequestList, LoadRequestEndSeconds);
 		GatherLockedTileRequests(Updater->MergedRequestList);
 		GatherPackedTileRequests(Allocator, Settings, Updater->MergedRequestList);
 		SubmitThrottledRequests(RHICmdList, Updater, EUpdatePhase::Begin);
 
 		// Reset the request list for the gather in EndUpdate.
-		const bool bResetContinousUpdates = false;
+		// With a window the continuous updates were produced by SubmitThrottledRequests above, instead of in the second Submit.
+		const bool bResetContinousUpdates = Updater->bAsyncTaskAllowed && Settings.HasUpdateWindow();
 		Updater->MergedRequestList->Reset(bResetContinousUpdates);
-
+		Updater->TaskEndSeconds = FPlatformTime::Seconds();
 	}, UE::Tasks::ETaskPriority::High, Updater->bAsyncTaskAllowed);
+}
+
+void FVirtualTextureSystem::SampleUpdateInterval(FVirtualTextureUpdater& InOutUpdater)
+{
+	if (InOutUpdater.LaunchSeconds <= 0.0 || InOutUpdater.bIntervalSampled || !InOutUpdater.bAsyncTaskAllowed || !InOutUpdater.Settings.bAdaptiveUpdateWindow)
+	{
+		return;
+	}
+	InOutUpdater.IntervalSeconds = FPlatformTime::Seconds() - InOutUpdater.LaunchSeconds;
+	InOutUpdater.bIntervalSampled = true;
+	UpdateBudgetState.AddInterval((float)InOutUpdater.IntervalSeconds);
 }
 
 void FVirtualTextureSystem::CallPendingCallbacks()
@@ -2931,8 +3209,9 @@ TUniquePtr<FVirtualTextureUpdater> FVirtualTextureSystem::BeginUpdate(FRDGBuilde
 	Updater->Settings = Settings;
 	Updater->FeatureLevel = FeatureLevel;
 	Updater->bAsyncTaskAllowed = Settings.bEnableAsyncTasks;
-	Updater->PageUploadBudgetRVT = Settings.MaxRVTPageUploads;
-	Updater->PageUploadBudgetSVT = Settings.MaxSVTPageUploads;
+	Updater->PageUploadBudgetRVT = Updater->Settings.MaxRVTPageUploads;
+	Updater->PageUploadBudgetSVT = Updater->Settings.MaxSVTPageUploads;
+	Updater->GeneratedPageBudget = Updater->PageUploadBudgetRVT;
 
 	if (Updater->bAsyncTaskAllowed)
 	{
@@ -2949,10 +3228,13 @@ void FVirtualTextureSystem::WaitForTasks(FVirtualTextureUpdater* Updater)
 		return;
 	}
 
+	SampleUpdateInterval(*Updater);
+
 	// Set flag that will start dropping work from the updater task.
 	// This can helps in extreme cases where the amount of virtual texture update work is causing us to wait here.
 	// Setting FVirtualTextureUpdateSettings::MaxGatherTime and FVirtualTextureUpdateSettings::MaxSubmitTime are other ways to load balance the work.
-	GAsyncTaskEarlyOut = true;
+	// With an update window this flag is not used: the window bounds the work of the task instead.
+	GAsyncTaskEarlyOut.store(true, std::memory_order_relaxed);
 
 	{
 		SCOPE_CYCLE_COUNTER(STAT_ProcessRequests_WaitTasks);
@@ -2961,7 +3243,7 @@ void FVirtualTextureSystem::WaitForTasks(FVirtualTextureUpdater* Updater)
 	}
 
 	bUpdating = false;
-	GAsyncTaskEarlyOut = false;
+	GAsyncTaskEarlyOut.store(false, std::memory_order_relaxed);
 }
 
 void FVirtualTextureSystem::EndUpdate(FRDGBuilder& GraphBuilder, TUniquePtr<FVirtualTextureUpdater>&& Updater, ERHIFeatureLevel::Type FeatureLevel)
@@ -2981,9 +3263,15 @@ void FVirtualTextureSystem::EndUpdate(FRDGBuilder& GraphBuilder, TUniquePtr<FVir
 
 	if (Updater->bAsyncTaskAllowed)
 	{
-		SCOPE_CYCLE_COUNTER(STAT_ProcessRequests_WaitTasks);
-		CSV_SCOPED_SET_WAIT_STAT(VirtualTexture);
-		Updater->AsyncTask.Wait();
+		SampleUpdateInterval(*Updater);
+		// As in WaitForTasks, set early-out while waiting on the async task and clear it after the wait.
+		GAsyncTaskEarlyOut.store(true, std::memory_order_relaxed);
+		{
+			SCOPE_CYCLE_COUNTER(STAT_ProcessRequests_WaitTasks);
+			CSV_SCOPED_SET_WAIT_STAT(VirtualTexture);
+			Updater->AsyncTask.Wait();
+		}
+		GAsyncTaskEarlyOut.store(false, std::memory_order_relaxed);
 	}
 	else
 	{
@@ -2991,23 +3279,59 @@ void FVirtualTextureSystem::EndUpdate(FRDGBuilder& GraphBuilder, TUniquePtr<FVir
 	}
 	bUpdating = false;
 
+	if (Updater->Settings.bAdaptiveUpdateWindow && Updater->LaunchSeconds > 0.0)
+	{
+		if (Updater->bIntervalSampled)
+		{
+			TRACE_COUNTER_SET(VTUpdateLaunchToEndMs, Updater->IntervalSeconds * 1000.0);
+		}
+		TRACE_COUNTER_SET(VTUpdateWindowMs, Updater->WindowSeconds * 1000.0);
+		TRACE_COUNTER_SET(VTUpdateOverWindow, Updater->TaskEndSeconds > Updater->WindowEndSeconds ? 1 : 0);
+
+		// A gather cut before its first page requests no new streaming. Many in a row mean the window is too short for the work that comes
+		// before the gather (feedback analysis, sort), or that the task starts late.
+		NumUpdatesGatherCutAtStart = bGatherCutAtStart ? NumUpdatesGatherCutAtStart + 1u : 0u;
+		if (NumUpdatesGatherCutAtStart >= (uint32)UE::VirtualTextureUpdate::UpdateWindowHistorySize && !bReportedGatherCutAtStart)
+		{
+			bReportedGatherCutAtStart = true;
+			UE_LOGF(LogVirtualTexturing, Warning, "The virtual texture update gathered no page before its deadline in %u updates in a row, so no new streaming was requested. The window is %.2f ms (r.VT.UpdateWindowMs %.2f) and the gather deadline %.2f ms after the task launch. Raise r.VT.UpdateWindowMs, or check that the update task does not start late.",
+				NumUpdatesGatherCutAtStart, Updater->WindowSeconds * 1000.0, Updater->Settings.MaxUpdateWindowTime * 1000.0f, (Updater->GatherEndSeconds - Updater->LaunchSeconds) * 1000.0);
+		}
+	}
+	bGatherCutAtStart = false;
+
 	if (Updater->FeedbackMapResult.Data)
 	{
 		GVirtualTextureFeedback.Unmap(GraphBuilder.RHICmdList, Updater->FeedbackMapResult.MapHandle);
 	}
 
+	const int32 LateLockedTiles = TilesToLock.Num();
+	const int32 LatePackedTiles = RequestedPackedTiles.Num();
+	const uint64 FrameSubmitStartCycles = FPlatformTime::Cycles64();
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(FVirtualTextureSystem::GatherAndSubmitRequests);
 		const bool bContinousUpdates = true;
+
+		// Locked tiles that arrived during the frame cannot wait. Packed tile requests can, they are taken by the next update task where the window bounds them.
+		const bool bFrameRequestsInTask = Updater->bAsyncTaskAllowed && Updater->Settings.HasUpdateWindow();
 
 		// We only need to gather remaining requests if an async task was used early in the frame.
 		if (Updater->bAsyncTaskAllowed)
 		{
 			GatherLockedTileRequests(Updater->MergedRequestList);
-			GatherPackedTileRequests(Updater->Allocator, Updater->Settings, Updater->MergedRequestList);
+			if (!bFrameRequestsInTask)
+			{
+				GatherPackedTileRequests(Updater->Allocator, Updater->Settings, Updater->MergedRequestList);
+			}
 		}
 
 		SubmitThrottledRequests(GraphBuilder.RHICmdList, Updater.Get(), EUpdatePhase::End);
+	}
+	if (Updater->Settings.bAdaptiveUpdateWindow && Updater->LaunchSeconds > 0.0)
+	{
+		TRACE_COUNTER_SET(VTUpdateLateLockedTiles, LateLockedTiles);
+		TRACE_COUNTER_SET(VTUpdateLatePackedTiles, LatePackedTiles);
+		TRACE_COUNTER_SET(VTUpdateEndSubmitMs, FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - FrameSubmitStartCycles));
 	}
 
 	GrowPhysicalPools();

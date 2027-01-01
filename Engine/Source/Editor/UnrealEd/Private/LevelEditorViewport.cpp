@@ -5355,7 +5355,7 @@ void FLevelEditorViewportClient::DrawBrushDetails(const FSceneView* View, FPrimi
 		}
 	}
 	
-	if (ModeTools->ShouldDrawBrushVertices() && !IsInGameView())
+	if (ModeTools->ShouldDrawBrushVertices() && !IsInGameView() && GEngine->DefaultBSPVertexTexture != nullptr)
 	{
 		UTexture2D* VertexTexture = GEngine->DefaultBSPVertexTexture;
 		const float TextureSizeX = VertexTexture->GetSizeX() * 0.170f;

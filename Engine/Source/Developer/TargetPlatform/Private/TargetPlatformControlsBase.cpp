@@ -8,7 +8,9 @@
 #include "Interfaces/IProjectManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "AnalyticsEventAttribute.h"
+#if WITH_ENGINE
 #include "Sound/AudioFormatSettings.h"
+#endif
 #include "DeviceBrowserDefaultPlatformWidgetCreator.h"
 #include "Features/IModularFeatures.h"
 #include "Misc/App.h"

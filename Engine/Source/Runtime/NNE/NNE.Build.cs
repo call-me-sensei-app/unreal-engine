@@ -17,6 +17,7 @@ namespace UnrealBuildTool.Rules
 
 			if (Target.Type == TargetType.Editor)
 			{
+				PrivateIncludePathModuleNames.Add("TargetPlatform");
 				PrivateDependencyModuleNames.AddRange(
 					new string[]
 					{

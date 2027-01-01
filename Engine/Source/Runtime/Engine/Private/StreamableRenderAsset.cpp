@@ -71,7 +71,7 @@ int32 UStreamableRenderAsset::GetPolicyMinLODIdx() const
 	static IConsoleVariable* UseAllMipsCVar = nullptr;
 	// Mirrors the streamer, which skips dynamic biases for all-mips streaming and never drops the non-streaming LODs.
 	const bool bAllowAllMips = GetEngineStreamingCVarValue(UseAllMipsCVar, TEXT("r.Streaming.UseAllMips")) != 0 || bIgnoreStreamingMipBias;
-	if (!bAllowAllMips && GetEngineStreamingCVarValue(UseMobileLODBiasCVar, TEXT("r.Streaming.UseMobileLODBiasOnDesktopES31")) != 0 && GetRuntimeSwitchedFeatureLevel() == ERHIFeatureLevel::ES3_1)
+	if (!bAllowAllMips && GetEngineStreamingCVarValue(UseMobileLODBiasCVar, TEXT("r.Streaming.UseMobileLODBiasOnDesktopES31")) != 0 && GMaxRHIFeatureLevel == ERHIFeatureLevel::ES3_1)
 	{
 		PolicyBias = FMath::Clamp<int32>(CachedSRRState.LODBiasModifier, 0, CachedSRRState.MaxNumLODs - CachedSRRState.NumNonStreamingLODs);
 	}

@@ -33,7 +33,7 @@ namespace UE::TextureReadbacks
 		switch (Format)
 		{
 		case PF_B8G8R8A8: case PF_G8: case PF_R8G8: case PF_FloatRGBA: case PF_A32B32G32R32F: case PF_G16: case PF_G16R16: case PF_A16B16G16R16:
-		case PF_R16F: case PF_G16R16F: case PF_R32_FLOAT: case PF_G32R32F: case PF_A2B10G10R10: case PF_R8G8B8A8: case PF_FloatRGB: case PF_FloatR11G11B10: case PF_A2R10G10B10:
+		case PF_R16F: case PF_G16R16F: case PF_R32_FLOAT: case PF_G32R32F: case PF_A2B10G10R10: case PF_R8G8B8A8: case PF_FloatRGB: case PF_FloatR11G11B10:
 			return UTextureRenderTarget::GetReadPixelsFormat(Format, /*bIsVolume=*/false);
 		default:
 			return ERawImageFormat::Invalid;

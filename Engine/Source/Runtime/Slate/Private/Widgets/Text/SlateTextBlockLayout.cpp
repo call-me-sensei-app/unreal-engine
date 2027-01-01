@@ -265,7 +265,7 @@ int32 FSlateTextBlockLayout::OnPaint(const FPaintArgs& InPaintArgs, const FGeome
 					const ETextOverflowPolicy OverflowPolicy = TextLayout->GetOverflowPolicy();
 					const TArray<FTextLayout::FLineView>& LineViews = TextLayout->GetLineViews();
 					if (LineViews.Num() == 1 && SlateTextUtils::IsEllipsisPolicy(OverflowPolicy)
-						&& LineViews[0].DrawWidth > VisibleWidth * TextLayout->GetScale())
+						&& LineViews[0].Size.X > VisibleWidth * TextLayout->GetScale())
 					{
 						AutoScrollValue.X = LineViews[0].TextBaseDirection == TextBiDi::ETextDirection::LeftToRight ? 0.0f : (ActualWidth - VisibleWidth);
 					}

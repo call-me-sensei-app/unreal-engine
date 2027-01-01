@@ -12,7 +12,9 @@
 #include "ProjectDescriptor.h"
 #include "Misc/App.h"
 #include "Misc/ConfigCacheIni.h"
+#if WITH_ENGINE
 #include "Sound/AudioFormatSettings.h"
+#endif
 #include "AnalyticsEventAttribute.h"
 
 #define LOCTEXT_NAMESPACE "TargetPlatform"

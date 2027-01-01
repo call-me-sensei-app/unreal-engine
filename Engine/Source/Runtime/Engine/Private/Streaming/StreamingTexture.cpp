@@ -17,7 +17,7 @@ static FAutoConsoleVariableRef CVarUseMobileLODBiasOnDesktopES31(
 	TEXT("If set apply mobile Min LOD bias on desktop platforms when running in ES31 mode"),
 	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Variable)
 	{
-		if (GetRuntimeSwitchedFeatureLevel() == ERHIFeatureLevel::ES3_1)
+		if (GMaxRHIFeatureLevel == ERHIFeatureLevel::ES3_1)
 		{
 			UStaticMesh::OnMobileLODBiasOnDesktopChanged();
 			USkeletalMesh::OnLodStrippingQualityLevelChanged(Variable);

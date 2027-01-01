@@ -741,7 +741,7 @@ namespace MobileGTAO
 		Setup.AccumulationCount = Setup.bHistoryValid ? FMath::Min(Setup.InHistory->AccumulationCount + 1.0f, bStill ? MaxStillAccumulation : MovingCount) : 1.0f;
 
 		// Consecutive offsets far apart so a partial cycle spreads the slice directions; moving frames hold the offset, a jump changes every texel at once
-		static constexpr FIntPoint NoiseCycleOffsets[StillCycleLength] = {
+		static const FIntPoint NoiseCycleOffsets[StillCycleLength] = {
 			{0, 0}, {2, 2}, {2, 0}, {0, 2}, {1, 1}, {3, 3}, {3, 1}, {1, 3}, {1, 0}, {3, 2}, {3, 0}, {1, 2}, {0, 1}, {2, 3}, {2, 1}, {0, 3} };
 		Setup.NoiseCycleIndex = Setup.InHistory->NoiseCycleIndex + (bStill ? 1u : 0u);
 		Setup.NoiseShift = NoiseCycleOffsets[Setup.NoiseCycleIndex % StillCycleLength];

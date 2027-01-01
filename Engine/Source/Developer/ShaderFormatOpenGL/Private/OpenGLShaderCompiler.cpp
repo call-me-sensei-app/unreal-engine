@@ -2001,8 +2001,7 @@ bool GenerateGlslShader(std::string& OutString, GLSLCompileParameters& GLSLCompi
 
 			// Ensure GL_EXT_blend_func_extended is required when dual-source blending outputs are emitted
 			// (safety net when using a prebuilt libShaderConductor before spirv_glsl.cpp is rebuilt).
-			if (GLSLCompileParams.Version == GLSL_ES3_1_ANDROID
-				&& OutString.find("index = ") != std::string::npos
+			if (OutString.find("index = ") != std::string::npos
 				&& OutString.find("GL_EXT_blend_func_extended") == std::string::npos)
 			{
 				const char* DualSrcExtension = "\n#extension GL_EXT_blend_func_extended : require";

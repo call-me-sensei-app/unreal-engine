@@ -1752,8 +1752,8 @@ void FProjectedShadowInfo::RenderDepth(
 			}
 
 			auto* ShadowDepthPassParameters = GraphBuilder.AllocParameters<FMobileShadowDepthPassUniformParameters>();
-			SetupShadowDepthPassUniformBuffer(this, GraphBuilder, MainView, *ShadowDepthPassParameters);
-			SetupPointLightShadowAtlasFaceUniformBuffer(this, MainView, FaceIndex, *ShadowDepthPassParameters);
+			SetupShadowDepthPassUniformBuffer(this, GraphBuilder, *ShadowDepthView, *ShadowDepthPassParameters);
+			SetupPointLightShadowAtlasFaceUniformBuffer(this, *ShadowDepthView, FaceIndex, *ShadowDepthPassParameters);
 			FacePassParameters->MobilePassUniformBuffer = GraphBuilder.CreateUniformBuffer(ShadowDepthPassParameters);
 
 			GraphBuilder.AddPass(

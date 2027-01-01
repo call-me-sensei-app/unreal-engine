@@ -5,7 +5,9 @@
 
 #include "NNE.h"
 #include "CoreGlobals.h"
+#if WITH_EDITOR
 #include "Interfaces/ITargetPlatform.h"
+#endif
 #include "UObject/AssetRegistryTagsContext.h"
 #include "UObject/WeakInterfacePtr.h"
 #include "Serialization/CustomVersion.h"

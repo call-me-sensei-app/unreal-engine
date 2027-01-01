@@ -11188,7 +11188,7 @@ void UStaticMesh::SetQualityLevelMinLOD(FPerQualityLevelInt InMinLOD)
 		if (IsStreamable())
 		{
 			// The overlapped streaming update reads the cached state off the game thread.
-			static_cast<FRenderAssetStreamingManager&>(IStreamingManager::Get().GetRenderAssetStreamingManager()).FlushAsyncStreamingWork();
+			IStreamingManager::Get().GetRenderAssetStreamingManager().BlockTillAllRequestsFinished();
 		}
 		UpdateStreamingLODBiasModifier();
 	}

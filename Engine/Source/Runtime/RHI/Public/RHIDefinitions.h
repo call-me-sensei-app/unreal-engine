@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "Containers/ArrayView.h"
 #include "Math/NumericLimits.h"
 #include "Misc/AssertionMacros.h"
 #include "Misc/EnumClassFlags.h"
@@ -80,6 +81,7 @@ static_assert(sizeof(void*) <= SHADER_PARAMETER_POINTER_ALIGNMENT, "The alignmen
  * The type used to pass the specialization values around
  */
 using FSpecializationContainerType = TArray<int32>;
+using FSpecializationViewType = TConstArrayView<int32>;
 
 
 /**

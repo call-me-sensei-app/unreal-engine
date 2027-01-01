@@ -231,6 +231,35 @@ namespace
 		return FinalValue;
 	}
 
+	bool IsComponentFullyInRegion(int32 InComponentIndexX, int32 InComponentIndexY, int32 InComponentSizeQuads, int32 InX1, int32 InY1, int32 InX2, int32 InY2)
+	{
+		return (InX1 <= InComponentIndexX * InComponentSizeQuads) && ((InComponentIndexX + 1) * InComponentSizeQuads <= InX2)
+			&& (InY1 <= InComponentIndexY * InComponentSizeQuads) && ((InComponentIndexY + 1) * InComponentSizeQuads <= InY2);
+	}
+
+	// Vertices of an already filled missing component fully inside the region are only written by that component, not by its partially covered missing neighbors
+	bool IsVertexInFilledMissingComponentFullyInRegion(const ULandscapeInfo* InLandscapeInfo, int32 InComponentSizeQuads, int32 InX1, int32 InY1, int32 InX2, int32 InY2, const TArray<bool>& InComponentDataExist, int32 InComponentIndexX1, int32 InComponentIndexY1, int32 InComponentSizeX, int32 InVertexX, int32 InVertexY)
+	{
+		const int32 MaxComponentIndexX = FMath::FloorToInt32(static_cast<double>(InVertexX) / InComponentSizeQuads);
+		const int32 MaxComponentIndexY = FMath::FloorToInt32(static_cast<double>(InVertexY) / InComponentSizeQuads);
+		const int32 MinComponentIndexX = (InVertexX == MaxComponentIndexX * InComponentSizeQuads) ? MaxComponentIndexX - 1 : MaxComponentIndexX;
+		const int32 MinComponentIndexY = (InVertexY == MaxComponentIndexY * InComponentSizeQuads) ? MaxComponentIndexY - 1 : MaxComponentIndexY;
+		for (int32 ComponentIndexY = MinComponentIndexY; ComponentIndexY <= MaxComponentIndexY; ++ComponentIndexY)
+		{
+			for (int32 ComponentIndexX = MinComponentIndexX; ComponentIndexX <= MaxComponentIndexX; ++ComponentIndexX)
+			{
+				const int32 ComponentIndexXY = InComponentSizeX * (ComponentIndexY - InComponentIndexY1) + ComponentIndexX - InComponentIndexX1;
+				if (IsComponentFullyInRegion(ComponentIndexX, ComponentIndexY, InComponentSizeQuads, InX1, InY1, InX2, InY2)
+					&& InComponentDataExist.IsValidIndex(ComponentIndexXY) && InComponentDataExist[ComponentIndexXY]
+					&& !InLandscapeInfo->XYtoComponentMap.Contains(FIntPoint(ComponentIndexX, ComponentIndexY)))
+				{
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
 };
 
 bool FLandscapeEditDataInterface::GetComponentsInRegion(int32 X1, int32 Y1, int32 X2, int32 Y2, TSet<ULandscapeComponent*>* OutComponents /*= nullptr*/)
@@ -568,6 +597,7 @@ void FLandscapeEditDataInterface::CalcMissingValues(const int32 X1, const int32 
 			{
 				int32 ComponentIndexXX = ComponentIndexX - ComponentIndexX1;
 				int32 ComponentIndexYY = ComponentIndexY - ComponentIndexY1;
+				const bool bIsPartiallyInRegion = !IsComponentFullyInRegion(ComponentIndexX, ComponentIndexY, ComponentSizeQuads, X1, Y1, X2, Y2);
 
 				uint8 CornerSet = 0;
 				bool ExistLeft = ComponentIndexXX > 0 && ComponentDataExist[ ComponentIndexXX-1 + ComponentIndexYY * ComponentSizeX ];
@@ -689,6 +719,11 @@ void FLandscapeEditDataInterface::CalcMissingValues(const int32 X1, const int32 
 							{
 								int32 LandscapeX = SubIndexX*SubsectionSizeQuads + ComponentIndexX*ComponentSizeQuads + SubX;
 								int32 LandscapeY = SubIndexY*SubsectionSizeQuads + ComponentIndexY*ComponentSizeQuads + SubY;
+
+								if (bIsPartiallyInRegion && IsVertexInFilledMissingComponentFullyInRegion(LandscapeInfo, ComponentSizeQuads, X1, Y1, X2, Y2, ComponentDataExist, ComponentIndexX1, ComponentIndexY1, ComponentSizeX, LandscapeX, LandscapeY))
+								{
+									continue;
+								}
 
 								// Find the texture data corresponding to this vertex
 								TData Value[4];
@@ -903,8 +938,8 @@ void FLandscapeEditDataInterface::GetHeightDataInternal(int32& ValidX1, int32& V
 			FLandscapeTextureDataInfo* TexDataInfo = nullptr;
 			FColor* HeightmapTextureData = nullptr;
 			uint8 CornerSet = 0;
-			bool ExistLeft = ComponentIndexXX > 0 && ComponentDataExist[ ComponentIndexXX-1 + ComponentIndexYY * ComponentSizeX ];
-			bool ExistUp = ComponentIndexYY > 0 && ComponentDataExist[ ComponentIndexXX + (ComponentIndexYY-1) * ComponentSizeX ];
+			bool ExistLeft = ComponentIndexXX > 0 && ComponentDataExist[ ComponentIndexXX-1 + ComponentIndexYY * ComponentSizeX ] && (LandscapeInfo->XYtoComponentMap.Contains(FIntPoint(ComponentIndexX - 1, ComponentIndexY)) || IsComponentFullyInRegion(ComponentIndexX - 1, ComponentIndexY, ComponentSizeQuads, X1, Y1, X2, Y2));
+			bool ExistUp = ComponentIndexYY > 0 && ComponentDataExist[ ComponentIndexXX + (ComponentIndexYY-1) * ComponentSizeX ] && (LandscapeInfo->XYtoComponentMap.Contains(FIntPoint(ComponentIndexX, ComponentIndexY - 1)) || IsComponentFullyInRegion(ComponentIndexX, ComponentIndexY - 1, ComponentSizeQuads, X1, Y1, X2, Y2));
 
 			if( Component )
 			{
@@ -1115,6 +1150,8 @@ void FLandscapeEditDataInterface::GetHeightDataInternal(int32& ValidX1, int32& V
 				continue;
 			}
 
+			const bool bIsPartiallyInRegion = !Component && !IsComponentFullyInRegion(ComponentIndexX, ComponentIndexY, ComponentSizeQuads, X1, Y1, X2, Y2);
+
 			// Find coordinates of box that lies inside component
 			int32 ComponentX1 = FMath::Clamp<int32>(X1-ComponentIndexX*ComponentSizeQuads, 0, ComponentSizeQuads);
 			int32 ComponentY1 = FMath::Clamp<int32>(Y1-ComponentIndexY*ComponentSizeQuads, 0, ComponentSizeQuads);
@@ -1154,6 +1191,11 @@ void FLandscapeEditDataInterface::GetHeightDataInternal(int32& ValidX1, int32& V
 							}
 							else
 							{
+								if (bIsPartiallyInRegion && IsVertexInFilledMissingComponentFullyInRegion(LandscapeInfo, ComponentSizeQuads, X1, Y1, X2, Y2, ComponentDataExist, ComponentIndexX1, ComponentIndexY1, ComponentSizeX, LandscapeX, LandscapeY))
+								{
+									continue;
+								}
+
 								// Find the texture data corresponding to this vertex
 								typename TDataAccess::DataType Value[4] = {0, 0, 0, 0};
 								int32 Dist[4] = {INT_MAX, INT_MAX, INT_MAX, INT_MAX};

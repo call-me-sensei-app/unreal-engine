@@ -283,10 +283,15 @@ private:
 		virtual FString DescribeValueAtIndex(uint32 Index) const = 0;
 		virtual FString DescribePredictiveValue() const = 0;
 		
-		void OnSimulationFrameEnd()
+		// Called when a frame's writes become final, whether a simulation frame ended or a rollback did
+		void OnFrameCommitted()
 		{
-			//Advances the external index to match
-			SetExternalIdx(GetInternalIdx());
+			// Advances the external index to match. An entry that wasn't written has nothing to advance.
+			const uint32 CurrentInternalIdx = GetInternalIdx();
+			if (GetExternalIdx() != CurrentInternalIdx)
+			{
+				SetExternalIdx(CurrentInternalIdx);
+			}
 		}
 
 		// Note that NewPendingFrame means the frame that will now be re-simulated. So any existing entries with a Frame >= NewPendingFrame can be invalidated.

@@ -23,7 +23,7 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(ContextualAnimUtilities)
 
-void UContextualAnimUtilities::ExtractLocalSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCompactPose& OutPose)
+void UContextualAnimUtilities::ExtractLocalSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCompactPose& OutPose, bool bIgnoreForceRootLock)
 {
 	OutPose.SetBoneContainer(&BoneContainer);
 
@@ -31,6 +31,7 @@ void UContextualAnimUtilities::ExtractLocalSpacePose(const UAnimSequenceBase* An
 	Curve.InitFrom(BoneContainer);
 
 	FAnimExtractContext Context(static_cast<double>(Time), bExtractRootMotion);
+	Context.bIgnoreRootLock = bIgnoreForceRootLock;
 
 	UE::Anim::FStackAttributeContainer Attributes;
 	FAnimationPoseData AnimationPoseData(OutPose, Curve, Attributes);
@@ -45,10 +46,10 @@ void UContextualAnimUtilities::ExtractLocalSpacePose(const UAnimSequenceBase* An
 	}
 }
 
-void UContextualAnimUtilities::ExtractComponentSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCSPose<FCompactPose>& OutPose)
+void UContextualAnimUtilities::ExtractComponentSpacePose(const UAnimSequenceBase* Animation, const FBoneContainer& BoneContainer, float Time, bool bExtractRootMotion, FCSPose<FCompactPose>& OutPose, bool bIgnoreForceRootLock)
 {
 	FCompactPose Pose;
-	ExtractLocalSpacePose(Animation, BoneContainer, Time, bExtractRootMotion, Pose);
+	ExtractLocalSpacePose(Animation, BoneContainer, Time, bExtractRootMotion, Pose, bIgnoreForceRootLock);
 	OutPose.InitPose(MoveTemp(Pose));
 }
 
@@ -521,8 +522,7 @@ void UContextualAnimUtilities::ExtractPoseIgnoringForceRootLock(UAnimSequenceBas
 
 	if (AnimSequence)
 	{
-		TGuardValue<bool> ForceRootLockGuard(AnimSequence->bForceRootLock, false);
-		UContextualAnimUtilities::ExtractComponentSpacePose(AnimSequenceBase, BoneContainer, Time, bExtractRootMotion, OutPose);
+		UContextualAnimUtilities::ExtractComponentSpacePose(AnimSequenceBase, BoneContainer, Time, bExtractRootMotion, OutPose, /*bIgnoreForceRootLock*/ true);
 	}
 }
 

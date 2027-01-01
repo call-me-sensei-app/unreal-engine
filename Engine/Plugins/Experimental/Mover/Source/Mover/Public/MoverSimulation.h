@@ -479,6 +479,22 @@ protected:
 	virtual void PrepareStartData(const FMoverTimeStep& TimeStep, FMoverTickStartData& StartData) {}
 
 	/**
+	 * Override to do anything that has to happen before the simulation steps.
+	 * BeginStep calls this once it has opened the step's rollback blackboard frame, before the extensions' OnPreStep,
+	 * so nothing in the step has run or read anything yet.
+	 * One use is to write to the rollback blackboard before anything in the step reads it.
+	 */
+	virtual void OnStepFrameOpened(const FMoverTimeStep& TimeStep) {}
+
+	/**
+	 * Override to do anything that has to happen once the simulation is done stepping.
+	 * EndStep calls this after the extensions' OnPostStep, once it has closed the step's rollback blackboard frame,
+	 * so the rollback blackboard can no longer be written to for this step.
+	 * Only called for a step that OnStepFrameOpened was called for.
+	 */
+	virtual void OnStepFrameClosed(const FMoverTimeStep& TimeStep) {}
+
+	/**
 	 * Override to perform this simulation's work for a step. Called on every step via SimulationTick.
 	 */
 	virtual void DoSimulationTick(const FMoverTimeStep& TimeStep, FMoverTickStartData& StartData, FMoverTickEndData& EndData) {}
@@ -639,7 +655,7 @@ private:
 	 * - Applies what the game thread staged since the last step.
 	 * Then, if the step is active, or if the simulation runs while inactive:
 	 * - Updates the start state (PrepareStartData).
-	 * - Opens the rollback blackboard frame for the step.
+	 * - Opens the rollback blackboard frame for the step, then calls OnStepFrameOpened.
 	 * - Calls the extensions' OnPreStep, which may change the start state.
 	 */
 	void BeginStep(const FMoverTimeStep& TimeStep, FMoverTickStartData& StartData);
@@ -647,7 +663,7 @@ private:
 	/**
 	 * Called once the step has produced its final state. Simulation thread only.
 	 * Calls the extensions' OnPostStep, which may write to that state, then closes the blackboard frame that BeginStep
-	 * opened.
+	 * opened and calls OnStepFrameClosed.
 	 */
 	void EndStep(const FMoverTimeStep& TimeStep, FMoverSyncState& SyncState, FMoverAuxStateContext& AuxState);
 

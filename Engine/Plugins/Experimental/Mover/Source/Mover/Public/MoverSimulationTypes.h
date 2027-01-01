@@ -777,13 +777,13 @@ namespace UE::Mover
 		TArray<TSharedPtr<FMoverSimulationEventData>> Events;
 		uint8 CurrentIndex = 1;
 
-		// Tracks accumulated post-event InternalGameplayTags across multiple calls to
-		// CreateInterpolatedResult for the same interpolation window. Incremented by
-		// Add() whenever new simulation data arrives; compared in CreateInterpolatedResult to
-		// detect whether the Prev..Curr window has changed since the last call.
+		// Tracks accumulated post-event tags and movement mode across calls to CreateInterpolatedResult
+		// for the same interpolation window. Incremented by Add() whenever new simulation data arrives;
+		// compared in CreateInterpolatedResult to detect whether the window changed since the last call.
 		int32 NextInterpolatedGeneration = 0;
 		int32 LastInterpolatedGeneration = INDEX_NONE;
 		FGameplayTagContainer LastInterpolatedTags;
+		FName LastInterpolatedMode = NAME_None;
 
 		// Mover Gameplay Tag Logging
 		void LogTagInterpolate(uint8 PrevIndex, double AtBaseTimeMs, bool bIsInterpolated) const;

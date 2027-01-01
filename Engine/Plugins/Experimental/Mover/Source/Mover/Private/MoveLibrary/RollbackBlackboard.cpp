@@ -431,7 +431,7 @@ void URollbackBlackboard::EndSimulationFrame()
 
 	for (const TPair<FName, TUniquePtr<BlackboardEntryBase>>& KVP : EntryMap)
 	{
-		KVP.Value->OnSimulationFrameEnd();
+		KVP.Value->OnFrameCommitted();
 	}
 
 	bIsSimulationInProgress.store(false, std::memory_order_release);
@@ -463,6 +463,14 @@ void URollbackBlackboard::BeginRollback(const FMoverTimeStep& NewBaseTimeStep)
 void URollbackBlackboard::EndRollback()
 {
 	check (bIsRollbackInProgress && (InRollbackThreadId == FPlatformTLS::GetCurrentThreadId()));
+
+	// Commits the writes made during the rollback (a mode change it caused, for example), as the end of a simulation frame does.
+	// A rollback may be followed by another one with no simulation frame in between, and rolling an entry back requires it committed.
+	for (const TPair<FName, TUniquePtr<BlackboardEntryBase>>& KVP : EntryMap)
+	{
+		KVP.Value->OnFrameCommitted();
+	}
+
 	bIsRollbackInProgress = false;
 	InRollbackThreadId = 0;
 }

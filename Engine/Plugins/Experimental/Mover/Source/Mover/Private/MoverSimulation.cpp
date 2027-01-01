@@ -167,6 +167,7 @@ void UMoverSimulation::BeginStep(const FMoverTimeStep& TimeStep, FMoverTickStart
 	// blackboard at any point during the step.
 	RollbackBlackboard->BeginSimulationFrame(TimeStep);
 	bStepFrameOpen = true;
+	OnStepFrameOpened(TimeStep);
 
 	// Call the extensions' OnPreStep before anything else reads the start state. Any change they make is what the step
 	// starts from.
@@ -196,6 +197,7 @@ void UMoverSimulation::EndStep(const FMoverTimeStep& TimeStep, FMoverSyncState& 
 
 	RollbackBlackboard->EndSimulationFrame();
 	bStepFrameOpen = false;
+	OnStepFrameClosed(TimeStep);
 }
 
 void UMoverSimulation::SetPendingExtensions(TArray<TSharedRef<IMoverSimulationExtension>> InExtensions, const FMoverDataCollection& InExtensionData)

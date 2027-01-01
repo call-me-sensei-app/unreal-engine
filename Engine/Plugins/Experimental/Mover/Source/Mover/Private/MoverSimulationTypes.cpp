@@ -151,6 +151,51 @@ namespace UE::Mover
 			OutData.InternalGameplayTags = LastInterpolatedTags;
 		}
 
+		// MovementMode has discrete event timing, like InternalGameplayTags, rather than a blendable value.
+		if (bIsInterpolated)
+		{
+			const bool bIsReenteringWindow = (LastInterpolatedGeneration == NextInterpolatedGeneration);
+			OutData.SyncState.MovementMode = bIsReenteringWindow
+				? LastInterpolatedMode
+				: Data[PrevIndex].SimOutputData.SyncState.MovementMode;
+
+			TArray<const FMovementModeChangedEventData*, TInlineAllocator<4>> ModeChangeEvents;
+			for (const TSharedPtr<FMoverSimulationEventData>& Event : Events)
+			{
+				if (!Event.IsValid() || Event->Context.EventTimeMs <= PrevTimeMs || Event->Context.EventTimeMs > CurrTimeMs)
+				{
+					continue;
+				}
+
+				if (const FMovementModeChangedEventData* ModeChangedEvent = Event->CastTo<FMovementModeChangedEventData>())
+				{
+					ModeChangeEvents.Add(ModeChangedEvent);
+				}
+			}
+
+			// Events can be accumulated from several substeps; apply transitions chronologically. Stable ordering
+			// preserves simulation emission order when multiple transitions share the same substep timestamp.
+			ModeChangeEvents.StableSort([](const FMovementModeChangedEventData& A, const FMovementModeChangedEventData& B)
+			{
+				return A.Context.EventTimeMs < B.Context.EventTimeMs;
+			});
+
+			// Don't rely on the From snapshot predating every event in the window: on a new window, start from the mode
+			// the window's first transition left. This matches the snapshot whenever the snapshot is the pre-event state.
+			if (!bIsReenteringWindow && ModeChangeEvents.Num() > 0)
+			{
+				OutData.SyncState.MovementMode = ModeChangeEvents[0]->PreviousModeName;
+			}
+
+			for (const FMovementModeChangedEventData* ModeChangedEvent : ModeChangeEvents)
+			{
+				if (ModeChangedEvent->Context.EventTimeMs <= AtBaseTimeMs)
+				{
+					OutData.SyncState.MovementMode = ModeChangedEvent->NewModeName;
+				}
+			}
+		}
+
 		for (TSharedPtr<FMoverSimulationEventData>& Event : Events)
 		{
 			if (!Event.IsValid())
@@ -204,6 +249,7 @@ namespace UE::Mover
 
 			LastInterpolatedGeneration = NextInterpolatedGeneration;
 			LastInterpolatedTags = OutData.InternalGameplayTags;
+			LastInterpolatedMode = OutData.SyncState.MovementMode;
 		}
 	}
 
@@ -215,6 +261,7 @@ namespace UE::Mover
 		Events.Empty();
 		LastInterpolatedGeneration = INDEX_NONE;
 		LastInterpolatedTags.Reset();
+		LastInterpolatedMode = NAME_None;
 	}
 
 	void FSimulationOutputRecord::PruneEventsFromFrame(int32 FromServerFrame)

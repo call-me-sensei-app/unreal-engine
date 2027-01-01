@@ -41,6 +41,8 @@ const TArray<FInputActionKeyMapping> UPlayerInput::NoKeyMappings;
 const TArray<FInputAxisKeyMapping> UPlayerInput::NoAxisMappings;
 TArray<FInputActionKeyMapping> UPlayerInput::EngineDefinedActionMappings;
 TArray<FInputAxisKeyMapping> UPlayerInput::EngineDefinedAxisMappings;
+UPlayerInput::FOnPlayerInputFlushed UPlayerInput::OnPlayerInputFlushed;
+UPlayerInput::FOnInputStackEvaluated UPlayerInput::OnInputStackEvaluated;
 
 namespace UE
 {
@@ -66,6 +68,15 @@ namespace UE
 			bMaintainLegacyDelegateExecutionOrder,
 			TEXT("If true, legacy input delegates will not fire after processing each UInputComponent, but instead wait until every UInputComponent has been processed."));
 
+		// An action or key binding that carries a modifier (Shift/Ctrl/Alt/Cmd) used to be gated on the
+		// modifier still being held for *every* event, including IE_Released. If the user let go of the modifier
+		// before the primary key, the modifier-down test failed on the release frame and the IE_Released delegate
+		// was never dispatched, leaving the action stuck "pressed". 
+		static bool bChordReleasesUsePressTimeModifiers = true;
+		static FAutoConsoleVariableRef CVarChordReleasesUsePressTimeModifiers(TEXT("Input.bChordReleasesUsePressTimeModifiers"),
+			bChordReleasesUsePressTimeModifiers,
+			TEXT("If true (default), legacy action/key bindings that require a modifier (Shift/Ctrl/Alt/Cmd) evaluate their IE_Released event against the modifier state captured when the key was pressed."));
+
 		const TCHAR* LexToString(const EInputEvent Event)
 		{
 			switch (Event)
@@ -78,6 +89,24 @@ namespace UE
 			case IE_MAX: return TEXT("IE_MAX");
 			default: return TEXT("Unknown");
 			}
+		}
+
+		// Counted rather than a bool so nested scopes on the same thread compose.
+		static thread_local int32 OffGameThreadInputEvaluationAllowedCount = 0;
+
+		FScopedAllowOffGameThreadInputEvaluation::FScopedAllowOffGameThreadInputEvaluation()
+		{
+			++OffGameThreadInputEvaluationAllowedCount;
+		}
+
+		FScopedAllowOffGameThreadInputEvaluation::~FScopedAllowOffGameThreadInputEvaluation()
+		{
+			--OffGameThreadInputEvaluationAllowedCount;
+		}
+
+		bool IsOffGameThreadInputEvaluationAllowed()
+		{
+			return OffGameThreadInputEvaluationAllowedCount > 0;
 		}
 	}
 }
@@ -196,6 +225,11 @@ void UPlayerInput::FlushPressedKeys()
 #if UE_PLAYER_INPUT_INCLUDE_DEBUG
 	UE::Input::FPlayerInputDebugging::BroadcastPlayerInputFlushed(this);
 #endif
+
+	if (IsInGameThread())
+	{
+		OnPlayerInputFlushed.Broadcast(*this);
+	}
 }
 
 void UPlayerInput::FlushPressedActionBindingKeys(FName ActionName)
@@ -329,7 +363,7 @@ bool UPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 			TestEventEdges(KeyState, KeyState.Value.X);
 
 			// accumulate deltas until processed next
-			KeyState.SampleCountAccumulator += Params.NumSamples;
+			KeyState.AccumulateSampleCount(Params.NumSamples);
 			KeyState.RawValueAccumulator.X += Params.AmountDepressed;
 		}
 
@@ -366,7 +400,7 @@ bool UPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 				checkf(false, TEXT("Key %s has paired axis key %s but no valid paired axis!"), *Params.Key.GetFName().ToString(), *Params.Key.GetPairedAxisKey().GetFName().ToString());
 			}
 
-			PairedKeyState.SampleCountAccumulator = FMath::Max(PairedKeyState.SampleCountAccumulator, KeyState.SampleCountAccumulator);	// Take max count of each contributing axis.
+			PairedKeyState.SetSampleCount(FMath::Max(PairedKeyState.GetSampleCount(), KeyState.GetSampleCount()));	// Take max count of each contributing axis.
 
 			// TODO: Will trigger multiple times for the paired axis key. Not desirable.
 			TestEventEdges(PairedKeyState, PairedKeyState.Value.Size());
@@ -429,7 +463,7 @@ bool UPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 			KeyState.RawValueAccumulator.X = Params.AmountDepressed;
 			KeyState.EventAccumulator[IE_Pressed].Add(++EventCount);
 			KeyState.LastUpDownTransitionTime = WorldRealTimeSeconds;
-			KeyState.SampleCountAccumulator++;
+			KeyState.AccumulateSampleCount();
 
 			// We can assume that if we are getting a "Repeat event" that this key was already down the previous frame and it is down this frame
 			KeyState.bDown = true;
@@ -465,7 +499,7 @@ bool UPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 			KeyState.EventAccumulator[IE_DoubleClick].Add(++EventCount);
 			break;
 		}
-		KeyState.SampleCountAccumulator++;
+		KeyState.AccumulateSampleCount();
 
 		// We have now processed this key's state, so we can clear its "just flushed" flag and treat it normally
 		KeyState.bWasJustFlushed = false;
@@ -580,13 +614,14 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 	}
 
 	// accumulate deltas until processed next
-	KeyState.SampleCountAccumulator++;
+	KeyState.AccumulateSampleCount();
 	KeyState.RawValueAccumulator = KeyState.Value = KeyState.RawValue = FVector(TouchLocation.X, TouchLocation.Y, 0);
 
 	// We have now processed this touch's state, so we can clear its "just flushed" flag and treat it normally.
 	// Without this, EnhancedInput mappings flagged bShouldBeIgnored during a flush stay stuck because their
 	// lifecycle clear depends on bWasJustFlushed reaching false (mirrors the InputKey/InputAxis paths).
 	KeyState.bWasJustFlushed = false;
+	OnDirectInputSample(EKeys::TouchKeys[TouchIndex], TouchId.GetDeviceId(), Type == ETouchType::Ended, /*bAccumulate=*/false);
 
 	// for now, if we have a player, assume it sucks up all touch input
 	// @todo: Here we could look for game touch zones, etc, and only return true if some non-Slate in-game zone used the touch
@@ -614,25 +649,19 @@ bool UPlayerInput::InputMotion(
 	const FVector& InAcceleration,
 	const uint64 Timestamp)
 {
-	FKeyState& KeyStateTilt = KeyStateMap.FindOrAdd(EKeys::Tilt);
-	KeyStateTilt.RawValueAccumulator += InTilt;
-	KeyStateTilt.EventAccumulator[IE_Repeat].Add(++EventCount);
-	KeyStateTilt.SampleCountAccumulator++;
+	auto AccumulateMotion = [this, DeviceId](const FKey& Key, const FVector& Value)
+	{
+		FKeyState& KeyState = KeyStateMap.FindOrAdd(Key);
+		KeyState.RawValueAccumulator += Value;
+		KeyState.EventAccumulator[IE_Repeat].Add(++EventCount);
+		KeyState.AccumulateSampleCount();
+		OnDirectInputSample(Key, DeviceId, Value.IsZero(), /*bAccumulate=*/true);
+	};
 
-	FKeyState& KeyStateRotationRate = KeyStateMap.FindOrAdd(EKeys::RotationRate);
-	KeyStateRotationRate.RawValueAccumulator += InRotationRate;
-	KeyStateRotationRate.EventAccumulator[IE_Repeat].Add(++EventCount);
-	KeyStateRotationRate.SampleCountAccumulator++;
-
-	FKeyState& KeyStateGravity = KeyStateMap.FindOrAdd(EKeys::Gravity);
-	KeyStateGravity.RawValueAccumulator += InGravity;
-	KeyStateGravity.EventAccumulator[IE_Repeat].Add(++EventCount);
-	KeyStateGravity.SampleCountAccumulator++;
-
-	FKeyState& KeyStateAcceleration = KeyStateMap.FindOrAdd(EKeys::Acceleration);
-	KeyStateAcceleration.RawValueAccumulator += InAcceleration;
-	KeyStateAcceleration.EventAccumulator[IE_Repeat].Add(++EventCount);
-	KeyStateAcceleration.SampleCountAccumulator++;
+	AccumulateMotion(EKeys::Tilt, InTilt);
+	AccumulateMotion(EKeys::RotationRate, InRotationRate);
+	AccumulateMotion(EKeys::Gravity, InGravity);
+	AccumulateMotion(EKeys::Acceleration, InAcceleration);
 
 	// for now, if we have a player, assume it sucks up all motion input
 	// @todo: Here we could look for game kismet, etc, and only return true if some non-Slate in-game handler used the touch
@@ -660,9 +689,15 @@ bool UPlayerInput::InputGesture(
 		const uint64 Timestamp)
 {
 	FKeyState& KeyState = KeyStateMap.FindOrAdd(Gesture);
+	// After a flush, an update still belongs to the held gesture. Keep ignored mappings suppressed until release.
+	if (Event == IE_Pressed || Event == IE_Released)
+	{
+		KeyState.bWasJustFlushed = false;
+	}
 
 	KeyState.Value.X = KeyState.RawValue.X = KeyState.RawValueAccumulator.X = Value;
 	KeyState.EventAccumulator[Event].Add(++EventCount);
+	OnDirectInputSample(Gesture, DeviceId, Event == IE_Released, /*bAccumulate=*/false);
 
 	return true;
 }
@@ -670,10 +705,17 @@ bool UPlayerInput::InputGesture(
 bool UPlayerInput::InputGesture(const FInputKeyEventArgs& Params)
 {
 	FKeyState& KeyState = KeyStateMap.FindOrAdd(Params.Key);
+	// As with scalar gestures, an update does not end a held gesture after a flush.
+	if (Params.Event == IE_Pressed || Params.Event == IE_Released)
+	{
+		KeyState.bWasJustFlushed = false;
+	}
 
 	KeyState.Value.X = KeyState.RawValue.X = KeyState.RawValueAccumulator.X = Params.AmountDepressed2D.X;
 	KeyState.Value.Y = KeyState.RawValue.Y = KeyState.RawValueAccumulator.Y = Params.AmountDepressed2D.Y;
 	KeyState.EventAccumulator[Params.Event].Add(++EventCount);
+	const bool bIsRelease = (Params.Event == IE_Released);
+	OnDirectInputSample(Params.Key, Params.InputDevice, bIsRelease, false);
 
 	UE_LOGF(LogPlayerInput, VeryVerbose, "[%s] Frame: %llu %ls (outer: %ls) received gesture: Key: %ls Value: %ls Event:  %ls",
 		__func__,
@@ -1038,11 +1080,13 @@ void UPlayerInput::GetChordsForKeyMapping(const FInputActionKeyMapping& KeyMappi
 
 	checkSlow(!EventIndices.Num());
 
+	const bool bUsePressTimeModifiers = UE::Input::bChordReleasesUsePressTimeModifiers && ActionBinding.KeyEvent == IE_Released && KeyState;
+
 	// test modifier conditions and ignore the event if they failed
-	if (	(KeyMapping.bAlt == false || IsAltPressed())
-		&&	(KeyMapping.bCtrl == false || IsCtrlPressed())
-		&&	(KeyMapping.bShift == false || IsShiftPressed())
-		&&	(KeyMapping.bCmd == false || IsCmdPressed())
+	if (	(KeyMapping.bAlt == false || (bUsePressTimeModifiers ? KeyState->bAltPressedAtLastPressEvent : IsAltPressed()))
+		&&	(KeyMapping.bCtrl == false || (bUsePressTimeModifiers ? KeyState->bCtrlPressedAtLastPressEvent : IsCtrlPressed()))
+		&&	(KeyMapping.bShift == false || (bUsePressTimeModifiers ? KeyState->bShiftPressedAtLastPressEvent : IsShiftPressed()))
+		&&	(KeyMapping.bCmd == false || (bUsePressTimeModifiers ? KeyState->bCmdPressedAtLastPressEvent : IsCmdPressed()))
 		&& 	KeyEventOccurred(KeyMapping.Key, ActionBinding.KeyEvent, EventIndices, KeyState))
 	{
 		bool bAddDelegate = true;
@@ -1158,11 +1202,13 @@ void UPlayerInput::GetChordForKey(const FInputKeyBinding& KeyBinding, const bool
 		{
 			checkSlow(!EventIndices.Num());
 
+			const bool bUsePressTimeModifiers = UE::Input::bChordReleasesUsePressTimeModifiers && KeyBinding.KeyEvent == IE_Released && KeyState;
+
 			// test modifier conditions and ignore the event if they failed
-			if (	(KeyBinding.Chord.bAlt == false || IsAltPressed())
-				&&	(KeyBinding.Chord.bCtrl == false || IsCtrlPressed())
-				&&	(KeyBinding.Chord.bShift == false || IsShiftPressed())
-				&&	(KeyBinding.Chord.bCmd == false || IsCmdPressed())
+			if (	(KeyBinding.Chord.bAlt == false || (bUsePressTimeModifiers ? KeyState->bAltPressedAtLastPressEvent : IsAltPressed()))
+				&&	(KeyBinding.Chord.bCtrl == false || (bUsePressTimeModifiers ? KeyState->bCtrlPressedAtLastPressEvent : IsCtrlPressed()))
+				&&	(KeyBinding.Chord.bShift == false || (bUsePressTimeModifiers ? KeyState->bShiftPressedAtLastPressEvent : IsShiftPressed()))
+				&&	(KeyBinding.Chord.bCmd == false || (bUsePressTimeModifiers ? KeyState->bCmdPressedAtLastPressEvent : IsCmdPressed()))
 				&& 	KeyEventOccurred(KeyBinding.Chord.Key, KeyBinding.KeyEvent, EventIndices, KeyState))
 			{
 				bool bAddDelegate = true;
@@ -1289,7 +1335,9 @@ void UPlayerInput::ProcessInputStack(const TArray<UInputComponent*>& InputCompon
 	
 	ConditionalBuildKeyMappings();
 
-	static TArray<TPair<FKey, FKeyState*>> KeysWithEvents;
+	// Per-thread: a player input can be evaluated off the game thread (see FScopedAllowOffGameThreadInputEvaluation),
+	// concurrently with the game thread's own input processing. The same applies to the other scratch arrays below.
+	static thread_local TArray<TPair<FKey, FKeyState*>> KeysWithEvents;
 
 	// @todo, if input is coming in asynchronously, we should buffer anything that comes in during playerinput() and not include it
 	// in this processing batch
@@ -1306,6 +1354,25 @@ void UPlayerInput::ProcessInputStack(const TArray<UInputComponent*>& InputCompon
 	// Determine potential delegates
 	EvaluateInputDelegates(InputComponentStack, DeltaTime, bGamePaused, KeysWithEvents);
 
+	// Second pass of the press-time modifier snapshot (see EvaluateKeyMapState): keys that were already down
+	// before this update were skipped there so a pending release from the older press could dispatch against
+	// the preserved snapshot above, in EvaluateInputDelegates. Now that it has, bring the snapshot up to date
+	// for those same-batch re-presses so a LATER release of this new press generation is gated on its own
+	// modifier state instead of inheriting the older press's. Must run before FinishProcessingPlayerInput
+	// updates bDownPrevious, which both passes key off of.
+	for (const TPair<FKey, FKeyState*>& KeyWithEvent : KeysWithEvents)
+	{
+		// A delegate can add key states, which moves the ones in KeyStateMap, so the stored pointer can be stale.
+		FKeyState* const KeyState = KeyStateMap.Find(KeyWithEvent.Key);
+		if (KeyState && KeyState->EventCounts[IE_Pressed].Num() > 0 && KeyState->bDownPrevious)
+		{
+			KeyState->bAltPressedAtLastPressEvent = IsAltPressed();
+			KeyState->bCtrlPressedAtLastPressEvent = IsCtrlPressed();
+			KeyState->bShiftPressedAtLastPressEvent = IsShiftPressed();
+			KeyState->bCmdPressedAtLastPressEvent = IsCmdPressed();
+		}
+	}
+
 	if (PlayerController)
 	{
 		PlayerController->PostProcessInput(DeltaTime, bGamePaused);
@@ -1321,8 +1388,9 @@ void UPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePa
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(UPlayerInput::EvaluateKeyMapState);
 	
-	// Must be called non-recursively on the game thread
-	check(IsInGameThread() && !KeysWithEvents.Num());
+	// Must be called non-recursively, on the game thread unless this player input is evaluated
+	// inside an off-game-thread evaluation scope (see FScopedAllowOffGameThreadInputEvaluation).
+	check((IsInGameThread() || UE::Input::IsOffGameThreadInputEvaluationAllowed()) && !KeysWithEvents.Num());
 	
 	// copy data from accumulators to the real values
 	for (TMap<FKey,FKeyState>::TIterator It(KeyStateMap); It; ++It)
@@ -1343,7 +1411,7 @@ void UPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePa
 			}
 		}
 
-		if ( (KeyState->SampleCountAccumulator > 0) || Key.ShouldUpdateAxisWithoutSamples() )
+		if ( (KeyState->GetSampleCount() > 0) || Key.ShouldUpdateAxisWithoutSamples() )
 		{
 			if (KeyState->PairSampledAxes)
 			{
@@ -1364,7 +1432,8 @@ void UPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePa
 
 			// if we had no samples, we'll assume the state hasn't changed
 			// except for some axes, where no samples means the mouse stopped moving
-			if (KeyState->SampleCountAccumulator == 0)
+			// gesture axes only zero: a paused pinch is still held, so reporting a release would be a lie
+			if (KeyState->GetSampleCount() == 0)
 			{
 				KeyState->EventCounts[IE_Released].Add(++EventCount);
 				if (!bKeyHasEvents)
@@ -1383,8 +1452,15 @@ void UPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePa
 		 	if ( SmoothedMouse[0] != 0 )
 		 	{
 		 		// not first non-zero
+		 		const int32 FrameSamples = KeyState->GetSampleCount();
+		 		while (MouseSamples > 0 && MouseSamples > TNumericLimits<int32>::Max() - FrameSamples)
+		 		{
+		 			// Rescale both accumulators to prevent signed int32 overflow while preserving MouseSamplingTime.
+		 			MouseSamplingTotal *= 0.5f;
+		 			MouseSamples /= 2;
+		 		}
 		 		MouseSamplingTotal += UE_REAL_TO_FLOAT(FApp::GetDeltaTime());
-		 		MouseSamples += KeyState->SampleCountAccumulator;
+		 		MouseSamples += FrameSamples;
 		 	}
 		}
 
@@ -1393,9 +1469,41 @@ void UPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePa
 
 		// reset the accumulators
 		KeyState->RawValueAccumulator = FVector(0.f, 0.f, 0.f);
-		KeyState->SampleCountAccumulator = 0;
+		KeyState->ResetSampleCount();
 		KeyState->PairSampledAxes = 0;
 	}
+
+	// Capture the modifier state for every key that had a press processed this update. Release events for chorded
+	// action/key bindings are gated on this snapshot instead of the live modifier state so a chord whose press
+	// fired always sees its matching release, even if the modifier was released before the primary key.
+	//
+	// Skip keys that were already down before this update (bDownPrevious): a press here is a same-batch
+	// re-press colliding with a still-pending release from the OLDER press "generation" (e.g. a held Shift+G
+	// released and re-pressed within one update, all before EvaluateInputDelegates runs). Overwriting the
+	// snapshot now would clobber the value the OLDER, still-pending release needs to gate against, dropping it
+	// exactly like the live-modifier bug this snapshot exists to fix. The skipped keys get their snapshot
+	// brought up to date for the new press's own (later) release in the deferred pass below, once
+	// EvaluateInputDelegates has consumed the pending release using the preserved value.
+	if (KeysWithEvents.Num() > 0)
+	{
+		const bool bAltDown = IsAltPressed();
+		const bool bCtrlDown = IsCtrlPressed();
+		const bool bShiftDown = IsShiftPressed();
+		const bool bCmdDown = IsCmdPressed();
+
+		for (const TPair<FKey, FKeyState*>& KeyWithEvent : KeysWithEvents)
+		{
+			FKeyState* const KeyState = KeyWithEvent.Value;
+			if (KeyState->EventCounts[IE_Pressed].Num() > 0 && !KeyState->bDownPrevious)
+			{
+				KeyState->bAltPressedAtLastPressEvent = bAltDown;
+				KeyState->bCtrlPressedAtLastPressEvent = bCtrlDown;
+				KeyState->bShiftPressedAtLastPressEvent = bShiftDown;
+				KeyState->bCmdPressedAtLastPressEvent = bCmdDown;
+			}
+		}
+	}
+
 	EventCount = 0;
 }
 
@@ -1436,12 +1544,12 @@ namespace UE::Input
 		}
 	};
 
-	static TArray<FAxisDelegateDetails> AxisDelegates;
-	static TArray<FVectorAxisDelegateDetails> VectorAxisDelegates;
-	static TArray<FDelegateDispatchDetails> NonAxisDelegates;
+	static thread_local TArray<FAxisDelegateDetails> AxisDelegates;
+	static thread_local TArray<FVectorAxisDelegateDetails> VectorAxisDelegates;
+	static thread_local TArray<FDelegateDispatchDetails> NonAxisDelegates;
 	
 	/**
-	* Sorts the AxisDelegates, VectorAxisDelegates, and NonAxisDelegates arrays on the order that they occured
+	* Sorts the AxisDelegates, VectorAxisDelegates, and NonAxisDelegates arrays on the order that they occurred
 	* and executes them
 	*/
 	void SortAndExecuteDelegates()
@@ -1494,6 +1602,11 @@ namespace UE::Input
 	
 };
 
+void UPlayerInput::PostEvaluateInputStack(TConstArrayView<UInputComponent*> EvaluatedStack)
+{
+	OnInputStackEvaluated.Broadcast(*this, EvaluatedStack);
+}
+
 void UPlayerInput::EvaluateInputDelegates(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused, const TArray<TPair<FKey, FKeyState*>>& KeysWithEvents)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(UPlayerInput::EvaluateInputDelegates);
@@ -1502,8 +1615,9 @@ void UPlayerInput::EvaluateInputDelegates(const TArray<UInputComponent*>& InputC
 
 	PrepareInputDelegatesForEvaluation(InputComponentStack, DeltaTime, bGamePaused, KeysWithEvents);
 	
-	// must be called non-recursively and on the game thread
-	check(IsInGameThread() && !AxisDelegates.Num() && !VectorAxisDelegates.Num() && !NonAxisDelegates.Num() && !EventIndices.Num());
+	// Must be called non-recursively, on the game thread unless this player input is evaluated
+	// inside an off-game-thread evaluation scope (see FScopedAllowOffGameThreadInputEvaluation).
+	check((IsInGameThread() || UE::Input::IsOffGameThreadInputEvaluationAllowed()) && !AxisDelegates.Num() && !VectorAxisDelegates.Num() && !NonAxisDelegates.Num() && !EventIndices.Num());
 
 	int32 StackIndex = InputComponentStack.Num() - 1;
 
@@ -1523,6 +1637,11 @@ void UPlayerInput::EvaluateInputDelegates(const TArray<UInputComponent*>& InputC
 		}
 	}
 	
+	if (IsInGameThread() && !UE::Input::IsOffGameThreadInputEvaluationAllowed())
+	{
+		PostEvaluateInputStack(MakeArrayView(InputComponentStack).RightChop(StackIndex + 1));
+	}
+
 	// If the stack index is >=0, then an input component has "blocked" the input.
 	// Set any remaining component delegate values to zero. Otherwise, these delegate values
 	// have already been set and processed.
@@ -1558,9 +1677,9 @@ bool UPlayerInput::EvaluateInputComponentDelegates(UInputComponent* const IC, co
 
 	using namespace UE::Input;
 
-	static TArray<FKey> KeysToConsume;
-	static TArray<FDelegateDispatchDetails> FoundChords;
-	static TArray<TSharedPtr<FInputActionBinding>> PotentialActions;
+	static thread_local TArray<FKey> KeysToConsume;
+	static thread_local TArray<FDelegateDispatchDetails> FoundChords;
+	static thread_local TArray<TSharedPtr<FInputActionBinding>> PotentialActions;
 	
 	check(!KeysToConsume.Num() && !FoundChords.Num() && !EventIndices.Num() && !PotentialActions.Num());
 
@@ -1568,7 +1687,9 @@ bool UPlayerInput::EvaluateInputComponentDelegates(UInputComponent* const IC, co
 
 	for (const TPair<FKey,FKeyState*>& KeyWithEvent : KeysWithEvents)
 	{
-		if (!KeyWithEvent.Value->bConsumed)
+		// Delegates of an earlier component can have added key states, so the stored pointer can be stale.
+		const FKeyState* const KeyState = KeyStateMap.Find(KeyWithEvent.Key);
+		if (KeyState && !KeyState->bConsumed)
 		{
 			FGetActionsBoundToKey::Get(IC, this, KeyWithEvent.Key, PotentialActions);
 		}
@@ -1886,7 +2007,7 @@ void UPlayerInput::DiscardPlayerInput()
 	{
 		FKeyState& KeyState = It.Value();
 		KeyState.RawValueAccumulator = FVector(0.f,0.f,0.f);
-		KeyState.SampleCountAccumulator = 0;
+		KeyState.ResetSampleCount();
 		KeyState.PairSampledAxes = 0;
 		for (uint8 EventIndex = 0; EventIndex < IE_MAX; ++EventIndex)
 		{
@@ -1923,6 +2044,14 @@ void UPlayerInput::ClearSmoothing()
 
 
 float UPlayerInput::SmoothMouse(float aMouse, uint8& SampleCount, int32 Index)
+{
+	int32 SampleCountInt = static_cast<int32>(SampleCount);
+	const float Result = SmoothMouseAxis(aMouse, SampleCountInt, Index);
+	SampleCount = static_cast<uint8>(FMath::Clamp<int32>(SampleCountInt, 0, TNumericLimits<uint8>::Max()));
+	return Result;
+}
+
+float UPlayerInput::SmoothMouseAxis(float aMouse, int32& SampleCount, int32 Index)
 {
 	check(Index >= 0);
 	check(Index < UE_ARRAY_COUNT(ZeroTime));
@@ -1968,16 +2097,13 @@ float UPlayerInput::SmoothMouse(float aMouse, uint8& SampleCount, int32 Index)
 			ZeroTime[Index] = 0;
 			if (SmoothedMouse[Index] != 0)
 			{
-				// SampleCount may be zero because the Mouse keys are flagged as UpdateAxisWithoutSamples, which means
-				// we will process them even if they do not have any samples.
-				//
-				// For that reason, in order to guard against divide by zero errors, we will just use 1 sample count when
-				// calculating any smoothing if there aren't any this frame.
-				const uint8 NonZeroSampleCount = FMath::Max<uint8>(1, SampleCount);
+				// SampleCount should always be > 0 when aMouse != 0 (zero-sample frames from UpdateAxisWithoutSamples
+				// have aMouse == 0 and take the branch above). Guard against divide-by-zero if a caller ever passes 0.
+				const int32 NonZeroSampleCount = FMath::Max<int32>(1, SampleCount);
 				ensureMsgf(SampleCount > 0, TEXT("The sample count was zero when smoothing the mouse. A value of 1 will be used in its place"));
 			
 				// this isn't the first tick with non-zero mouse movement
-				if ( DeltaTime < MouseSamplingTime * (SampleCount + 1) )
+				if ( DeltaTime < MouseSamplingTime * (static_cast<double>(SampleCount) + 1.0) )
 				{
 					// smooth mouse movement so samples/tick is constant
 					aMouse = aMouse * DeltaTime / (MouseSamplingTime * NonZeroSampleCount);
@@ -1986,11 +2112,11 @@ float UPlayerInput::SmoothMouse(float aMouse, uint8& SampleCount, int32 Index)
 				{
 					// fewer samples, so going slow
 					// use number of samples we should have had for sample count
-					SampleCount = (uint8)(DeltaTime / MouseSamplingTime);
+					SampleCount = static_cast<int32>(FMath::Clamp<double>(static_cast<double>(DeltaTime) / MouseSamplingTime, 0.0, static_cast<double>(TNumericLimits<int32>::Max())));
 				}
 			}
 			
-			if (SampleCount == 0)
+			if (SampleCount <= 0)
 			{
 				SmoothedMouse[Index] = 0;
 			}
@@ -2401,7 +2527,10 @@ float UPlayerInput::MassageAxisInput(FKey Key, float RawValue)
 			FKeyState* const KeyState = KeyStateMap.Find(Key);
 			if (KeyState)
 			{
-				NewVal = SmoothMouse( NewVal, KeyState->SampleCountAccumulator, (Key == EKeys::MouseX ? 0 : 1) );
+				// SmoothMouseAxis writes the sample count back through its reference, so store the result on the key state.
+				int32 SampleCount = KeyState->GetSampleCount();
+				NewVal = SmoothMouseAxis( NewVal, SampleCount, (Key == EKeys::MouseX ? 0 : 1) );
+				KeyState->SetSampleCount(SampleCount);
 			}
 		}
 

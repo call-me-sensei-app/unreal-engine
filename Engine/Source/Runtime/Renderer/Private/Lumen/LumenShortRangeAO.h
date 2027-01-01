@@ -10,6 +10,7 @@ enum EPixelFormat : uint8;
 
 namespace LumenShortRangeAO
 {
+	bool ShouldCompileShaders(EShaderPlatform Platform);
 	bool ShouldApplyDuringIntegration();
 	bool ShouldApplyDuringIntegration(EShaderPlatform ShaderPlatform);
 	bool UseBentNormal();

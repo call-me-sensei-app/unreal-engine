@@ -70,7 +70,6 @@ namespace LumenRadianceCache
 	BEGIN_SHADER_PARAMETER_STRUCT(FBatchRadianceCacheTracingParameters, )
 		SHADER_PARAMETER_STRUCT_INCLUDE(FLumenIndirectTracingParameters, IndirectTracingParameters)
 		SHADER_PARAMETER_STRUCT_ARRAY(FRadianceCacheTracingParameters, RadianceCache, [MaxBatchSize])
-		SHADER_PARAMETER(uint32, TempAtlasNumTraceTiles)
 		SHADER_PARAMETER(FVector3f, TargetFormatQuantizationError)
 	END_SHADER_PARAMETER_STRUCT()
 }
@@ -85,9 +84,6 @@ class FLumenRadianceCacheHardwareRayTracing : public FLumenHardwareRayTracingSha
 		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWRadianceProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
 		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWSkyVisibilityProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
 		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWDepthProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float3>, RWTraceRadianceTexture)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, RWTraceSkyVisibilityTexture)
-		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>, RWTraceHitTexture)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FLumenHardwareRayTracingShaderBase::FSharedParameters, SharedParameters)
 		SHADER_PARAMETER_STRUCT_INCLUDE(LumenRadianceCache::FBatchRadianceCacheTracingParameters, BatchTracingParameters)
 		SHADER_PARAMETER(uint32, HitLightingForceOpaque)
@@ -215,68 +211,6 @@ class FLumenRadianceCacheHardwareRayTracingIndirectArgsCS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FLumenRadianceCacheHardwareRayTracingIndirectArgsCS, "/Engine/Private/Lumen/LumenRadianceCacheHardwareRayTracing.usf", "LumenRadianceCacheHardwareRayTracingIndirectArgsCS", SF_Compute);
 
-class FSplatRadianceCacheIntoAtlasCS : public FGlobalShader
-{
-	DECLARE_GLOBAL_SHADER(FSplatRadianceCacheIntoAtlasCS)
-	SHADER_USE_PARAMETER_STRUCT(FSplatRadianceCacheIntoAtlasCS, FGlobalShader);
-
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWRadianceProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
-		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWSkyVisibilityProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
-		SHADER_PARAMETER_RDG_TEXTURE_UAV_ARRAY(RWTexture2D, RWDepthProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
-		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
-		SHADER_PARAMETER_STRUCT_INCLUDE(LumenRadianceCache::FBatchRadianceCacheTracingParameters, BatchTracingParameters)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, TraceHitTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, TraceRadianceTexture)
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, TraceSkyVisibilityTexture)
-		RDG_BUFFER_ACCESS(ResolveIndirectArgs, ERHIAccess::IndirectArgs)
-	END_SHADER_PARAMETER_STRUCT()
-
-	class FRadianceCacheBatchSize : SHADER_PERMUTATION_RANGE_INT("RADIANCE_CACHE_BATCH_SIZE", 1, LumenRadianceCache::MaxBatchSize);
-	class FRadianceCacheSkyVisibility0 : SHADER_PERMUTATION_BOOL("RADIANCE_CACHE_SKY_VISIBILITY_0");
-	class FRadianceCacheSkyVisibility1 : SHADER_PERMUTATION_BOOL("RADIANCE_CACHE_SKY_VISIBILITY_1");
-	using FPermutationDomain = TShaderPermutationDomain<FRadianceCacheBatchSize, FRadianceCacheSkyVisibility0, FRadianceCacheSkyVisibility1>;
-
-	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector)
-	{
-		if (PermutationVector.Get<FRadianceCacheBatchSize>() == 1)
-		{
-			PermutationVector.Set<FRadianceCacheSkyVisibility1>(false);
-		}
-
-		return PermutationVector;
-	}
-
-	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
-	{
-		FPermutationDomain PermutationVector(Parameters.PermutationId);
-		if (RemapPermutation(PermutationVector) != PermutationVector)
-		{
-			return false;
-		}
-
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
-	}
-
-	static uint32 GetGroupSize()
-	{
-		return LumenRadianceCache::TRACE_TILE_SIZE_2D;
-	}
-
-	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
-	{
-		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-
-		// Workaround for an internal PC FXC compiler crash when compiling with disabled optimizations
-		if (Parameters.Platform == SP_PCD3D_SM5)
-		{
-			OutEnvironment.CompilerFlags.Add(CFLAG_ForceOptimization);
-		}
-	}
-};
-
-IMPLEMENT_GLOBAL_SHADER(FSplatRadianceCacheIntoAtlasCS, "/Engine/Private/Lumen/LumenRadianceCacheHardwareRayTracing.usf", "SplatRadianceCacheIntoAtlasCS", SF_Compute);
-
 class FRadianceCacheCompactTracesCS : public FGlobalShader
 {
 	DECLARE_GLOBAL_SHADER(FRadianceCacheCompactTracesCS)
@@ -288,7 +222,6 @@ class FRadianceCacheCompactTracesCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_BUFFER_UAV_ARRAY(RWBuffer<uint>, RWCompactedTraceTexelData, [LumenRadianceCache::MaxBatchSize])
 		SHADER_PARAMETER_STRUCT_INCLUDE(LumenRadianceCache::FBatchRadianceCacheTracingParameters, BatchTracingParameters)
 		SHADER_PARAMETER_RDG_TEXTURE_ARRAY(Texture2D<uint>, DepthProbeAtlasTexture, [LumenRadianceCache::MaxBatchSize])
-		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<uint>, TraceHitTexture)
 	END_SHADER_PARAMETER_STRUCT()
 
 	class FRadianceCacheBatchSize : SHADER_PERMUTATION_RANGE_INT("RADIANCE_CACHE_BATCH_SIZE", 1, LumenRadianceCache::MaxBatchSize);
@@ -348,10 +281,6 @@ namespace LumenRadianceCache
 		FRDGTextureRef RadianceProbeAtlasTextures[MaxBatchSize] = {};
 		FRDGTextureRef SkyVisibilityProbeAtlasTextures[MaxBatchSize] = {};
 		FRDGTextureRef DepthProbeAtlasTextures[MaxBatchSize] = {};
-
-		FRDGTextureRef TraceRadianceTexture = nullptr;
-		FRDGTextureRef TraceSkyVisibilityTexture = nullptr;
-		FRDGTextureRef TraceHitTexture = nullptr;
 	};
 
 	void DispatchRayGenOrComputeShader(
@@ -377,9 +306,6 @@ namespace LumenRadianceCache
 			PassParameters->RWSkyVisibilityProbeAtlasTexture[IndexInBatch] = WriteResources.SkyVisibilityProbeAtlasTextures[IndexInBatch] ? GraphBuilder.CreateUAV(WriteResources.SkyVisibilityProbeAtlasTextures[IndexInBatch]) : nullptr;
 			PassParameters->RWDepthProbeAtlasTexture[IndexInBatch] = GraphBuilder.CreateUAV(WriteResources.DepthProbeAtlasTextures[IndexInBatch]);
 		}
-		PassParameters->RWTraceRadianceTexture = GraphBuilder.CreateUAV(WriteResources.TraceRadianceTexture);
-		PassParameters->RWTraceSkyVisibilityTexture = WriteResources.TraceSkyVisibilityTexture ? GraphBuilder.CreateUAV(WriteResources.TraceSkyVisibilityTexture) : nullptr;
-		PassParameters->RWTraceHitTexture = GraphBuilder.CreateUAV(WriteResources.TraceHitTexture);
 
 		SetLumenHardwareRayTracingSharedParameters(
 			GraphBuilder,
@@ -502,28 +428,12 @@ void LumenRadianceCache::RenderLumenHardwareRayTracingRadianceCache(
 		const FSceneTextureParameters& SceneTextures = GetSceneTextureParameters(GraphBuilder, View);
 		const uint32 BatchSize = FMath::Min(LumenRadianceCache::MaxBatchSize, InputArray.Num() - BaseRadianceCacheIndex);
 		const EDiffuseIndirectMethod DiffuseIndirectMethod = EDiffuseIndirectMethod::Lumen;
-		const bool bAllowSupersampling = GetSupersampleDistanceFromCameraSq() > 0.0f || (ShouldForceUniformTraceTileLevel() && GetForcedUniformTraceTileLevel() == 2);
-
-		// Compute temporary atlas size
-		int32 TempAtlasNumTraceTiles = 0;
-		for (uint32 IndexInBatch = 0; IndexInBatch < BatchSize; ++IndexInBatch)
-		{
-			const FUpdateInputs& Inputs = InputArray[BaseRadianceCacheIndex + IndexInBatch];
-			const FRadianceCacheSetup& Setup = SetupOutputArray[BaseRadianceCacheIndex + IndexInBatch];
-			const FRadianceCacheInputs& RadianceCacheInputs = Inputs.RadianceCacheInputs;
-
-			// Full update budget is only going to be used with probe downsampling so divide resolution by 2
-			const int32 MinProbeTraceTileResolution = FMath::DivideAndRoundUp<uint32>(RadianceCacheInputs.RadianceProbeResolution, 2 * LumenRadianceCache::TRACE_TILE_SIZE_2D);
-			const int32 TempAtlasNumTraceTilesPerProbe = MinProbeTraceTileResolution * MinProbeTraceTileResolution;
-			TempAtlasNumTraceTiles += Setup.UpdateParameters.TempProbeAtlasSizeInProbes.X * Setup.UpdateParameters.TempProbeAtlasSizeInProbes.Y * TempAtlasNumTraceTilesPerProbe;
-		}
 
 		FLumenCardTracingParameters TracingParameters;
 		GetLumenCardTracingParameters(GraphBuilder, View, ViewIndex, *Scene->GetLumenSceneData(View), FrameTemporaries, /*bSurfaceCacheFeedback*/ false, TracingParameters);
 
 		LumenRadianceCache::FBatchRadianceCacheTracingParameters BatchTracingParameters;
 		SetupLumenDiffuseTracingParametersForProbe(View, BatchTracingParameters.IndirectTracingParameters, /*DiffuseConeHalfAngle*/ -1.0f);
-		BatchTracingParameters.TempAtlasNumTraceTiles = bAllowSupersampling ? TempAtlasNumTraceTiles : 0;
 		BatchTracingParameters.TargetFormatQuantizationError = Lumen::GetLightingQuantizationError();
 
 		FHardwareRayTracingWriteResources WriteResources;
@@ -576,28 +486,6 @@ void LumenRadianceCache::RenderLumenHardwareRayTracingRadianceCache(
 					TEXT("Lumen.RadianceCache.DummySkyVisibilityProbeAtlasTexture"));
 			}
 		}
-
-		const FIntPoint WrappedTraceTileLayout(
-			LumenRadianceCache::TRACE_TILE_ATLAS_STRITE_IN_TILES,
-			FMath::DivideAndRoundUp(TempAtlasNumTraceTiles, LumenRadianceCache::TRACE_TILE_ATLAS_STRITE_IN_TILES));
-		const FIntPoint TempTraceAtlasResolution = WrappedTraceTileLayout * LumenRadianceCache::TRACE_TILE_SIZE_2D;
-		const FIntPoint ClampedTempTraceAtlasResolution = bAllowSupersampling ? TempTraceAtlasResolution : FIntPoint(1, 1);
-		const EPixelFormat TraceRadianceTextureFormat = Lumen::GetLightingDataFormat();
-
-		WriteResources.TraceRadianceTexture = GraphBuilder.CreateTexture(
-			FRDGTextureDesc::Create2D(ClampedTempTraceAtlasResolution, TraceRadianceTextureFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV),
-			TEXT("Lumen.RadianceCache.TraceRadiance"));
-
-		if (bSkyVisibility0 || bSkyVisibility1)
-		{
-			WriteResources.TraceSkyVisibilityTexture = GraphBuilder.CreateTexture(
-				FRDGTextureDesc::Create2D(ClampedTempTraceAtlasResolution, PF_G8, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV),
-				TEXT("Lumen.RadianceCache.TraceSkyVisibility"));
-		}
-
-		WriteResources.TraceHitTexture = GraphBuilder.CreateTexture(
-			FRDGTextureDesc::Create2D(ClampedTempTraceAtlasResolution, PF_R16_UINT, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV),
-			TEXT("Lumen.RadianceCache.TraceHit"));
 
 		const bool bUseHitLighting = LumenRadianceCache::UseHitLighting(View, DiffuseIndirectMethod);
 		const bool bInlineRayTracing = !bUseHitLighting;
@@ -670,7 +558,6 @@ void LumenRadianceCache::RenderLumenHardwareRayTracingRadianceCache(
 				}
 				PassParameters->ResolveIndirectArgs = IndirectArgs.ResolveIndirectArgs;
 				PassParameters->BatchTracingParameters = BatchTracingParameters;
-				PassParameters->TraceHitTexture = WriteResources.TraceHitTexture;
 
 				FRadianceCacheCompactTracesCS::FPermutationDomain PermutationVector;
 				PermutationVector.Set<FRadianceCacheCompactTracesCS::FRadianceCacheBatchSize>(BatchSize);
@@ -725,40 +612,6 @@ void LumenRadianceCache::RenderLumenHardwareRayTracingRadianceCache(
 				FarFieldIndirectArgs.TracingIndirectArgs,
 				WriteResources,
 				ComputePassFlags);
-		}
-
-		// Write temporary results to atlas, possibly up-sampling
-		if (bAllowSupersampling)
-		{
-			FSplatRadianceCacheIntoAtlasCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FSplatRadianceCacheIntoAtlasCS::FParameters>();
-			PassParameters->ResolveIndirectArgs = IndirectArgs.ResolveIndirectArgs;
-			for (uint32 IndexInBatch = 0; IndexInBatch < BatchSize; ++IndexInBatch)
-			{
-				PassParameters->RWRadianceProbeAtlasTexture[IndexInBatch] = GraphBuilder.CreateUAV(WriteResources.RadianceProbeAtlasTextures[IndexInBatch]);
-				PassParameters->RWSkyVisibilityProbeAtlasTexture[IndexInBatch] = WriteResources.SkyVisibilityProbeAtlasTextures[IndexInBatch] ? GraphBuilder.CreateUAV(WriteResources.SkyVisibilityProbeAtlasTextures[IndexInBatch]) : nullptr;
-				PassParameters->RWDepthProbeAtlasTexture[IndexInBatch] = GraphBuilder.CreateUAV(WriteResources.DepthProbeAtlasTextures[IndexInBatch]);
-			}
-			PassParameters->View = View.ViewUniformBuffer;
-			PassParameters->BatchTracingParameters = BatchTracingParameters;
-			PassParameters->TraceRadianceTexture = WriteResources.TraceRadianceTexture;
-			PassParameters->TraceSkyVisibilityTexture = WriteResources.TraceSkyVisibilityTexture;
-			PassParameters->TraceHitTexture = WriteResources.TraceHitTexture;
-
-			FSplatRadianceCacheIntoAtlasCS::FPermutationDomain PermutationVector;
-			PermutationVector.Set<FSplatRadianceCacheIntoAtlasCS::FRadianceCacheBatchSize>(BatchSize);
-			PermutationVector.Set<FSplatRadianceCacheIntoAtlasCS::FRadianceCacheSkyVisibility0>(bSkyVisibility0);
-			PermutationVector.Set<FSplatRadianceCacheIntoAtlasCS::FRadianceCacheSkyVisibility1>(bSkyVisibility1);
-			PermutationVector = FSplatRadianceCacheIntoAtlasCS::RemapPermutation(PermutationVector);
-			auto ComputeShader = View.ShaderMap->GetShader<FSplatRadianceCacheIntoAtlasCS>(PermutationVector);
-
-			FComputeShaderUtils::AddPass(
-				GraphBuilder,
-				RDG_EVENT_NAME("CompositeTracesIntoAtlas"),
-				ComputePassFlags,
-				ComputeShader,
-				PassParameters,
-				PassParameters->ResolveIndirectArgs,
-				0);
 		}
 	}
 #else

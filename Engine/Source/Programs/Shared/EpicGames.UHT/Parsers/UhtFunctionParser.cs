@@ -694,7 +694,10 @@ namespace EpicGames.UHT.Parsers
 
 		private static void AddFunction(UhtFunction function)
 		{
-			function.Outer?.AddChild(function);
+			if (function.Session.IsScopeCompiled(function.DefineScope))
+			{
+				function.Outer?.AddChild(function);
+			}
 		}
 
 		private static void SetFunctionNames(UhtFunction function)

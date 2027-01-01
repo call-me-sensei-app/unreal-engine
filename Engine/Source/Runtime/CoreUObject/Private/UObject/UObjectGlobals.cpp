@@ -24,6 +24,7 @@
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/App.h"
 #include "UObject/ScriptInterface.h"
+#include "UObject/SharedScriptPackages.h"
 #include "UObject/UObjectAllocator.h"
 #include "UObject/UObjectBase.h"
 #include "UObject/UObjectBaseUtility.h"
@@ -6607,16 +6608,9 @@ namespace UECodeGen_Private
 		ConstructUClassHelper<UClass>(OutClass, Params, [](UClass*, const FClassParams&) {});
 	}
 
-	// It is UB to call `SingletonFunc` below because it can return a `UClass*` not `UObject*` (even though
-	// there is a parent-child relation there). So we suppress UBSan for this function.
-	UE_DISABLE_UBSAN
-	void ConstructUPackage(UPackage*& OutPackage, const FPackageParams& Params)
+	/** The package a generated package singleton constructs; script packages are created before their types are built */
+	static UPackage* FindCompiledInPackage(const FPackageParams& Params)
 	{
-		if (OutPackage)
-		{
-			return;
-		}
-
 		const FUtf8StringView PackageNameUTF8((const UTF8CHAR*)Params.NameUTF8);
 		const auto PackageNameConversion = StrCast<TCHAR>(PackageNameUTF8.GetData(), PackageNameUTF8.Len());
 		const FStringView PackageName(PackageNameConversion.Get(), PackageNameConversion.Length());
@@ -6630,9 +6624,35 @@ namespace UECodeGen_Private
 		}
 #endif
 		checkf(FoundPackage, TEXT("Code not found for generated code (package %.*s)."), PackageName.Len(), PackageName.GetData());
+		return CastChecked<UPackage>(FoundPackage);
+	}
 
-		UPackage* NewPackage = CastChecked<UPackage>(FoundPackage);
+#if WITH_EDITORONLY_DATA
+	static void SetScriptPackageGuid(UPackage* Package, const FGuid& DeterministicGuid)
+	{
+		Package->SetPersistentGuid(DeterministicGuid);
+		// Set the initial saved hash to a value based on the CRCs; this is needed for script packages.
+		FIoHash SavedHash;
+		constexpr size_t SavedHashSize = sizeof(SavedHash.GetBytes()); // -V568
+		FMemory::Memcpy(&SavedHash.GetBytes(), &DeterministicGuid,
+			FMath::Min(SavedHashSize, sizeof(DeterministicGuid)));
+		Package->SetSavedHash(SavedHash);
+	}
+#endif
+
+	// It is UB to call `SingletonFunc` below because it can return a `UClass*` not `UObject*` (even though
+	// there is a parent-child relation there). So we suppress UBSan for this function.
+	UE_DISABLE_UBSAN
+	void ConstructUPackage(UPackage*& OutPackage, const FPackageParams& Params)
+	{
+		if (OutPackage)
+		{
+			return;
+		}
+
+		UPackage* NewPackage = FindCompiledInPackage(Params);
 		OutPackage = NewPackage;
+		UE::CoreUObject::Private::SharedScriptPackages::OnOwnerConstructed(NewPackage->GetFName());
 
 #if WITH_METADATA
 		AddMetaData(NewPackage, Params.MetaDataArray, Params.NumMetaData);
@@ -6641,14 +6661,7 @@ namespace UECodeGen_Private
 		NewPackage->SetPackageFlags(Params.PackageFlags);
 #if WITH_EDITORONLY_DATA
 		// Replace the PersistentGuid generated from UPackage::PostInitProperties() that changes every time.
-		FGuid DeterministicGuid(Params.BodyCRC, Params.DeclarationsCRC, 0u, 0u);
-		NewPackage->SetPersistentGuid(DeterministicGuid);
-		// Set the initial saved hash to a value based on the CRCs; this is needed for script packages.
-		FIoHash SavedHash;
-		constexpr size_t SavedHashSize = sizeof(SavedHash.GetBytes()); // -V568
-		FMemory::Memcpy(&SavedHash.GetBytes(), &DeterministicGuid,
-			FMath::Min(SavedHashSize, sizeof(DeterministicGuid)));
-		NewPackage->SetSavedHash(SavedHash);
+		SetScriptPackageGuid(NewPackage, FGuid(Params.BodyCRC, Params.DeclarationsCRC, 0u, 0u));
 #endif
 
 #if WITH_RELOAD
@@ -6673,6 +6686,50 @@ namespace UECodeGen_Private
 #if WITH_RELOAD
 		NewPackage->SetReloadDelegates(MoveTemp(Delegates));
 #endif
+	}
+
+	// The same singleton calls as ConstructUPackage, so the same UBSan suppression
+	UE_DISABLE_UBSAN
+	void ConstructSharedUPackage(UPackage*& OutPackage, const FPackageParams& Params)
+	{
+		// UHT gives a shared package no metadata. Its singletons are this module's NoExport structs in the package and the
+		// delegates declared in this module's classes there, constructed here as the owning module constructs its own.
+		// Delegates at file scope can't be in another module's package, so this package keeps no reload delegates:
+		// Live Coding resets the class delegates with their class.
+		if (OutPackage)
+		{
+			return;
+		}
+
+		UPackage* NewPackage = FindCompiledInPackage(Params);
+		OutPackage = NewPackage;
+
+		NewPackage->SetPackageFlags(Params.PackageFlags);
+#if WITH_EDITORONLY_DATA
+		// The owning module's GUID has C and D zero and wins whether it is constructed before or after this. Without it
+		// (not constructed yet, or not in the build) the modules that share the package combine their CRCs into a GUID
+		// with D one, which doesn't depend on the order they are constructed in. Any other GUID is the random one of a
+		// package just created: a random GUID with C zero and D at most one is too unlikely to matter.
+		const FGuid CurrentGuid = NewPackage->GetPersistentGuid();
+		if (CurrentGuid.C != 0u || CurrentGuid.D > 1u)
+		{
+			SetScriptPackageGuid(NewPackage, FGuid(Params.BodyCRC, Params.DeclarationsCRC, 0u, 1u));
+		}
+		else if (CurrentGuid.D == 1u)
+		{
+			SetScriptPackageGuid(NewPackage, FGuid(CurrentGuid.A ^ Params.BodyCRC, CurrentGuid.B ^ Params.DeclarationsCRC, 0u, 1u));
+		}
+#endif
+
+		for (FTypeConstructFunc*const* SingletonFunc = Params.SingletonFuncArray, *const* SingletonFuncEnd = SingletonFunc + Params.NumSingletons; SingletonFunc != SingletonFuncEnd; ++SingletonFunc)
+		{
+			UObject* Object = (*SingletonFunc)(ETypeConstructPhase::Outer);
+			if (Object->GetOuter() == NewPackage)
+			{
+				// Notify loader of the new top level NoExport struct
+				NotifyRegistrationEvent(NewPackage->GetFName(), Object->GetFName(), ENotifyRegistrationType::NRT_NoExportObject, ENotifyRegistrationPhase::NRP_Finished, nullptr, false, Object);
+			}
+		}
 	}
 } // namespace UECodeGen_Private
 #endif // !UE_WITH_CONSTINIT_UOBJECT

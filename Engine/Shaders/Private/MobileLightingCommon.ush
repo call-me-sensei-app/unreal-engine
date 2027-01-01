@@ -537,8 +537,17 @@ float3 GetImageBasedReflectionSpecular(
 	return Out;
 }
 
+#ifndef MOBILE_LUMEN_ROUGH_SPECULAR
+#define MOBILE_LUMEN_ROUGH_SPECULAR 0
+#endif
+
 // Version used for legacy shading.  Return value is scale to be applied to diffuse sky lighting.  The "DIFFUSE_FROM_CAPTURE" feature applies
 // ambient diffuse light from a low mip of the reflection capture, taking precedence over sky lighting where present.
+// MOBILE_LUMEN_ROUGH_SPECULAR (mobile Lumen): LumenRoughSpecular is the incoming rough specular radiance of the Lumen gather (not pre-exposed);
+// the capture / SSR / planar specular fades to it by LumenRoughSpecularAlpha. Mobile Lumen has no traced reflections, so the C++ setup makes
+// that fade take the Lumen rough specular at every roughness. It is mixed before the BRDF,
+// so the clear coat bottom layer gets it too; the clear coat top layer keeps the captures. CaptureSpecularVisibility scales the reflection
+// capture / sky cubemap lookups (both layers); SSR and planar reflections only apply where LumenRoughSpecularAlpha is below 1.
 half AccumulateReflection(
 	FGBufferData GBuffer, 
 	half4 SvPosition,
@@ -547,7 +556,14 @@ half AccumulateReflection(
 	half3 ReflectionVector, 
 	half IndirectIrradiance, 
 	uint GridIndex, 
-	inout FLightAccumulator DirectLighting)
+	inout FLightAccumulator DirectLighting
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+	, half3 LumenRoughSpecular
+	, half LumenRoughSpecularAlpha
+	, half CaptureSpecularVisibility
+	, half3 SpecularIndirectScale
+#endif
+	)
 {
 	half3 SpecularIBLLighting = (half3)0.0f;
 
@@ -565,29 +581,45 @@ half AccumulateReflection(
 
 	// IBL reflection (primary)
 	half4 DiffuseIBL = half4(0.0, 0.0, 0.0, 1.0);
-	half3 SpecularIBL = GetImageBasedReflectionLighting_Mobile(ReflectionVector
-		, TranslatedWorldPosition
-		, GBuffer.Roughness
-		, IndirectIrradiance
-		, SpecularOcclusion
-		, GridIndex
-#if DIFFUSE_FROM_CAPTURE
-		, GBuffer.WorldNormal
-		, DiffuseIBL
+	half3 SpecularIBL = 0;
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+	// Where the Lumen rough specular fully replaces the captures, SSR and planar reflections, skip them.
+	BRANCH
+	if (LumenRoughSpecularAlpha < 1.0f)
 #endif
-	);
+	{
+		SpecularIBL = GetImageBasedReflectionLighting_Mobile(ReflectionVector
+			, TranslatedWorldPosition
+			, GBuffer.Roughness
+			, IndirectIrradiance
+			, SpecularOcclusion
+			, GridIndex
+#if DIFFUSE_FROM_CAPTURE
+			, GBuffer.WorldNormal
+			, DiffuseIBL
+#endif
+		);
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+		SpecularIBL *= CaptureSpecularVisibility;
+#endif
 
 
 #if MOBILE_USE_SSR
-	half4 SSR = 0;
-	if (MobileSSR(GBuffer, SvPosition, TranslatedWorldPosition, ReflectionVector, SSR))
-	{
-		SpecularIBL.rgb = SpecularIBL.rgb * (1 - SSR.a) + SSR.rgb;
-	}
+		half4 SSR = 0;
+		if (MobileSSR(GBuffer, SvPosition, TranslatedWorldPosition, ReflectionVector, SSR))
+		{
+			SpecularIBL.rgb = SpecularIBL.rgb * (1 - SSR.a) + SSR.rgb;
+		}
 #endif // MOBILE_USE_SSR
 
-	// Planar reflection
-	SpecularIBL = GetPlanarReflectionbasedReflectionLighting_Mobile(TranslatedWorldPosition, GBuffer.WorldNormal, GBuffer.Roughness, SpecularIBL);
+		// Planar reflection
+		SpecularIBL = GetPlanarReflectionbasedReflectionLighting_Mobile(TranslatedWorldPosition, GBuffer.WorldNormal, GBuffer.Roughness, SpecularIBL);
+	}
+
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+	// Same specular occlusion as the captures (their CompositeAlpha).
+	SpecularIBL = lerp(SpecularIBL, LumenRoughSpecular * SpecularOcclusion, LumenRoughSpecularAlpha);
+#endif
 
 	half3 DiffuseColor = GBuffer.DiffuseColor;
 	half3 SpecularColor = GBuffer.SpecularColor;
@@ -626,6 +658,9 @@ half AccumulateReflection(
 			, IgnoredSecondaryDiffuseIBL
 #endif
 		);
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+		SpecularIBL *= CaptureSpecularVisibility;
+#endif
 		SpecularIBLLighting += SpecularIBL;
 	}
 	else if (GBuffer.ShadingModelID == SHADINGMODELID_HAIR)
@@ -641,7 +676,11 @@ half AccumulateReflection(
 	DiffuseIBL.xyz *= DiffuseColor * GBuffer.GBufferAO;
 #endif
 
+#if MOBILE_LUMEN_ROUGH_SPECULAR
+	LightAccumulator_AddSplit(DirectLighting, DiffuseIBL.xyz, SpecularIBLLighting * SpecularIndirectScale, 0.0f, 1.0f, false);
+#else
 	LightAccumulator_AddSplit(DirectLighting, DiffuseIBL.xyz, SpecularIBLLighting, 0.0f, 1.0f, false);
+#endif
 
 	return DiffuseIBL.w;
 }

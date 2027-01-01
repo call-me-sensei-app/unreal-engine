@@ -14,16 +14,20 @@ public class MetalRHI : ModuleRules
 			new string[] {
 				"Core",
 				"ApplicationCore",
-				"Engine",
 				"RHI",
 				"RHICore",
 				"RenderCore",
 				"Projects",
-				"TraceLog",
-				"Slate",
-				"SlateCore"
+				"TraceLog"
 			}
 			);
+
+		PrivateIncludePathModuleNames.AddRange(new string[] { "Shaders", "TargetPlatform" });
+
+		if (Target.bCompileAgainstEngine)
+		{
+			PrivateDependencyModuleNames.AddRange(new string[] { "Engine", "Slate", "SlateCore" });
+		}
 
 		PublicIncludePathModuleNames.Add("MetalCPP");
 

@@ -3,7 +3,10 @@
 
 #include "Common/TargetPlatformSettingsBase.h"
 #include "AnalyticsEventAttribute.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "HAL/IConsoleManager.h"
+#include "RenderUtils.h"
+#include "RHIStrings.h"
 
 int32 GFallbackASTCHDRProfile = 0;
 static FAutoConsoleVariableRef CVarFallbackASTCHDRProfile(
@@ -47,6 +50,26 @@ bool FTargetPlatformSettingsBase::UsesSelectiveBasePassOutputs() const
 bool FTargetPlatformSettingsBase::ShouldStripNaniteFallbackMeshes() const
 {
 	return false;
+}
+
+bool FTargetPlatformSettingsBase::HasLumenGIShaderPlatform() const
+{
+	TArray<FName> ShaderFormats;
+	GetAllTargetedShaderFormats(ShaderFormats);
+
+	// Matches DoesTargetPlatformUseDesktopRenderer, which treats targets without shader formats as desktop.
+	if (ShaderFormats.IsEmpty())
+	{
+		return true;
+	}
+
+	return ShaderFormats.ContainsByPredicate([](FName ShaderFormat)
+	{
+		const EShaderPlatform ShaderPlatform = ShaderFormatToLegacyShaderPlatform(ShaderFormat);
+		return ShaderPlatform < SP_NumPlatforms
+			&& FDataDrivenShaderPlatformInfo::IsValid(ShaderPlatform)
+			&& (!IsMobilePlatform(ShaderPlatform) || DoesPlatformSupportLumenGI(ShaderPlatform));
+	});
 }
 
 bool FTargetPlatformSettingsBase::UsesDistanceFields() const

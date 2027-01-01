@@ -17,7 +17,9 @@
 #include "String/Find.h"
 #include "String/LexFromString.h"
 #include "Android/AndroidDynamicRHI.h"
+#if WITH_ENGINE
 #include "PSOMetrics.h"
+#endif // WITH_ENGINE
 
 int32 FAndroidOpenGL::GLMajorVerion = 0;
 int32 FAndroidOpenGL::GLMinorVersion = 0;
@@ -1075,7 +1077,9 @@ TArray<uint8> FAndroidOpenGL::DispatchAndWaitForRemoteGLProgramCompile(FGraphics
 				CompiledProgramBinary.SetNumUninitialized(len);
 				Env->GetByteArrayRegion(*ProgramResult, 0, len, reinterpret_cast<jbyte*>(CompiledProgramBinary.GetData()));
 				float CompilationDuration = (float)Env->GetFloatField(*ProgramResponseObj, OpenGLRemoteGLProgramCompileJNI.ProgramResponse_CompilationDurationField);
+#if WITH_ENGINE
 				AccumulatePSOMetrics(CompilationDuration);
+#endif // WITH_ENGINE
 			}
 			else
 			{

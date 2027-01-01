@@ -2,7 +2,6 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "CoreMinimal.h"
-#include "ISettingsModule.h"
 #include "Interfaces/ITargetPlatformSettingsModule.h"
 #include "GenericWindowsTargetPlatformSettings.h"
 #include "IWindowsTargetPlatformSettingsModule.h"
@@ -113,8 +112,6 @@ public:
 #if 0
 		FCoreDelegates::GetHotfixDelegate(EHotfixDelegates::Test).Unbind();
 #endif
-
-		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 	}
 
 private:

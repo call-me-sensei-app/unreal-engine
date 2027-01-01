@@ -145,7 +145,18 @@ namespace EpicGames.UHT.Parsers
 					UhtCompilerDirective compilerDirective = topScope.HeaderParser.GetCurrentCompositeCompilerDirective();
 					scriptStruct.DefineScope |= compilerDirective.GetDefaultDefineScopes();
 
-					scriptStruct.Outer?.AddChild(scriptStruct);
+					// A struct inside #if WITH_EDITOR exists only in targets with the editor. In a target without the editor it isn't
+					// compiled, so it isn't added: nothing resolves, validates or generates code for it. Its users must be inside
+					// #if WITH_EDITOR too (UhtProperty.ValidateEditorScopeReferences).
+					bool inEditorBranch = topScope.HeaderParser.IsInEditorBranch();
+					if (inEditorBranch)
+					{
+						scriptStruct.DefineScope |= UhtDefineScope.Editor;
+					}
+					if (!inEditorBranch || (topScope.Session.TargetSettings?.WithEditor ?? true))
+					{
+						scriptStruct.Outer?.AddChild(scriptStruct);
+					}
 
 					topScope.HeaderParser.ParseStatements('{', '}', true);
 

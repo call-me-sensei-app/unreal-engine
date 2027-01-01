@@ -17,7 +17,9 @@
 #include "UObject/GarbageCollection.h"
 #include "Android/AndroidPlatformFramePacer.h"
 #include <dlfcn.h>
+#if WITH_ENGINE
 #include "UnrealEngine.h"
+#endif // WITH_ENGINE
 
 
 AndroidEGL* AndroidEGL::Singleton = NULL;
@@ -1018,7 +1020,9 @@ void FAndroidAppEntry::ReInitWindow(const TOptional<FAndroidWindow::FNativeAcces
 	// Window creation is now handled by BlockRendering, when it resumes after a new window is created.
 	FPlatformMisc::LowLevelOutputDebugString(TEXT("AndroidEGL::ReInitWindow()"));
 
+#if WITH_ENGINE
 	GSystemResolution.bForceRefresh = true;
+#endif // WITH_ENGINE
 
 	// It isn't safe to call ShouldUseVulkan if AndroidEGL is not initialized.
 	// However, since we don't need to ReInit the window in that case anyways we

@@ -126,15 +126,15 @@ FDistanceFieldAtlasParameters DistanceField::SetupAtlasParameters(FRDGBuilder& G
 		{
 			if (DistanceFieldSceneData.IndirectionTable)
 			{
-				FRDGBufferSRV* IndirectTableSRV = GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(DistanceFieldSceneData.IndirectionTable));
+				FRDGBufferRef IndirectionTableRDG = GraphBuilder.RegisterExternalBuffer(DistanceFieldSceneData.IndirectionTable);
 
 				if (GDistanceFieldOffsetDataStructure == 0)
 				{
-					SceneParameters.DistanceFieldIndirectionTable = IndirectTableSRV;
+					SceneParameters.DistanceFieldIndirectionTable = GraphBuilder.CreateSRV(IndirectionTableRDG);
 				}
 				else
 				{
-					SceneParameters.DistanceFieldIndirection2Table = IndirectTableSRV;
+					SceneParameters.DistanceFieldIndirection2Table = GraphBuilder.CreateSRV(IndirectionTableRDG, PF_A2B10G10R10);
 				}
 			}
 		}
@@ -634,11 +634,17 @@ void FDistanceFieldSceneData::UpdateDistanceFieldObjectBuffers(
 								FMatrix44f RelativeWorldToLocal = FMatrix44f(LocalToRelativeWorld.InverseFast());
 
 								{
-									const FVector3f BoundsExtent = PrimAndInst.WorldBoundsRelativeToOrigin.GetExtent();
-									const FVector4f ObjectBoundingSphere(WorldPosition.Low, BoundsExtent.Size());
+									const int32 PrimIdx = PrimAndInst.Primitive->GetIndex();
+									const FPrimitiveBounds& PrimBounds = PrimitiveBounds[PrimIdx];
+									float MinDrawDist2 = FMath::Square(PrimBounds.MinDrawDistance);
+									// For IEEE compatible machines, float operations goes to inf if overflow
+									// In this case, it will effectively disable max draw distance culling
+									float MaxDrawDist = FMath::Max(PrimBounds.MaxCullDistance, 0.f) * GetCachedScalabilityCVars().ViewDistanceScale;
 
-									UploadObjectBounds[0] = WorldPosition.High;
-									UploadObjectBounds[1] = ObjectBoundingSphere;
+									UploadObjectBounds[0] = FVector4f(WorldPosition.High, MinDrawDist2);
+									UploadObjectBounds[1] = FVector4f(WorldPosition.Low, 0.0f);
+									// Bypass NaN checks in FVector4f ctor
+									UploadObjectBounds[1].W = MaxDrawDist * MaxDrawDist;
 
 									const FGlobalDFCacheType CacheType = PrimitiveSceneProxy->IsOftenMoving() ? GDF_Full : GDF_MostlyStatic;
 									const bool bOftenMoving = CacheType == GDF_Full;
@@ -656,6 +662,7 @@ void FDistanceFieldSceneData::UpdateDistanceFieldObjectBuffers(
 									Flags |= bVisible ? 16u : 0;
 									Flags |= bAffectIndirectLightingWhileHidden ? 32u : 0;
 
+									const FVector3f BoundsExtent = PrimAndInst.WorldBoundsRelativeToOrigin.GetExtent();
 									FVector4f ObjectWorldExtentAndFlags(BoundsExtent, 0.0f);
 									ObjectWorldExtentAndFlags.W = *(const float*)&Flags;
 									UploadObjectBounds[2] = ObjectWorldExtentAndFlags;
@@ -679,39 +686,35 @@ void FDistanceFieldSceneData::UpdateDistanceFieldObjectBuffers(
 								const float WSign = DistanceFieldData->bMostlyTwoSided ? -1 : 1;
 								UploadObjectData[4] = FVector4f(VolumePositionExtent, WSign * ExpandSurfaceDistance);
 
-								const int32 PrimIdx = PrimAndInst.Primitive->GetIndex();
-								const FPrimitiveBounds& PrimBounds = PrimitiveBounds[PrimIdx];
-								float MinDrawDist2 = FMath::Square(PrimBounds.MinDrawDistance);
-								// For IEEE compatible machines, float operations goes to inf if overflow
-								// In this case, it will effectively disable max draw distance culling
-								float MaxDrawDist = FMath::Max(PrimBounds.MaxCullDistance, 0.f) * GetCachedScalabilityCVars().ViewDistanceScale;
-
 								const uint32 GPUSceneInstanceIndex = PrimitiveSceneProxy->SupportsInstanceDataBuffer() ?
 									PrimAndInst.Primitive->GetInstanceSceneDataOffset() + PrimAndInst.InstanceIndex :
 									PrimAndInst.Primitive->GetInstanceSceneDataOffset();
+								const FVector3f VolumeToWorldScale(VolumeToRelativeWorld.GetScaleVector());
 
-								// Bypass NaN checks in FVector4f ctor
-								FVector4f Vector4;
-								Vector4.X = MinDrawDist2;
-								Vector4.Y = MaxDrawDist * MaxDrawDist;
-								Vector4.Z = SelfShadowBias;
-								Vector4.W = *(const float*)&GPUSceneInstanceIndex;
-								UploadObjectData[5] = Vector4;
+								FVector4f Vector5;
+								// MinWorldToVolumeScale
+								Vector5.X = 1.0f / FMath::Max3(VolumeToWorldScale.X, VolumeToWorldScale.Y, VolumeToWorldScale.Z);
+								// Unused
+								Vector5.Y = 0.0f;
+								// OneOverVolumeSelfShadowBias
+								Vector5.Z = 1.0f / FMath::Max(SelfShadowBias * Vector5.X, UE_KINDA_SMALL_NUMBER);
+								Vector5.W = *(const float*)&GPUSceneInstanceIndex;
+								UploadObjectData[5] = Vector5;
 
 								const FMatrix44f VolumeToWorldT = VolumeToRelativeWorld.GetTransposed();
 								UploadObjectData[6] = *(FVector4f*)&VolumeToWorldT.M[0];
 								UploadObjectData[7] = *(FVector4f*)&VolumeToWorldT.M[1];
 								UploadObjectData[8] = *(FVector4f*)&VolumeToWorldT.M[2];
 
-								FVector4f FloatVector8(FVector3f(VolumeToRelativeWorld.GetScaleVector()), 0.0f);
+								FVector4f FloatVector9(VolumeToWorldScale, 0.0f);
 
 								// Bypass NaN checks in FVector4f ctor
 								FSetElementId AssetStateSetId = AssetStateArray.FindId(DistanceFieldData->GetId());
 								check(AssetStateSetId.IsValidId());
 								const int32 AssetStateInt = AssetStateSetId.AsInteger();
-								FloatVector8.W = *(const float*)&AssetStateInt;
+								FloatVector9.W = *(const float*)&AssetStateInt;
 
-								UploadObjectData[9] = FloatVector8;
+								UploadObjectData[9] = FloatVector9;
 							}
 						}
 					},

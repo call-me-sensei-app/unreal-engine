@@ -45,13 +45,14 @@ void FGameThreadInputEventConsumer::HandleInputEvent(const FGenericPlatformInput
 		}
 		else if constexpr (std::is_same_v<T, FInputEventMouseDown>)
 		{
+			const TSharedPtr<FGenericWindow> Window = Payload.Window.Pin();
 			if (Payload.CursorPos.IsSet())
 			{
-				Handler.OnMouseDown(Payload.Window, Payload.Button, Payload.CursorPos.GetValue());
+				Handler.OnMouseDown(Window, Payload.Button, Payload.CursorPos.GetValue());
 			}
 			else
 			{
-				Handler.OnMouseDown(Payload.Window, Payload.Button);
+				Handler.OnMouseDown(Window, Payload.Button);
 			}
 		}
 		else if constexpr (std::is_same_v<T, FInputEventMouseUp>)
@@ -67,13 +68,14 @@ void FGameThreadInputEventConsumer::HandleInputEvent(const FGenericPlatformInput
 		}
 		else if constexpr (std::is_same_v<T, FInputEventMouseDoubleClick>)
 		{
+			const TSharedPtr<FGenericWindow> Window = Payload.Window.Pin();
 			if (Payload.CursorPos.IsSet())
 			{
-				Handler.OnMouseDoubleClick(Payload.Window, Payload.Button, Payload.CursorPos.GetValue());
+				Handler.OnMouseDoubleClick(Window, Payload.Button, Payload.CursorPos.GetValue());
 			}
 			else
 			{
-				Handler.OnMouseDoubleClick(Payload.Window, Payload.Button);
+				Handler.OnMouseDoubleClick(Window, Payload.Button);
 			}
 		}
 		else if constexpr (std::is_same_v<T, FInputEventMouseWheel>)
@@ -146,7 +148,7 @@ void FGameThreadInputEventConsumer::HandleInputEvent(const FGenericPlatformInput
 			switch (Payload.Phase)
 			{
 			case ETouchEventPhase::Started:
-				Handler.OnTouchStarted(Payload.Window, Payload.Location, Payload.Force, Payload.TouchIndex, Payload.PlatformUser, Payload.InputDevice);
+				Handler.OnTouchStarted(Payload.Window.Pin(), Payload.Location, Payload.Force, Payload.TouchIndex, Payload.PlatformUser, Payload.InputDevice);
 				break;
 			case ETouchEventPhase::Moved:
 				Handler.OnTouchMoved(Payload.Location, Payload.Force, Payload.TouchIndex, Payload.PlatformUser, Payload.InputDevice);
@@ -165,6 +167,10 @@ void FGameThreadInputEventConsumer::HandleInputEvent(const FGenericPlatformInput
 		else if constexpr (std::is_same_v<T, FInputEventMotion>)
 		{
 			Handler.OnMotionDetected(Payload.Tilt, Payload.RotationRate, Payload.Gravity, Payload.Acceleration, Payload.PlatformUser, Payload.InputDevice);
+		}
+		else if constexpr (std::is_same_v<T, FInputEventDeviceMappingChange> || std::is_same_v<T, FInputEventFlush>)
+		{
+			// In-band markers handled by async consumers / pump; Slate does not replay them.
 		}
 		else
 		{

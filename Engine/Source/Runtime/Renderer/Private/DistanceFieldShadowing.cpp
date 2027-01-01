@@ -93,10 +93,9 @@ FAutoConsoleVariableRef CVarShadowCullTileWorldSize(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 	);
 
-float GDFShadowTwoSidedMeshDistanceBiasScale = 1.0f;
-FAutoConsoleVariableRef CVarShadowTwoSidedMeshDistanceBiasScale(
+TAutoConsoleVariable<float> CVarShadowTwoSidedMeshDistanceBiasScale(
 	TEXT("r.DFShadow.TwoSidedMeshDistanceBiasScale"),
-	GDFShadowTwoSidedMeshDistanceBiasScale,
+	1.0f,
 	TEXT("Scale applied to distance bias when calculating distance field shadows of two sided meshes. This is useful to get tree shadows to match up with standard shadow mapping."),
 	ECVF_RenderThreadSafe
 	);
@@ -161,9 +160,6 @@ static FAutoConsoleVariableRef CVarCullingSubsampleDepth(
 	TEXT("Decreases bandwidth, but produces artifacts on edges and pixel-sized holes"),
 	ECVF_RenderThreadSafe);
 
-int32 const GDistanceFieldShadowTileSizeX = 8;
-int32 const GDistanceFieldShadowTileSizeY = 8;
-
 int32 GetDFShadowDownsampleFactor()
 {
 	return GFullResolutionDFShadowing ? 1 : GAODownsampleFactor;
@@ -179,6 +175,11 @@ FIntRect GetScissorRectForDFShadows(FIntRect ScissorRect)
 {
 	// TODO: Use GetDownscaledRect(...) but need to check different rounding doesn't cause issues
 	return ScissorRect / GetDFShadowDownsampleFactor();
+}
+
+float DistanceField::GetTwoSidedMeshDistanceBiasScale()
+{
+	return CVarShadowTwoSidedMeshDistanceBiasScale.GetValueOnRenderThread() - 1.0f;
 }
 
 #define MAX_NUM_SHADOW_CONVEX_HULL_PLANES (12)
@@ -410,10 +411,16 @@ class FDistanceFieldShadowingCS : public FGlobalShader
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
-		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZEX"), GDistanceFieldShadowTileSizeX);
-		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZEY"), GDistanceFieldShadowTileSizeY);
+		const FIntPoint GroupSize = GetGroupSize();
+		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZEX"), GroupSize.X);
+		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZEY"), GroupSize.Y);
 		OutEnvironment.SetDefine(TEXT("FORCE_DEPTH_TEXTURE_READS"), 1);
 		OutEnvironment.SetDefine(TEXT("PLATFORM_SUPPORTS_TYPED_UAV_LOAD"), (int32)RHISupports4ComponentUAVReadWrite(Parameters.Platform));
+	}
+
+	static FIntPoint GetGroupSize()
+	{
+		return FIntPoint(8, 8);
 	}
 };
 
@@ -593,6 +600,7 @@ void ScatterObjectsToShadowTiles(
 			RHICmdList.ApplyCachedRenderTargets(GraphicsPSOInit);
 
 			RHICmdList.SetViewport(0, 0, 0.0f, LightTileDimensions.X, LightTileDimensions.Y, 1.0f);
+			RHICmdList.SetScissorRect(true, 0, 0, LightTileDimensions.X, LightTileDimensions.Y);
 
 			// Render backfaces since camera may intersect
 			GraphicsPSOInit.RasterizerState = bReverseCulling ? TStaticRasterizerState<FM_Solid, CM_CW>::GetRHI() : TStaticRasterizerState<FM_Solid, CM_CCW>::GetRHI();
@@ -615,6 +623,8 @@ void ScatterObjectsToShadowTiles(
 				GetUnitCubeIndexBuffer(),
 				PassParameters->MeshSDFIndirectArgs->GetIndirectRHICallBuffer(),
 				0);
+
+			RHICmdList.SetScissorRect(false, 0, 0, 0, 0);
 		});
 	}
 }
@@ -728,9 +738,9 @@ void CullDistanceFieldObjectsForLight(
 
 		if (GDFShadowCompactCulledObjects != 0)
 		{
-			FRDGBufferRef ShadowTileStartOffsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), LightTileDimensions.X * LightTileDimensions.Y), TEXT("ShadowTileStartOffsets"));
-			LightTileIntersectionParameters.RWShadowTileStartOffsets = GraphBuilder.CreateUAV(ShadowTileStartOffsets, PF_R32_UINT);
-			LightTileIntersectionParameters.ShadowTileStartOffsets = GraphBuilder.CreateSRV(ShadowTileStartOffsets, PF_R32_UINT);
+			FRDGBufferRef ShadowTileEndOffsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), LightTileDimensions.X * LightTileDimensions.Y), TEXT("ShadowTileEndOffsets"));
+			LightTileIntersectionParameters.RWShadowTileStartOffsets = GraphBuilder.CreateUAV(ShadowTileEndOffsets, PF_R32_UINT);
+			LightTileIntersectionParameters.ShadowTileEndOffsets = GraphBuilder.CreateSRV(ShadowTileEndOffsets, PF_R32_UINT);
 
 			FRDGBufferRef NextStartOffset = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("ShadowNextStartOffset"));
 			LightTileIntersectionParameters.RWNextStartOffset = GraphBuilder.CreateUAV(NextStartOffset, PF_R32_UINT);
@@ -763,15 +773,15 @@ void CullDistanceFieldObjectsForLight(
 		}
 		else
 		{
+			// Start at 0 objects per tile
+			AddClearUAVPass(GraphBuilder, LightTileIntersectionParameters.RWShadowTileNumCulledObjects, 0);
+
 			LightTileIntersectionParameters.RWShadowTileStartOffsets = nullptr;
-			LightTileIntersectionParameters.ShadowTileStartOffsets = nullptr;
+			LightTileIntersectionParameters.ShadowTileEndOffsets = nullptr;
 
 			LightTileIntersectionParameters.RWNextStartOffset = nullptr;
 			LightTileIntersectionParameters.NextStartOffset = nullptr;
 		}
-
-		// Start at 0 tiles per object
-		AddClearUAVPass(GraphBuilder, LightTileIntersectionParameters.RWShadowTileNumCulledObjects, 0);
 
 		// Rasterize object bounding shapes and intersect with shadow tiles, and write out intersecting tile indices for the cone tracing pass
 		ScatterObjectsToShadowTiles(GraphBuilder, View, WorldToShadowValue, ShadowBoundingRadius, false, PrimitiveType, LightTileDimensions, ObjectIndirectArguments, ObjectBufferParameters, CulledObjectBufferParameters, LightTileIntersectionParameters);
@@ -898,7 +908,7 @@ void RayTraceShadows(
 		PassParameters->DistanceFieldAtlasParameters = DistanceField::SetupAtlasParameters(GraphBuilder, DistanceFieldSceneData);
 		PassParameters->HeightFieldAtlasParameters = HeightFieldAtlasParameters;
 		PassParameters->TranslatedWorldToShadow = FMatrix44f(FTranslationMatrix(ProjectedShadowInfo->PreShadowTranslation - View.ViewMatrices.GetPreViewTranslation()) * FMatrix(ProjectedShadowInfo->TranslatedWorldToClipInnerMatrix));
-		PassParameters->TwoSidedMeshDistanceBiasScale = GDFShadowTwoSidedMeshDistanceBiasScale;
+		PassParameters->TwoSidedMeshDistanceBiasScale = DistanceField::GetTwoSidedMeshDistanceBiasScale();
 		PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 
 		GetDistanceFieldShadowRange(ProjectedShadowInfo, PrimitiveType, PassParameters->MinDepth, PassParameters->MaxDepth);
@@ -927,17 +937,16 @@ void RayTraceShadows(
 
 		auto ComputeShader = View.ShaderMap->GetShader< FDistanceFieldShadowingCS >(PermutationVector);
 
-		uint32 GroupSizeX = FMath::DivideAndRoundUp(DownsampledScissorRect.Size().X, GDistanceFieldShadowTileSizeX);
-		uint32 GroupSizeY = FMath::DivideAndRoundUp(DownsampledScissorRect.Size().Y, GDistanceFieldShadowTileSizeY);
-		PassParameters->NumGroups = FVector2f(GroupSizeX, GroupSizeY);
+		const FIntVector GroupCount = FComputeShaderUtils::GetGroupCount(DownsampledScissorRect.Size(), FDistanceFieldShadowingCS::GetGroupSize());
+		PassParameters->NumGroups = FVector2f(GroupCount.X, GroupCount.Y);
 
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
-			RDG_EVENT_NAME("DistanceFieldShadowing %ux%u", GroupSizeX * GDistanceFieldShadowTileSizeX, GroupSizeY * GDistanceFieldShadowTileSizeY),
+			RDG_EVENT_NAME("DistanceFieldShadowing %ux%u", DownsampledScissorRect.Size().X, DownsampledScissorRect.Size().Y),
 			bAsyncCompute ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute,
 			ComputeShader,
 			PassParameters,
-			FIntVector(GroupSizeX, GroupSizeY, 1));
+			GroupCount);
 	}
 }
 

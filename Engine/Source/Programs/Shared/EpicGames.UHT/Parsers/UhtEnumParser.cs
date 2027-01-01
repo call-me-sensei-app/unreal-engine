@@ -68,10 +68,21 @@ namespace EpicGames.UHT.Parsers
 					specifiers.ParseFieldMetaData();
 					specifiers.ParseDeferred();
 
-					enumObject.Outer?.AddChild(enumObject);
-
 					UhtCompilerDirective compilerDirective = topScope.HeaderParser.GetCurrentCompositeCompilerDirective();
 					enumObject.DefineScope |= compilerDirective.GetDefaultDefineScopes();
+
+					// An enum inside #if WITH_EDITOR exists only in targets with the editor. In a target without the editor it isn't
+					// compiled, so it isn't added: nothing resolves or generates code for it. Its users must be inside #if WITH_EDITOR
+					// too (UhtProperty.ValidateEditorScopeReferences).
+					bool inEditorBranch = topScope.HeaderParser.IsInEditorBranch();
+					if (inEditorBranch)
+					{
+						enumObject.DefineScope |= UhtDefineScope.Editor;
+					}
+					if (!inEditorBranch || (topScope.Session.TargetSettings?.WithEditor ?? true))
+					{
+						enumObject.Outer?.AddChild(enumObject);
+					}
 
 					// Read base for enum class
 					if (enumObject.CppForm == UhtEnumCppForm.EnumClass)

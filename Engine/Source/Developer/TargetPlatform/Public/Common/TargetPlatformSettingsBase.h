@@ -78,6 +78,9 @@ protected:
 
 	TARGETPLATFORM_API ERayTracingRuntimeMode ParseRuntimeRayTracingMode(const TCHAR* SectionName) const;
 
+	/** Whether a targeted shader platform may run Lumen GI. Desktop platforms are assumed to; mobile ones need r.Mobile.Lumen. */
+	TARGETPLATFORM_API bool HasLumenGIShaderPlatform() const;
+
 	FTargetPlatformSettingsBase() {};
 };
 
@@ -169,7 +172,7 @@ public:
 			return true;
 
 		case ETargetPlatformFeatures::LumenGI:
-			return TPlatformProperties::SupportsLumenGI();
+			return TPlatformProperties::SupportsLumenGI() && HasLumenGIShaderPlatform();
 
 		case ETargetPlatformFeatures::HardwareLZDecompression:
 			return TPlatformProperties::SupportsHardwareLZDecompression();

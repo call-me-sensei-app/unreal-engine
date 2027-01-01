@@ -3,21 +3,65 @@
 
 #include "EnhancedPlayerInput.h"
 
+#include "CoreGlobals.h"
+#include "DeepCopyPtrArray.h"
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "EnhancedInputComponent.h"
 #include "EnhancedInputDeveloperSettings.h"
 #include "EnhancedInputModule.h"
+#include "EnhancedPlayerInputAsyncMirror.h"
 #include "EnhancedInputSubsystemInterface.h"
+#include "EnhancedInputSubsystems.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerInputDebugging.h"
 #include "GameFramework/WorldSettings.h"
+#include "GenericPlatform/GenericPlatformInputPump.h"
 #include "HAL/IConsoleManager.h"
+#include "InputKeyEventArgs.h"
 #include "InputMappingContext.h"
+#include "InputModifiers.h"
 #include "InputTriggers.h"
+#include "EnhancedInputPlatformSettings.h"
+#include "PlayerMappableKeySettings.h"
 #include "UserSettings/EnhancedInputUserSettings.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(EnhancedPlayerInput)
+
+namespace UE::EnhancedInput::Private
+{
+	extern const int32 GGlobalAxisConfigMode_Default = 0;
+	extern const int32 GGlobalAxisConfigMode_All = 1;
+	extern const int32 GGlobalAxisConfigMode_None = 2;
+
+	int32 GGlobalAxisConfigMode = 0;
+	static FAutoConsoleVariableRef GCVarGlobalAxisConfigMode(
+		TEXT("input.GlobalAxisConfigMode"),
+		GGlobalAxisConfigMode,
+		TEXT("Whether or not to apply Global Axis Config settings. 0 = Default (Mouse Only), 1 = All, 2 = None")
+	);
+
+	bool bRespectIMCPriorityForTriggers = true;
+	static FAutoConsoleVariableRef CVarRespectIMCPriorityForTriggers(
+		TEXT("input.bRespectIMCPriortyForTriggers"),
+		bRespectIMCPriorityForTriggers,
+		TEXT("If true, then when an IMC with the same triggers but a higher priority is added, the triggers on the higher priority IMC will be used.\n")
+			 TEXT("This CVar will be removed in a future release.")
+	);
+}
+using UE::EnhancedInput::Private::GGlobalAxisConfigMode_Default;
+using UE::EnhancedInput::Private::GGlobalAxisConfigMode_All;
+using UE::EnhancedInput::Private::GGlobalAxisConfigMode_None;
+using UE::EnhancedInput::Private::GGlobalAxisConfigMode;
+using UE::EnhancedInput::Private::bRespectIMCPriorityForTriggers;
+
+static bool bIgnorePressedKeysPendingSwapOnRebuild = true;
+static FAutoConsoleVariableRef CVarIgnorePressedKeysPendingSwapOnRebuild(
+	TEXT("EnhancedInput.IgnorePressedKeysPendingSwapOnRebuild"),
+	bIgnorePressedKeysPendingSwapOnRebuild,
+	TEXT("If true, FModifyContextOptions::bIgnoreAllPressedKeysUntilRelease also honors keys that were pressed earlier in the same frame that the mapping rebuild runs.\n")
+		TEXT("Those presses are still queued in the key state event accumulator and have not yet set FKeyState::bDown, so checking bDown alone misses them and the held key fires immediately on the next tick (UE-373710). This CVar will be removed in a future release.")
+);
 
 namespace UE::Input
 {
@@ -31,6 +75,11 @@ namespace UE::Input
 		ReconcileRemovedMappingDelegates,
 		TEXT("When the mappings are rebuilt, they have been 'in process'. If this is true, we will set their value to zero so that they fire the 'Canceled' event on their next evaluation."));
 
+	static bool bTraceDetailedEvaluation = false;
+	static FAutoConsoleVariableRef CVarTraceDetailedEvaluation(TEXT("EnhancedInput.TraceDetailedEvaluation"),
+		bTraceDetailedEvaluation,
+		TEXT("Emit a cpu trace event per key mapping, injected action, action instance and modifier pass during evaluation. Off by default: with ~100 mappings this is a few thousand events per second per evaluating thread, costing more than the work it measures."));
+
 	static bool bEnableListenerConsumption = true;
 	static FAutoConsoleVariableRef CVarEnableListenerConsumption(TEXT("EnhancedInput.EnableListenerConsumption"),
 		bEnableListenerConsumption,
@@ -40,7 +89,14 @@ namespace UE::Input
 	static FAutoConsoleVariableRef CVarDetectSubTickTapsForNonAxisInputs(TEXT("EnhancedInput.DetectSubTickTapsForNonAxisInputs"),
 		bDetectSubTickTapsForNonAxisInputs,
 		TEXT("If true, then vast press-release pairs that occur within a tick will trigger for non-axis inputs just as they already do for axis buttons."));
-	
+
+	static bool bFireFullTapEventsWithinSameTick = true;
+	static FAutoConsoleVariableRef CVarFireFullTapEventsWithinSameTick(TEXT("EnhancedInput.FireFullTapEventsWithinSameTick"),
+		bFireFullTapEventsWithinSameTick,
+		TEXT("If true, an action whose key was pressed AND released within the same tick (see DetectSubTickTapsForNonAxisInputs) ")
+		TEXT("re-evaluates its action-level triggers a second time against the true released value in that same tick, so triggers ")
+		TEXT("like Tap that key off the release edge resolve immediately instead of only seeing the synthesized press."));
+
 	static bool bCorrectTouchBoolActionKeys = true;
 	static FAutoConsoleVariableRef CVarCorrectTouchBoolActionKeys(TEXT("EnhancedInput.CorrectTouchBoolActionKeys"),
 		bCorrectTouchBoolActionKeys,
@@ -51,6 +107,25 @@ namespace UE::Input
 		bIgnoreHeldDigitalActionKeysOnFlush,
 		TEXT("If true, keys that are physically held when FlushPressedKeys is called will be ignored until released and re-pressed. ")
 		TEXT("This prevents triggers like Pressed from re-firing after a flush when auto-reconcile restores the key state. This will be removed in a future release."));
+
+	static bool bResetActionValuesForIgnoredKeysOnFlush = true;
+	static FAutoConsoleVariableRef CVarResetActionValuesForIgnoredKeysOnFlush(TEXT("EnhancedInput.ResetActionValuesForIgnoredKeysOnFlush"),
+		bResetActionValuesForIgnoredKeysOnFlush,
+		TEXT("If true, flushing pressed keys also resets the cached action value of any mapping whose held key the flush ignores, ")
+		TEXT("so the Completed/Canceled event fired by the flush carries a released (zero) value instead of the pre-flush value. This will be removed in a future release."));
+
+	static bool bApplyForcedInputAtConsumeTime = true;
+	static FAutoConsoleVariableRef CVarApplyForcedInputAtConsumeTime(TEXT("EnhancedInput.ApplyForcedInputAtConsumeTime"),
+		bApplyForcedInputAtConsumeTime,
+		TEXT("If true, continuous/forced input injection is re-asserted at the top of ProcessInputStack so it is evaluated the same frame. ")
+		TEXT("If false, it is ticked from the Enhanced Input module after the world tick (legacy behaviour), which delays every injected input by one frame."));
+
+	// Exposed with external linkage so FEnhancedInputModule (same module) can keep its legacy post-world-tick
+	// path in lockstep with the ProcessInputStack path when the CVar above is toggled.
+	bool ShouldApplyForcedInputAtConsumeTime()
+	{
+		return bApplyForcedInputAtConsumeTime;
+	}
 
 	static bool IsKeyValidForAnyKey(const FKey& Key)
 	{
@@ -244,8 +319,12 @@ void UEnhancedPlayerInput::FinalizeMappingOrder()
 	// action that position as a sort key, and assign all non-chord mappings the maximum key so they sort
 	// to the back. StableSort preserves IMC priority anywhere the chord constraint doesn't override it.
 	//
-	// Chord blockers were injected against the pre-sort order onto specific mapping objects; the sort just
-	// reshuffles those objects in the list and the blockers continue to work unchanged.
+	// Chord blockers synthesized by InjectChordBlockers are also a UInputTriggerChordAction subclass and
+	// observe their chord action's TriggerStateTracker the same way. InjectChordBlockers appends an entry
+	// to DependentChordActions for every blocker it injects so those implicit dependencies show up in the
+	// graph below alongside the authored chord triggers. The sort treats every entry uniformly; the
+	// bIsFromChordBlocker flag those entries carry only matters to the post-tick delegate suppression in
+	// ProcessInputStack, which skips them (their direction is inverted for that purpose).
 
 	if (DependentChordActions.IsEmpty())
 	{
@@ -346,21 +425,23 @@ void UEnhancedPlayerInput::FinalizeMappingOrder()
 // NOTE: Enum order represents firing priority(lowest to highest) and is important as multiple keys bound to the same action may generate differing trigger event states.
 enum class ETriggerEventInternal : uint8
 {
-	None,					// No significant trigger state changes occurred
-	Completed,				// Triggering stopped after one or more triggered ticks										ETriggerState (Triggered -> None)
-	Started,				// Triggering has begun																		ETriggerState (None -> Ongoing)
-	Ongoing,				// Triggering is still being processed														ETriggerState (Ongoing -> Ongoing)
-	Canceled,				// Triggering has been canceled	mid processing												ETriggerState (Ongoing -> None)
-	StartedAndTriggered,	// Triggering occurred in a single tick (fires both started and triggered events)			ETriggerState (None -> Triggered)
-	Triggered,				// Triggering occurred after one or more processing ticks									ETriggerState (Ongoing -> Triggered, Triggered -> Triggered)
+	None,							// No significant trigger state changes occurred
+	Completed,						// Triggering stopped after one or more triggered ticks										ETriggerState (Triggered -> None)
+	Started,						// Triggering has begun																		ETriggerState (None -> Ongoing)
+	Ongoing,						// Triggering is still being processed														ETriggerState (Ongoing -> Ongoing)
+	Canceled,						// Triggering has been canceled	mid processing												ETriggerState (Ongoing -> None)
+	StartedAndTriggered,			// Triggering occurred in a single tick (fires both started and triggered events)			ETriggerState (None -> Triggered)
+	Triggered,						// Triggering occurred after one or more processing ticks									ETriggerState (Ongoing -> Triggered, Triggered -> Triggered)
+	StartedTriggeredAndCompleted,	// A full press-and-release impulse occurred within a single tick.							ETriggerState (None -> Triggered, same tick as the key's release)
+									// (fires started, triggered, and completed events, in that order)
 };
 
-ETriggerEventInternal UEnhancedPlayerInput::GetTriggerStateChangeEvent(ETriggerState LastTriggerState, ETriggerState NewTriggerState) const
+ETriggerEventInternal UEnhancedPlayerInput::GetTriggerStateChangeEvent(ETriggerState LastTriggerState, ETriggerState NewTriggerState, bool bSameTickFullPulse) const
 {
 	// LastTState	NewTState     Event
 
 	// None		 -> Ongoing		= Started
-	// None		 -> Triggered	= Started + Triggered
+	// None		 -> Triggered	= Started + Triggered (Started + Triggered + Completed if the key already released again this same tick)
 	// Ongoing	 -> None		= Canceled
 	// Ongoing	 -> Ongoing		= Ongoing
 	// Ongoing	 -> Triggered	= Triggered
@@ -377,7 +458,11 @@ ETriggerEventInternal UEnhancedPlayerInput::GetTriggerStateChangeEvent(ETriggerS
 		}
 		else if (NewTriggerState == ETriggerState::Triggered)
 		{
-			return ETriggerEventInternal::StartedAndTriggered;
+			// A same-tick full pulse means the key that drove this action already came back up within
+			// this same tick (see ActionsWithSameTickPulseThisTick), so nothing remains actuated going
+			// forward: fire the completion immediately rather than leaving the action dangling in the
+			// Triggered state waiting for a release event that has already happened and will not recur.
+			return bSameTickFullPulse ? ETriggerEventInternal::StartedTriggeredAndCompleted : ETriggerEventInternal::StartedAndTriggered;
 		}
 		break;
 	case ETriggerState::Ongoing:
@@ -427,6 +512,7 @@ ETriggerEvent UEnhancedPlayerInput::ConvertInternalTriggerEvent(ETriggerEventInt
 		return ETriggerEvent::Canceled;
 	case ETriggerEventInternal::StartedAndTriggered:
 	case ETriggerEventInternal::Triggered:
+	case ETriggerEventInternal::StartedTriggeredAndCompleted:
 		return ETriggerEvent::Triggered;
 	case ETriggerEventInternal::Completed:
 		return ETriggerEvent::Completed;
@@ -449,22 +535,23 @@ void UEnhancedPlayerInput::ProcessActionMappingEvent(
 	EKeyEvent KeyEvent,
 	const TArray<UInputModifier*>& Modifiers,
 	const TArray<UInputTrigger*>& Triggers,
-	const bool bHasAlwaysTickTrigger /*= false*/)
+	const bool bHasAlwaysTickTrigger /*= false*/,
+	const FKey& ResolvedKey /*= EKeys::Invalid*/,
+	const bool bKeyIsReleased /*= false*/)
 {	
 	FInputActionInstance& ActionData = FindOrAddActionEventData(Action);
 
 	// Update values and triggers for all actionable mappings each frame
 	FTriggerStateTracker TriggerStateTracker;
 
-	// Reset action data on the first event processed for the action this tick.
-	bool bResetActionData = !ActionsWithEventsThisTick.Contains(Action);
-
 	// If the key state is changing or the key is actuated and being held (and not coming back up this tick) recalculate its value and resulting trigger state.
 	if (KeyEvent != EKeyEvent::None || bHasAlwaysTickTrigger)
 	{
-		if (bResetActionData)
+		// Reset action data on the first event processed for the action this tick.
+		bool bActionAlreadyHadEvents = false;
+		ActionsWithEventsThisTick.FindOrAdd(Action, &bActionAlreadyHadEvents);
+		if (!bActionAlreadyHadEvents)
 		{
-			ActionsWithEventsThisTick.Add(Action);
 			ActionData.Value.Reset();	// TODO: what if default value isn't 0 (e.g. bool value with negate modifier). Move reset out to a pre-pass? This may be confusing as triggering requires key interaction for value processing for performance reasons.
 		}
 
@@ -479,10 +566,28 @@ void UEnhancedPlayerInput::ProcessActionMappingEvent(
 		TriggerStateTracker.SetStateForNoTriggers(ModifiedValue.IsNonZero() ? ETriggerState::Triggered : ETriggerState::None);	
 		TriggerStateTracker.SetMappingTriggerApplied(Triggers.Num() > 0);
 
+		// Follow the same winning trigger state as the tracker below. A release can drive
+		// an action-level Released/Tap trigger, but must yield to a still-active mapping.
+		const ETriggerState MappingState = TriggerStateTracker.GetState();
+		const ETriggerState BestState = ActionData.TriggerStateTracker.GetState();
+		if (MappingState >= BestState && (MappingState != ETriggerState::None || (Triggers.IsEmpty() && bKeyIsReleased)))
+		{
+			FActionInputSources& Sources = ActionInputSourcesThisTick.FindOrAdd(FObjectKey(Action.Get()));
+			if (MappingState > BestState)
+			{
+				Sources = {};
+			}
+			// An always-ticking mapping can stay Ongoing between taps without a new key event.
+			if (ResolvedKey.IsValid())
+			{
+				GatherMappingSources(ResolvedKey, Sources);
+			}
+		}
+
 		const EInputActionAccumulationBehavior AccumulationBehavior = ActionData.GetSourceAction()->AccumulationBehavior;
 
 		// Combine values for active events only, selecting the input with the greatest magnitude for each component in each tick.
-		if(ModifiedValue.GetMagnitudeSq())
+		if(ModifiedValue.GetMagnitudeSq() != 0.f)
 		{
 			const int32 NumComponents = FMath::Max(1, int32(ValueType));
 			FVector Modified = ModifiedValue.Get<FVector>();
@@ -529,9 +634,113 @@ void UEnhancedPlayerInput::InjectInputForAction(TObjectPtr<const UInputAction> A
 	InputsInjectedThisTick.FindOrAdd(Action).Injected.Emplace(MoveTemp(Input));
 }
 
+void UEnhancedPlayerInput::RestoreUnprocessedElapsedTimes(const UInputAction* Action)
+{
+	FElapsedTimeShadow Shadow;
+	if (!Action || !ElapsedTimeShadows.RemoveAndCopyValue(FObjectKey(Action), Shadow))
+	{
+		return;
+	}
+	if (FInputActionInstance* ActionData = ActionInstanceData.Find(Action))
+	{
+		RestoreFromShadow(Shadow, *ActionData);
+	}
+}
+
+void UEnhancedPlayerInput::RestoreFromShadow(const FElapsedTimeShadow& Shadow, FInputActionInstance& ActionData)
+{
+	if (ActionData.ElapsedProcessedTime == Shadow.ProcessedElapsedProcessedTime)
+	{
+		ActionData.ElapsedProcessedTime = Shadow.UnprocessedElapsedProcessedTime;
+	}
+	if (ActionData.ElapsedTriggeredTime == Shadow.ProcessedElapsedTriggeredTime)
+	{
+		ActionData.ElapsedTriggeredTime = Shadow.UnprocessedElapsedTriggeredTime;
+	}
+}
+
+void UEnhancedPlayerInput::FKeyInputSources::Record(FKeyInputSource Sample, uint64 BatchBase, bool bAnalog, bool bRelease)
+{
+	// A touch can arrive as a mouse button event on the same device as a real mouse.
+	auto MatchesSource = [&Sample](const FKeyInputSource& Source)
+	{
+		return Source.DeviceId == Sample.DeviceId && Source.bIsTouchEvent == Sample.bIsTouchEvent;
+	};
+
+	if (bAnalog)
+	{
+		// Analog values accumulate within a batch. Only a previous contributor can
+		// release the axis, and an idle sample must never replace a nonzero sample.
+		const bool bSampledThisBatch = !Devices.IsEmpty() && Devices.Last().EventOrder > BatchBase;
+		if (bRelease && (bSampledThisBatch || bLastSourceReleased || !Devices.ContainsByPredicate(MatchesSource)))
+		{
+			return;
+		}
+		if (!bSampledThisBatch || bLastSourceReleased)
+		{
+			Devices.Reset();
+		}
+	}
+	else
+	{
+		if (bRelease && !Devices.IsEmpty())
+		{
+			if (!Sample.DeviceId.IsValid())
+			{
+				// A simulated flush releases the entire key without identifying a device.
+				const FKeyInputSource Last = Devices.Last();
+				Devices.Reset();
+				Devices.Add(Last);
+				bLastSourceReleased = true;
+				return;
+			}
+			if (!Devices.ContainsByPredicate(MatchesSource))
+			{
+				return;
+			}
+		}
+		if (bLastSourceReleased)
+		{
+			Devices.Pop(EAllowShrinking::No);
+		}
+	}
+
+	Devices.RemoveAllSwap(MatchesSource, EAllowShrinking::No);
+	Devices.Add(Sample);
+	bLastSourceReleased = bRelease;
+}
+
+void UEnhancedPlayerInput::OnDirectInputSample(const FKey& Key, FInputDeviceId DeviceId, bool bIsRelease, bool bAccumulate)
+{
+	FKeyInputSources& Sources = InputSourcesByKey.FindOrAdd(Key);
+	const FKeyInputSource Sample{ DeviceId, Key.IsTouch(), InputEventBase + EventCount };
+	if (bAccumulate)
+	{
+		Sources.Record(Sample, InputEventBase, /*bAnalog=*/true, bIsRelease);
+	}
+	else
+	{
+		// Touch positions and absolute gestures replace the previous sample for this key.
+		Sources.Devices.Reset();
+		Sources.Devices.Add(Sample);
+		Sources.bLastSourceReleased = bIsRelease;
+	}
+}
+
 bool UEnhancedPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 {
+	// Check before Super: the simulated release can itself queue an analog release edge.
+	bool bPreserveGestureIgnore = false;
+	if (bInFlushPressedKeys && Params.Event == IE_Released && Params.IsSimulatedInput() && Params.Key.IsGesture())
+	{
+		const FKeyState* KeyState = GetKeyState(Params.Key);
+		bPreserveGestureIgnore = !KeyState || KeyState->EventAccumulator[IE_Released].IsEmpty();
+	}
+
 	const bool bResult = Super::InputKey(Params);
+	const bool bAnalog = Params.Key.IsAnalog();
+	const bool bRelease = Params.Event == IE_Released || (bAnalog && Params.AmountDepressed == 0.f);
+	InputSourcesByKey.FindOrAdd(Params.Key).Record({ Params.InputDevice, Params.bIsTouchEvent, InputEventBase + EventCount }, InputEventBase, bAnalog, bRelease);
 
 	if (Params.Event == IE_Pressed)
 	{
@@ -552,17 +761,48 @@ bool UEnhancedPlayerInput::InputKey(const FInputKeyEventArgs& Params)
 		// the window where a fast re-press lands in the "ignored" state and is silently consumed —
 		// the "must press twice to toggle" symptom users see when a UI mapping rebuild flushes the
 		// key during the same press that opened the UI.
-		if (RemoveIgnoredKey(Params.Key))
+		if (!bPreserveGestureIgnore && RemoveIgnoredKey(Params.Key))
 		{
 			UE_LOGF(LogEnhancedInput, Verbose, "Key %ls is no longer ignored", *Params.Key.ToString());
+		}
+	}
+
+	if (Params.IsSimulatedInput() && !SimulatedKeyMirrors.IsEmpty() && IsInGameThread())
+	{
+		for (int32 MirrorIndex = SimulatedKeyMirrors.Num() - 1; MirrorIndex >= 0; --MirrorIndex)
+		{
+			if (IEnhancedPlayerInputAsyncMirror* Mirror = SimulatedKeyMirrors[MirrorIndex].Get())
+			{
+				Mirror->HandleSourceSimulatedKeyEvent(Params);
+			}
+			else
+			{
+				SimulatedKeyMirrors.RemoveAtSwap(MirrorIndex);
+			}
 		}
 	}
 
 	return bResult;
 }
 
+bool UEnhancedPlayerInput::ShouldUseAsyncCachedWorldState() const
+{
+	return !IsInGameThread()
+		|| (UE::Input::IsOffGameThreadInputEvaluationAllowed() && bUseCachedAsyncWorldState.load(std::memory_order_acquire));
+}
+
 float UEnhancedPlayerInput::GetEffectiveTimeDilation() const
 {
+	if (EvaluatedAsyncTimeDilation.IsSet())
+	{
+		return EvaluatedAsyncTimeDilation.GetValue();
+	}
+
+	if (ShouldUseAsyncCachedWorldState())
+	{
+		return CachedAsyncTimeDilation.load(std::memory_order_relaxed);
+	}
+
 	if (const APlayerController* PC = GetOuterAPlayerController())
 	{
 		return PC->GetActorTimeDilation();
@@ -575,6 +815,18 @@ float UEnhancedPlayerInput::GetEffectiveTimeDilation() const
 		}
 	}
 	return 1.0f;
+}
+
+void UEnhancedPlayerInput::SetCachedAsyncTimeDilation(const float InTimeDilation)
+{
+	CachedAsyncTimeDilation.store(InTimeDilation, std::memory_order_relaxed);
+	bUseCachedAsyncWorldState.store(true, std::memory_order_release);
+}
+
+void UEnhancedPlayerInput::SetCachedAsyncRealTimeSeconds(const float InRealTimeSeconds)
+{
+	CachedAsyncRealTimeSeconds.store(InRealTimeSeconds, std::memory_order_relaxed);
+	bUseCachedAsyncWorldState.store(true, std::memory_order_release);
 }
 
 FGameplayTagContainer& UEnhancedPlayerInput::GetCurrentInputMode()
@@ -622,9 +874,576 @@ bool UEnhancedPlayerInput::RemoveIgnoredKey(const FKey& Key)
 	return KeysWithIgnoredMappings.Remove(Key) > 0;
 }
 
+bool UEnhancedPlayerInput::IsKeyDownOrPendingPress(const FKey& Key) const
+{
+	const FKeyState* KeyState = GetKeyState(Key);
+	if (!KeyState)
+	{
+		return false;
+	}
+
+	// Already swapped into bDown by a prior tick's ProcessInputStack.
+	if (KeyState->bDown)
+	{
+		return true;
+	}
+
+	// A key pressed earlier in the same frame has its IE_Pressed event queued in the EventAccumulator
+	// but not yet applied to bDown (UPlayerInput sets bDown only in ProcessNonAxesKeys during the next
+	// input tick). Deliberately exclude EventCounts from this check: EvaluateKeyMapState swaps events
+	// there and ProcessNonAxesKeys folds them into bDown within the same input tick, so bDown already
+	// represents them, and counting them again would let an already-applied release (stale from the
+	// previous tick) cancel out a genuinely pending press - e.g. a key released on tick N and
+	// re-pressed later in the same frame as the rebuild.
+	const int32 PendingPressDelta =
+		KeyState->EventAccumulator[IE_Pressed].Num() - KeyState->EventAccumulator[IE_Released].Num();
+
+	return PendingPressDelta > 0;
+}
+
 void UEnhancedPlayerInput::SetCurrentInputMode(const FGameplayTagContainer& NewMode)
 {
 	CurrentInputMode = NewMode;
+}
+
+void UEnhancedPlayerInput::SetOwningInputSubsystem(TScriptInterface<IEnhancedInputSubsystemInterface> InOwningInputSubsystem)
+{
+	WeakOwningInputSubsystem = InOwningInputSubsystem.GetObject();
+}
+
+bool UEnhancedPlayerInput::HasTriggerWith(TFunctionRef<bool(const UInputTrigger*)> TestFn, const TArray<UInputTrigger*>& Triggers)
+{
+	// Tolerate null entries: they occur in practice (unset asset rows) and ReorderMappings already
+	// skips them; predicates passed here dereference unconditionally.
+	for (const UInputTrigger* Trigger : Triggers)
+	{
+		if (Trigger && TestFn(Trigger))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+void UEnhancedPlayerInput::InjectChordBlockers(const TArray<int32>& ChordedMappings)
+{
+	// Inject chord blockers into all lower priority action mappings with a shared key
+	for (int32 MappingIndex : ChordedMappings)
+	{
+		FEnhancedActionKeyMapping& ChordMapping = EnhancedActionMappings[MappingIndex];
+		for (int32 i = MappingIndex + 1; i < EnhancedActionMappings.Num(); ++i)
+		{
+			FEnhancedActionKeyMapping& Mapping = EnhancedActionMappings[i];
+			if (Mapping.Action && Mapping.Key == ChordMapping.Key)
+			{
+				// If we have no explicit triggers we can't inject an implicit as it may cause us to fire when we shouldn't.
+				auto AnyExplicit = [](const UInputTrigger* Trigger) { return Trigger->GetTriggerType() == ETriggerType::Explicit; };
+				if (!HasTriggerWith(AnyExplicit, Mapping.Triggers) && !HasTriggerWith(AnyExplicit, Mapping.Action->Triggers))
+				{
+					// Insert a down trigger to ensure we have valid rules for triggering when the chord blocker is active.
+					Mapping.Triggers.Add(NewObject<UInputTriggerDown>());
+					Mapping.Triggers.Last()->ActuationThreshold = SMALL_NUMBER;	// TODO: "No trigger" actuates on any non-zero value but Down has a threshold so this is a hack to reproduce no trigger behavior!
+				}
+
+				UInputTriggerChordBlocker* ChordBlocker = NewObject<UInputTriggerChordBlocker>(this);
+				ChordBlocker->ChordAction = ChordMapping.Action;
+				Mapping.Triggers.Add(ChordBlocker);
+
+				// Record the dependency the blocker just introduced so FinalizeMappingOrder's topological
+				// sort can see it. Without this, two unrelated chord chains that share a key can be sorted
+				// such that the blocked mapping is processed before the chord action's mapping, and the
+				// blocker reads the chord action's stale post-reset TriggerStateTracker.
+				//
+				// Flag the entry as blocker-sourced: its {Source = blocked action, Dependant = chord action}
+				// direction is what the topological sort needs, but it must NOT feed the post-tick
+				// "only trigger last action in chord" delegate suppression, whose semantics are inverted for
+				// a blocker (it would cancel the chord action whenever the blocked action also triggered).
+				DependentChordActions.Emplace(
+					UEnhancedPlayerInput::FDependentChordTracker{ Mapping.Action, ChordMapping.Action, /*bIsFromChordBlocker*/ true });
+			}
+		}
+	}
+}
+
+void UEnhancedPlayerInput::ApplyAxisPropertyModifiers(FEnhancedActionKeyMapping& Mapping)
+{
+	// Axis properties are treated as per-key default modifier layouts.
+
+	// TODO: Make this optional? Opt in or out? Per modifier type?
+	//if (!EnhancedInputSettings.bApplyAxisPropertiesAsModifiers)
+	//{
+	//	return;
+	//}
+
+	if (GGlobalAxisConfigMode_None == GGlobalAxisConfigMode)
+	{
+		return;
+	}
+
+	// TODO: This function is causing issues with gamepads, applying a hidden 0.25 deadzone modifier by default. Apply it to mouse inputs only until a better system is in place.
+	if (GGlobalAxisConfigMode_All != GGlobalAxisConfigMode &&
+		!Mapping.Key.IsMouseButton())
+	{
+		return;
+	}
+
+	// Apply applicable axis property modifiers from the old input settings automatically.
+	// TODO: This needs to live at the EnhancedInputSettings level.
+	// TODO: Adopt this approach for all modifiers? Most of these are better done at the action level for most use cases.
+	FInputAxisProperties KeyAxisProperties;
+	if (GetAxisProperties(Mapping.Key, KeyAxisProperties))
+	{
+		TArray<TObjectPtr<UInputModifier>> Modifiers;
+
+		// If a modifier already exists it should override axis properties.
+		auto HasExistingModifier = [&Mapping](UClass* OfType)
+		{
+			auto TypeMatcher = [&OfType](UInputModifier* Modifier) { return Modifier != nullptr && Modifier->IsA(OfType); };
+			return Mapping.Modifiers.ContainsByPredicate(TypeMatcher) || Mapping.Action->Modifiers.ContainsByPredicate(TypeMatcher);
+		};
+
+		// Maintain old input system modification order.
+
+		if (KeyAxisProperties.DeadZone > 0.f &&
+			!HasExistingModifier(UInputModifierDeadZone::StaticClass()))
+		{
+			UInputModifierDeadZone* DeadZone = NewObject<UInputModifierDeadZone>();
+			DeadZone->LowerThreshold = KeyAxisProperties.DeadZone;
+			DeadZone->Type = EDeadZoneType::Axial;
+			Modifiers.Add(DeadZone);
+		}
+
+		if (KeyAxisProperties.Exponent != 1.f &&
+			!HasExistingModifier(UInputModifierResponseCurveExponential::StaticClass()))
+		{
+			UInputModifierResponseCurveExponential* Exponent = NewObject<UInputModifierResponseCurveExponential>();
+			Exponent->CurveExponent = FVector::OneVector * KeyAxisProperties.Exponent;
+			Modifiers.Add(Exponent);
+		}
+
+		// Sensitivity stacks with user defined.
+		// TODO: Unexpected behavior but makes sense for most use cases. E.g. Mouse sensitivity, which is scaled by 0.07 in BaseInput.ini, would be broken by adding a Look action sensitivity.
+		if (KeyAxisProperties.Sensitivity != 1.f /* &&
+			!HasExistingModifier(UInputModifierScalar::StaticClass())*/)
+		{
+			UInputModifierScalar* Sensitivity = NewObject<UInputModifierScalar>();
+			Sensitivity->Scalar = FVector::OneVector * KeyAxisProperties.Sensitivity;
+			Modifiers.Add(Sensitivity);
+		}
+
+		if (KeyAxisProperties.bInvert &&
+			!HasExistingModifier(UInputModifierNegate::StaticClass()))
+		{
+			Modifiers.Add(NewObject<UInputModifierNegate>());
+		}
+
+		// Add to front of modifier list (these modifiers should be executed before any user defined modifiers)
+		Swap(Mapping.Modifiers, Modifiers);
+		Mapping.Modifiers.Append(Modifiers);
+	}
+}
+
+void UEnhancedPlayerInput::SetAppliedInputContextData(const TMap<TObjectPtr<const UInputMappingContext>, FAppliedInputContextData>& NewContextData)
+{
+	AppliedInputContextData = NewContextData;
+}
+
+void UEnhancedPlayerInput::RebuildControlMappings(
+	UEnhancedInputUserSettings* UserSettings,
+	EInputMappingRebuildType RebuildType,
+	bool bIgnoreAllPressedKeysUntilRelease,
+	TMap<TObjectPtr<const UInputMappingContext>, TObjectPtr<const UInputMappingContext>>* OutAppliedContextRedirects /*= nullptr*/)
+{
+	using UE::EnhancedInput::Private::DeepCopyPtrArray;
+
+	const FGameplayTagContainer& CurrentMode = GetCurrentInputMode();
+	const bool bInputModeFilteringEnabled = GetDefault<UEnhancedInputDeveloperSettings>()->bEnableInputModeFiltering;
+
+	// Clear existing mappings, but retain the mapping array for later processing
+	TArray<FEnhancedActionKeyMapping> OldMappings(MoveTemp(EnhancedActionMappings));
+	ClearAllMappings();
+	KeyConsumptionData.Reset();
+	if (OutAppliedContextRedirects)
+	{
+		OutAppliedContextRedirects->Reset();
+	}
+
+	// Order contexts by priority
+	TMap<TObjectPtr<const UInputMappingContext>, FAppliedInputContextData> OrderedInputContexts = AppliedInputContextData;
+
+	// Replace any mapping contexts that may have a redirect on this platform
+	if (UEnhancedInputPlatformSettings* PlatformSettings = UEnhancedInputPlatformSettings::Get())
+	{
+		TMap<TObjectPtr<const UInputMappingContext>, TObjectPtr<const UInputMappingContext>> ContextRedirects;
+		PlatformSettings->GetAllMappingContextRedirects(ContextRedirects);
+		for (const TPair<TObjectPtr<const UInputMappingContext>, TObjectPtr<const UInputMappingContext>>& Pair : ContextRedirects)
+		{
+			if (!Pair.Key || !Pair.Value)
+			{
+				UE_LOGF(LogEnhancedInput, Error, "An invalid Mapping Context Redirect specified in '%ls'", PlatformSettings->GetConfigOverridePlatform());
+				continue;
+			}
+
+			// Replace the existing IMC with the one that it should be redirected to on the PlayerInput
+			if (const FAppliedInputContextData* ExistingIMCData = OrderedInputContexts.Find(Pair.Key))
+			{
+				OrderedInputContexts.Remove(Pair.Key);
+				OrderedInputContexts.Add(Pair.Value, *ExistingIMCData);
+				if (OutAppliedContextRedirects)
+				{
+					OutAppliedContextRedirects->Add(Pair);
+				}
+
+				// Optional logging that may be helpful for debugging purposes
+				if (PlatformSettings->ShouldLogMappingContextRedirects())
+				{
+					UE_LOGF(
+						LogEnhancedInput,
+						Log,
+						"'%ls' Redirecting Mapping Context '%ls' -> '%ls'",
+						PlatformSettings->GetConfigOverridePlatform(), *Pair.Key->GetName(), *Pair.Value->GetName()
+					);
+				}
+			}
+		}
+	}
+
+	// Order contexts by priority
+	OrderedInputContexts.ValueSort([](const FAppliedInputContextData& A, const FAppliedInputContextData& B) { return A.Priority > B.Priority; });
+
+	TSet<FKey> AppliedKeys;
+
+	TArray<int32> ChordedMappings;
+
+	// Reset the tracking of dependant chord actions
+	DependentChordActions.Reset();
+
+	UEnhancedPlayerMappableKeyProfile* PlayerKeyProfile = UserSettings ? UserSettings->GetActiveKeyProfile() : nullptr;
+
+	// An array of keys that are mapped to a given Action.
+	// This is populated by any player mapped keys if they exist, or the default mapping from
+	// an input mapping context.
+	TArray<FKey> MappedKeysToActionName;
+
+	for (const TPair<TObjectPtr<const UInputMappingContext>, FAppliedInputContextData>& ContextPair : OrderedInputContexts)
+	{
+		// Don't apply context specific keys immediately, allowing multiple mappings to the same key within the same context if required.
+		TArray<FKey> ContextAppliedKeys;
+		const UInputMappingContext* MappingContext = ContextPair.Key;
+
+		if (!ensure(IsValid(MappingContext)))
+		{
+			UE_LOGF(LogEnhancedInput, Error, "[%hs] Encountered an invalid mapping context while rebuilding control mappings. Some inputs may be ignored!", __func__);
+			continue;
+		}
+
+		// Check if this mapping context can be applied in our current input mode on the player
+		// If it can't, then we will not process its mappings..
+		if (bInputModeFilteringEnabled &&
+			MappingContext->ShouldFilterMappingByInputMode() &&
+			!MappingContext->GetInputModeQuery().Matches(CurrentMode))
+		{
+			UE_LOGF(LogEnhancedInput, Verbose, "[%hs] Not applying mappings from IMC '%ls' because it does not meet the requirements of the current input mode '%ls'",
+				__func__, *GetNameSafe(MappingContext), *CurrentMode.ToString());
+
+			continue;
+		}
+
+		TArray<FEnhancedActionKeyMapping> OrderedMappings = ReorderMappings(MappingContext->GetMappingsForProfile(PlayerKeyProfile ? PlayerKeyProfile->GetProfileIdString() : TEXT("")), DependentChordActions);
+
+		for (FEnhancedActionKeyMapping& Mapping : OrderedMappings)
+		{
+			// A mapping row with no action (unset in the asset) can contribute nothing to the rebuild.
+			if (Mapping.Action == nullptr)
+			{
+				continue;
+			}
+
+			// Clear out mappings from the previous iteration
+			MappedKeysToActionName.Reset();
+
+			const UPlayerMappableKeySettings* KeySettings = Mapping.GetPlayerMappableKeySettings();
+
+			// If this mapping has specified a specific key profile, and the current profile isn't it, then don't add this key mapping
+			if (KeySettings && PlayerKeyProfile && !KeySettings->SupportedKeyProfileIds.IsEmpty() && !KeySettings->SupportedKeyProfileIds.Contains(PlayerKeyProfile->GetProfileIdString()))
+			{
+				continue;
+			}
+
+			// See if there are any player mapped keys to this action
+			if (PlayerKeyProfile && GetDefault<UEnhancedInputDeveloperSettings>()->bEnableUserSettings)
+			{
+				PlayerKeyProfile->GetPlayerMappedKeysForRebuildControlMappings(Mapping, MappedKeysToActionName);
+			}
+
+			// True if there were any player mapped keys to this mapping and we are using those instead.
+			const bool bIsPlayerMapping = !MappedKeysToActionName.IsEmpty();
+
+			// If there aren't, then just use the default mapping for this action
+			if (!bIsPlayerMapping)
+			{
+				MappedKeysToActionName.Add(Mapping.Key);
+			}
+
+			for (const FKey& PlayerMappedKey : MappedKeysToActionName)
+			{
+				Mapping.Key = PlayerMappedKey;
+
+				if (IEnhancedInputSubsystemInterface::TrackingKeysForAllActionMappings())
+				{
+					// Track all key mappings for each action so that we can check if they've already been consumed before executing their action.
+					FKeyConsumptionOptions& Opts = KeyConsumptionData.FindOrAdd(Mapping.Action);
+					Opts.KeysToConsume.AddUnique(Mapping.Key);
+					if (Mapping.Action->bConsumesActionAndAxisMappings)
+					{
+						Opts.EventsToCauseConsumption |= static_cast<ETriggerEvent>(Mapping.Action->TriggerEventsThatConsumeLegacyKeys);
+					}
+				}
+				else if (Mapping.Action->bConsumesActionAndAxisMappings)
+				{
+					// If this Input Action is flagged to consume input, then mark it's key state as being consumed every tick.
+					// This has the effect where the base UPlayerInput class will not fire any legacy bindings
+					FKeyConsumptionOptions& Opts = KeyConsumptionData.FindOrAdd(Mapping.Action);
+					Opts.KeysToConsume.AddUnique(Mapping.Key);
+					Opts.EventsToCauseConsumption |= static_cast<ETriggerEvent>(Mapping.Action->TriggerEventsThatConsumeLegacyKeys);
+				}
+
+				if (!AppliedKeys.Contains(Mapping.Key))
+				{
+					// TODO: Wasteful query as we've already established chord state within ReorderMappings. Store TOptional bConsumeInput per mapping, allowing override? Query override via delegate?
+					auto IsChord = [](const UInputTrigger* Trigger)
+					{
+						return Cast<const UInputTriggerChordAction>(Trigger) != nullptr;
+					};
+					bool bHasActionChords = HasTriggerWith(IsChord, Mapping.Action->Triggers);
+					bool bHasChords = bHasActionChords || HasTriggerWith(IsChord, Mapping.Triggers);
+
+					// Chorded actions can't consume input or they would hide the action they are chording.
+					if (!bHasChords && Mapping.Action->bConsumeInput)
+					{
+						ContextAppliedKeys.Add(Mapping.Key);
+					}
+
+					int32 NewMappingIndex = AddMapping(Mapping);
+					FEnhancedActionKeyMapping& NewMapping = EnhancedActionMappings[NewMappingIndex];
+
+					// Re-instance modifiers
+					DeepCopyPtrArray<UInputModifier>(Mapping.Modifiers, MutableView(NewMapping.Modifiers));
+
+					ApplyAxisPropertyModifiers(NewMapping);
+
+					// Re-instance triggers
+					DeepCopyPtrArray<UInputTrigger>(Mapping.Triggers, MutableView(NewMapping.Triggers));
+
+					if (bHasChords)
+					{
+						// TODO: Re-prioritize chorded mappings (within same context only?) by number of chorded actions, so Ctrl + Alt + [key] > Ctrl + [key] > [key].
+						// TODO: Above example shouldn't block [key] if only Alt is down, as there is no direct Alt + [key] mapping.y
+						ChordedMappings.Add(NewMappingIndex);
+
+						// Action level chording triggers need to be evaluated at the mapping level to ensure they block early enough.
+						// TODO: Continuing to evaluate these at the action level is redundant.
+						if (bHasActionChords)
+						{
+							for (const UInputTrigger* Trigger : Mapping.Action->Triggers)
+							{
+								if (IsChord(Trigger))
+								{
+									NewMapping.Triggers.Add(DuplicateObject(Trigger, nullptr));
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		AppliedKeys.Append(MoveTemp(ContextAppliedKeys));
+	}
+
+	InjectChordBlockers(ChordedMappings);
+
+	// Final ordering pass: ensure chording-action mappings appear before chorded mappings in the merged
+	// EnhancedActionMappings list, even when they live in different Input Mapping Contexts. The per-IMC
+	// reorder only handles ordering within a single IMC; without this pass, a chord trigger that references
+	// an action in a lower-priority IMC reads the chord action's state before that action has been processed
+	// this tick, sees the post-reset default (None), and the chord never fires.
+	FinalizeMappingOrder();
+
+	ForceRebuildingKeyMaps(false);
+
+	// Clean out invalidated actions
+	if (RebuildType == EInputMappingRebuildType::RebuildWithFlush)
+	{
+		ActionInstanceData.Empty();
+	}
+	else
+	{
+
+		// Remove action instance data for actions that are not referenced in the new action mappings
+		TSet<const UInputAction*> RemovedActions;
+		for (TPair<TObjectPtr<const UInputAction>, FInputActionInstance>& ActionInstance : ActionInstanceData)
+		{
+			RemovedActions.Add(ActionInstance.Key.Get());
+		}
+
+		for (FEnhancedActionKeyMapping& Mapping : EnhancedActionMappings)
+		{
+			RemovedActions.Remove(Mapping.Action);
+
+			// Retain old mapping trigger/modifier state for identical key -> action mappings.
+			TArray<FEnhancedActionKeyMapping>::SizeType Idx = OldMappings.IndexOfByPredicate(
+				[&Mapping](const FEnhancedActionKeyMapping& Other)
+				{
+					// Use Equals() to ignore Triggers' values. We want to keep their values from before remapping to
+					// prevent resets. Otherwise, triggers like UInputTriggerPressed re-trigger when their value is
+					// reset to 0; and time counting triggers, like UInputTriggerHold, restart their time.
+					// But don't ignore Modifier and Trigger types and their order in the comparison. If we did, we'd
+					// replace new mappings for old ones with different Trigger and Modifier settings.
+					return Mapping.Equals(Other);
+				});
+
+			if (Idx != INDEX_NONE)
+			{
+				// REBUILT MAPPING: This mapping existed before the rebuild with the same
+				// Action, Key, and trigger/modifier types, as well as the same Player Mappable
+				// Key settings (SettingBehavior and PlayerMappableKeySettings now participate in
+				// Equals(), so a mapping that overrides its settings is treated as new rather than
+				// being stomped by the old mapping in the MoveTemp below).
+
+				// Fix for UE-270589: Use triggers from the new (potentially higher-priority) IMC,
+				// but transfer runtime state from the old triggers to prevent false transitions.
+				// Equals() ensures triggers match in class and order, so index pairing is safe.
+				if (bRespectIMCPriorityForTriggers)
+				{
+					// Transfer runtime state (LastValue, HeldDuration, etc.) from old triggers
+					// to new ones via OnTriggerReinstanced before replacement. This prevents
+					// Pressed triggers from re-firing (LastValue preserved as "already actuated"),
+					// preserves timed trigger progress, and avoids needing bShouldBeIgnored which
+					// would break continuous triggers like Down. (UE-372464)
+					const int32 NumTriggers = FMath::Min(Mapping.Triggers.Num(), OldMappings[Idx].Triggers.Num());
+					for (int32 TriggerIdx = 0; TriggerIdx < NumTriggers; ++TriggerIdx)
+					{
+						if (Mapping.Triggers[TriggerIdx] && OldMappings[Idx].Triggers[TriggerIdx])
+						{
+							Mapping.Triggers[TriggerIdx]->OnTriggerReinstanced(OldMappings[Idx].Triggers[TriggerIdx]);
+						}
+					}
+
+					// Transfer runtime state from old modifiers to new ones (e.g. smoothing accumulators).
+					const int32 NumModifiers = FMath::Min(Mapping.Modifiers.Num(), OldMappings[Idx].Modifiers.Num());
+					for (int32 ModifierIdx = 0; ModifierIdx < NumModifiers; ++ModifierIdx)
+					{
+						if (Mapping.Modifiers[ModifierIdx] && OldMappings[Idx].Modifiers[ModifierIdx])
+						{
+							Mapping.Modifiers[ModifierIdx]->OnModifierReinstanced(OldMappings[Idx].Modifiers[ModifierIdx]);
+						}
+					}
+
+					OldMappings[Idx].Triggers = MoveTemp(Mapping.Triggers);
+					OldMappings[Idx].Modifiers = MoveTemp(Mapping.Modifiers);
+				}
+
+				Mapping = MoveTemp(OldMappings[Idx]);
+				OldMappings.RemoveAtSwap(Idx);
+			}
+			else
+			{
+				// This is a NEW key mapping that did not exist on the player before. No matching old mapping exists.
+				// If the key is already held, mark it to be ignored until release to prevent
+				// false trigger events on the first evaluation. This only applies to new
+				// mappings. Rebuilt mappings preserve trigger state in the scope above
+				if (bIgnoreAllPressedKeysUntilRelease && Mapping.Action->ValueType == EInputActionValueType::Boolean)
+				{
+					// Honor keys pressed earlier this frame, not just keys already swapped into bDown.
+					// AddMappingContext is commonly called synchronously (bForceImmediately) in response
+					// to the same key press that should be ignored; at that point the IE_Pressed event is
+					// still queued in the accumulator and bDown is false, so a raw bDown check misses it
+					// and the action fires immediately - i.e. the option appears to do nothing (UE-373710).
+					bool bKeyConsideredPressed;
+					if (bIgnorePressedKeysPendingSwapOnRebuild)
+					{
+						bKeyConsideredPressed = IsKeyDownOrPendingPress(Mapping.Key);
+					}
+					else
+					{
+						const FKeyState* MappedKeyState = GetKeyState(Mapping.Key);
+						bKeyConsideredPressed = (MappedKeyState && MappedKeyState->bDown);
+					}
+
+					if (bKeyConsideredPressed)
+					{
+						AddIgnoredKey(Mapping.Key, Mapping.Action);
+					}
+				}
+			}
+		}
+
+		// Actions that are no longer mapped to a key may have been "In progress" by the player
+		// Notify the player input object so that it can reconcile this state and call the "Canceled" event
+		// on the next evaluation of the input.
+		NotifyInputActionsUnmapped(RemovedActions);
+	}
+
+	// Perform a modifier calculation pass on the default data to initialize values correctly.
+	// We do this at the end to ensure ActionInstanceData is accessible without requiring a tick for new/flushed actions.
+	for (FEnhancedActionKeyMapping& Mapping : EnhancedActionMappings)
+	{
+		InitializeMappingActionModifiers(Mapping);
+	}
+}
+
+IEnhancedInputSubsystemInterface* UEnhancedPlayerInput::GetOwningInputSubsystem() const
+{
+	if (const ULocalPlayer* LocalPlayer = GetOwningLocalPlayer())
+	{
+		return ULocalPlayer::GetSubsystem<UEnhancedInputLocalPlayerSubsystem>(LocalPlayer);
+	}
+
+	return Cast<IEnhancedInputSubsystemInterface>(WeakOwningInputSubsystem.Get());
+}
+
+void UEnhancedPlayerInput::ProcessInputStack(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused)
+{
+	// Re-assert this player input's continuous/forced injection immediately before the stack is consumed,
+	// so it is evaluated this frame. Historically the owning subsystem's forced input was ticked from
+	// FEnhancedInputModule after the world tick -- one frame after ProcessInputStack had already drained
+	// InputsInjectedThisTick -- adding a constant frame of latency to every injected input (the shipping
+	// touch paths that ride continuous injection included). The editor subsystem drives its own forced
+	// input before calling ProcessInputStack and deliberately leaves its back-reference unset, so
+	// GetOwningInputSubsystem returns null and this is a no-op there.
+	if (UE::Input::bApplyForcedInputAtConsumeTime)
+	{
+		if (IEnhancedInputSubsystemInterface* OwningSubsystem = GetOwningInputSubsystem())
+		{
+			OwningSubsystem->TickForcedInput(DeltaTime);
+		}
+	}
+
+	// Latch snapshotted async world state once for the entire ProcessInputStack call so delta normalization,
+	// timed triggers, and post-evaluation timestamps observe consistent values even if BeginUpdate updates
+	// the atomics concurrently on the game thread.
+	TOptional<float> ScopedAsyncTimeDilation;
+	TOptional<float> ScopedAsyncCurrentTime;
+	TOptional<float> ScopedAsyncRealTimeDelta;
+	if (ShouldUseAsyncCachedWorldState())
+	{
+		const float Dilation = CachedAsyncTimeDilation.load(std::memory_order_relaxed);
+		const float CachedRealTime = CachedAsyncRealTimeSeconds.load(std::memory_order_relaxed);
+		const float RealTimeStep = Dilation != 0.0f ? (DeltaTime / Dilation) : DeltaTime;
+		const float BaseTime = (LastFrameTime == 0.0f && CachedRealTime > 0.0f) ? CachedRealTime : LastFrameTime;
+		const float CurrentTime = FMath::Max(CachedRealTime, BaseTime + RealTimeStep);
+
+		ScopedAsyncTimeDilation = Dilation;
+		ScopedAsyncCurrentTime = CurrentTime;
+		ScopedAsyncRealTimeDelta = CurrentTime - BaseTime;
+	}
+
+	TGuardValue<TOptional<float>> TimeDilationGuard(EvaluatedAsyncTimeDilation, ScopedAsyncTimeDilation);
+	TGuardValue<TOptional<float>> CurrentTimeGuard(EvaluatedAsyncCurrentTime, ScopedAsyncCurrentTime);
+	TGuardValue<TOptional<float>> RealTimeDeltaGuard(EvaluatedAsyncRealTimeDelta, ScopedAsyncRealTimeDelta);
+
+	Super::ProcessInputStack(InputComponentStack, DeltaTime, bGamePaused);
 }
 
 void UEnhancedPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool bGamePaused, OUT TArray<TPair<FKey, FKeyState*>>& KeysWithEvents)
@@ -634,11 +1453,9 @@ void UEnhancedPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool
 	const UEnhancedInputDeveloperSettings* Settings = GetDefault<UEnhancedInputDeveloperSettings>();
 	bool bWasAnyKeyDownLastFrame = false;
 
-	KeyDownPrevious.Reset();
-	KeyDownPrevious.Reserve(GetKeyStateMap().Num());
 	for (TPair<FKey, FKeyState>& KeyPair : GetKeyStateMap())
 	{
-		const FKeyState& KeyState = KeyPair.Value;
+		FKeyState& KeyState = KeyPair.Value;
 		// TODO: Can't just use bDownPrevious as paired axis event edges may not fire due to axial deadzoning/missing axis properties. Need to change how this is detected in PlayerInput.cpp.
 		bool bWasDown = KeyState.bDownPrevious || KeyState.EventCounts[IE_Pressed].Num() || KeyState.EventCounts[IE_Repeat].Num();
 
@@ -665,12 +1482,11 @@ void UEnhancedPlayerInput::EvaluateKeyMapState(const float DeltaTime, const bool
 			bWasAnyKeyDownLastFrame |= bWasDown;
 		}
 
-		KeyDownPrevious.Emplace(KeyPair.Key, bWasDown);
+		KeyState.bActuatedPrevious = bWasDown;
 	}
 
-	KeyDownPrevious.Emplace(EKeys::AnyKey, bWasAnyKeyDownLastFrame);
-	
-	
+	bAnyKeyActuatedPrevious = bWasAnyKeyDownLastFrame;
+	InputEventBase += EventCount;
 	Super::EvaluateKeyMapState(DeltaTime, bGamePaused, KeysWithEvents);
 }
 
@@ -681,11 +1497,24 @@ void UEnhancedPlayerInput::EvaluateInputDelegates(const TArray<UInputComponent*>
 	Super::EvaluateInputDelegates(InputComponentStack, DeltaTime, bGamePaused, KeysWithEvents);
 
 	// Calculate the current delta time as a fallback in case the Time Dilation is set to 0.0
-	// This will ensure that Timed Triggers are calculated in real time
-	const UWorld* World = GetWorld();
-	// If there is no world, then add 1/60 to the last frame time to try and recover at least some
-	// semblance of real time passing. 
-	float CurrentTime = World ? World->GetRealTimeSeconds() : LastFrameTime + (1.0f / 60.0f);
+	// This will ensure that Timed Triggers are calculated in real time.
+	// During off-game-thread async mirror evaluation, use the latched world real-time clock instead of reading GT-only UWorld::RealTimeSeconds.
+	float CurrentTime = 0.0f;
+	if (EvaluatedAsyncCurrentTime.IsSet())
+	{
+		CurrentTime = EvaluatedAsyncCurrentTime.GetValue();
+	}
+	else if (ShouldUseAsyncCachedWorldState())
+	{
+		CurrentTime = LastFrameTime + DeltaTime;
+	}
+	else
+	{
+		const UWorld* World = GetWorld();
+		// If there is no world, then add 1/60 to the last frame time to try and recover at least some
+		// semblance of real time passing. 
+		CurrentTime = World ? static_cast<float>(World->GetRealTimeSeconds()) : LastFrameTime + (1.0f / 60.0f);
+	}
 	
 	// Reset action instance timers where necessary post delegate calls
 	for (TPair<TObjectPtr<const UInputAction>, FInputActionInstance>& ActionPair : ActionInstanceData)
@@ -730,14 +1559,33 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 
 	// Process Action bindings
 	ActionsWithEventsThisTick.Reset();
+	ActionsWithSameTickPulseThisTick.Reset();
+	ActionsGenuinelyActuatedThisTick.Reset();
+	Swap(ActionInputSourcesThisTick, ActionInputSourcesLastTick);
+	ActionInputSourcesThisTick.Reset();
 
 	// Calculate the current delta time as a fallback in case the Time Dilation is set to 0.0
-	// This will ensure that Timed Triggers are calculated in real time
-	const UWorld* World = GetWorld();
-	// If there is no world, then add 1/60 to the last frame time to try and recover at least some
-	// semblance of real time passing. 
-	float CurrentTime = World ? World->GetRealTimeSeconds() : LastFrameTime + (1.0f / 60.0f);
-	RealTimeDeltaSeconds = CurrentTime - LastFrameTime;
+	// This will ensure that Timed Triggers are calculated in real time.
+	// During off-game-thread async mirror evaluation, use the latched world real-time clock instead of reading GT-only UWorld::RealTimeSeconds.
+	float CurrentTime = 0.0f;
+	if (EvaluatedAsyncCurrentTime.IsSet())
+	{
+		CurrentTime = EvaluatedAsyncCurrentTime.GetValue();
+		RealTimeDeltaSeconds = EvaluatedAsyncRealTimeDelta.Get(DeltaTime);
+	}
+	else if (ShouldUseAsyncCachedWorldState())
+	{
+		CurrentTime = LastFrameTime + DeltaTime;
+		RealTimeDeltaSeconds = DeltaTime;
+	}
+	else
+	{
+		const UWorld* World = GetWorld();
+		// If there is no world, then add 1/60 to the last frame time to try and recover at least some
+		// semblance of real time passing. 
+		CurrentTime = World ? static_cast<float>(World->GetRealTimeSeconds()) : LastFrameTime + (1.0f / 60.0f);
+		RealTimeDeltaSeconds = CurrentTime - LastFrameTime;
+	}
 	
 	// Use non-dilated delta time for processing
 	const float Dilation = GetEffectiveTimeDilation();
@@ -746,7 +1594,7 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 	// Handle input devices, applying modifiers and triggers
 	for (FEnhancedActionKeyMapping& Mapping : EnhancedActionMappings)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_Devices);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(EnhPIS_Devices, UE::Input::bTraceDetailedEvaluation);
 
 		if (!Mapping.Action)
 		{
@@ -754,6 +1602,7 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 		}
 
 		FKeyState* KeyState = nullptr;
+		FKey ResolvedKey;
 
 		// If the mapping was to AnyKey, then it won't be in the KeyStateMap and we need to handle it specially. 
 		if (Mapping.Key == EKeys::AnyKey)
@@ -771,6 +1620,7 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 				if (CurrentlyInUseAnyKeySubstitute == NAME_None && UE::Input::IsAnyKeyStateConsideredPressed(KeyStatePair.Key, KeyStatePair.Value))
 				{
 					KeyState = &KeyStatePair.Value;
+					ResolvedKey = KeyStatePair.Key;
 					CurrentlyInUseAnyKeySubstitute = KeyStatePair.Key.GetFName();
 					break;
 				}
@@ -786,6 +1636,7 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 					}
 
 					KeyState = &KeyStatePair.Value;
+					ResolvedKey = KeyStatePair.Key;
 					break;
 				}
 			}
@@ -794,11 +1645,13 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 		// that we are grabbing the actual FKey name that it represents
 		else if (Mapping.Key.IsVirtual())
 		{
-			KeyState = GetKeyState(Mapping.Key.GetVirtualKey());
+			ResolvedKey = Mapping.Key.GetVirtualKey();
+			KeyState = GetKeyState(ResolvedKey);
 		}
 		else
 		{
-			KeyState = GetKeyState(Mapping.Key);
+			ResolvedKey = Mapping.Key;
+			KeyState = GetKeyState(ResolvedKey);
 		}
 		
 		FVector RawKeyValue = KeyState ? KeyState->RawValue : FVector::ZeroVector;
@@ -811,9 +1664,11 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 		// - Boolean actions: derive value from bDown so magnitude reflects press state (0 or 1).
 		// - Axis1D/2D/3D actions: zero the value once the touch is no longer held; while held the
 		//   screen position is the intended value.
+		// Gesture keys (Pinch/Rotate/etc.) have the same hazard: their RawValue is never refreshed
+		// per-frame, so a stale non-zero value keeps an analog key actuated forever (UE-384607).
 		if (UE::Input::bCorrectTouchBoolActionKeys &&
 			KeyState &&
-			Mapping.Key.IsTouch())
+			(Mapping.Key.IsTouch() || Mapping.Key.IsGesture()))
 		{
 			if (Mapping.Action->ValueType == EInputActionValueType::Boolean)
 			{
@@ -844,8 +1699,9 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 			}
 		}
 		
-		// Establish update type.
-		bool bDownLastTick = KeyDownPrevious.FindRef(Mapping.Key.GetVirtualKey());
+		// Establish update type. KeyState already resolved the virtual key (and the AnyKey substitute, whose
+		// previous state is tracked across all keys rather than per substitute).
+		const bool bDownLastTick = (Mapping.Key == EKeys::AnyKey) ? bAnyKeyActuatedPrevious : (KeyState != nullptr && KeyState->bActuatedPrevious);
 		// TODO: Can't just use bDown as paired axis event edges may not fire due to axial deadzoning/missing axis properties. Need to change how this is detected in PlayerInput.cpp.
 		bool bKeyIsDown = KeyState && (KeyState->bDown || KeyState->EventCounts[IE_Pressed].Num() || KeyState->EventCounts[IE_Repeat].Num());
 		// Analog inputs should pulse every (non-zero) tick to retain compatibility with UE4. TODO: This would be better handled at the device level.
@@ -860,22 +1716,40 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 			KeysPressedThisTick.Find(FKey(CurrentlyInUseAnyKeySubstitute)) :
 			KeysPressedThisTick.Find(Mapping.Key);
 		
+		// Record this mapping's TRUE (pre-synthesis) actuation state, before the same-tick pulse override
+		// below can overwrite RawKeyValue. Used to tell a genuine hold via another mapping on this action
+		// apart from a same-tick pulse on this one (see ActionsGenuinelyActuatedThisTick).
+		if (!RawKeyValue.IsZero())
+		{
+			ActionsGenuinelyActuatedThisTick.Add(Mapping.Action);
+		}
+
 		// For keys that were pressed and released within the same frame, set their RawValue so that
 		// InputTriggers are aware that they have been pressed
 		if(PressedThisTickValue && bKeyIsDown && KeyState->EventCounts[IE_Pressed].Num() && KeyState->EventCounts[IE_Released].Num() && RawKeyValue.IsZero())
 		{
 			RawKeyValue = *PressedThisTickValue;
+
+			// The synthesized "pressed" value above only shows the action-level trigger evaluation the
+			// press half of this tick's pulse; the real release that also happened this tick has no later
+			// tick to be observed in (no further key events will arrive to prompt re-evaluation). Flag the
+			// action so the post-tick pass can additionally evaluate its triggers against the true
+			// released value, letting release-edge triggers like Tap resolve within this same tick.
+			if (UE::Input::bFireFullTapEventsWithinSameTick)
+			{
+				ActionsWithSameTickPulseThisTick.Add(Mapping.Action);
+			}
 		}
 
 		// Perform update
-		ProcessActionMappingEvent(Mapping.Action, NonDilatedDeltaTime, bGamePaused, RawKeyValue, KeyEvent, Mapping.Modifiers, Mapping.Triggers, Mapping.bHasAlwaysTickTrigger);
+		ProcessActionMappingEvent(Mapping.Action, NonDilatedDeltaTime, bGamePaused, RawKeyValue, KeyEvent, Mapping.Modifiers, Mapping.Triggers, Mapping.bHasAlwaysTickTrigger, ResolvedKey, bKeyIsReleased);
 	}
 
 
 	// Strip stored injected input states that weren't re-injected this tick
 	for (auto It = LastInjectedActions.CreateIterator(); It; ++It)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_InjectedStrip);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(EnhPIS_InjectedStrip, UE::Input::bTraceDetailedEvaluation);
 		TObjectPtr<const UInputAction> InjectedAction = *It;
 
 		if (!InjectedAction)
@@ -902,7 +1776,7 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 	// Handle injected inputs, applying modifiers and triggers
 	for (TPair<TObjectPtr<const UInputAction>, FInjectedInputArray>& InjectedPair : InputsInjectedThisTick)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_Injected);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(EnhPIS_Injected, UE::Input::bTraceDetailedEvaluation);
 		TObjectPtr<const UInputAction> InjectedAction = InjectedPair.Key;
 		if (!InjectedAction)
 		{
@@ -926,17 +1800,25 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 	// Post tick action instance updates
 	for (TPair<TObjectPtr<const UInputAction>, FInputActionInstance>& ActionPair : ActionInstanceData)
 	{
-		TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_PostTick);
+		TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(EnhPIS_PostTick, UE::Input::bTraceDetailedEvaluation);
 
 		TObjectPtr<const UInputAction> Action = ActionPair.Key;
 		FInputActionInstance& ActionData = ActionPair.Value;
+		ActionData.EvaluationDeltaTime = NonDilatedDeltaTime;
 		ETriggerState TriggerState = ETriggerState::None;
+		bool bSameTickFullPulse = false;
+		const FActionProcessing Processing = (Action && HasActionProcessing()) ? GetActionProcessing(*Action) : FActionProcessing();
 
-		if (ActionsWithEventsThisTick.Contains(Action))
+		const bool bHadEvents = ActionsWithEventsThisTick.Contains(Action);
+		if (bHadEvents)
 		{
 			// Apply action modifiers
 			FInputActionValue RawValue = ActionData.Value; 
 			ActionData.Value = ApplyModifiers(ActionData.Modifiers, ActionData.Value, NonDilatedDeltaTime);
+			if (Processing.bValue)
+			{
+				ActionData.Value = FInputActionValue(ActionData.Value.GetValueType(), ProcessModifiedActionValue(*Action, ActionData.Value).Get<FVector>());
+			}
 
 			// Update what state to use for this data in the case of there being no triggers, otherwise we can get incorrect triggered
 			// states even if the modified value is Zero
@@ -949,7 +1831,25 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 			// Evaluate action triggers. We must always call EvaluateTriggers to update any internal state, even when paused.
 			TriggerState = ActionData.TriggerStateTracker.EvaluateTriggers(this, ActionData.Triggers, ActionData.Value, NonDilatedDeltaTime);
 			TriggerState = ActionData.TriggerStateTracker.GetMappingTriggerApplied() ? FMath::Min(TriggerState, PrevState) : TriggerState;
-			
+
+			// This action's key(s) were pressed AND released within this same tick. 
+			bSameTickFullPulse = UE::Input::bFireFullTapEventsWithinSameTick
+				&& ActionsWithSameTickPulseThisTick.Contains(Action)
+				&& !ActionsGenuinelyActuatedThisTick.Contains(Action);
+
+			if (bSameTickFullPulse)
+			{
+				FInputActionValue ReleasedValue = ApplyModifiers(ActionData.Modifiers, FInputActionValue(ActionData.Value.GetValueType(), FVector::ZeroVector), NonDilatedDeltaTime);
+				if (Processing.bValue)
+				{
+					ReleasedValue = FInputActionValue(ReleasedValue.GetValueType(), ProcessModifiedActionValue(*Action, ReleasedValue).Get<FVector>());
+				}
+				TriggerState = ActionData.TriggerStateTracker.EvaluateTriggers(this, ActionData.Triggers, ReleasedValue, NonDilatedDeltaTime);
+				// Deliberately leave ActionData.Value holding the pressed value: the Started and Triggered
+				// delegates fired for this pulse must still observe it (e.g. the sign of a mouse wheel notch).
+				// The synthesized Completed delegate is handed the released value by the dispatch loop instead.
+			}
+
 			// However, if the game is paused invalidate trigger unless the action allows it.
 			// TODO: Potential issues with e.g. hold event that's canceled due to pausing, but jumps straight back to its "triggered" state on unpause if the user continues to hold the key.
 			if (bGamePaused && !Action->bTriggerWhenPaused)
@@ -959,16 +1859,48 @@ void UEnhancedPlayerInput::PrepareInputDelegatesForEvaluation(const TArray<UInpu
 		}
 
 		// Use the new trigger state to determine a trigger event based on changes from the previous trigger state.
-		ActionData.TriggerEventInternal = GetTriggerStateChangeEvent(ActionData.LastTriggerState, TriggerState);
+		// bSameTickFullPulse was resolved above (false if this action never had events this tick, in which
+		// case ActionsWithSameTickPulseThisTick could not contain it either -- see the invariant noted there).
+		ActionData.TriggerEventInternal = GetTriggerStateChangeEvent(ActionData.LastTriggerState, TriggerState, bSameTickFullPulse);
 		ActionData.TriggerEvent = ConvertInternalTriggerEvent(ActionData.TriggerEventInternal);
-		ActionData.LastTriggerState = TriggerState;
+		// A same-tick full pulse resolves completely within this one tick (the key has already come back
+		// up), so leave the tracker at None rather than Triggered -- otherwise, with no further key event
+		// ever arriving to prompt re-evaluation, the next tick would default to None anyway and spuriously
+		// fire a second Completed for a hold that never happened.
+		ActionData.LastTriggerState = (ActionData.TriggerEventInternal == ETriggerEventInternal::StartedTriggeredAndCompleted) ? ETriggerState::None : TriggerState;
+		FElapsedTimeShadow* Shadow = Processing.bElapsedTime ? &ElapsedTimeShadows.FindOrAdd(FObjectKey(Action.Get())) : nullptr;
+		if (Shadow)
+		{
+			RestoreFromShadow(*Shadow, ActionData);
+		}
 		// Evaluate time per action after establishing the internal trigger state across all mappings
 		ActionData.ElapsedProcessedTime += TriggerState != ETriggerState::None ? NonDilatedDeltaTime : 0.f;
 		ActionData.ElapsedTriggeredTime += (ActionData.TriggerEvent == ETriggerEvent::Triggered) ? NonDilatedDeltaTime : 0.f;
-		// Track the time that this trigger was last used
-		if(TriggerState == ETriggerState::Triggered)
+		if (Shadow)
+		{
+			Shadow->UnprocessedElapsedProcessedTime = ActionData.ElapsedProcessedTime;
+			Shadow->UnprocessedElapsedTriggeredTime = ActionData.ElapsedTriggeredTime;
+			ActionData.ElapsedProcessedTime = ProcessActionElapsedTime(*Action, ActionData.ElapsedProcessedTime);
+			ActionData.ElapsedTriggeredTime = ProcessActionElapsedTime(*Action, ActionData.ElapsedTriggeredTime);
+			Shadow->ProcessedElapsedProcessedTime = ActionData.ElapsedProcessedTime;
+			Shadow->ProcessedElapsedTriggeredTime = ActionData.ElapsedTriggeredTime;
+		}
+		if (TriggerState == ETriggerState::Triggered)
 		{
 			ActionData.LastTriggeredWorldTime = CurrentTime;
+		}
+		else if (Action && (ActionData.TriggerEvent == ETriggerEvent::Completed || ActionData.TriggerEvent == ETriggerEvent::Canceled))
+		{
+			// The mapping that ended can already be at None, or have been unmapped entirely.
+			const FObjectKey ActionKey(Action.Get());
+			if (FActionInputSources* Previous = ActionInputSourcesLastTick.Find(ActionKey))
+			{
+				ActionInputSourcesThisTick.Add(ActionKey, MoveTemp(*Previous));
+			}
+		}
+		else if (bHadEvents && ActionData.TriggerEvent == ETriggerEvent::None)
+		{
+			ActionInputSourcesThisTick.Remove(FObjectKey(Action.Get()));
 		}
 	}
 }
@@ -978,8 +1910,10 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 	bool bBlocksInput = false;
 	const bool bCheckConsumedKeys = IEnhancedInputSubsystemInterface::TrackingKeysForAllActionMappings();
 
-	static TArray<FKey> KeysToConsume;
-	static TArray<FKey> KeysToConsumeBeforeLegacy;
+	// Per-thread: evaluation can run off the game thread (see FScopedAllowOffGameThreadInputEvaluation),
+	// concurrently with the game thread's own input processing. Same for the triggered-delegate scratch below.
+	static thread_local TArray<FKey> KeysToConsume;
+	static thread_local TArray<FKey> KeysToConsumeBeforeLegacy;
 
 #if DEV_ONLY_KEY_BINDINGS_AVAILABLE
 	// Cache modifier key states for debug key bindings
@@ -990,7 +1924,11 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 	if (UEnhancedInputComponent* const IC = Cast<UEnhancedInputComponent>(InputComponent))
 	{
 		// Trigger bound event delegates
-		static TArray<TUniquePtr<FEnhancedInputActionEventBinding>> TriggeredDelegates;
+		static thread_local TArray<TUniquePtr<FEnhancedInputActionEventBinding>> TriggeredDelegates;
+		// Completed delegates synthesized by a same-tick full pulse (see StartedTriggeredAndCompleted)
+		// must fire after Triggered. Use this array to ensure the order is correct and defer their execution until the end.
+		static thread_local TArray<TUniquePtr<FEnhancedInputActionEventBinding>> DeferredCompletedDelegates;
+		
 		const bool bShouldCheckForLegacyKeyConsumption = IC->ShouldCheckForLegacyKeyConsumption();
 		for (const TUniquePtr<FEnhancedInputActionEventBinding>& Binding : IC->GetActionEventBindings())
 		{
@@ -1046,15 +1984,25 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 				}
 
 				const ETriggerEvent BoundTriggerEvent = Binding->GetTriggerEvent();
+				const bool bIsSameTickFullPulse = ActionData->TriggerEventInternal == ETriggerEventInternal::StartedTriggeredAndCompleted;
 				// Raise appropriate delegate to report on event state
 				if (ActionData->TriggerEvent == BoundTriggerEvent ||
-					(BoundTriggerEvent == ETriggerEvent::Started && ActionData->TriggerEventInternal == ETriggerEventInternal::StartedAndTriggered))	// Triggering in a single tick should also fire the started event.
+					// Triggering in a single tick should also fire the started event...
+					(BoundTriggerEvent == ETriggerEvent::Started && (ActionData->TriggerEventInternal == ETriggerEventInternal::StartedAndTriggered || bIsSameTickFullPulse)) ||
+					// ...and if the key that drove it already released again this same tick, the completed event too.
+					(BoundTriggerEvent == ETriggerEvent::Completed && bIsSameTickFullPulse))
 				{
 					// Record intent to trigger started as well as triggered
 					// EmplaceAt 0 for the "Started" event it is always guaranteed to fire before Triggered
 					if (BoundTriggerEvent == ETriggerEvent::Started)
 					{
 						TriggeredDelegates.EmplaceAt(0, Binding->Clone());
+					}
+					// A synthesized Completed must fire after Triggered, whose natural match may still be
+					// pending later in this same pass (see DeferredCompletedDelegates above).
+					else if (BoundTriggerEvent == ETriggerEvent::Completed && bIsSameTickFullPulse)
+					{
+						DeferredCompletedDelegates.Emplace(Binding->Clone());
 					}
 					else
 					{
@@ -1086,6 +2034,14 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 			}
 		}
 
+		// Append any same-tick-pulse Completed delegates now that Triggered's natural match (if any) has
+		// already been queued above, guaranteeing Started, Triggered, Completed fire in that order.
+		for (TUniquePtr<FEnhancedInputActionEventBinding>& DeferredDelegate : DeferredCompletedDelegates)
+		{
+			TriggeredDelegates.Emplace(MoveTemp(DeferredDelegate));
+		}
+		DeferredCompletedDelegates.Reset();
+
 		// Action all delegates that triggered this tick, in the order in which they triggered.
 		for (TUniquePtr<FEnhancedInputActionEventBinding>& Delegate : TriggeredDelegates)
 		{
@@ -1105,6 +2061,15 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 				// then we only want to trigger it the referencing action is not triggered
 				for (const UEnhancedPlayerInput::FDependentChordTracker& DepAction : DependentChordActions)
 				{
+					// Blocker-synthesized dependencies are recorded only so FinalizeMappingOrder can place the
+					// blocked mapping after its chord action's mapping. Their {Source, Dependant} direction is
+					// inverted relative to authored chords, so feeding them into this suppression would
+					// spuriously cancel the chord action whenever the blocked action also triggered this tick.
+					if (DepAction.bIsFromChordBlocker)
+					{
+						continue;
+					}
+
 					if (DepAction.DependantAction && DepAction.DependantAction == DelegateAction)
 					{
 						bCanTrigger &= !TriggeredActionsThisTick.Contains(DepAction.SourceAction);
@@ -1125,31 +2090,69 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 					// "Triggered", because that is the latest input state that has been evaluated. While this is the 
 					// correct state, it can be annoying to end users trying to bind the same function to multiple
 					// events and then determine which state they are in, because it will skip the "Started" flag.
-					// By "artificially" setting the trigger event on the action data here we will "force" the 
+					// By "artificially" setting the trigger event on the action data here we will "force" the
 					// event to match up to that of the delegate that we are firing.
-					if (ActionData->TriggerEventInternal == ETriggerEventInternal::StartedAndTriggered)
+					FInputActionValue ExecutedValue = ActionData->GetValue();
+					if (ActionData->TriggerEventInternal == ETriggerEventInternal::StartedAndTriggered ||
+						ActionData->TriggerEventInternal == ETriggerEventInternal::StartedTriggeredAndCompleted)
 					{
 						const ETriggerEvent OriginalEvent = ActionData->TriggerEvent;
+						const FInputActionValue OriginalValue = ActionData->Value;
 						ActionData->TriggerEvent = Delegate->GetTriggerEvent();
+
+						// The Completed synthesized for a same-tick full pulse describes the key having come back
+						// up, so it reports the released value. The pressed value is kept on the instance for the
+						// Started and Triggered delegates of the same pulse, which fire before this one.
+						const bool bOverrideValue = ActionData->TriggerEventInternal == ETriggerEventInternal::StartedTriggeredAndCompleted && ActionData->TriggerEvent == ETriggerEvent::Completed;
+						if (bOverrideValue)
+						{
+							ActionData->Value = FInputActionValue(OriginalValue.GetValueType(), FVector::ZeroVector);
+						}
+						ExecutedValue = ActionData->GetValue();
 
 						Delegate->Execute(*ActionData);
 
-						ActionData->TriggerEvent = OriginalEvent;
+						// The listener and the hook can rebuild control mappings immediately, which moves, resets or
+						// destroys the instance. Look it up again after each of them.
+						if (const FInputActionInstance* ExecutedData = FindActionInstanceData(DelegateAction))
+						{
+							OnActionEventDelegateExecuted(InputComponent, *Delegate, *ExecutedData);
+						}
+
+						// Undo the override only on an instance that still has it. A recreated instance does not.
+						ActionData = const_cast<FInputActionInstance*>(FindActionInstanceData(DelegateAction));
+						if (ActionData && ActionData->TriggerEvent == Delegate->GetTriggerEvent())
+						{
+							ActionData->TriggerEvent = OriginalEvent;
+							// A rebuild that unmapped the action has reset its value. Keep that reset.
+							if (bOverrideValue && !ActionsThatHaveBeenRemovedFromMappings.Contains(DelegateAction))
+							{
+								ActionData->Value = OriginalValue;
+							}
+						}
 					}
 					else
 					{
 						Delegate->Execute(*ActionData);
+
+						if (const FInputActionInstance* ExecutedData = FindActionInstanceData(DelegateAction))
+						{
+							OnActionEventDelegateExecuted(InputComponent, *Delegate, *ExecutedData);
+						}
 					}
 
 #if UE_PLAYER_INPUT_INCLUDE_DEBUG
-					UE::Input::FPlayerInputDebugging::BroadcastPlayerInputDelegateExecuted(
-						this,
-						{
-							.InputComponent = InputComponent,
-							.ListeningObject = Delegate->GetUObject(),
-							.ActionName = GetPathNameSafe(ActionData->GetSourceAction()),
-							.InputValue = ActionData->GetValue().Get<FVector>(),
-						});
+					if (IsInGameThread() && !UE::Input::IsOffGameThreadInputEvaluationAllowed())
+					{
+						UE::Input::FPlayerInputDebugging::BroadcastPlayerInputDelegateExecuted(
+							this,
+							{
+								.InputComponent = InputComponent,
+								.ListeningObject = Delegate->GetUObject(),
+								.ActionName = GetPathNameSafe(DelegateAction),
+								.InputValue = ExecutedValue.Get<FVector>(),
+							});
+					}
 #endif
 				}
 
@@ -1165,7 +2168,7 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 		TriggeredActionsThisTick.Reset();
 
 		// Update action value bindings
-		for (const FEnhancedInputActionValueBinding& Binding : IC->GetActionValueBindings())
+		for (const FEnhancedInputActionValueBinding& Binding : IC->GetAllActionValueBindings())
 		{
 			if (const UInputAction* Action = Binding.GetAction())
 			{
@@ -1189,7 +2192,7 @@ bool UEnhancedPlayerInput::EvaluateInputComponentDelegates(UInputComponent* cons
 		// No support for the 'Any Key' concept. Explicit key binds only.
 		// They will always fire, and cannot mask each other or action bindings (i.e. no bConsumeInput option)
 		// Chords are supported, but there is no chord masking protection. Exact chord combinations must be met. So a binding of Ctrl + A will not fire if Ctrl + Alt + A is pressed.
-		static TArray<TUniquePtr<FInputDebugKeyBinding>> TriggeredDebugDelegates;
+		static thread_local TArray<TUniquePtr<FInputDebugKeyBinding>> TriggeredDebugDelegates;
 		for (const TUniquePtr<FInputDebugKeyBinding>& KeyBinding : IC->GetDebugKeyBindings())
 		{
 			TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_DebugKeys);
@@ -1267,7 +2270,7 @@ void UEnhancedPlayerInput::EvaluateBlockedInputComponent(UInputComponent* InputC
 
 	if (UEnhancedInputComponent* IC = Cast<UEnhancedInputComponent>(InputComponent))
 	{
-		for (const FEnhancedInputActionValueBinding& Binding : IC->GetActionValueBindings())
+		for (const FEnhancedInputActionValueBinding& Binding : IC->GetAllActionValueBindings())
 		{
 			Binding.CurrentValue.Reset();
 		}
@@ -1311,12 +2314,51 @@ void UEnhancedPlayerInput::FlushPressedKeys()
 
 					AddIgnoredKey(Mapping.Key, Mapping.Action);
 					UE_LOGF(LogEnhancedInput, Verbose, "Key %ls mapped to Input Action %ls will be ignored until released", *Mapping.Key.ToString(), *GetNameSafe(Mapping.Action));
+
+					// Reset the action instance value back to zero when the key is flushed. 
+					// Without this, the "Completed" events will fire, but the value wouldn't be
+					// zero'd out. Code which binds to multiple events (commonly for analog sticks) 
+					// like started, triggered, and then completed would not really be able to 
+					// know that the value should be reset just by the value, which is desirable.
+					if (UE::Input::bResetActionValuesForIgnoredKeysOnFlush)
+					{
+						if (FInputActionInstance* ActionData = ActionInstanceData.Find(Mapping.Action))
+						{
+							ActionData->Value.Reset();
+						}
+					}
 				}
 			}
 		}
 	}
 
-	Super::FlushPressedKeys();
+#if ALLOW_CONSOLE
+	// The events taken in since the last evaluation are still waiting to be applied when the flush runs. While
+	// gameplay input is blocked (the developer console is open), no later event replaces them, and an analog
+	// value or a press applied after the flush would stay active until the block ends. Drop them.
+	// Before the base flush, so the releases it synthesizes for held keys are kept.
+	if (FGenericPlatformInputPump::Get().IsGameplayInputBlocked())
+	{
+		for (TPair<FKey, FKeyState>& KeyStatePair : GetKeyStateMap())
+		{
+			FKeyState& KeyState = KeyStatePair.Value;
+			KeyState.RawValueAccumulator = FVector::ZeroVector;
+			KeyState.ResetSampleCount();
+			for (TArray<uint32>& Events : KeyState.EventAccumulator)
+			{
+				Events.Reset();
+			}
+		}
+
+		// A dropped release would otherwise leave the AnyKey mapping tied to a key that is no longer down.
+		CurrentlyInUseAnyKeySubstitute = NAME_None;
+	}
+#endif // ALLOW_CONSOLE
+
+	{
+		TGuardValue<bool> FlushGuard(bInFlushPressedKeys, true);
+		Super::FlushPressedKeys();
+	}
 
 	bIsFlushingInputThisFrame = true;
 }
@@ -1331,6 +2373,87 @@ FInputActionValue UEnhancedPlayerInput::GetActionValue(TObjectPtr<const UInputAc
 
 	const FInputActionInstance* ActionData = FindActionInstanceData(ForAction);
 	return ActionData ? ActionData->GetValue() : FInputActionValue(ForAction->ValueType, FInputActionValue::Axis3D::ZeroVector);
+}
+
+void UEnhancedPlayerInput::FActionInputSources::Add(FInputActionSource Source, uint64 EventOrder)
+{
+	if (!Source.DeviceId.IsValid() && Source.PointerType == EInputActionPointerType::None)
+	{
+		return;
+	}
+
+	const int32 Index = Entries.AddUnique(Source);
+	if (Source.DeviceId.IsValid() && EventOrder > LastEventOrder)
+	{
+		LastEventOrder = EventOrder;
+		Entries.Swap(0, Index);
+	}
+}
+
+void UEnhancedPlayerInput::GatherMappingSources(const FKey& Key, FActionInputSources& Sources) const
+{
+	EInputActionPointerType PointerType = EInputActionPointerType::None;
+	if (Key.IsTouch())
+	{
+		PointerType = EInputActionPointerType::Touch;
+	}
+	else if (Key.IsMouseButton())
+	{
+		PointerType = EInputActionPointerType::Mouse;
+	}
+
+	auto GatherKey = [this, &Sources, PointerType](const FKey& SourceKey)
+	{
+		if (const FKeyInputSources* KeySources = InputSourcesByKey.Find(SourceKey))
+		{
+			const TConstArrayView<FKeyInputSource> Devices = KeySources->Devices;
+			for (const FKeyInputSource& Source : KeySources->bLastSourceReleased ? Devices.Right(1) : Devices)
+			{
+				Sources.Add({ Source.DeviceId, Source.bIsTouchEvent ? EInputActionPointerType::Touch : PointerType }, Source.EventOrder);
+			}
+		}
+		else
+		{
+			Sources.Add({ INPUTDEVICEID_NONE, PointerType }, 0);
+		}
+	};
+
+	// PlayerInput synthesizes paired axes from their components. An unchanged
+	// component can still contribute when only the other axis was sampled.
+	const EKeys::FPairedKeyDetails* Pair = Key.IsAxis2D() ? EKeys::GetPairedKeyDetails(Key) : nullptr;
+	if (Pair)
+	{
+		const FKeyState* State = GetKeyState(Key);
+		if (State)
+		{
+			const bool bReleased = State->RawValue.IsZero();
+			auto GatherAxis = [this, &GatherKey, bReleased](const FKey& Axis, double Value)
+			{
+				// On return to center, an explicit Released trigger still needs its device.
+				const FKeyState* AxisState = bReleased ? GetKeyState(Axis) : nullptr;
+				if (Value != 0.0 || (AxisState && AxisState->bActuatedPrevious))
+				{
+					GatherKey(Axis);
+				}
+			};
+			GatherAxis(Pair->XKeyDetails->GetKey(), State->RawValue.X);
+			GatherAxis(Pair->YKeyDetails->GetKey(), State->RawValue.Y);
+			return;
+		}
+	}
+	GatherKey(Key);
+}
+
+TConstArrayView<FInputActionSource> UEnhancedPlayerInput::GetActiveInputSourcesForAction(const UInputAction* Action) const
+{
+	if (Action)
+	{
+		if (const FActionInputSources* Sources = ActionInputSourcesThisTick.Find(FObjectKey(Action)))
+		{
+			return Sources->Entries;
+		}
+	}
+	return {};
 }
 
 int32 UEnhancedPlayerInput::AddMapping(const FEnhancedActionKeyMapping& Mapping)
@@ -1408,7 +2531,7 @@ void UEnhancedPlayerInput::ConditionalBuildKeyMappings_Internal() const
 
 FInputActionValue UEnhancedPlayerInput::ApplyModifiers(const TArray<UInputModifier*>& Modifiers, FInputActionValue RawValue, float DeltaTime) const
 {
-	TRACE_CPUPROFILER_EVENT_SCOPE(EnhPIS_Modifiers);
+	TRACE_CPUPROFILER_EVENT_SCOPE_CONDITIONAL(EnhPIS_Modifiers, UE::Input::bTraceDetailedEvaluation);
 
 	FInputActionValue ModifiedValue = RawValue;
 	for (UInputModifier* Modifier : Modifiers)

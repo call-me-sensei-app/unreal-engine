@@ -927,5 +927,42 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			}
 			return builder;
 		}
+
+		/// <summary>
+		/// Append an #if line that is true when the define scope of at least one of the instances is active. Each instance's
+		/// whole scope is one term, so an instance under WITH_EDITOR and WITH_TESTS gives (WITH_EDITOR &amp;&amp; WITH_TESTS),
+		/// not either of them alone.
+		/// </summary>
+		/// <param name="builder">Destination builder</param>
+		/// <param name="instances">Defined scope instances, none of them without a scope</param>
+		/// <returns>Destination builder</returns>
+		public static StringBuilder AppendIfAnyScope<T>(this StringBuilder builder, UhtUsedDefineScopes<T> instances) where T : UhtType
+		{
+			return builder.AppendIfAnyTypeScope(instances.Instances);
+		}
+
+		/// <summary>
+		/// Append an #if line that is true when the define scope of at least one of the types is active. Each type's
+		/// whole scope is one term, so a type under WITH_EDITOR and WITH_TESTS gives (WITH_EDITOR &amp;&amp; WITH_TESTS),
+		/// not either of them alone.
+		/// </summary>
+		/// <param name="builder">Destination builder</param>
+		/// <param name="types">Defined scope types, none of them without a scope</param>
+		/// <returns>Destination builder</returns>
+		public static StringBuilder AppendIfAnyTypeScope(this StringBuilder builder, IEnumerable<UhtType> types)
+		{
+			builder.Append("#if ");
+			bool isFirst = true;
+			foreach (UhtDefineScope defineScope in types.Select(x => x.DefineScope).Distinct())
+			{
+				if (!isFirst)
+				{
+					builder.Append(" || ");
+				}
+				isFirst = false;
+				builder.Append('(').AppendScopeExpression(defineScope).Append(')');
+			}
+			return builder.Append("\r\n");
+		}
 	}
 }

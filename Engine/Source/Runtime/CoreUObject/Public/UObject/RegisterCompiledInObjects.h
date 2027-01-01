@@ -36,6 +36,14 @@ struct FCompiledInObjects
 	// Packages that are part of this module - usually 1 for UObject modules or 2 for modules with Verse
 	TConstArrayView<UPackage*> Packages;
 
+	// Packages of this module named after another module's package, for the types this module adds to that package
+	// (the UHT ScriptPackage specifier). Registration keeps one package per name: the types in one that registers
+	// after a package of the same name move into that package, and it is never added to the object hash.
+	TConstArrayView<UPackage*> SharedPackages;
+
+	// The name of this module, set when it has SharedPackages: the types in them are compiled into this module
+	const TCHAR* SharingModuleName = nullptr;
+
 	// Arrays of top level objects to initialize segmented by type to avoid casting.
 	// Typed as UObject* because they are slices of a single array
 	TConstArrayView<UObject*> Classes;

@@ -10,6 +10,7 @@
 #include "SceneProxies/SkyLightSceneProxy.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "LumenSceneData.h"
+#include "LumenScreenProbeGather.h"
 #include "RayTracedTranslucency.h"
 #include "RenderUtils.h"
 #include "Substrate/Substrate.h"
@@ -64,7 +65,8 @@ static TAutoConsoleVariable<int32> CVarLumenFinalGatherMethod(
 
 bool DoesRuntimePlatformSupportLumen()
 {
-	return UE::PixelFormat::HasCapabilities(PF_R16_UINT, EPixelFormatCapabilities::TypedUAVLoad);
+	return UE::PixelFormat::HasCapabilities(PF_R16_UINT, EPixelFormatCapabilities::TypedUAVLoad)
+		&& (!IsMobilePlatform(GMaxRHIShaderPlatform) || UE::PixelFormat::HasCapabilities(PF_FloatRGB, EPixelFormatCapabilities::TypedUAVStore));
 }
 
 Lumen::FSurfaceCacheKeptWorkScope::FSurfaceCacheKeptWorkScope(FRDGBuilder& InGraphBuilder)
@@ -202,7 +204,7 @@ namespace Lumen
 		{
 			return ELumenFinalGatherMethod::ScreenProbeGather;
 		}
-		if (UseIrradianceFieldGather(ShaderPlatform))
+		if (UseIrradianceFieldGather(ShaderPlatform) || !LumenScreenProbeGather::ShouldCompileShaders(ShaderPlatform))
 		{
 			return ELumenFinalGatherMethod::IrradianceFieldGather;
 		}
@@ -268,6 +270,7 @@ bool Lumen::IsLumenFeatureAllowedForView(const FScene* Scene, const FSceneView& 
 		// Don't update scene lighting for secondary views
 		&& !View.bIsPlanarReflection
 		&& !View.bIsReflectionCapture
+		&& !View.bIsMobileMultiViewEnabled
 		&& View.State
 		&& (bSkipTracingDataCheck || Lumen::UseHardwareRayTracing(*View.Family) || IsSoftwareRayTracingSupported(View.GetShaderPlatform()));
 }

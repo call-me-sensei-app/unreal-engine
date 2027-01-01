@@ -17,12 +17,16 @@ public class OpenGLDrv : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[] {
 			"CoreUObject",
 			"ApplicationCore",
-			"Engine",
 			"RHICore",
 			"RenderCore",
 			"PreLoadScreen",
 			"TraceLog",
 		});
+
+		if (Target.bCompileAgainstEngine)
+		{
+			PrivateDependencyModuleNames.Add("Engine");
+		}
 
 		PrivateIncludePathModuleNames.Add("ImageWrapper");
 		DynamicallyLoadedModuleNames.Add("ImageWrapper");

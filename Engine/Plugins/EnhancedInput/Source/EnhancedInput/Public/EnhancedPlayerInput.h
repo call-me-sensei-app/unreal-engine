@@ -6,8 +6,13 @@
 #include "GameFramework/PlayerInput.h"
 #include "InputAction.h"
 #include "UObject/ObjectKey.h"
+#include "UObject/ScriptInterface.h"
+#include "UObject/WeakInterfacePtr.h"
 #include "GameplayTagContainer.h"
+#include "Misc/Optional.h"
 #include "NativeGameplayTags.h"
+
+#include <atomic>
 
 #include "EnhancedPlayerInput.generated.h"
 
@@ -18,7 +23,27 @@ class UInputTrigger;
 enum class ETriggerEvent : uint8;
 enum class ETriggerState : uint8;
 struct FEnhancedActionKeyMapping;
+struct FEnhancedInputActionEventBinding;
 class UEnhancedInputUserSettings;
+class IEnhancedInputSubsystemInterface;
+class IEnhancedPlayerInputAsyncMirror;
+
+/** Pointer type for routing an action event, independent of the physical device ID. */
+enum class EInputActionPointerType : uint8
+{
+	None,  // Non-pointer input, such as keyboard or gamepad
+	Mouse,
+	Touch,
+};
+
+/** A device and pointer type contributing to an action event. */
+struct FInputActionSource
+{
+	FInputDeviceId DeviceId = INPUTDEVICEID_NONE;
+	EInputActionPointerType PointerType = EInputActionPointerType::None;
+
+	bool operator==(const FInputActionSource&) const = default;
+};
 
 // Internal representation containing event variants
 enum class ETriggerEventInternal : uint8;
@@ -32,6 +57,17 @@ namespace UE::EnhancedInput
 	 * check for this exact tag. 
 	 */
 	ENHANCEDINPUT_API UE_DECLARE_GAMEPLAY_TAG_EXTERN(InputMode_Default);
+};
+
+UENUM()
+enum class EInputMappingRebuildType : uint8
+{
+	// No rebuild required.
+	None,
+	// Standard mapping rebuild. Retains existing triggers and modifiers for actions that were previously mapped.
+	Rebuild,
+	// If you have made changes to the triggers/modifiers associated with a UInputAction that was previously mapped a flush is required to reset the tracked data for that action.
+	RebuildWithFlush,
 };
 
 // ContinuouslyInjectedInputs Map is not managed.
@@ -98,6 +134,7 @@ class UEnhancedPlayerInput : public UPlayerInput
 	friend class IEnhancedInputSubsystemInterface;
 	friend class UEnhancedInputLibrary;
 	friend struct FInputTestHelper;
+	friend class IEnhancedPlayerInputAsyncMirror;
 
 	GENERATED_BODY()
 
@@ -111,12 +148,24 @@ public:
 
 		/** The action that is referenced by the SourceAction's Chord trigger (the chording action). */
 		TObjectPtr<const UInputAction> DependantAction;
+
+		/**
+		 * True when this dependency was synthesized from an injected UInputTriggerChordBlocker rather than
+		 * an authored chord trigger. Blocker dependencies exist so FinalizeMappingOrder's topological sort
+		 * evaluates the chord action's mapping before the blocked mapping (the blocker reads the chord
+		 * action's up-to-date TriggerStateTracker). Their {Source, Dependant} direction is inverted relative
+		 * to authored chords, so they must be excluded from the post-tick "only trigger last action in chord"
+		 * delegate suppression -- otherwise the chord action's delegate would be cancelled whenever the
+		 * blocked action also triggered this tick.
+		 */
+		bool bIsFromChordBlocker = false;
 	};
 
 	UE_API UEnhancedPlayerInput();
 
 	//~ Begin UPlayerInput interface
 	UE_API virtual void FlushPressedKeys() override;
+	UE_API virtual void ProcessInputStack(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused) override;
 	//~ End UPlayerInput interface
 
 	/**
@@ -159,10 +208,30 @@ public:
 	// Input simulation via injection. Runs modifiers and triggers delegates as if the input had come through the underlying input system as FKeys. Applies action modifiers and triggers on top.
 	UE_API void InjectInputForAction(TObjectPtr<const UInputAction> Action, FInputActionValue RawValue, const TArray<UInputModifier*>& Modifiers = {}, const TArray<UInputTrigger*>& Triggers = {});
 
+	/**
+	 * Records the subsystem that owns this player input as a stable subobject (world / editor / test
+	 * subsystems), so ProcessInputStack can re-assert that subsystem's continuous/forced input at consume
+	 * time. The player-controller-owned player input resolves its local player subsystem directly instead,
+	 * so callers there do not need to register — see GetOwningInputSubsystem.
+	 */
+	UE_API void SetOwningInputSubsystem(TScriptInterface<IEnhancedInputSubsystemInterface> InOwningInputSubsystem);
+
 	UE_API virtual bool InputKey(const FInputKeyEventArgs& Params) override;
 
 	/** Returns the Time Dilation value that is currently effecting this input. */
 	UE_API float GetEffectiveTimeDilation() const;
+
+	/**
+	 * Snapshots the effective time dilation from the game thread for off-game-thread async mirror evaluation.
+	 * Safe to call from the game thread while an async lane evaluates this mirror on another thread.
+	 */
+	UE_API void SetCachedAsyncTimeDilation(float InTimeDilation);
+
+	/**
+	 * Snapshots the world real-time clock from the game thread for off-game-thread async mirror evaluation.
+	 * Safe to call from the game thread while an async lane evaluates this mirror on another thread.
+	 */
+	UE_API void SetCachedAsyncRealTimeSeconds(float InRealTimeSeconds);
 
 	/**
 	 * Returns a const ref to the current input mode. 
@@ -220,7 +289,29 @@ public:
 	 * @return true if the key was in the ignored set and was removed; false if it was not present.
 	 */
 	UE_API bool RemoveIgnoredKey(const FKey& Key);
-	
+
+	/**
+	 * Returns true if the given key is currently held, or was pressed earlier in the current frame
+	 * with no matching release yet.
+	 *
+	 * Unlike a raw FKeyState::bDown check, this also accounts for IE_Pressed events that are still
+	 * queued in the key state's event accumulator and have not yet been swapped into bDown by the next
+	 * input-processing tick. The mapping rebuild path uses this so that a key pressed in the same frame
+	 * a mapping context is added is correctly recognized as "pressed" for
+	 * FModifyContextOptions::bIgnoreAllPressedKeysUntilRelease.
+	 */
+	UE_API bool IsKeyDownOrPendingPress(const FKey& Key) const;
+
+	/**
+	 * Unique (device ID, pointer type) pairs for the most recent action event, or empty on idle ticks.
+	 * Only mappings with the strongest trigger state contribute. Different pointer types
+	 * can share a device ID. The most recent source with a valid device ID comes first,
+	 * if available. Remaining entries are unordered. A pointer may have an unknown device ID.
+	 * Completed and Canceled retain the previous active sources.
+	 * Views are valid only until the next ProcessInputStack.
+	 */
+	UE_API TConstArrayView<FInputActionSource> GetActiveInputSourcesForAction(const UInputAction* Action) const;
+
 protected:
 
 	/**
@@ -237,12 +328,89 @@ protected:
 	 */
 	UE_API FGameplayTagContainer& GetCurrentInputMode();
 
+	/**
+	 * Rebuilds this player input's resolved action mappings from its applied mapping contexts:
+	 * platform mapping-context redirects, input-mode filtering, the player's mapped keys from the
+	 * given user settings, chord blockers, axis-property modifiers, and trigger/modifier state
+	 * transfer from the previous build.
+	 *
+	 * Subsystems reach this through IEnhancedInputSubsystemInterface::RebuildControlMappings,
+	 * which owns rebuild scheduling (the pending-rebuild flags and the rebuilt-this-frame
+	 * notification). A standalone player input with no owning subsystem - e.g. one mirroring
+	 * another player's mappings for evaluation on a different thread - calls this directly after
+	 * changing its applied contexts.
+	 *
+	 * Game thread only, in all cases: rebuilding constructs objects (DuplicateObject) and mutates
+	 * reflected containers. A player input EVALUATED on another thread must still rebuild on the
+	 * game thread, synchronized against its own evaluation (see the experimental PhysicsAsyncInput
+	 * listener for the reference pattern).
+	 *
+	 * @param UserSettings						Provides the active mappable-key profile; null applies default mappings.
+	 * @param RebuildType						RebuildWithFlush resets all tracked action instance data.
+	 * @param bIgnoreAllPressedKeysUntilRelease	Newly-mapped boolean actions whose key is already down don't trigger until released.
+	 * @param OutAppliedContextRedirects		When set, receives the platform context redirects applied by this rebuild.
+	 */
+	UE_API void RebuildControlMappings(
+		UEnhancedInputUserSettings* UserSettings,
+		EInputMappingRebuildType RebuildType,
+		bool bIgnoreAllPressedKeysUntilRelease,
+		TMap<TObjectPtr<const UInputMappingContext>, TObjectPtr<const UInputMappingContext>>* OutAppliedContextRedirects = nullptr);
+
+	/**
+	 * Replaces the set of applied mapping contexts and their priorities. Assignment only - call
+	 * RebuildControlMappings afterwards to resolve the new set into action mappings.
+	 */
+	UE_API void SetAppliedInputContextData(const TMap<TObjectPtr<const UInputMappingContext>, FAppliedInputContextData>& NewContextData);
+
+	/**
+	 * Returns the Enhanced Input subsystem whose continuous/forced input should be re-asserted before this
+	 * player input is consumed, or nullptr if there is none.
+	 *
+	 * When a player controller owns this player input, the local player subsystem is resolved fresh each
+	 * call rather than cached: the controller (not the subsystem) owns the player input and can recreate
+	 * it, so a stored back-reference could dangle. Subsystems that own the player input directly as a
+	 * stable subobject register themselves via SetOwningInputSubsystem instead.
+	 */
+	UE_API IEnhancedInputSubsystemInterface* GetOwningInputSubsystem() const;
+
 	UE_API virtual void EvaluateKeyMapState(const float DeltaTime, const bool bGamePaused, OUT TArray<TPair<FKey, FKeyState*>>& KeysWithEvents) override;
 	UE_API virtual void EvaluateInputDelegates(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused, const TArray<TPair<FKey, FKeyState*>>& KeysWithEvents) override;
 	UE_API virtual void PrepareInputDelegatesForEvaluation(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused, const TArray<TPair<FKey, FKeyState*>>& KeysWithEvents) override;
 	UE_API virtual bool EvaluateInputComponentDelegates(UInputComponent* const IC, const TArray<TPair<FKey, FKeyState*>>& KeysWithEvents, const float DeltaTime, const bool bGamePaused) override;
 	UE_API virtual void EvaluateBlockedInputComponent(UInputComponent* InputComponent) override;
-	
+
+	/**
+	 * EvaluateInputComponentDelegates calls this immediately after each action event delegate
+	 * executes. ActionData is the instance state that the listener observed. 
+	 *
+	 * Override this when a system must record what the firing pass dispatched.
+	 */
+	virtual void OnActionEventDelegateExecuted(UInputComponent* InputComponent, const FEnhancedInputActionEventBinding& Binding, const FInputActionInstance& ActionData) {}
+
+	/** Which results of one action this player input shapes after the action's modifiers: its value (ProcessModifiedActionValue) and its hold times (ProcessActionElapsedTime). */
+	struct FActionProcessing
+	{
+		bool bValue = false;
+		bool bElapsedTime = false;
+	};
+
+	/**
+	 * Override to shape what an action's triggers and listeners read on this player input alone, with no change to the action's asset.
+	 * Like an action modifier, the processing runs after the mapping-level triggers, which see the mapping's value. The evaluation reads
+	 * no action's processing while this returns false. The processing calls must not change which actions are processed.
+	 */
+	virtual bool HasActionProcessing() const { return false; }
+	virtual FActionProcessing GetActionProcessing(const UInputAction& Action) const { return FActionProcessing(); }
+
+	/** The action's value after its modifiers, before its action-level triggers evaluate it; the result keeps the action's value type. */
+	virtual FInputActionValue ProcessModifiedActionValue(const UInputAction& Action, const FInputActionValue& Value) const { return Value; }
+
+	/** A hold time listeners read (the elapsed processed or triggered time); the player input keeps accumulating the unprocessed time. Must not map a positive time to 0, which reads as Enhanced Input's own reset. */
+	virtual float ProcessActionElapsedTime(const UInputAction& Action, float ElapsedTime) const { return ElapsedTime; }
+
+	/** Call before an action's hold-time processing stops or changes, so its hold times continue from the unprocessed time. */
+	UE_API void RestoreUnprocessedElapsedTimes(const UInputAction* Action);
+
 	// Causes key to be consumed if it is affecting an action.
 	UE_API virtual bool IsKeyHandledByAction(FKey Key) const override;
 	
@@ -281,6 +449,22 @@ protected:
 	
 private:
 
+	/** An action's hold times before ProcessActionElapsedTime, while it is processed. */
+	struct FElapsedTimeShadow
+	{
+		float UnprocessedElapsedProcessedTime = 0.f;
+		float UnprocessedElapsedTriggeredTime = 0.f;
+		/** What the processor last wrote to the instance; a different value there means the player input reset the time since. */
+		float ProcessedElapsedProcessedTime = 0.f;
+		float ProcessedElapsedTriggeredTime = 0.f;
+	};
+
+	/** Puts the unprocessed hold times back on the instance before they accumulate, unless the player input reset them. */
+	static void RestoreFromShadow(const FElapsedTimeShadow& Shadow, FInputActionInstance& ActionData);
+
+	/** Keyed by action; FObjectKey keeps a destroyed action's entry inert until it is removed. */
+	TMap<FObjectKey, FElapsedTimeShadow> ElapsedTimeShadows;
+
 	/** Add a player specific action mapping.
 	* Returns index into EnhancedActionMappings array.
 	*/
@@ -292,8 +476,22 @@ private:
 	// Perform a first pass run of modifiers on an action instance
 	UE_API void InitializeMappingActionModifiers(const FEnhancedActionKeyMapping& Mapping);
 
+	/** Inserts chord blockers into lower-priority mappings sharing a key with the given chorded mappings (by index into EnhancedActionMappings). */
+	UE_API void InjectChordBlockers(const TArray<int32>& ChordedMappings);
+
+	/** Converts legacy input-settings axis config into modifiers prepended to the given mapping. */
+	UE_API void ApplyAxisPropertyModifiers(FEnhancedActionKeyMapping& Mapping);
+
+	static UE_API bool HasTriggerWith(TFunctionRef<bool(const UInputTrigger*)> TestFn, const TArray<UInputTrigger*>& Triggers);
+
 	UE_API FInputActionValue ApplyModifiers(const TArray<UInputModifier*>& Modifiers, FInputActionValue RawValue, float DeltaTime) const;						// Pre-modified (raw) value
-	UE_API ETriggerEventInternal GetTriggerStateChangeEvent(ETriggerState LastTriggerState, ETriggerState NewTriggerState) const;
+
+	/**
+	 * @param bSameTickFullPulse	True if the action's driving key(s) were actuated and released within this
+	 *								same tick (see ActionsWithSameTickPulseThisTick), so a None -> Triggered
+	 *								transition represents a complete impulse rather than an ongoing hold.
+	 */
+	UE_API ETriggerEventInternal GetTriggerStateChangeEvent(ETriggerState LastTriggerState, ETriggerState NewTriggerState, bool bSameTickFullPulse = false) const;
 	UE_API ETriggerEvent ConvertInternalTriggerEvent(ETriggerEventInternal Event) const;	// Collapse a detailed internal trigger event into a friendly representation
 
 	UE_API void ProcessActionMappingEvent(
@@ -304,9 +502,9 @@ private:
 		EKeyEvent KeyEvent,
 		const TArray<UInputModifier*>& Modifiers,
 		const TArray<UInputTrigger*>& Triggers,
-		const bool bHasAlwaysTickTrigger = false);
-
-	UE_API FInputActionInstance& FindOrAddActionEventData(TObjectPtr<const UInputAction> Action) const;
+		const bool bHasAlwaysTickTrigger = false,
+		const FKey& ResolvedKey = EKeys::Invalid,
+		const bool bKeyIsReleased = false);
 
 	template<typename T>
 	void GatherActionEventDataForActionMap(const T& ActionMap, TMap<TObjectPtr<const UInputAction>, FInputActionInstance>& FoundActionEventData) const;
@@ -329,6 +527,19 @@ private:
 	TArray<FEnhancedActionKeyMapping> EnhancedActionMappings;
 
 protected:
+
+	/**
+	 * Returns the action's evaluation instance, creating it on first touch. Creation duplicates the
+	 * action's default triggers/modifiers (UObject construction), so first-touch an action from the
+	 * game thread; subclasses evaluating off the game thread use this to pre-warm actions that have
+	 * no key mapping (mapped actions are created by RebuildControlMappings).
+	 *
+	 * Do NOT hold onto the returned reference: it points into ActionInstanceData, so a later call
+	 * that creates another instance can reallocate the map's storage, and a control-mapping rebuild
+	 * replaces the instances outright (same contract as GetEnhancedActionMappingsView). Use it
+	 * immediately and re-look-up when needed, e.g. via FindActionInstanceData.
+	 */
+	UE_API FInputActionInstance& FindOrAddActionEventData(TObjectPtr<const UInputAction> Action) const;
 
 	/**
 	 * Source of truth for mappings that should currently be ignored by Enhanced Input: keyed by FKey
@@ -359,6 +570,24 @@ private:
 	/** Actions which had actuated events at the last call to ProcessInputStack (held/pressed/released) */
 	TSet<TObjectPtr<const UInputAction>> ActionsWithEventsThisTick;
 
+	/**
+	 * Actions with at least one mapped key that was pressed AND released within a single tick.
+	 * These get a second, same-tick evaluation of their action-level triggers against the true released value,
+	 * so triggers that key off the release edge (Tap, Released) can resolve a full impulse
+	 * without needing a later tick that will never arrive to observe it.
+	 */
+	TSet<TObjectPtr<const UInputAction>> ActionsWithSameTickPulseThisTick;
+
+	/**
+	 * Actions with at least one mapped key whose TRUE (pre-pulse-synthesis) RawKeyValue was non-zero this
+	 * tick, i.e. a mapping that is genuinely actuated right now, independent of any other mapping's
+	 * same-tick pulse. An action can be a member of both this set and ActionsWithSameTickPulseThisTick
+	 * when it is bound to more than one key: if one key pulses (press+release within the tick) while
+	 * another key on the same action is held throughout, the action is a genuine hold, not a release --
+	 * the pulse-correction in PrepareInputDelegatesForEvaluation must not fabricate a release against it.
+	 */
+	TSet<TObjectPtr<const UInputAction>> ActionsGenuinelyActuatedThisTick;
+
 	/** Actions that have been triggered this tick and have a delegate that may be fired */
 	TSet<TObjectPtr<const UInputAction>> TriggeredActionsThisTick;
 
@@ -371,6 +600,39 @@ private:
 	 */
 	UPROPERTY(Transient)
 	TMap<FKey, FVector> KeysPressedThisTick;
+
+	struct FKeyInputSource
+	{
+		FInputDeviceId DeviceId;
+		bool bIsTouchEvent;
+		uint64 EventOrder;
+	};
+
+	struct FKeyInputSources
+	{
+		TArray<FKeyInputSource, TInlineAllocator<1>> Devices;
+		// A release is kept at the end for release triggers. Earlier digital sources are still held.
+		bool bLastSourceReleased = false;
+
+		void Record(FKeyInputSource Sample, uint64 BatchBase, bool bAnalog, bool bRelease);
+	};
+
+	struct FActionInputSources
+	{
+		TArray<FInputActionSource, TInlineAllocator<2>> Entries;
+		uint64 LastEventOrder = 0;
+
+		void Add(FInputActionSource Source, uint64 EventOrder);
+	};
+
+	UE_API virtual void OnDirectInputSample(const FKey& Key, FInputDeviceId DeviceId, bool bIsRelease, bool bAccumulate) override;
+	void GatherMappingSources(const FKey& Key, FActionInputSources& Sources) const;
+
+	/** EventCount restarts at each key evaluation. Keep held inputs comparable across evaluations. */
+	uint64 InputEventBase = 0;
+	TMap<FKey, FKeyInputSources> InputSourcesByKey;
+	TMap<FObjectKey, FActionInputSources> ActionInputSourcesThisTick;
+	TMap<FObjectKey, FActionInputSources> ActionInputSourcesLastTick;
 
 	/** Inputs injected since the last call to ProcessInputStack */
 	UPROPERTY(Transient)
@@ -386,10 +648,17 @@ private:
 	 */
 	TArray<FDependentChordTracker> DependentChordActions;
 
+	/** True only while the base flush is synthesizing releases, unlike bIsFlushingInputThisFrame. */
+	bool bInFlushPressedKeys = false;
+
 protected:
 
-	// We need to grab the down states of all keys before calling Super::ProcessInputStack as it will leave bDownPrevious in the same state as bDown (i.e. this frame, not last).
-	TMap<FKey, bool> KeyDownPrevious;
+	/**
+	 * Whether any non-analog key counted as actuated during the previous evaluation, for mappings to EKeys::AnyKey.
+	 * Per-key previous actuation lives in FKeyState::bActuatedPrevious; both are captured in EvaluateKeyMapState
+	 * before Super::ProcessInputStack leaves bDownPrevious equal to bDown (this update, not the last).
+	 */
+	bool bAnyKeyActuatedPrevious = false;
 	
 	/** 
 	* If true, then FlushPressedKeys has been called and the input key state map has been flushed.
@@ -412,6 +681,42 @@ private:
 
 	/** Delta seconds between frames calculated with UWorld::GetRealTimeSeconds */
 	float RealTimeDeltaSeconds = 0.0f;
+
+	/** Returns true when this player input should read game-thread-snapshotted world state instead of touching UWorld/AWorldSettings. */
+	bool ShouldUseAsyncCachedWorldState() const;
+
+	/** Time dilation snapshotted on the game thread for off-game-thread async mirror evaluation. */
+	std::atomic<float> CachedAsyncTimeDilation { 1.0f };
+
+	/** World real-time seconds snapshotted on the game thread for off-game-thread async mirror evaluation. */
+	std::atomic<float> CachedAsyncRealTimeSeconds { 0.0f };
+
+	/** True once this player input has been configured with cached async world state (e.g. an async mirror). */
+	std::atomic<bool> bUseCachedAsyncWorldState { false };
+
+	/** Time dilation latched once per ProcessInputStack call during async evaluation so triggers and delta normalization see a consistent value. */
+	TOptional<float> EvaluatedAsyncTimeDilation;
+
+	/** Current world real-time seconds latched once per ProcessInputStack call during async evaluation. */
+	TOptional<float> EvaluatedAsyncCurrentTime;
+
+	/** Real-time delta seconds latched once per ProcessInputStack call during async evaluation. */
+	TOptional<float> EvaluatedAsyncRealTimeDelta;
+
+	/**
+	 * The subsystem that owns this player input as a stable subobject (world / editor / test subsystems),
+	 * used by GetOwningInputSubsystem for the non-player-controller paths. Weak so it never keeps the
+	 * owning subsystem alive and reads back null if the subsystem is torn down. Unset for the player
+	 * controller path, which resolves its local player subsystem directly.
+	 */
+	TWeakObjectPtr<UObject> WeakOwningInputSubsystem;
+
+	/**
+	 * Async mirrors receiving this player input's simulated key events, which never pass through the
+	 * platform input pump. Managed by IEnhancedPlayerInputAsyncMirror::StartForwardingSimulatedKeys.
+	 * Game thread.
+	 */
+	TArray<TWeakInterfacePtr<IEnhancedPlayerInputAsyncMirror>> SimulatedKeyMirrors;
 };
 
 #undef UE_API

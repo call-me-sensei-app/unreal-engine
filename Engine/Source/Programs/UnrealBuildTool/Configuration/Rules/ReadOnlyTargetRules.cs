@@ -119,6 +119,10 @@ namespace UnrealBuildTool
 
 		public IReadOnlyDictionary<string, IEnumerable<string>> DisablePluginModules =>Inner.DisablePluginModules.ToDictionary(k => k.Key, v => v.Value.AsEnumerable(), StringComparer.OrdinalIgnoreCase);
 
+		public IReadOnlySet<string> DisallowedModules => Inner.DisallowedModules;
+
+		public IReadOnlySet<DirectoryReference> DisallowedModuleDirectories => Inner.DisallowedModuleDirectories;
+
 		public IReadOnlyList<string> OptionalPlugins => Inner.OptionalPlugins;
 
 		public bool bAllowEnginePluginsEnabledByDefault => Inner.bAllowEnginePluginsEnabledByDefault;

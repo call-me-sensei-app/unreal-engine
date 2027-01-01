@@ -781,6 +781,19 @@ namespace EpicGames.UHT.Utils
 		public UHTTargetSettings? TargetSettings => Manifest?.TargetSettings;
 
 		/// <summary>
+		/// Test if the target compiles what is declared in the given scope. Generated code is inside the preprocessor conditions of
+		/// its scope, so a property, function or partial in any other scope isn't part of the target: it isn't added to its outer,
+		/// and the types it uses may be in modules the target doesn't have.
+		/// </summary>
+		/// <param name="defineScope">Scope of the declaration</param>
+		/// <returns>False if the target compiles without the editor or the editor-only data the scope needs. True if the target settings are unknown.</returns>
+		public bool IsScopeCompiled(UhtDefineScope defineScope) =>
+			!defineScope.HasAnyFlags(UhtDefineScope.Editor | UhtDefineScope.EditorOnlyData) ||
+			TargetSettings is not UHTTargetSettings targetSettings ||
+			((targetSettings.WithEditor || !defineScope.HasAnyFlags(UhtDefineScope.Editor)) &&
+			(targetSettings.WithEditorOnlyData || !defineScope.HasAnyFlags(UhtDefineScope.EditorOnlyData)));
+
+		/// <summary>
 		/// What format of code to generate for compiled-in UObject instances such as UClass instances
 		/// </summary>
 		public UhtCompiledInObjectFormat CompiledInObjectFormat

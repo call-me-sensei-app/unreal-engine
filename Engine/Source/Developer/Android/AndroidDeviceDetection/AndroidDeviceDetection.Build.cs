@@ -46,11 +46,10 @@ public class AndroidDeviceDetection : ModuleRules
 			);
 		}
 
-		DynamicallyLoadedModuleNames.AddRange(
-            new string[]
-            {
-                "TcpMessaging"
-            }
-        );
+		// In editor builds TcpMessaging links settings pages that need Engine
+		if (Target.bCompileAgainstEngine || !Target.bBuildEditor)
+		{
+			DynamicallyLoadedModuleNames.Add("TcpMessaging");
+		}
     }
 }

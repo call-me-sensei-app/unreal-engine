@@ -7,7 +7,6 @@
 #include "LumenTracingUtils.h"
 
 class FSceneTextureParameters;
-class FScreenProbeParameters;
 
 namespace LumenRadianceCache
 {
@@ -61,8 +60,6 @@ namespace LumenRadianceCache
 		FRadianceCacheConfiguration Configuration;
 		const FViewInfo& View;
 		int32 ViewIndex;
-		const FScreenProbeParameters* ScreenProbeParameters;
-		FRDGBufferSRVRef BRDFProbabilityDensityFunctionSH;
 		FRDGTextureRef RadianceProbeIndirectionTexture;
 
 		FMarkUsedRadianceCacheProbes GraphicsMarkUsedRadianceCacheProbes;
@@ -73,8 +70,6 @@ namespace LumenRadianceCache
 			FRadianceCacheConfiguration InConfiguration,
 			const FViewInfo& InView,
 			int32 InViewIndex,
-			const FScreenProbeParameters* InScreenProbeParameters,
-			FRDGBufferSRVRef InBRDFProbabilityDensityFunctionSH,
 			FMarkUsedRadianceCacheProbes&& InGraphicsMarkUsedRadianceCacheProbes,
 			FMarkUsedRadianceCacheProbes&& InComputeMarkUsedRadianceCacheProbes,
 			FRDGTextureRef InRadianceProbeIndirectionTexture = nullptr) :
@@ -82,8 +77,6 @@ namespace LumenRadianceCache
 			Configuration(InConfiguration),
 			View(InView),
 			ViewIndex(InViewIndex),
-			ScreenProbeParameters(InScreenProbeParameters),
-			BRDFProbabilityDensityFunctionSH(InBRDFProbabilityDensityFunctionSH),
 			RadianceProbeIndirectionTexture(InRadianceProbeIndirectionTexture),
 			GraphicsMarkUsedRadianceCacheProbes(MoveTemp(InGraphicsMarkUsedRadianceCacheProbes)),
 			ComputeMarkUsedRadianceCacheProbes(MoveTemp(InComputeMarkUsedRadianceCacheProbes))
@@ -138,6 +131,8 @@ namespace LumenRadianceCache
 	FIntPoint GetProbeAtlasResolutionInProbes(uint32 RequestedResolution);
 
 	FRDGBufferSRVRef GetProbeValidSRV(FRDGBuilder& GraphBuilder, FRDGBufferRef InProbeValid);
+
+	bool ShouldPrintStats(const FViewInfo& View, const FRadianceCacheState& RadianceCacheState);
 }
 
 extern void MarkUsedProbesForVisualize(FRDGBuilder& GraphBuilder, const FViewInfo& View, const class LumenRadianceCache::FRadianceCacheMarkParameters& RadianceCacheMarkParameters, ERDGPassFlags ComputePassFlags = ERDGPassFlags::Compute);

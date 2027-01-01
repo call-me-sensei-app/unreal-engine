@@ -13,6 +13,7 @@ namespace UnrealBuildTool.Rules
 					"Core",
 					"CoreUObject",
 					"Engine",
+					"RenderAssets",
 					"InterchangeCore",
 					"InterchangeCommon",
 					"InterchangeEngine",

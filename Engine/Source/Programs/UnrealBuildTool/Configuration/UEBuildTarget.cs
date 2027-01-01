@@ -1750,6 +1750,11 @@ namespace UnrealBuildTool
 		public ReadOnlyTargetRules Rules;
 
 		/// <summary>
+		/// True if the target compiles with WITH_EDITOR=1
+		/// </summary>
+		private bool WithEditor => Rules.bCompileAgainstEditor && (Rules.Type == TargetType.Editor || Rules.Type == TargetType.Program);
+
+		/// <summary>
 		/// The rules assembly to use when searching for modules
 		/// </summary>
 		public RulesAssembly RulesAssembly;
@@ -3298,6 +3303,11 @@ namespace UnrealBuildTool
 				// Generate max name/value pairs for UENUMs in the compiled-in data
 				Makefile.UHTTargetSettings.GenerateEnumMaxValues = true;
 			}
+
+			Makefile.UHTTargetSettings.WithEditor = WithEditor;
+			// The configurations of a target share their generated code. Some programs without the engine only have editor-only data in some
+			// configurations, so the generated code of such programs always has it, inside #if WITH_EDITORONLY_DATA.
+			Makefile.UHTTargetSettings.WithEditorOnlyData = Rules.bBuildWithEditorOnlyData || (Rules.Type == TargetType.Program && !Rules.bCompileAgainstEngine);
 
 			bool bEnabledUHTInputCache = BuildConfiguration.bEnableUHTInputCache || Unreal.IsBuildMachine();
 			Makefile.UHTTargetSettings.EnableInputCacheRead = bEnabledUHTInputCache && !BuildConfiguration.bForceHeaderGeneration;
@@ -7273,7 +7283,7 @@ namespace UnrealBuildTool
 				GlobalCompileEnvironment.Definitions.Add("UE_ALLOW_EXEC_COMMANDS_IN_SHIPPING=0");
 			}
 
-			if ((Rules.bCompileAgainstEditor && (Rules.Type == TargetType.Editor || Rules.Type == TargetType.Program)))
+			if (WithEditor)
 			{
 				GlobalCompileEnvironment.Definitions.Add("WITH_EDITOR=1");
 				GlobalCompileEnvironment.Definitions.Add("WITH_IOSTORE_IN_EDITOR=1");
@@ -7644,6 +7654,20 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// Throws an exception if the target does not allow a module. Every kind of reference creates the module, so this finds modules that are
+		/// only used for their headers or loaded by name too.
+		/// </summary>
+		/// <param name="RulesObject">Rules of the module</param>
+		/// <param name="ReferenceChain">Chain of references causing this module to be instantiated, for display in the error message</param>
+		private void ThrowIfModuleIsDisallowed(ModuleRules RulesObject, ReferenceChain ReferenceChain)
+		{
+			if (Rules.DisallowedModules.Contains(RulesObject.Name) || Rules.DisallowedModuleDirectories.Any(Disallowed => RulesObject.GetAllModuleDirectories().Any(x => x.IsUnderDirectory(Disallowed))))
+			{
+				throw new BuildLogEventException("Target '{TargetName}' does not allow module '{ModuleName}' (referenced via {ReferenceChain}), not even for its headers or to load it by name. Remove \"{ModuleName}\" from the last .Build.cs file in that chain, or remove that module from the target. The .Target.cs file lists what is not allowed in DisallowedModules and DisallowedModuleDirectories.", TargetName, RulesObject.Name, ReferenceChain.Format(), RulesObject.Name);
+			}
+		}
+
+		/// <summary>
 		/// Finds a module given its name.  Throws an exception if the module couldn't be found.
 		/// </summary>
 		/// <param name="ModuleName">Name of the module</param>
@@ -7654,6 +7678,7 @@ namespace UnrealBuildTool
 			// @todo projectfiles: Cross-platform modules can appear here during project generation, but they may have already
 			//   been filtered out by the project generator.  This causes the projects to not be added to directories properly.
 			ModuleRules RulesObject = CreateModuleRulesAndSetDefaults(ModuleName, ReferenceChain, Logger);
+			ThrowIfModuleIsDisallowed(RulesObject, ReferenceChain);
 
 			// Clear the bUsePrecompiled flag if we're compiling a foreign plugin; since it's treated like an engine module, it will default to true in an installed build.
 			if (RulesObject.Plugin != null && RulesObject.Plugin.File == ForeignPlugin)

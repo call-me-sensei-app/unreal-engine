@@ -16,11 +16,15 @@
 #include "RHICommandList.h"
 #include "RHIStaticStates.h"
 #include "ShaderParameterUtils.h"
+#if WITH_ENGINE
 #include "SceneUtils.h"
+#endif // WITH_ENGINE
 #include "MetalProfiler.h"
 #include "MetalCommandBuffer.h"
 #include "StaticBoundShaderState.h"
+#if WITH_ENGINE
 #include "EngineGlobals.h"
+#endif // WITH_ENGINE
 #include "PipelineStateCache.h"
 #include "RHICoreShader.h"
 #include "RHIShaderParametersShared.h"

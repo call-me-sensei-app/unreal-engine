@@ -706,6 +706,18 @@ COREUOBJECT_API void RegisterCompiledInInfo(UPackage* (*InOuterRegister)(ETypeCo
  */
 COREUOBJECT_API void RegisterCompiledInInfo(const TCHAR *PackageName, const FClassRegisterCompiledInInfo *ClassInfo, size_t NumClassInfo, const FStructRegisterCompiledInInfo *StructInfo, size_t NumStructInfo, const FEnumRegisterCompiledInInfo *EnumInfo, size_t NumEnumInfo, const FPartialRegisterCompiledInInfo *PartialsInfo, size_t NumPartialsInfo);
 
+/**
+ * Adds a static registration of the /Script/ package of another module that InSharingModuleName adds types to. The
+ * InInfo parameter must be static.
+ */
+COREUOBJECT_API void RegisterCompiledInInfo(UPackage* (*InOuterRegister)(ETypeConstructPhase), const TCHAR* InPackageName, const TCHAR* InSharingModuleName, FPackageRegistrationInfo& InInfo, const FPackageReloadVersionInfo& InVersionInfo);
+
+/**
+ * Register compiled in information for classes, structures, and enumerations of InSharingModuleName that are in the
+ * /Script/ package of another module (the UHT ScriptPackage specifier). The info arrays must be static.
+ */
+COREUOBJECT_API void RegisterCompiledInInfo(const TCHAR *PackageName, const TCHAR* InSharingModuleName, const FClassRegisterCompiledInInfo *ClassInfo, size_t NumClassInfo, const FStructRegisterCompiledInInfo *StructInfo, size_t NumStructInfo, const FEnumRegisterCompiledInInfo *EnumInfo, size_t NumEnumInfo, const FPartialRegisterCompiledInInfo *PartialsInfo, size_t NumPartialsInfo);
+
 #endif // !UE_WITH_CONSTINIT_UOBJECT
 
 

@@ -7,6 +7,7 @@
 #include "LumenScreenProbeGather.h"
 #include "LumenTranslucencyVolumeLighting.h"
 #include "SceneViewState.h"
+#include "ShaderPrintParameters.h"
 
 static TAutoConsoleVariable<int32> CVarLumenRadianceCacheVisualize(
 	TEXT("r.Lumen.RadianceCache.Visualize"),
@@ -14,21 +15,64 @@ static TAutoConsoleVariable<int32> CVarLumenRadianceCacheVisualize(
 	TEXT("Whether to visualize radiance cache probes.\n")
 	TEXT("0 - Disabled\n")
 	TEXT("1 - Radiance\n")
-	TEXT("2 - Sky Visibility"),
+	TEXT("2 - Irradiance\n")
+	TEXT("3 - Sky Visibility\n")
+	TEXT("4 - Update Rate"),
 	ECVF_RenderThreadSafe
 );
 
-int32 GLumenVisualizeTranslucencyVolumeRadianceCache = 0;
-FAutoConsoleVariableRef CVarLumenRadianceCacheVisualizeTranslucencyVolume(
-	TEXT("r.Lumen.TranslucencyVolume.RadianceCache.Visualize"),
-	GLumenVisualizeTranslucencyVolumeRadianceCache,
-	TEXT(""),
+static TAutoConsoleVariable<int32> CVarLumenRadianceCacheDebugSource(
+	TEXT("r.Lumen.RadianceCache.Debug.Source"),
+	0,
+	TEXT("Which radiance cache r.Lumen.RadianceCache.Visualize and r.Lumen.RadianceCache.Stats show.\n")
+	TEXT("0 - Final Gather (Screen Probe Gather or Irradiance Field Gather)\n")
+	TEXT("1 - Translucency Volume"),
+	ECVF_RenderThreadSafe
+);
+
+static TAutoConsoleVariable<bool> CVarLumenRadianceCacheStats(
+	TEXT("r.Lumen.RadianceCache.Stats"),
+	false,
+	TEXT("GPU print out update stats and the priority histogram of the radiance cache selected by r.Lumen.RadianceCache.Debug.Source."),
+	ECVF_RenderThreadSafe
+);
+
+namespace LumenRadianceCache
+{
+	enum class EDebugSource : uint8
+	{
+		FinalGather,
+		TranslucencyVolume
+	};
+
+	static EDebugSource GetDebugSource()
+	{
+		return CVarLumenRadianceCacheDebugSource.GetValueOnRenderThread() == 1 ? EDebugSource::TranslucencyVolume : EDebugSource::FinalGather;
+	}
+
+	static const FRadianceCacheState& GetDebugRadianceCacheState(const FSceneViewState& ViewState)
+	{
+		return GetDebugSource() == EDebugSource::TranslucencyVolume ? ViewState.Lumen.TranslucencyVolumeRadianceCacheState : ViewState.Lumen.RadianceCacheState;
+	}
+}
+
+bool LumenRadianceCache::ShouldPrintStats(const FViewInfo& View, const FRadianceCacheState& RadianceCacheState)
+{
+	return CVarLumenRadianceCacheStats.GetValueOnRenderThread()
+		&& View.ViewState
+		&& &RadianceCacheState == &GetDebugRadianceCacheState(*View.ViewState);
+}
+
+static TAutoConsoleVariable<int32> CVarLumenRadianceCacheVisualizeUpdateRateMaxFrames(
+	TEXT("r.Lumen.RadianceCache.Visualize.UpdateRateMaxFrames"),
+	64,
+	TEXT("Number of frames since the last probe update which maps to the end of the color gradient in r.Lumen.RadianceCache.Visualize 4."),
 	ECVF_RenderThreadSafe
 );
 
 float GLumenRadianceCacheVisualizeRadiusScale = 1.0f;
 FAutoConsoleVariableRef CVarLumenRadianceCacheVisualizeRadiusScale(
-	TEXT("r.Lumen.RadianceCache.VisualizeRadiusScale"),
+	TEXT("r.Lumen.RadianceCache.Visualize.RadiusScale"),
 	GLumenRadianceCacheVisualizeRadiusScale,
 	TEXT("Scales the size of the spheres used to visualize radiance cache samples."),
 	ECVF_RenderThreadSafe
@@ -36,7 +80,7 @@ FAutoConsoleVariableRef CVarLumenRadianceCacheVisualizeRadiusScale(
 
 int32 GLumenRadianceCacheVisualizeClipmapIndex = -1;
 FAutoConsoleVariableRef CVarLumenRadianceCacheVisualizeClipmapIndex(
-	TEXT("r.Lumen.RadianceCache.VisualizeClipmapIndex"),
+	TEXT("r.Lumen.RadianceCache.Visualize.ClipmapIndex"),
 	GLumenRadianceCacheVisualizeClipmapIndex,
 	TEXT("Selects which radiance cache clipmap should be visualized. -1 visualizes all clipmaps at once."),
 	ECVF_RenderThreadSafe
@@ -90,6 +134,8 @@ class FBuildProbeVisualizeBufferCS : public FGlobalShader
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint4>, RWProbeVisualizeBuffer)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FVisualizeRadianceCacheCommonParameters, VisualizeCommonParameters)
+		SHADER_PARAMETER_STRUCT_INCLUDE(ShaderPrint::FShaderParameters, ShaderPrintUniformBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, ProbeAdaptiveIndices)
 	END_SHADER_PARAMETER_STRUCT()
 
 	class FAdaptiveProbes : SHADER_PERMUTATION_BOOL("ADAPTIVE_PROBES");
@@ -153,24 +199,42 @@ class FVisualizeRadianceCachePS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_INCLUDE(FVisualizeRadianceCacheCommonParameters, VisualizeCommonParameters)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, ProbeAdaptiveIndices)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<float>, ProbeValid)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ProbeLastTracedFrame)
+		SHADER_PARAMETER(uint32, VisualizeFrameIndex)
+		SHADER_PARAMETER(float, VisualizeUpdateRateInvMaxFrames)
 	END_SHADER_PARAMETER_STRUCT()
 
 public:
 
-	class FVisualizeMode : SHADER_PERMUTATION_RANGE_INT("VISUALIZE_MODE", 1, 2);
-	class FRadianceCacheIrradiance : SHADER_PERMUTATION_BOOL("RADIANCE_CACHE_IRRADIANCE");
+	// r.Lumen.RadianceCache.Visualize - 1. Must match VISUALIZE_MODE_* in LumenVisualizeRadianceCache.usf
+	enum class EVisualizeMode : uint8
+	{
+		Radiance,
+		Irradiance,
+		SkyVisibility,
+		UpdateRate,
+		MAX
+	};
+
+	class FVisualizeMode : SHADER_PERMUTATION_ENUM_CLASS("VISUALIZE_MODE", EVisualizeMode);
 	class FRadianceCacheSkyVisibility : SHADER_PERMUTATION_BOOL("RADIANCE_CACHE_SKY_VISIBILITY");
 	class FAdaptiveProbes : SHADER_PERMUTATION_BOOL("ADAPTIVE_PROBES");
-	using FPermutationDomain = TShaderPermutationDomain<FVisualizeMode, FRadianceCacheIrradiance, FRadianceCacheSkyVisibility, FAdaptiveProbes>;
-	
+	using FPermutationDomain = TShaderPermutationDomain<FVisualizeMode, FRadianceCacheSkyVisibility, FAdaptiveProbes>;
+
 	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector)
 	{
-		if (PermutationVector.Get<FVisualizeMode>() != 1)
+		const EVisualizeMode VisualizeMode = PermutationVector.Get<FVisualizeMode>();
+		if (VisualizeMode == EVisualizeMode::SkyVisibility)
 		{
-			PermutationVector.Set<FRadianceCacheIrradiance>(false);
+			PermutationVector.Set<FRadianceCacheSkyVisibility>(true);
+		}
+		else if (VisualizeMode != EVisualizeMode::Radiance)
+		{
+			PermutationVector.Set<FRadianceCacheSkyVisibility>(false);
 		}
 
-		if (!PermutationVector.Get<FRadianceCacheIrradiance>())
+		// Only the screen probe gather radiance cache has sky visibility, and only the irradiance field uses adaptive probes
+		if (PermutationVector.Get<FRadianceCacheSkyVisibility>())
 		{
 			PermutationVector.Set<FAdaptiveProbes>(false);
 		}
@@ -198,50 +262,42 @@ BEGIN_SHADER_PARAMETER_STRUCT(FVisualizeRadianceCacheParameters, )
 	RENDER_TARGET_BINDING_SLOTS()
 END_SHADER_PARAMETER_STRUCT()
 
-LumenRadianceCache::FRadianceCacheInputs GetFinalGatherRadianceCacheInputs(const FViewInfo& View)
-{
-	if (GLumenVisualizeTranslucencyVolumeRadianceCache)
-	{
-		return LumenTranslucencyVolumeRadianceCache::SetupRadianceCacheInputs(View);
-	}
-	else
-	{
-		if (Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather)
-		{
-			return LumenIrradianceFieldGather::SetupRadianceCacheInputs(View);
-		}
-		else
-		{
-			return LumenScreenProbeGatherRadianceCache::SetupRadianceCacheInputs(View);
-		}
-	}
-}
-
-extern int32 GLumenVisualizeTranslucencyVolumeRadianceCache;
-
 void FDeferredShadingSceneRenderer::RenderLumenRadianceCacheVisualization(FRDGBuilder& GraphBuilder, const FMinimalSceneTextures& SceneTextures)
 {
+	if (CVarLumenRadianceCacheVisualize.GetValueOnRenderThread() == 0)
+	{
+		return;
+	}
+
+	const LumenRadianceCache::EDebugSource DebugSource = LumenRadianceCache::GetDebugSource();
+
 	for (const FViewInfo& View : Views)
 	{
 		const FPerViewPipelineState& ViewPipelineState = GetViewPipelineState(View);
 		const bool bAnyLumenActive = ViewPipelineState.DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen;
+		const bool bUseIrradianceField = Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather;
+		const bool bSourceActive = DebugSource == LumenRadianceCache::EDebugSource::TranslucencyVolume
+			? CVarLumenTranslucencyVolume.GetValueOnRenderThread() != 0 && !LumenTranslucencyVolumeRadianceCache::ShareWithOpaque()
+			: LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform()) || bUseIrradianceField;
 
 		if (View.ViewState
 			&& bAnyLumenActive
-			&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize)
-			&& (LumenScreenProbeGather::UseRadianceCache(View.GetShaderPlatform())
-				|| (GLumenVisualizeTranslucencyVolumeRadianceCache && CVarLumenTranslucencyVolume.GetValueOnRenderThread())
-				|| Lumen::GetFinalGatherMethod(*View.Family, View.GetShaderPlatform()) == ELumenFinalGatherMethod::IrradianceFieldGather)
-			&& CVarLumenRadianceCacheVisualize.GetValueOnRenderThread() != 0)
+			&& bSourceActive
+			&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::DebugVisualize))
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "VisualizeLumenRadianceCache");
 
-			const FRadianceCacheState& RadianceCacheState = GLumenVisualizeTranslucencyVolumeRadianceCache != 0 ? View.ViewState->Lumen.TranslucencyVolumeRadianceCacheState : View.ViewState->Lumen.RadianceCacheState;
+			const FRadianceCacheState& RadianceCacheState = LumenRadianceCache::GetDebugRadianceCacheState(*View.ViewState);
 
 			FRDGTextureRef SceneColor = SceneTextures.Color.Resolve;
 			FRDGTextureRef SceneDepth = SceneTextures.Depth.Resolve;
 
-			const LumenRadianceCache::FRadianceCacheInputs RadianceCacheInputs = GetFinalGatherRadianceCacheInputs(View);
+			const LumenRadianceCache::FRadianceCacheInputs RadianceCacheInputs = DebugSource == LumenRadianceCache::EDebugSource::TranslucencyVolume ? LumenTranslucencyVolumeRadianceCache::SetupRadianceCacheInputs(View)
+				: bUseIrradianceField ? LumenIrradianceFieldGather::SetupRadianceCacheInputs(View)
+				: LumenScreenProbeGatherRadianceCache::SetupRadianceCacheInputs(View);
+
+			ShaderPrint::SetEnabled(true);
+			ShaderPrint::RequestSpaceForLines(RadianceCacheInputs.ProbeAtlasResolutionInProbes.X * RadianceCacheInputs.ProbeAtlasResolutionInProbes.Y);
 
 			const int32 VisualizationClipmapIndex = FMath::Clamp(GLumenRadianceCacheVisualizeClipmapIndex, -1, RadianceCacheState.Clipmaps.Num() - 1);
 			for (int32 ClipmapIndex = 0; ClipmapIndex < RadianceCacheState.Clipmaps.Num(); ++ClipmapIndex)
@@ -288,6 +344,8 @@ void FDeferredShadingSceneRenderer::RenderLumenRadianceCacheVisualization(FRDGBu
 					PassParameters->RWProbeVisualizeBuffer = ProbeVisualizeBufferUAV;
 					PassParameters->View = GetShaderBinding(View.ViewUniformBuffer);
 					PassParameters->VisualizeCommonParameters = VisualizeCommonParameters;
+					ShaderPrint::SetParameters(GraphBuilder, View.ShaderPrintData, PassParameters->ShaderPrintUniformBuffer);
+					PassParameters->ProbeAdaptiveIndices = RadianceCacheInputs.UseAdaptiveProbes != 0 ? GraphBuilder.CreateSRV(FRDGBufferSRVDesc(GraphBuilder.RegisterExternalBuffer(RadianceCacheState.ProbeAdaptiveIndices), PF_R32_UINT)) : nullptr;
 
 					FBuildProbeVisualizeBufferCS::FPermutationDomain PermutationVector;
 					PermutationVector.Set<FBuildProbeVisualizeBufferCS::FAdaptiveProbes>(RadianceCacheInputs.UseAdaptiveProbes != 0);
@@ -307,8 +365,17 @@ void FDeferredShadingSceneRenderer::RenderLumenRadianceCacheVisualization(FRDGBu
 				const bool bAdaptiveProbes = RadianceCacheInputs.UseAdaptiveProbes != 0;
 				const bool bIrradiance = RadianceCacheInputs.CalculateIrradiance != 0;
 				const bool bSkyVisibility = RadianceCacheInputs.UseSkyVisibility != 0;
-				const int32 VisualizationMode = FMath::Clamp(CVarLumenRadianceCacheVisualize.GetValueOnRenderThread(), 1, 2);
-				FRDGBufferRef ProbeValid = bIrradiance ? GraphBuilder.RegisterExternalBuffer(RadianceCacheState.ProbeValid) : nullptr;
+
+				using EVisualizeMode = FVisualizeRadianceCachePS::EVisualizeMode;
+				EVisualizeMode VisualizeMode = (EVisualizeMode)(FMath::Clamp(CVarLumenRadianceCacheVisualize.GetValueOnRenderThread(), 1, (int32)EVisualizeMode::MAX) - 1);
+				if ((VisualizeMode == EVisualizeMode::Irradiance && !bIrradiance)
+					|| (VisualizeMode == EVisualizeMode::SkyVisibility && !bSkyVisibility))
+				{
+					VisualizeMode = EVisualizeMode::Radiance;
+				}
+
+				const bool bVisualizeIrradiance = VisualizeMode == EVisualizeMode::Irradiance;
+				const bool bVisualizeUpdateRate = VisualizeMode == EVisualizeMode::UpdateRate;
 
 				FVisualizeRadianceCacheParameters* PassParameters = GraphBuilder.AllocParameters<FVisualizeRadianceCacheParameters>();
 				PassParameters->VS.VisualizeCommonParameters = VisualizeCommonParameters;
@@ -322,15 +389,17 @@ void FDeferredShadingSceneRenderer::RenderLumenRadianceCacheVisualization(FRDGBu
 				PassParameters->PS.VisualizeCommonParameters = VisualizeCommonParameters;
 				PassParameters->PS.View = GetShaderBinding(View.ViewUniformBuffer);
 				PassParameters->PS.ProbeAdaptiveIndices = bAdaptiveProbes ? GraphBuilder.CreateSRV(FRDGBufferSRVDesc(GraphBuilder.RegisterExternalBuffer(RadianceCacheState.ProbeAdaptiveIndices), PF_R32_UINT)) : nullptr;
-				PassParameters->PS.ProbeValid = bIrradiance ? LumenRadianceCache::GetProbeValidSRV(GraphBuilder, ProbeValid) : nullptr;
+				PassParameters->PS.ProbeValid = bVisualizeIrradiance ? LumenRadianceCache::GetProbeValidSRV(GraphBuilder, GraphBuilder.RegisterExternalBuffer(RadianceCacheState.ProbeValid)) : nullptr;
+				PassParameters->PS.ProbeLastTracedFrame = bVisualizeUpdateRate ? GraphBuilder.CreateSRV(GraphBuilder.RegisterExternalBuffer(RadianceCacheState.ProbeLastTracedFrame)) : nullptr;
+				PassParameters->PS.VisualizeFrameIndex = View.ViewState->GetFrameIndex();
+				PassParameters->PS.VisualizeUpdateRateInvMaxFrames = 1.0f / FMath::Max(CVarLumenRadianceCacheVisualizeUpdateRateMaxFrames.GetValueOnRenderThread(), 1);
 
 				FVisualizeRadianceCacheVS::FPermutationDomain PermutationVectorVS;
 				PermutationVectorVS.Set<FVisualizeRadianceCacheVS::FAdaptiveProbes>(bAdaptiveProbes);
 				auto VertexShader = View.ShaderMap->GetShader<FVisualizeRadianceCacheVS>(PermutationVectorVS);
 
 				FVisualizeRadianceCachePS::FPermutationDomain PermutationVector;
-				PermutationVector.Set<FVisualizeRadianceCachePS::FVisualizeMode>(VisualizationMode);
-				PermutationVector.Set<FVisualizeRadianceCachePS::FRadianceCacheIrradiance>(bIrradiance);
+				PermutationVector.Set<FVisualizeRadianceCachePS::FVisualizeMode>(VisualizeMode);
 				PermutationVector.Set<FVisualizeRadianceCachePS::FRadianceCacheSkyVisibility>(bSkyVisibility);
 				PermutationVector.Set<FVisualizeRadianceCachePS::FAdaptiveProbes>(bAdaptiveProbes);
 				PermutationVector = FVisualizeRadianceCachePS::RemapPermutation(PermutationVector);

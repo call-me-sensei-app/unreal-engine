@@ -394,7 +394,9 @@ namespace EpicGames.UHT.Exporters.CodeGen
 		private void InitPackageInfo(StringBuilder builder, UhtPackage package)
 		{
 			ref PackageInfo packageInfo = ref PackageInfos[package.PackageTypeIndex];
-			packageInfo.StrippedName = package.SourceName.Replace('/', '_');
+			string strippedName = package.SourceName.Replace('/', '_');
+			// The owning module defines symbols with the plain name, so a module sharing the package adds its own name
+			packageInfo.StrippedName = package.IsSharedScriptPackage ? $"{strippedName}__{package.Module.ShortName}" : strippedName;
 
 			// Construct the names used commonly during export
 			ref ObjectInfo objectInfo = ref ObjectInfos[package.ObjectTypeIndex];

@@ -220,7 +220,20 @@ namespace EpicGames.UHT.Utils
 			if (_caselessDictionary.TryGetValue(name, out int symbolIndex))
 			{
 				Lookup lookup = new() { SymbolIndex = symbolIndex, CasedIndex = 0 };
-				return FindSymbolChain(package, options, ref lookup);
+				// Types that ScriptPackage puts in another module's package have their own package object with that
+				// package's name. They are in the same package at runtime, so they match by name, which at runtime ignores case.
+				for (int index = lookup.SymbolIndex; index != 0; )
+				{
+					ref Symbol symbol = ref _symbols[index];
+					if (IsMatch(options, in symbol, lookup.CasedIndex) &&
+						(symbol.Type.Outer == package || (symbol.Type.Outer is UhtPackage outerPackage &&
+						(outerPackage.IsSharedScriptPackage || package.IsSharedScriptPackage) &&
+						String.Equals(outerPackage.SourceName, package.SourceName, StringComparison.OrdinalIgnoreCase))))
+					{
+						return symbol.Type;
+					}
+					index = symbol.NextIndex;
+				}
 			}
 			return null;
 		}

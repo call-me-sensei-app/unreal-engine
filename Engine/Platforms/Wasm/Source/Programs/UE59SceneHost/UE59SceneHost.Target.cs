@@ -3,6 +3,8 @@
 // Floor 0 real Unreal Engine 5.9 RHI/RenderCore Web scene runtime (Core + ApplicationCore + RHI + RenderCore + WebGPURHI + WebGL2RHI).
 // Single-threaded (zero pthreads / SharedArrayBuffer / COOP / COEP) with minimal filesystem and automatic WebGPU -> WebGL2 fallback.
 
+using EpicGames.Core;
+using UnrealBuildBase;
 using UnrealBuildTool;
 
 [SupportedPlatforms("Wasm")]
@@ -25,6 +27,22 @@ public class UE59SceneHostTarget : TargetRules
 		bIsBuildingConsoleApplication = true;
 		bUseLoggingInShipping = false;
 		bNeedsExtraShaderFormats = true;
+
+		// Floor 0 boundary enforcement (UE6 DisallowedModules): refuse Engine/Renderer/Slate/Chaos/Editor modules at UBT graph time.
+		DisallowedModules.UnionWith(new[]
+		{
+			"Engine",
+			"Renderer",
+			"Slate",
+			"SlateCore",
+			"SlateFileDialogs",
+			"SlateFontDialog",
+			"Settings",
+			"Chaos",
+			"PhysicsCore",
+			"UnrealEd",
+		});
+		DisallowedModuleDirectories.Add(DirectoryReference.Combine(Unreal.EngineDirectory, "Source", "Editor"));
 
 		if (Target.Platform.ToString() == "Wasm")
 		{

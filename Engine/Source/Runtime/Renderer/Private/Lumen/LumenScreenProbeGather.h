@@ -39,6 +39,8 @@ enum class EScreenProbeIrradianceFormat : uint8
 
 namespace LumenScreenProbeGather 
 {
+	bool ShouldCompileShaders(EShaderPlatform Platform);
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FTileClassifyParameters, )
 		SHADER_PARAMETER(uint32, DefaultDiffuseIntegrationMethod)
 		SHADER_PARAMETER(float, MaxRoughnessToEvaluateRoughSpecular)

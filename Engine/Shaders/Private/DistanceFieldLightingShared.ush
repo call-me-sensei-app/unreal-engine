@@ -158,6 +158,7 @@ struct FDFObjectBounds
 	FDFVector3 Center;	// World space bounds center
 	float SphereRadius;	// World space bounding sphere extent
 	float3 BoxExtent;	// World space AABB extent
+	float2 MinMaxDrawDistance2; // For view distance culling to match main view rasterizer
 	uint OftenMoving;
 	bool bVisible;
 	uint bCastShadow;
@@ -185,10 +186,12 @@ FDFObjectBounds LoadDFObjectBounds(uint ObjectIndex)
 	float3 PositionLow = Vector1.xyz;
 
 	Bounds.Center = MakeDFVector3(PositionHigh, PositionLow);
-	Bounds.SphereRadius = Vector1.w;
 
 	float4 Vector2 = SceneObjectBounds[ObjectIndex * DF_OBJECT_BOUNDS_STRIDE + 2];
 	Bounds.BoxExtent = Vector2.xyz;
+	Bounds.SphereRadius = length(Bounds.BoxExtent);
+
+	Bounds.MinMaxDrawDistance2 = float2(Vector0.w, Vector1.w);
 
 	uint Flags = asuint(Vector2.w);
 	Bounds.OftenMoving = Flags & 1U;
@@ -244,11 +247,8 @@ struct FDFObjectData
 	// Deprecated, use VolumeToWorldScale instead
 	float VolumeScale;
 
-	// Artist specified world space distance to avoid self shadowing on this mesh, usually to prevent incorrect self-intersection from WPO animation
-	float SelfShadowBias;
-
-	// For view distance culling to match main view rasterizer
-	float2 MinMaxDrawDistance2;
+	// One over artist specified volume space distance to avoid self shadowing on this mesh, usually to prevent incorrect self-intersection from WPO animation
+	float OneOverVolumeSelfShadowBias;
 
 	uint GPUSceneInstanceIndex;
 
@@ -258,6 +258,9 @@ struct FDFObjectData
 
 	// Scales along each axis to transform from volume space to world space.  Transform a scaled direction to better handle non-uniform scaling.
 	float3 VolumeToWorldScale;
+
+	// rcp(max3(VolumeToWorldScale.x, VolumeToWorldScale.y, VolumeToWorldScale.z))
+	float MinWorldToVolumeScale;
 
 	// Index into SceneDistanceFieldAssetData
 	uint AssetIndex;
@@ -282,10 +285,10 @@ FDFObjectData LoadDFObjectDataFromBuffer(StructuredBuffer<float4> SourceBuffer, 
 	Data.bMostlyTwoSided = Vector3.w < 0.0f;
 
 	float4 Vector4 = SourceBuffer[ObjectIndex * DF_OBJECT_DATA_STRIDE + 5];
-	Data.MinMaxDrawDistance2 = Vector4.xy;
-	Data.SelfShadowBias = Vector4.z;
+	Data.MinWorldToVolumeScale = Vector4.x;
+	Data.OneOverVolumeSelfShadowBias = Vector4.z;
 	Data.GPUSceneInstanceIndex = asuint(Vector4.w);
-	
+
 	V0 = SourceBuffer[ObjectIndex * DF_OBJECT_DATA_STRIDE + 6];
 	V1 = SourceBuffer[ObjectIndex * DF_OBJECT_DATA_STRIDE + 7];
 	V2 = SourceBuffer[ObjectIndex * DF_OBJECT_DATA_STRIDE + 8];

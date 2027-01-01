@@ -38,8 +38,10 @@ namespace UnrealBuildTool.Rules
 					"TcpMessaging/Private/Transport",
 				});
 
-			if (Target.bCompileAgainstEditor)
+			// Only a target with Slate can show the settings page
+			if (Target.bCompileAgainstEditor && Target.bUsesSlate)
 			{
+				PrivateDefinitions.Add("TCP_MESSAGING_WITH_SETTINGS_PAGE=1");
 				DynamicallyLoadedModuleNames.AddRange(
 					new string[] {
 						"Settings",
@@ -49,6 +51,10 @@ namespace UnrealBuildTool.Rules
 					new string[] {
 						"Settings",
 					});
+			}
+			else
+			{
+				PrivateDefinitions.Add("TCP_MESSAGING_WITH_SETTINGS_PAGE=0");
 			}
 		}
 	}

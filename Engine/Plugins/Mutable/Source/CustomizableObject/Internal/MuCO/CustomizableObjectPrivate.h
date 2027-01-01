@@ -53,6 +53,7 @@ class UTexture;
 class UTexture2D;
 class UAnimInstance;
 class UAssetUserData;
+class UDataTable;
 class UModelResources;
 class ITargetPlatform;
 struct FModelStreamableBulkData;

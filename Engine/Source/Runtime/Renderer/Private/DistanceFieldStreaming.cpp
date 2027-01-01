@@ -1651,7 +1651,7 @@ void EncodeAssetData(const FDistanceFieldAssetState& AssetState, const int32 Rev
 	VolumeToIndirectionAdd.Y *= MipBuiltData.IndirectionDimensions.Y;
 	VolumeToIndirectionAdd.Z *= MipBuiltData.IndirectionDimensions.Z;
 
-	if (GDistanceFieldOffsetDataStructure != 0)
+	if (GDistanceFieldOffsetDataStructure == 2)
 	{
 		VolumeToIndirectionAdd.X += MipState.IndirectionAtlasOffset.X;
 		VolumeToIndirectionAdd.Y += MipState.IndirectionAtlasOffset.Y;

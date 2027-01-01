@@ -18,6 +18,15 @@ struct FSortedLightSetSceneInfo;
 
 extern int32 GMobileUseClusteredDeferredShading;
 
+/** Lumen GI of one view (irradiance field gather output, full resolution, pre-exposed), applied by the reflection and sky lighting pass. */
+struct FMobileLumenGI
+{
+	FRDGTextureRef DiffuseIndirect = nullptr;
+	FRDGTextureRef RoughSpecularIndirect = nullptr;
+
+	bool IsValid() const { return DiffuseIndirect != nullptr && RoughSpecularIndirect != nullptr; }
+};
+
 void MobileDeferredRenderLocalLight(
 	FRHICommandList& RHICmdList,
 	const FScene& Scene,
@@ -34,4 +43,5 @@ void MobileDeferredShadingPass(
 	const FSortedLightSetSceneInfo& SortedLightSet,
 	const FVisibleLightInfoArray& VisibleLightInfos,
 	EMobileSSRQuality MobileSSRQuality,
-	FRDGTextureRef DynamicBentNormalAOTexture = nullptr);
+	FRDGTextureRef DynamicBentNormalAOTexture = nullptr,
+	const FMobileLumenGI& LumenGI = FMobileLumenGI());

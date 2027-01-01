@@ -16,6 +16,8 @@
 #include "LumenShortRangeAO.h"
 #include "SceneViewState.h"
 #include "DeferredShadingRenderer.h"
+#include "StochasticLighting/StochasticLighting.h"
+#include "TranslucentLighting.h"
 
 #if RHI_RAYTRACING
 #include "RayTracing/RaytracingOptions.h"
@@ -112,14 +114,6 @@ FAutoConsoleVariableRef CVarLumenIrradianceFieldShortRangeAORadius(
 	TEXT("r.Lumen.IrradianceFieldGather.ShortRangeAORadius"),
 	GLumenIrradianceFieldShortRangeAORadius,
 	TEXT("Radius of ShortRangeAO, in pixels"),
-	ECVF_RenderThreadSafe
-);
-
-int32 GLumenIrradianceFieldStats = 0;
-FAutoConsoleVariableRef CVarLumenIrradianceFieldStats(
-	TEXT("r.Lumen.IrradianceFieldGather.RadianceCache.Stats"),
-	GLumenIrradianceFieldStats,
-	TEXT("GPU print out Radiance Cache update stats."),
 	ECVF_RenderThreadSafe
 );
 
@@ -236,15 +230,14 @@ namespace LumenIrradianceFieldGather
 		Parameters.IrradianceProbeResolution = GLumenIrradianceFieldProbeIrradianceResolution;
 		Parameters.OcclusionProbeResolution = GLumenIrradianceFieldProbeOcclusionResolution;
 		Parameters.NumProbesToTraceBudget = CVarLumenIrradianceFieldNumProbesToTraceBudget.GetValueOnRenderThread();
-		Parameters.RadianceCacheStats = GLumenIrradianceFieldStats;
-		// Avoid overflow with quick camera movements
-		Parameters.NumFramesToKeepCachedProbes = 2;
 		return Parameters;
 	}
 
-	bool IsUsingDownsampledDepthAndNormal()
+	bool IsUsingDownsampledDepthAndNormal(EShaderPlatform ShaderPlatform)
 	{
-		return GLumenIrradianceFieldInterpolateDownsampleFactor > 1 || LumenShortRangeAO::GetDownsampleFactor() > 1;
+		// The downsampled depth and normal come from the stochastic lighting pass.
+		return StochasticLighting::ShouldCompileShaders(ShaderPlatform)
+			&& (GLumenIrradianceFieldInterpolateDownsampleFactor > 1 || LumenShortRangeAO::GetDownsampleFactor(ShaderPlatform) > 1);
 	}
 
 	float GetProbeOcclusionBias()
@@ -272,7 +265,7 @@ class FMarkProbesUsedByGBufferCS : public FGlobalShader
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
-		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTexturesStruct)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSubstrateGlobalUniformParameters, Substrate)
 		SHADER_PARAMETER_STRUCT_INCLUDE(LumenRadianceCache::FRadianceCacheMarkParameters, RadianceCacheMarkParameters)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FLumenUpsampleParameters, UpsampleParameters)
@@ -317,6 +310,10 @@ public:
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		if (IsMobilePlatform(Parameters.Platform))
+		{
+			OutEnvironment.SetDefine(TEXT("ENABLE_SHADINGMODEL_SUPPORT_MOBILE_DEFERRED"), MobileUsesGBufferCustomData(Parameters.Platform) ? 1u : 0u);
+		}
 		const FIntPoint GroupSize = GetGroupSize(Parameters.Platform);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE_X"), GroupSize.X);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE_Y"), GroupSize.Y);
@@ -339,7 +336,7 @@ class FInterpolateIrradianceProbesToPixelsCS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_INCLUDE(FLumenUpsampleParameters, UpsampleParameters)
 		SHADER_PARAMETER_STRUCT_INCLUDE(ShaderPrint::FShaderParameters, ShaderPrintUniformBuffer)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
-		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTexturesStruct)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FSceneTextureShaderParameters, SceneTextures)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSubstrateGlobalUniformParameters, Substrate)
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FReflectionUniformParameters, ReflectionStruct)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, ProbeAdaptiveIndices)
@@ -392,6 +389,10 @@ class FInterpolateIrradianceProbesToPixelsCS : public FGlobalShader
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		ShaderPrint::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		if (IsMobilePlatform(Parameters.Platform))
+		{
+			OutEnvironment.SetDefine(TEXT("ENABLE_SHADINGMODEL_SUPPORT_MOBILE_DEFERRED"), MobileUsesGBufferCustomData(Parameters.Platform) ? 1u : 0u);
+		}
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), GetGroupSize());
 	}
 };
@@ -421,7 +422,7 @@ static void IrradianceFieldMarkUsedProbes(
 
 	FMarkProbesUsedByGBufferCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FMarkProbesUsedByGBufferCS::FParameters>();
 	PassParameters->View = View.ViewUniformBuffer;
-	PassParameters->SceneTexturesStruct = SceneTextures.UniformBuffer;
+	PassParameters->SceneTextures = SceneTextures.GetSceneTextureShaderParameters(View.GetFeatureLevel());
 	PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 	PassParameters->RadianceCacheMarkParameters = RadianceCacheMarkParameters;
 	PassParameters->UpsampleParameters = UpsampleParameters;
@@ -465,7 +466,7 @@ FIntPoint GetFeedbackBufferTileJitter(uint32 TileSize, uint32 FrameIndex)
 
 DECLARE_GPU_STAT(LumenIrradianceFieldGather);
 
-FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGather(
+FSSDSignalTextures FSceneRenderer::RenderLumenIrradianceFieldGather(
 	FRDGBuilder& GraphBuilder,
 	const FSceneTextures& SceneTextures,
 	const FLumenSceneFrameTemporaries& FrameTemporaries,
@@ -481,7 +482,8 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 
 	const LumenRadianceCache::FRadianceCacheInputs RadianceCacheInputs = LumenIrradianceFieldGather::SetupRadianceCacheInputs(View);
 	const int32 MaxNumProbes = RadianceCacheInputs.ProbeAtlasResolutionInProbes.X * RadianceCacheInputs.ProbeAtlasResolutionInProbes.Y;
-	const int32 InterpolateDownsampleFactor = FMath::Clamp<int32>(GLumenIrradianceFieldInterpolateDownsampleFactor, 1, 2);
+	const bool bTranslucencyLightingVolume = RendererHasTranslucencyLightingVolume(View.GetShaderPlatform());
+	const int32 InterpolateDownsampleFactor = StochasticLighting::ShouldCompileShaders(View.GetShaderPlatform()) ? FMath::Clamp<int32>(GLumenIrradianceFieldInterpolateDownsampleFactor, 1, 2) : 1;
 	const FIntPoint DownsampledBufferSize = FIntPoint::DivideAndRoundUp(SceneTextures.Config.Extent, InterpolateDownsampleFactor);
 
 	{
@@ -520,7 +522,8 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 				ComputePassFlags);
 		});
 
-	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread()
+	if (bTranslucencyLightingVolume
+		&& CVarLumenTranslucencyVolume.GetValueOnRenderThread()
 		&& !IsShaderFeatureDisabledForTarget(View.GetShaderPlatform(), UE::ShaderFeatureMask::TranslucencyVolume)
 		&& bTranslucencyVolumeShareRadianceCacheWithOpaque)
 	{
@@ -541,7 +544,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 			});
 	}
 
-	if (Lumen::UseLumenTranslucencyRadianceCacheReflections(ViewFamily))
+	if (bTranslucencyLightingVolume && Lumen::UseLumenTranslucencyRadianceCacheReflections(ViewFamily))
 	{
 		const FSceneRenderer& SceneRenderer = *this;
 		FViewInfo& ViewNonConst = View;
@@ -570,8 +573,6 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		FRadianceCacheConfiguration(),
 		View,
 		ViewIndex,
-		nullptr,
-		nullptr,
 		MoveTemp(GraphicsMarkUsedRadianceCacheProbesCallbacks),
 		MoveTemp(ComputeMarkUsedRadianceCacheProbesCallbacks)));
 
@@ -581,7 +582,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		RadianceCacheState,
 		RadianceCacheParameters));
 
-	if (!bTranslucencyVolumeShareRadianceCacheWithOpaque)
+	if (bTranslucencyLightingVolume && !bTranslucencyVolumeShareRadianceCacheWithOpaque)
 	{
 		LumenRadianceCache::FUpdateInputs TranslucencyVolumeRadianceCacheUpdateInputs = GetLumenTranslucencyGIVolumeRadianceCacheInputs(
 			GraphBuilder,
@@ -615,7 +616,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		TranslucencyVolumeRadianceCacheParameters = RadianceCacheParameters;
 	}
 
-	if (Lumen::UseLumenTranslucencyRadianceCacheReflections(ViewFamily))
+	if (bTranslucencyLightingVolume && Lumen::UseLumenTranslucencyRadianceCacheReflections(ViewFamily))
 	{
 		View.GetOwnLumenTranslucencyGIVolume().RadianceCacheInterpolationParameters = RadianceCacheParameters;
 
@@ -625,7 +626,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		View.GetOwnLumenTranslucencyGIVolume().RadianceCacheInterpolationParameters.RadianceCacheInputs.InvClipmapFadeSize = 1.0f / FMath::Clamp(GLumenTranslucencyVolumeRadianceCacheClipmapFadeSize, .001f, 16.0f);
 	}
 
-	if (LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, View.GetShaderPlatform()))
+	if (LumenShortRangeAO::ShouldCompileShaders(View.GetShaderPlatform()) && LumenScreenProbeGather::UseShortRangeAmbientOcclusion(ViewFamily.EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity, View.GetShaderPlatform()))
 	{
 		FVector2f MaxScreenTraceFraction = FVector2f(GLumenIrradianceFieldShortRangeAORadius * 2.0f) / FVector2f(View.ViewRect.Size());
 		FBlueNoise BlueNoise = GetBlueNoiseGlobalParameters();
@@ -651,7 +652,7 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenIrradianceFieldGath
 		PassParameters->RWRoughSpecularIndirect = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(RoughSpecularIndirect));
 		PassParameters->RadianceCacheParameters = RadianceCacheParameters;
 		PassParameters->View = View.ViewUniformBuffer;
-		PassParameters->SceneTexturesStruct = SceneTextures.UniformBuffer;
+		PassParameters->SceneTextures = SceneTextures.GetSceneTextureShaderParameters(View.GetFeatureLevel());
 		PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 		PassParameters->ReflectionStruct = CreateReflectionUniformBuffer(GraphBuilder, View);
 		LumenReflections::SetupCompositeParameters(View, GetViewPipelineState(View).ReflectionsMethod, PassParameters->ReflectionsCompositeParameters);

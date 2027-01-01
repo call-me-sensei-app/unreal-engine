@@ -10,7 +10,6 @@ namespace LumenRadianceCache
 {
 	// Must match *.usf
 	const int32 TRACE_TILE_SIZE_2D = 8;
-	const int32 TRACE_TILE_ATLAS_STRITE_IN_TILES = 512;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FRadianceCacheUpdateParameters, )
 		SHADER_PARAMETER(FIntPoint, TempProbeAtlasSizeInProbes)
@@ -54,7 +53,5 @@ namespace LumenRadianceCache
 		ERDGPassFlags ComputePassFlags);
 
 	bool ShouldFilterProbes();
-	bool ShouldForceUniformTraceTileLevel();
 	int32 GetForcedUniformTraceTileLevel();
-	float GetSupersampleDistanceFromCameraSq();
 };

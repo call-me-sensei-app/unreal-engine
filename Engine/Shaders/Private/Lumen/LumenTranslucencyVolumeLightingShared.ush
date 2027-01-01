@@ -50,7 +50,7 @@ void ApplyDepthConstraintsToOffset(uint3 GridCoordinate, inout float3 LocalFrame
 	if (GridCenterOffsetFromDepthBuffer >= 0.0)
 	{
 		const float2 GridSampleUV = ComputeFroxelGridCellScreenUV(TranslucencyGIGridSize.xy, TranslucencyGIGridZParams, UnjitteredClipToTranslatedWorld, GridCoordinate, LocalFrameJitterOffset, View.TranslatedWorldToClip);
-		const float GridSampleSceneDepth = ConvertFromDeviceZ(SceneTexturesStruct.SceneDepthTexture.SampleLevel(SceneTexturesStruct_SceneDepthTextureSampler, GridSampleUV, 0).r);
+		const float GridSampleSceneDepth = ConvertFromDeviceZ(LookupDeviceZ(GridSampleUV));
 
 		ApplyFroxelGridDepthConstraintsToOffset(TranslucencyGIGridZParams, GridCoordinate, GridSampleSceneDepth, GridCenterOffsetFromDepthBuffer, GridCenterOffsetThresholdToAcceptDepthBufferOffset, LocalFrameJitterOffset);
 	}

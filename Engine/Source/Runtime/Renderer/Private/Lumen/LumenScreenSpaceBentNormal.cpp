@@ -184,6 +184,12 @@ FAutoConsoleVariableRef CVarLumenShortRangeAOAllowAsyncCompute(
 
 namespace LumenShortRangeAO
 {
+	bool ShouldCompileShaders(EShaderPlatform Platform)
+	{
+		// Needs only the furthest HZB, but its screen tracing still reads the desktop renderer's loose scene textures (LumenScreenTracing.ush).
+		return DoesPlatformSupportLumenGI(Platform) && !IsMobilePlatform(Platform);
+	}
+
 	bool ShouldApplyDuringIntegration(EShaderPlatform ShaderPlatform)
 	{
 		if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
@@ -422,7 +428,7 @@ class FScreenSpaceShortRangeAOCS : public FGlobalShader
 			}
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenShortRangeAO::ShouldCompileShaders(Parameters.Platform);
 	}
 	
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)

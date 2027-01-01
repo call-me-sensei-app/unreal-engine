@@ -226,13 +226,6 @@ static TAutoConsoleVariable<int32> CVarTranslucencyVolumeRadianceCacheFarField(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
-static TAutoConsoleVariable<int32> CVarTranslucencyVolumeRadianceCacheStats(
-	TEXT("r.Lumen.TranslucencyVolume.RadianceCache.Stats"),
-	0,
-	TEXT("GPU print out Radiance Cache update stats."),
-	ECVF_RenderThreadSafe
-);
-
 static TAutoConsoleVariable<float> CVarTranslucencyVolumeGridCenterOffsetFromDepthBuffer(
 	TEXT("r.Lumen.TranslucencyVolume.GridCenterOffsetFromDepthBuffer"),
 	0.5f,
@@ -327,12 +320,10 @@ namespace LumenTranslucencyVolumeRadianceCache
 		Parameters.FinalRadianceAtlasMaxMip = GetNumMipmaps() - 1;
 		const float TraceBudgetScale = View.Family->bCurrentlyBeingEdited ? 10.0f : 1.0f;
 		Parameters.NumProbesToTraceBudget = CVarTranslucencyVolumeRadianceCacheNumProbesToTraceBudget.GetValueOnRenderThread() * TraceBudgetScale;
-		Parameters.RadianceCacheStats = CVarTranslucencyVolumeRadianceCacheStats.GetValueOnRenderThread();
 
 		// For translucent probes, we want to trace as close to the center as possible to get better GI in translucent and volumetric fog. Note that GLumenDiffuseMinTraceDistance is still applied.
 		// So we reduce the probe TMin to a tiny value in order for the GI to better connect. Only done when TraceFromVolume is off since this one is connecting properly.
 		Parameters.ProbeTMinScale = CVarLumenTranslucencyVolumeTraceFromVolume.GetValueOnRenderThread() != 0 ? 1 : 0.1;
-		Parameters.NumFramesToKeepCachedProbes = 8;
 		return Parameters;
 	}
 
@@ -719,7 +710,7 @@ static bool DoesViewNeedLumenTranslucencyGIVolume(const FViewInfo& View, bool bS
 	return false;
 }
 
-LumenRadianceCache::FUpdateInputs FDeferredShadingSceneRenderer::GetLumenTranslucencyGIVolumeRadianceCacheInputs(
+LumenRadianceCache::FUpdateInputs FSceneRenderer::GetLumenTranslucencyGIVolumeRadianceCacheInputs(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
 	int32 ViewIndex,
@@ -760,15 +751,13 @@ LumenRadianceCache::FUpdateInputs FDeferredShadingSceneRenderer::GetLumenTranslu
 		Configuration,
 		View,
 		ViewIndex,
-		nullptr,
-		nullptr,
 		FMarkUsedRadianceCacheProbes(),
 		MoveTemp(MarkUsedRadianceCacheProbesCallbacks));
 
 	return RadianceCacheUpdateInputs;
 }
 
-void FDeferredShadingSceneRenderer::ComputeLumenTranslucencyGIVolume(
+void FSceneRenderer::ComputeLumenTranslucencyGIVolume(
 	FRDGBuilder& GraphBuilder,
 	FViewInfo& View,
 	int32 ViewIndex,

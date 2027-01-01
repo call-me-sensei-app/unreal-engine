@@ -2,6 +2,8 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 // Minimal real Unreal Engine 5.9 WebGPU seed target (Core + ApplicationCore + RHI + RenderCore + WebGPURHI, no CoreUObject/Engine).
 
+using EpicGames.Core;
+using UnrealBuildBase;
 using UnrealBuildTool;
 
 [SupportedPlatforms("Wasm", "Win64")]
@@ -24,6 +26,22 @@ public class UE59WebSeedTarget : TargetRules
 		bIsBuildingConsoleApplication = true;
 		bUseLoggingInShipping = false;
 		bNeedsExtraShaderFormats = true;
+
+		// Floor 0 boundary enforcement (UE6 DisallowedModules): refuse Engine/Renderer/Slate/Chaos/Editor modules at UBT graph time.
+		DisallowedModules.UnionWith(new[]
+		{
+			"Engine",
+			"Renderer",
+			"Slate",
+			"SlateCore",
+			"SlateFileDialogs",
+			"SlateFontDialog",
+			"Settings",
+			"Chaos",
+			"PhysicsCore",
+			"UnrealEd",
+		});
+		DisallowedModuleDirectories.Add(DirectoryReference.Combine(Unreal.EngineDirectory, "Source", "Editor"));
 
 		if (Target.Platform.ToString() == "Wasm")
 		{

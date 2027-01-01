@@ -2643,6 +2643,13 @@ void ShaderMapAppendKey(EShaderPlatform Platform, FShaderKeyGenerator& KeyGen)
 			KeyGen.Append(TEXT("MobSDF"));
 		}
 
+		// r.Mobile.Lumen decides which Lumen shaders compile for the mobile renderer.
+		if (DoesPlatformSupportLumenGI(Platform))
+		{
+			KeyGen.AppendSeparator();
+			KeyGen.Append(TEXT("MobLumen"));
+		}
+
 		{
 			static FShaderPlatformCachedIniValue<bool> EnableCullBeforeFetchIniValue(TEXT("r.CullBeforeFetch"));
 			if (EnableCullBeforeFetchIniValue.Get(Platform) == 1)

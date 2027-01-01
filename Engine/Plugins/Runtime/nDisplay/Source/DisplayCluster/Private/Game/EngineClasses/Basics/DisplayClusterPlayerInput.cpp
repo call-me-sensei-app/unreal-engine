@@ -73,7 +73,8 @@ bool UDisplayClusterPlayerInput::SerializeKeyStateMap(TMap<FString, TArray<uint8
 		KeyStateWriter << It.Value.RawValue;
 		KeyStateWriter << It.Value.Value;
 		KeyStateWriter << It.Value.LastUpDownTransitionTime;
-		KeyStateWriter << It.Value.SampleCountAccumulator;
+		int32 SampleCount = It.Value.GetSampleCount();
+		KeyStateWriter << SampleCount;
 		KeyStateWriter << It.Value.RawValueAccumulator;
 
 		// Serialize the bitfield
@@ -127,7 +128,9 @@ bool UDisplayClusterPlayerInput::DeserializeKeyStateMap(const TMap<FString, TArr
 		KeyStateReader << KeyState.RawValue;
 		KeyStateReader << KeyState.Value;
 		KeyStateReader << KeyState.LastUpDownTransitionTime;
-		KeyStateReader << KeyState.SampleCountAccumulator;
+		int32 SampleCount = 0;
+		KeyStateReader << SampleCount;
+		KeyState.SetSampleCount(SampleCount);
 		KeyStateReader << KeyState.RawValueAccumulator;
 
 		// Deserialize the bitfield

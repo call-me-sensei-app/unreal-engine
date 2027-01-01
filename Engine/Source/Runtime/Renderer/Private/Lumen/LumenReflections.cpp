@@ -401,6 +401,12 @@ namespace LumenReflections
 	}
 };
 
+bool LumenReflections::ShouldCompileShaders(EShaderPlatform Platform, bool bSkipProjectCheck)
+{
+	return DoesPlatformSupportLumenGI(Platform, bSkipProjectCheck)
+		&& StochasticLighting::ShouldCompileShaders(Platform, bSkipProjectCheck);
+}
+
 bool LumenReflections::UseRadianceCache()
 {
 	return CVarLumenReflectionsRadianceCache.GetValueOnAnyThread() != 0 && LumenScreenProbeGather::UseRadianceCache();
@@ -513,7 +519,7 @@ class FInitReflectionIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -567,7 +573,7 @@ class FReflectionTileClassificationBuildListsCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -608,7 +614,7 @@ class FReflectionClearNeighborTileCS : public FGlobalShader
 		{
 			return false;
 		}
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	using FPermutationDomain = TShaderPermutationDomain<>;
@@ -660,7 +666,7 @@ class FReflectionGenerateRaysCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -690,7 +696,7 @@ class FReflectionClearUnusedTraceTileDataCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -766,7 +772,7 @@ class FLumenReflectionResolveCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -792,6 +798,7 @@ bool ShouldRenderLumenReflections(const FSceneView& View, bool bSkipTracingDataC
 	if (Scene)
 	{
 		return Lumen::IsLumenFeatureAllowedForView(Scene, View, bSkipTracingDataCheck, bSkipProjectCheck)
+			&& LumenReflections::ShouldCompileShaders(View.GetShaderPlatform(), bSkipProjectCheck)
 			&& View.FinalPostProcessSettings.ReflectionMethod == EReflectionMethod::Lumen
 			&& CVarLumenAllowReflections.GetValueOnAnyThread()
 			&& View.Family->EngineShowFlags.LumenReflections
@@ -1039,7 +1046,7 @@ class FLumenReflectionDenoiserTemporalCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()
@@ -1095,7 +1102,7 @@ class FLumenReflectionDenoiserClearCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1127,7 +1134,7 @@ class FLumenFinalizeBackgroundVisibilityCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1153,7 +1160,7 @@ class FLumenCopyFinalizedBackgroundVisibilityPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1217,7 +1224,7 @@ class FLumenReflectionDenoiserSpatialCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

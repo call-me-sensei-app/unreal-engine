@@ -1501,7 +1501,6 @@ void TraceDistanceFieldShadows(
 	ERDGPassFlags ComputePassFlags)
 {
 	extern int32 GDistanceFieldOffsetDataStructure;
-	extern float GDFShadowTwoSidedMeshDistanceBiasScale;
 
 	auto SetCommonParameters = [&](
 		FLumenSceneDirectLightingTraceDistanceFieldShadowsCS::FParameters* PassParameters,
@@ -1527,7 +1526,7 @@ void TraceDistanceFieldShadows(
 
 		PassParameters->DistanceFieldAtlasParameters = DistanceFieldAtlasParameters;
 		PassParameters->TranslatedWorldToShadow = FMatrix44f(FTranslationMatrix(-View.ViewMatrices.GetPreViewTranslation()) * WorldToMeshSDFShadowValue);
-		PassParameters->TwoSidedMeshDistanceBiasScale = GDFShadowTwoSidedMeshDistanceBiasScale;
+		PassParameters->TwoSidedMeshDistanceBiasScale = DistanceField::GetTwoSidedMeshDistanceBiasScale();
 
 		PassParameters->MaxTraceDistance = Lumen::GetMaxTraceDistance(View);
 		PassParameters->StepFactor = FMath::Clamp(GOffscreenShadowingTraceStepFactor, .1f, 10.0f);
@@ -1607,7 +1606,7 @@ void TraceDistanceFieldShadows(
 			}
 
 			LightTileIntersectionParameters.HeightfieldShadowTileNumCulledObjects = LightTileHeightfieldIntersectionParameters.ShadowTileNumCulledObjects;
-			LightTileIntersectionParameters.HeightfieldShadowTileStartOffsets = LightTileHeightfieldIntersectionParameters.ShadowTileStartOffsets;
+			LightTileIntersectionParameters.HeightfieldShadowTileEndOffsets = LightTileHeightfieldIntersectionParameters.ShadowTileEndOffsets;
 			LightTileIntersectionParameters.HeightfieldShadowTileArrayData = LightTileHeightfieldIntersectionParameters.ShadowTileArrayData;
 		}
 
@@ -2032,7 +2031,7 @@ struct FLumenDirectLightingTaskData
 
 uint32 PackRG16(float In0, float In1);
 
-void FDeferredShadingSceneRenderer::BeginGatherLumenLights(const FLumenSceneFrameTemporaries& FrameTemporaries, FLumenDirectLightingTaskData*& TaskData, IVisibilityTaskData* VisibilityTaskData, UE::Tasks::FTask UpdateLightFunctionAtlasTask)
+void FSceneRenderer::BeginGatherLumenLights(const FLumenSceneFrameTemporaries& FrameTemporaries, FLumenDirectLightingTaskData*& TaskData, IVisibilityTaskData* VisibilityTaskData, UE::Tasks::FTask UpdateLightFunctionAtlasTask)
 {
 	if (HasRayTracedOverlay(ViewFamily))
 	{
@@ -2365,7 +2364,7 @@ void LumenSceneDirectLighting::WaitForGatherTask(const FLumenDirectLightingTaskD
 	}
 }
 
-void FDeferredShadingSceneRenderer::RenderDirectLightingForLumenScene(
+void FSceneRenderer::RenderDirectLightingForLumenScene(
 	FRDGBuilder& GraphBuilder,
 	const FLumenSceneFrameTemporaries& FrameTemporaries,
 	const FLumenDirectLightingTaskData* LightingTaskData,

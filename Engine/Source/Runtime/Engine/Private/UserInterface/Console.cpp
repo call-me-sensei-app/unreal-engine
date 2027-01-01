@@ -22,6 +22,7 @@
 #include "Engine/Texture2D.h"
 #include "Engine/LocalPlayer.h"
 #include "Framework/Application/SlateApplication.h"
+#include "GenericPlatform/GenericPlatformInputPump.h"
 #include "Widgets/SViewport.h"
 #include "Engine/LevelScriptActor.h"
 #include "Misc/DefaultValueHelper.h"
@@ -150,6 +151,10 @@ UConsole::UConsole(const FObjectInitializer& ObjectInitializer)
 
 UConsole::~UConsole()
 {
+#if ALLOW_CONSOLE
+	SetGameplayInputBlocked(false);
+#endif
+
 	// At shutdown, GLog may already be null
 	if (GLog != nullptr)
 	{
@@ -2112,8 +2117,33 @@ bool UConsole::ConsoleActive() const
 	return (ConsoleState != NAME_None);
 }
 
+#if ALLOW_CONSOLE
+void UConsole::SetGameplayInputBlocked(bool bBlocked)
+{
+	if (bBlocked == bBlocksGameplayInput)
+	{
+		return;
+	}
+
+	bBlocksGameplayInput = bBlocked;
+	if (bBlocked)
+	{
+		FGenericPlatformInputPump::Get().AddGameplayInputBlock();
+	}
+	else
+	{
+		FGenericPlatformInputPump::Get().RemoveGameplayInputBlock();
+	}
+}
+#endif
+
 void UConsole::FakeGotoState(FName NextStateName)
 {
+#if ALLOW_CONSOLE
+	// The console consumes keys in the viewport, which input consumers on other threads do not pass through.
+	SetGameplayInputBlocked(NextStateName != NAME_None);
+#endif
+
 	if (ConsoleState == NAME_Typing)
 	{
 		EndState_Typing(NextStateName);

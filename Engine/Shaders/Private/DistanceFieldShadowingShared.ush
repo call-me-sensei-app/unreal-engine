@@ -12,22 +12,21 @@
 uint2 ShadowTileListGroupSize;
 uint ShadowMaxObjectsPerTile;
 
-uint2 GetShadowTileHead(uint2 TileCoordinate, Buffer<uint> InShadowTileNumCulledObjects, Buffer<uint> InShadowTileStartOffsets)
+uint2 GetShadowTileHead(uint2 TileCoordinate, Buffer<uint> InShadowTileNumCulledObjects, Buffer<uint> InShadowTileEndOffsets)
 {
 	uint TileIndex = TileCoordinate.y * ShadowTileListGroupSize.x + TileCoordinate.x;
 
-	return uint2(
 #if COMPACT_CULLED_SHADOW_OBJECTS
-		InShadowTileStartOffsets[TileIndex],
+	uint2 Out = uint2(InShadowTileEndOffsets[TileIndex], InShadowTileNumCulledObjects[TileIndex]);
+	return uint2(Out.x - Out.y, Out.y);
 #else
-		TileIndex * ShadowMaxObjectsPerTile,
+	return uint2(TileIndex * ShadowMaxObjectsPerTile, InShadowTileNumCulledObjects[TileIndex]);
 #endif
-		InShadowTileNumCulledObjects[TileIndex]); 
 }
 
 float4x4 TranslatedWorldToShadow;
 
-void GetShadowTileCulledDataEx(float3 TranslatedWorldPosition, Buffer<uint> InShadowTileNumCulledObjects, Buffer<uint> InShadowTileStartOffsets, out uint CulledDataStart, out uint NumIntersectingObjects)
+void GetShadowTileCulledDataEx(float3 TranslatedWorldPosition, Buffer<uint> InShadowTileNumCulledObjects, Buffer<uint> InShadowTileEndOffsets, out uint CulledDataStart, out uint NumIntersectingObjects)
 {
 	// Transform into shadow space
 	float4 HomogeneousShadowPosition = mul(float4(TranslatedWorldPosition, 1), TranslatedWorldToShadow);
@@ -36,27 +35,27 @@ void GetShadowTileCulledDataEx(float3 TranslatedWorldPosition, Buffer<uint> InSh
 	// Quantize the shadow position to get our tile position
 	uint2 TilePosition = (uint2)(NormalizedShadowPosition * ShadowTileListGroupSize);
 	// Fetch the tile head information
-	uint2 TileHead = GetShadowTileHead(TilePosition, InShadowTileNumCulledObjects, InShadowTileStartOffsets);
+	uint2 TileHead = GetShadowTileHead(TilePosition, InShadowTileNumCulledObjects, InShadowTileEndOffsets);
 	CulledDataStart = TileHead.x;
 	NumIntersectingObjects = TileHead.y;
 }
 
 Buffer<uint> ShadowTileNumCulledObjects;
-Buffer<uint> ShadowTileStartOffsets;
+Buffer<uint> ShadowTileEndOffsets;
 Buffer<uint> ShadowTileArrayData;
 
 Buffer<uint> HeightfieldShadowTileNumCulledObjects;
-Buffer<uint> HeightfieldShadowTileStartOffsets;
+Buffer<uint> HeightfieldShadowTileEndOffsets;
 Buffer<uint> HeightfieldShadowTileArrayData;
 
 void GetShadowTileCulledData(float3 TranslatedWorldPosition, out uint CulledDataStart, out uint NumIntersectingObjects)
 {
-	GetShadowTileCulledDataEx(TranslatedWorldPosition, ShadowTileNumCulledObjects, ShadowTileStartOffsets, CulledDataStart, NumIntersectingObjects);
+	GetShadowTileCulledDataEx(TranslatedWorldPosition, ShadowTileNumCulledObjects, ShadowTileEndOffsets, CulledDataStart, NumIntersectingObjects);
 }
 
 void GetHeightfieldShadowTileCulledData(float3 TranslatedWorldPosition, out uint CulledDataStart, out uint NumIntersectingObjects)
 {
-	GetShadowTileCulledDataEx(TranslatedWorldPosition, HeightfieldShadowTileNumCulledObjects, HeightfieldShadowTileStartOffsets, CulledDataStart, NumIntersectingObjects);
+	GetShadowTileCulledDataEx(TranslatedWorldPosition, HeightfieldShadowTileNumCulledObjects, HeightfieldShadowTileEndOffsets, CulledDataStart, NumIntersectingObjects);
 }
 
 #define MAX_INTERSECTING_OBJECTS 1024
@@ -80,10 +79,9 @@ float ShadowRayTraceThroughCulledObjects(
 	bool bExpandSurface)
 {
 	float MinConeVisibility = 1;
-	float3 WorldRayUnitDirection = normalize(TranslatedWorldRayEnd - TranslatedWorldRayStart);
 
 	LOOP
-	for (uint ListObjectIndex = 0; ListObjectIndex < NumIntersectingObjects; ListObjectIndex++)
+	for (int ListObjectIndex = NumIntersectingObjects - 1; ListObjectIndex >= 0; --ListObjectIndex)
 	{
 		uint ObjectIndex;
 
@@ -115,11 +113,11 @@ float ShadowRayTraceThroughCulledObjects(
 			float VolumeRayLength = length(VolumeRayDirection);
 			VolumeRayDirection /= VolumeRayLength;
 
-			// Use max volume scale instead of DFObjectData.VolumeScale which is the min version to avoid over dilating penumbra and flickering during movement
-			float WorldToVolumeScale = 1.0f / max3(DFObjectData.VolumeToWorldScale.x, DFObjectData.VolumeToWorldScale.y, DFObjectData.VolumeToWorldScale.z);
+			// Use MinWorldToVolumeScale instead of DFObjectData.VolumeScale which is the max version to avoid over dilating penumbra and flickering during movement
+			float WorldToVolumeScale = DFObjectData.MinWorldToVolumeScale;
 			float VolumeMinSphereRadius = MinSphereRadius * WorldToVolumeScale;
 			float VolumeMaxSphereRadius = MaxSphereRadius * WorldToVolumeScale;
-			float SelfShadowScale = 1.0f / max(DFObjectData.SelfShadowBias * WorldToVolumeScale, .0001f);
+			float SelfShadowScale = DFObjectData.OneOverVolumeSelfShadowBias;
 
 			// Expand the intersection box by the radius of the cone at the distance of the object along the cone
 			float ObjectCenterDistanceAlongRay = dot(-VolumeRayStart, VolumeRayDirection);
@@ -133,15 +131,11 @@ float ShadowRayTraceThroughCulledObjects(
 				FDFAssetData DFAssetData = LoadDFAssetDataHighestResolution(DFObjectData.AssetIndex);
 
 				const uint NumMips = LoadDFAssetData(DFObjectData.AssetIndex, 0).NumMips;
-				const float ExpandSurfaceDistance = DFObjectData.VolumeSurfaceBias * (exp2(DF_MAX_NUM_MIPS - NumMips) + (DFObjectData.bMostlyTwoSided ? TwoSidedMeshDistanceBiasScale - 1 : 0));
-				const float ExpandSurfaceFalloff = 2.0f * ExpandSurfaceDistance;
+				const float ExpandSurfaceDistance = bExpandSurface || DFObjectData.bMostlyTwoSided ? DFObjectData.VolumeSurfaceBias * (exp2(DF_MAX_NUM_MIPS - NumMips) + (DFObjectData.bMostlyTwoSided ? TwoSidedMeshDistanceBiasScale : 0.0)) : 0.0;
 				
-				float MaxEncodedDistance = DFAssetData.DistanceFieldToVolumeScaleBias.x + DFAssetData.DistanceFieldToVolumeScaleBias.y;
-
-				if (bExpandSurface || DFObjectData.bMostlyTwoSided)
-				{
-					MaxEncodedDistance -= ExpandSurfaceDistance;
-				}
+				// DistanceFieldToVolumeScaleBias is (2 * MaxEncodedDistance, -MaxEncodedDistance)
+				float MaxEncodedDistance = -DFAssetData.DistanceFieldToVolumeScaleBias.y;
+				MaxEncodedDistance -= ExpandSurfaceDistance;
 
 				// Prevent incorrect shadowing when sampling invalid bricks by limiting VolumeMaxSphereRadius to MaxEncodedDistance
 				VolumeMaxSphereRadius = min(VolumeMaxSphereRadius, MaxEncodedDistance);
@@ -166,13 +160,9 @@ float ShadowRayTraceThroughCulledObjects(
 					float DistanceToClamped = length(ClampedSamplePosition - SampleVolumePosition);
 					float DistanceField = SampleSparseMeshSignedDistanceField(ClampedSamplePosition, DFAssetData) + DistanceToClamped;
 
-					if (bExpandSurface || DFObjectData.bMostlyTwoSided)
-					{
-						// Expand the surface to find thin features, but only away from the start of the trace where it won't introduce incorrect self-occlusion
-						// This still causes incorrect self-occlusion at grazing angles
-						const float ExpandSurfaceAmount = ExpandSurfaceDistance * saturate(SampleRayTime / ExpandSurfaceFalloff);
-						DistanceField -= ExpandSurfaceAmount;
-					}
+					// Expand the surface to find thin features, but only away from the start of the trace where it won't introduce incorrect self-occlusion
+					// This still causes incorrect self-occlusion at grazing angles
+					DistanceField -= min(SampleRayTime * 0.5, ExpandSurfaceDistance);
 
 					// Don't allow occlusion within an object's self shadow distance
 					float SelfShadowVisibility = 1 - saturate(SampleRayTime * SelfShadowScale);

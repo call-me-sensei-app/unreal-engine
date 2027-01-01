@@ -2423,7 +2423,7 @@ bool FLandscapeComponentSceneProxy::GetMeshElementForFixedGrid(int32 InLodIndex,
 }
 
 template<class ArrayType>
-bool FLandscapeComponentSceneProxy::GetStaticMeshElement(int32 LODIndex, bool bForToolMesh, FMeshBatch& MeshBatch, ArrayType& OutStaticBatchParamArray) const
+bool FLandscapeComponentSceneProxy::GetStaticMeshElement(int32 LODIndex, ELandscapeStaticMeshElementFlags Flags, FMeshBatch& MeshBatch, ArrayType& OutStaticBatchParamArray) const
 {
 	FMaterialRenderProxy* Material = nullptr;
 
@@ -2445,7 +2445,7 @@ bool FLandscapeComponentSceneProxy::GetStaticMeshElement(int32 LODIndex, bool bF
 
 		MeshBatch.LCI = ComponentLightInfo.Get();
 		MeshBatch.ReverseCulling = IsLocalToWorldDeterminantNegative();
-		MeshBatch.CastShadow = bForToolMesh ? false : true;
+		MeshBatch.CastShadow = !EnumHasAnyFlags(Flags, ELandscapeStaticMeshElementFlags::ToolMesh);
 		MeshBatch.bUseForDepthPass = true;
 		MeshBatch.bUseAsOccluder = ShouldUseAsOccluder() && GetScene().GetShadingPath() == EShadingPath::Deferred && !IsMovable();
 		MeshBatch.bUseForMaterial = true;
@@ -2473,7 +2473,7 @@ bool FLandscapeComponentSceneProxy::GetStaticMeshElement(int32 LODIndex, bool bF
 		BatchElement.MinVertexIndex = SharedBuffers->IndexRanges[LODIndex].MinIndexFull;
 		BatchElement.MaxVertexIndex = SharedBuffers->IndexRanges[LODIndex].MaxIndexFull;
 				
-		if (!bForToolMesh && bUsesLandscapeCulling)
+		if (!EnumHasAnyFlags(Flags, ELandscapeStaticMeshElementFlags::SkipCulling) && bUsesLandscapeCulling)
 		{
 			Culling::SetupMeshBatch(*SharedBuffers, MeshBatch);
 		}
@@ -2538,7 +2538,8 @@ void FLandscapeComponentSceneProxy::DrawStaticElements(FStaticPrimitiveDrawInter
 		{
 			FMeshBatch MeshBatch;
 	
-			if (GetStaticMeshElement(0, false, MeshBatch, StaticBatchParamArray))
+			// The GPU culling setup's tile index buffer and per-view arguments don't fit the fixed grid.
+			if (GetStaticMeshElement(0, ELandscapeStaticMeshElementFlags::SkipCulling, MeshBatch, StaticBatchParamArray))
 			{
 				MeshBatch.VertexFactory = FixedGridVertexFactory;
 				MeshBatch.CastShadow = false;
@@ -2569,7 +2570,7 @@ void FLandscapeComponentSceneProxy::DrawStaticElements(FStaticPrimitiveDrawInter
 	{
 		FMeshBatch MeshBatch;
 
-		if (GetStaticMeshElement(LODIndex, false, MeshBatch, StaticBatchParamArray))
+		if (GetStaticMeshElement(LODIndex, ELandscapeStaticMeshElementFlags::None, MeshBatch, StaticBatchParamArray))
 		{
 			PDI->DrawMesh(MeshBatch, LODIndex == FirstLOD ? FLT_MAX : (FMath::Sqrt(LODScreenRatioSquared[LODIndex]) * 2.0f));
 		}
@@ -2637,12 +2638,12 @@ void FLandscapeComponentSceneProxy::GetDynamicMeshElements(const TArray<const FS
 			int32 LODToRender = static_cast<int32>(RenderSystem.GetSectionLODValue(*View, RenderCoord));
 
 			FMeshBatch& Mesh = Collector.AllocateMesh();
-			GetStaticMeshElement(LODToRender, false, Mesh, ParameterArray.ElementParams);
+			GetStaticMeshElement(LODToRender, ELandscapeStaticMeshElementFlags::None, Mesh, ParameterArray.ElementParams);
 
 #if WITH_EDITOR
 			FMeshBatch& MeshTools = Collector.AllocateMesh();
 			// No Tessellation on tool material
-			GetStaticMeshElement(LODToRender, true, MeshTools, ParameterArray.ElementParams);
+			GetStaticMeshElement(LODToRender, ELandscapeStaticMeshElementFlags::ToolMesh | ELandscapeStaticMeshElementFlags::SkipCulling, MeshTools, ParameterArray.ElementParams);
 #endif
 
 			// Render the landscape component

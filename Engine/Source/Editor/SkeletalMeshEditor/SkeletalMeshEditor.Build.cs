@@ -21,6 +21,7 @@ public class SkeletalMeshEditor : ModuleRules
 				"Core",
 				"CoreUObject",
 				"Engine",
+				"RenderAssets",
                 "InputCore",
 				"Slate",
 				"SlateCore",

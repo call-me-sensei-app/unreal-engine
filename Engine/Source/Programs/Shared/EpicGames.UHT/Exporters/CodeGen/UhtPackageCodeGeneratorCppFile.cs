@@ -72,8 +72,13 @@ namespace EpicGames.UHT.Exporters.CodeGen
 				{
 					if (SaveExportedHeaders)
 					{
-						// We need to create the directory, otherwise UBT will think that this module has not been properly updated and won't write a Timestamp file
+						// UBT compiles <Module>.init.gen.cpp for every module with reflected headers, so the file must exist even when it registers
+						// nothing. That happens when all of a module's classes are inside #if WITH_EDITOR and the target has no editor.
+						// CommitOutput doesn't create the output directory.
 						System.IO.Directory.CreateDirectory(Module.Module.OutputDirectory);
+						builder.Append(HeaderCopyright);
+						string emptyCppFilePath = factory.MakePath(Module, ".init.gen.cpp");
+						factory.CommitOutput(emptyCppFilePath, builder);
 					}
 					return;
 				}
@@ -244,6 +249,15 @@ namespace EpicGames.UHT.Exporters.CodeGen
 					UhtUsedDefineScopes<UhtField> packageSingletons = new([.. singletons.Where(x => x.Package == package)]);
 					EPackageFlags flags = package.PackageFlags & (EPackageFlags.ClientOptional | EPackageFlags.ServerSideOnly | EPackageFlags.EditorOnly | EPackageFlags.Developer | EPackageFlags.UncookedOnly);
 
+					// A shared package exists only where one of its types is compiled, so a module whose types are all scoped
+					// out (for example test types without WITH_TESTS) doesn't register the other module's package
+					List<UhtType>? sharedTypes = package.IsSharedScriptPackage ? [.. RegisteredTypes(package)] : null;
+					bool wrapPackage = sharedTypes != null && AreAllScoped(sharedTypes);
+					if (wrapPackage)
+					{
+						builder.AppendIfAnyTypeScope(sharedTypes!);
+					}
+
 					// Entire loop body is #if/#else/#endif
 					if (Session.IsUsingCompiledInObjectFormat(UhtCompiledInObjectFormat.ConstInit))
 					{
@@ -287,15 +301,28 @@ namespace EpicGames.UHT.Exporters.CodeGen
 						builder.Append("\t\t\t").Append($"0x{(uint)declarationsHash:X8}").Append(",\r\n");
 						builder.Append("\t\t\t").AppendMetaDataParams(package, UhtNames.TypeId).Append("\r\n");
 						builder.Append("\t\t};\r\n");
-						builder.Append("\t\tUECodeGen_Private::ConstructUPackage(Z_Registration_Info_UPackage_").Append(strippedName).Append(".OuterSingleton, PackageParams);\r\n");
+						// A shared package is the package of another module: that module's construction owns the package settings
+						string constructFunction = package.IsSharedScriptPackage ? "ConstructSharedUPackage" : "ConstructUPackage";
+						builder.Append($"\t\tUECodeGen_Private::{constructFunction}(Z_Registration_Info_UPackage_").Append(strippedName).Append(".OuterSingleton, PackageParams);\r\n");
 						builder.Append("\t}\r\n");
 						builder.Append("\treturn Z_Registration_Info_UPackage_").Append(strippedName).Append(".OuterSingleton;\r\n");
 						builder.Append("}\r\n");
 
 						// Do not change the Z_CompiledInDeferPackage_UPackage_ without changing LC_SymbolPatterns
 						builder.Append("static FRegisterCompiledInInfo Z_CompiledInDeferPackage_UPackage_").Append(strippedName).Append('(').Append(singletonName)
-							.Append(", TEXT(\"").Append(package.SourceName).Append("\"), Z_Registration_Info_UPackage_").Append(strippedName).Append(", CONSTRUCT_RELOAD_VERSION_INFO(FPackageReloadVersionInfo, ")
+							.Append(", TEXT(\"").Append(package.SourceName).Append("\")");
+						if (package.IsSharedScriptPackage)
+						{
+							// Keeps the reload registration of each module that constructs the package apart
+							builder.Append($", TEXT(\"{package.Module.ShortName}\")");
+						}
+						builder.Append(", Z_Registration_Info_UPackage_").Append(strippedName).Append(", CONSTRUCT_RELOAD_VERSION_INFO(FPackageReloadVersionInfo, ")
 							.Append($"0x{(uint)bodiesHash:X8}, 0x{(uint)declarationsHash:X8}").Append("));\r\n");
+					}
+
+					if (wrapPackage)
+					{
+						builder.Append("#endif\r\n");
 					}
 				}
 
@@ -305,11 +332,56 @@ namespace EpicGames.UHT.Exporters.CodeGen
 					using UhtConditionalMacroBlock block = new(builder, "UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
 
 					builder.AppendLine($"static UPackage* const Z_Packages_{Module.ShortName}[] = {{");
+					// Almost no module adds types to another module's package, so the list exists only when one does
+					List<UhtPackage>? sharedPackages = null;
 					foreach (UhtPackage package in Module.Packages)
 					{
+						if (package.IsSharedScriptPackage)
+						{
+							(sharedPackages ??= []).Add(package);
+							continue;
+						}
 						builder.AppendLine($"\t{this.ConstInitSingletonRef(package)}, ");
 					}
 					builder.AppendLine($"}};");
+
+					// The packages of other modules that this module adds types to are this module's own objects with the
+					// same name: registration keeps one package per name and moves the types of the others into it. Each
+					// exists only where one of its types is compiled, as the loop above emits it.
+					string sharedPackagesInit = String.Empty;
+					if (sharedPackages != null)
+					{
+						List<UhtType> allSharedTypes = [.. sharedPackages.SelectMany(RegisteredTypes)];
+						bool wrapSharedArray = AreAllScoped(allSharedTypes);
+						string sharedPackagesIf = wrapSharedArray ? new StringBuilder().AppendIfAnyTypeScope(allSharedTypes).ToString() : String.Empty;
+						builder.Append(sharedPackagesIf);
+						builder.AppendLine($"static UPackage* const Z_SharedPackages_{Module.ShortName}[] = {{");
+						foreach (UhtPackage package in sharedPackages)
+						{
+							List<UhtType> packageTypes = [.. RegisteredTypes(package)];
+							// The #if around the array already covers a sole package
+							bool scopePackage = sharedPackages.Count > 1 && AreAllScoped(packageTypes);
+							if (scopePackage)
+							{
+								builder.AppendIfAnyTypeScope(packageTypes);
+							}
+							builder.AppendLine($"\t{this.ConstInitSingletonRef(package)}, ");
+							if (scopePackage)
+							{
+								builder.Append("#endif\r\n");
+							}
+						}
+						builder.AppendLine($"}};");
+						if (wrapSharedArray)
+						{
+							builder.Append("#endif\r\n");
+						}
+						sharedPackagesInit = $".SharedPackages = MakeConstArrayView(Z_SharedPackages_{Module.ShortName}), .SharingModuleName = TEXT(\"{Module.ShortName}\"),";
+						if (wrapSharedArray)
+						{
+							sharedPackagesInit = $"\r\n{sharedPackagesIf}\t{sharedPackagesInit}\r\n#endif";
+						}
+					}
 
 					// UhtSession orders types according to UhtObject.LinkOrder to guarantee this ordering
 					(int classesStart, int classesEnd) = GetTypeRange<UhtClass>(linkableObjectsOrdered.AsReadOnly(), 0);
@@ -323,6 +395,7 @@ namespace EpicGames.UHT.Exporters.CodeGen
 							.LinkableObjects = MakeConstArrayView({{ModuleLinkableObjects(Module)}}),
 						#endif // !IS_MONOLITHIC
 							.Packages = MakeConstArrayView(Z_Packages_{{Module.ShortName}}),
+							{{sharedPackagesInit}}
 							.Classes = MakeConstArrayView({{ModuleLinkableObjects(Module)}}).Mid({{classesStart}}, {{classesEnd - classesStart}}),
 							.Structs = MakeConstArrayView({{ModuleLinkableObjects(Module)}}).Mid({{structsStart}}, {{structsEnd - structsStart}}),
 							.Enums = MakeConstArrayView({{ModuleLinkableObjects(Module)}}).Mid({{enumsStart}}, {{enumsEnd - enumsStart}}),
@@ -387,6 +460,23 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			ReadOnlySpan<char> mountPointName = packageName[..slashIndex];
 			ReadOnlySpan<char> cppModuleName = packageName[(slashIndex + 1)..];
 			return $"{{ TEXT(\"{mountPointName}\"), TEXT(\"{cppModuleName}\") }}";
+		}
+
+		/// <summary>
+		/// True if there are types and each is inside a define scope, so code that exists only for them goes inside an #if
+		/// that is true when one of those scopes is active
+		/// </summary>
+		private static bool AreAllScoped(IReadOnlyCollection<UhtType> types)
+		{
+			return types.Count != 0 && types.All(x => x.DefineScope != UhtDefineScope.None);
+		}
+
+		/// <summary>
+		/// The package's types that register with it: its classes, structs and enums, not the native C++ side of interfaces
+		/// </summary>
+		private static IEnumerable<UhtType> RegisteredTypes(UhtPackage package)
+		{
+			return package.Children.Where(x => x is UhtEnum or UhtScriptStruct or UhtClass { ClassType: not UhtClassType.NativeInterface });
 		}
 
 		private static (int Start, int End) GetTypeRange<T>(ReadOnlyCollection<UhtObject> objects, int start)

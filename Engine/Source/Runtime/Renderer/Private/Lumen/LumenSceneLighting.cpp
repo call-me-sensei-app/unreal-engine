@@ -177,13 +177,13 @@ static bool ShouldSkipLumenSceneLightingThisFrame(FLumenSceneData& LumenSceneDat
 
 DECLARE_GPU_STAT(LumenSceneLighting);
 
-void FDeferredShadingSceneRenderer::RenderLumenSceneLighting(
+void FSceneRenderer::RenderLumenSceneLighting(
 	FRDGBuilder& GraphBuilder,
 	const FLumenSceneFrameTemporaries& FrameTemporaries,
 	const FLumenDirectLightingTaskData* DirectLightingTaskData)
 {
 	LLM_SCOPE_BYTAG(Lumen);
-	TRACE_CPUPROFILER_EVENT_SCOPE(FDeferredShadingSceneRenderer::RenderLumenSceneLighting);
+	TRACE_CPUPROFILER_EVENT_SCOPE(FSceneRenderer::RenderLumenSceneLighting);
 
 	FLumenSceneData& LumenSceneData = *Scene->GetLumenSceneData(Views[0]);
 

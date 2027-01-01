@@ -137,15 +137,6 @@ void UpdateCacheForUsedProbesCS(
 				uint ProbeUsedMarker = RWRadianceProbeIndirectionTexture[ProbeIndirectionTextureCoord];
 				uint LastUsedFrameNumber = RWProbeLastUsedFrame[ProbeIndex];
 
-				uint NumFramesToKeepCachedProbesHeuristic = NumFramesToKeepCachedProbes;
-
-				// Make sure that it's possible to allocate at least NumProbesToTraceBudget probes this frame
-				const uint NumFreeProbes = MaxNumProbes - ProbeAllocator[0] + RWProbeFreeListAllocator[0];
-				if (NumFreeProbes < NumProbesToTraceBudget)
-				{
-					NumFramesToKeepCachedProbesHeuristic = min(2, NumFramesToKeepCachedProbes);
-				}
-
 				if (ProbeUsedMarker == USED_PROBE_INDEX
 					|| FrameNumber - LastUsedFrameNumber < NumFramesToKeepCachedProbes)
 				{
@@ -264,7 +255,7 @@ void ClearRadianceCacheUpdateResourcesCS(
 
 #endif
 
-uint GetPriorityBucketIndex(uint LastTracedFrameIndex, uint LastUsedFrameIndex, uint ClipmapIndex)
+uint GetPriorityBucketIndex(uint LastTracedFrameIndex, uint LastUsedFrameIndex, uint ClipmapIndex, uint3 ProbeCoord)
 {
 	uint BucketIndex = 0;
 
@@ -278,9 +269,14 @@ uint GetPriorityBucketIndex(uint LastTracedFrameIndex, uint LastUsedFrameIndex, 
 		// [1;N]
 		uint FramesBetweenTracedAndUsed = LastUsedFrameIndex > LastTracedFrameIndex ? LastUsedFrameIndex - LastTracedFrameIndex : 1;
 		float UpdateImportance = FramesBetweenTracedAndUsed / (ClipmapIndex + 1.0f);
+		float LogUpdateImportance = 3.0f * log2(UpdateImportance);
 
-		// Remap from [1;N] to log2 histogram buckets, but don't write anything to special bucket 0 used for new probes without any data
-		BucketIndex = PRIORITY_HISTOGRAM_SIZE - 1 - clamp(log2(UpdateImportance), 0, PRIORITY_HISTOGRAM_SIZE - 2);
+		// Dither bucket boundaries
+		LogUpdateImportance += Rand16ToFloat(Rand3DPCG16(int3(ProbeCoord.x, ProbeCoord.y | (ClipmapIndex << 16), ProbeCoord.z | (FrameNumber << 16))).x);
+
+		// Remap from [1;N] to log histogram buckets, but don't write anything to special bucket 0 used for new probes without any data
+		const uint ImportanceBucket = clamp(LogUpdateImportance, 0, PRIORITY_HISTOGRAM_SIZE - 2);
+		BucketIndex = PRIORITY_HISTOGRAM_SIZE - 1 - ImportanceBucket;
 	}
 
 	return BucketIndex;
@@ -316,7 +312,7 @@ Buffer<uint> LastFrameProbeInterpolationMisses;
 uint2 UpdatePriorityHistogram(uint LastTracedFrameIndex, uint LastUsedFrameIndex, uint ClipmapIndex, uint3 ProbeCoord)
 {
 	// Update histogram
-	const uint PriorityBucketIndex = GetPriorityBucketIndex(LastTracedFrameIndex, LastUsedFrameIndex, ClipmapIndex);
+	const uint PriorityBucketIndex = GetPriorityBucketIndex(LastTracedFrameIndex, LastUsedFrameIndex, ClipmapIndex, ProbeCoord);
 	const float3 ProbeTranslatedWorldPosition = GetProbeTranslatedWorldPositionNoOffset(ProbeCoord, ClipmapIndex);
 	uint ProbeTraceCost = GetProbeTraceCost(ProbeTranslatedWorldPosition);
 	InterlockedAdd(RWPriorityHistogram[PriorityBucketIndex], ProbeTraceCost);
@@ -454,38 +450,73 @@ void AllocateUsedProbesCS(
 
 RWBuffer<uint> RWDispatchAllocatedProbesIndirectArgs;
 
-/** 
- * Compute max bucket histogram to update and how many tiles should be updated in that last bucket 
+groupshared uint SharedPrefixSum[PRIORITY_HISTOGRAM_SIZE];
+
+/**
+ * Compute max bucket histogram to update and how many tiles should be updated in that last bucket. One thread per bucket.
  */
-[numthreads(THREADGROUP_SIZE, 1, 1)]
+[numthreads(PRIORITY_HISTOGRAM_SIZE, 1, 1)]
 void SelectMaxPriorityBucketCS(
 	uint3 GroupId : SV_GroupID,
 	uint3 GroupThreadId : SV_GroupThreadID,
 	uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-	if (all(DispatchThreadId == 0))
+	const uint BucketIndex = GroupThreadId.x;
+	const uint TracesInBucket = PriorityHistogram[BucketIndex];
+
+	uint InclusivePrefixSum = 0;
+#if FEATURE_LEVEL >= FEATURE_LEVEL_SM6 || PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS
 	{
-		uint NumTracesBudget = GetProbeTraceCostBudget();
-		uint TraceSum = 0;
-		uint PriorityBucketIndex = 0;
-		uint NumTracesFromPriorityBucket = NumTracesBudget;
+		InclusivePrefixSum = WavePrefixSum(TracesInBucket) + TracesInBucket;
 
-		for (; PriorityBucketIndex < PRIORITY_HISTOGRAM_SIZE; ++PriorityBucketIndex)
+		const uint WaveIndex = BucketIndex / WaveGetLaneCount();
+		if (WaveGetLaneIndex() == WaveGetLaneCount() - 1)
 		{
-			uint TilesPerBucket = PriorityHistogram[PriorityBucketIndex];
-
-			if (TraceSum + TilesPerBucket >= NumTracesBudget)
-			{
-				NumTracesFromPriorityBucket = NumTracesBudget - TraceSum;
-				break;
-			}
-
-			TraceSum += TilesPerBucket;
+			SharedPrefixSum[WaveIndex] = InclusivePrefixSum;
 		}
 
-		RWMaxUpdateBucket[0] = PriorityBucketIndex;
-		RWMaxTracesFromMaxUpdateBucket[0] = NumTracesFromPriorityBucket;
+		GroupMemoryBarrierWithGroupSync();
 
+		for (uint PrevWaveIndex = 0; PrevWaveIndex < WaveIndex; ++PrevWaveIndex)
+		{
+			InclusivePrefixSum += SharedPrefixSum[PrevWaveIndex];
+		}
+	}
+#else
+	{
+		SharedPrefixSum[BucketIndex] = TracesInBucket;
+		GroupMemoryBarrierWithGroupSync();
+
+		for (uint Offset = 1; Offset < PRIORITY_HISTOGRAM_SIZE; Offset *= 2)
+		{
+			const uint Sum = SharedPrefixSum[BucketIndex] + (BucketIndex >= Offset ? SharedPrefixSum[BucketIndex - Offset] : 0);
+			GroupMemoryBarrierWithGroupSync();
+			SharedPrefixSum[BucketIndex] = Sum;
+			GroupMemoryBarrierWithGroupSync();
+		}
+
+		InclusivePrefixSum = SharedPrefixSum[BucketIndex];
+	}
+#endif
+
+	const uint NumTracesBudget = GetProbeTraceCostBudget();
+	const uint ExclusivePrefixSum = InclusivePrefixSum - TracesInBucket;
+
+	if (InclusivePrefixSum >= NumTracesBudget && (BucketIndex == 0 || ExclusivePrefixSum < NumTracesBudget))
+	{
+		// First bucket filling the budget
+		RWMaxUpdateBucket[0] = BucketIndex;
+		RWMaxTracesFromMaxUpdateBucket[0] = NumTracesBudget - ExclusivePrefixSum;
+	}
+	else if (BucketIndex == PRIORITY_HISTOGRAM_SIZE - 1 && InclusivePrefixSum < NumTracesBudget)
+	{
+		// Last bucket in case if the whole histogram fits in the budget
+		RWMaxUpdateBucket[0] = PRIORITY_HISTOGRAM_SIZE;
+		RWMaxTracesFromMaxUpdateBucket[0] = NumTracesBudget;
+	}
+
+	if (BucketIndex == 0)
+	{
 		WriteDispatchIndirectArgs(RWDispatchAllocatedProbesIndirectArgs, 0, DivideAndRoundUp64(min(ProbeAllocator[0], MaxNumProbes)), 1, 1);
 	}
 }
@@ -509,7 +540,7 @@ void AllocateProbeTraces(int PriorityBucketIndex, uint ProbeTraceCost, uint Prob
 		const uint LastUsedFrameIndex = ProbeLastUsedFrame[ProbeIndex];
 
 		// Update everything up to the max selected priority bucket
-		PriorityBucketIndex = GetPriorityBucketIndex(LastTracedFrameIndex, LastUsedFrameIndex, ClipmapIndex);
+		PriorityBucketIndex = GetPriorityBucketIndex(LastTracedFrameIndex, LastUsedFrameIndex, ClipmapIndex, ProbeCoord);
 	}
 
 	bool bTraceProbe = PriorityBucketIndex <= MaxUpdateBucketIndex;

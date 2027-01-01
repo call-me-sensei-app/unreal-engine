@@ -1,0 +1,70 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+/*=============================================================================
+	IndirectDiffuseShadingModels.ush: How a GBuffer shading model responds to indirect diffuse light, for the passes that apply
+	sky, capture or GI lighting. Callers choose where each light comes from, e.g. the sky SH, a reflection capture or a GI gather.
+	Needs FGBufferData, ExtractSubsurfaceColor (DeferredShadingCommon.ush) and EvaluateEnvHair (HairStrandsEnvironmentLightingCommon.ush).
+=============================================================================*/
+
+#pragma once
+
+#ifndef SHADINGMODEL_MAY_BE_PRESENT
+#define SHADINGMODEL_MAY_BE_PRESENT(ShadingModel) 1
+#endif
+
+struct FIndirectDiffuseColors
+{
+	// Multiplies the light arriving around HairLookupNormal.
+	float3 Front;
+	// Multiplies the light arriving from behind the surface (two-sided foliage); zero otherwise.
+	float3 Back;
+	// EvaluateEnvHair's lookup direction for hair; the normal otherwise.
+	float3 HairLookupNormal;
+	// Hair: Front already carries the specular response.
+	bool bNoSpecular;
+};
+
+FIndirectDiffuseColors GetIndirectDiffuseColors(FGBufferData GBuffer, float3 DiffuseColor, float3 V, float3 N)
+{
+	FIndirectDiffuseColors Out;
+	Out.Front = DiffuseColor;
+	Out.Back = 0;
+	Out.HairLookupNormal = N;
+	Out.bNoSpecular = false;
+
+#if SHADINGMODEL_MAY_BE_PRESENT(TWOSIDED_FOLIAGE)
+	if (GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE)
+	{
+		Out.Back = ExtractSubsurfaceColor(GBuffer);
+	}
+#endif
+
+#if SHADINGMODEL_MAY_BE_PRESENT(SUBSURFACE) || SHADINGMODEL_MAY_BE_PRESENT(PREINTEGRATED_SKIN)
+	if (GBuffer.ShadingModelID == SHADINGMODELID_SUBSURFACE || GBuffer.ShadingModelID == SHADINGMODELID_PREINTEGRATED_SKIN)
+	{
+		// Add subsurface energy to diffuse
+		Out.Front += ExtractSubsurfaceColor(GBuffer);
+	}
+#endif
+
+#if SHADINGMODEL_MAY_BE_PRESENT(HAIR)
+	if (GBuffer.ShadingModelID == SHADINGMODELID_HAIR)
+	{
+		float3 L = N;
+		Out.Front = EvaluateEnvHair(GBuffer, V, N, L);
+		Out.HairLookupNormal = L;
+		Out.bNoSpecular = true;
+	}
+#endif
+
+#if SHADINGMODEL_MAY_BE_PRESENT(CLOTH)
+	if (GBuffer.ShadingModelID == SHADINGMODELID_CLOTH)
+	{
+		const float3 ClothFuzz = ExtractSubsurfaceColor(GBuffer);
+		Out.Front += ClothFuzz * GBuffer.CustomData.a;
+	}
+#endif
+
+	return Out;
+}

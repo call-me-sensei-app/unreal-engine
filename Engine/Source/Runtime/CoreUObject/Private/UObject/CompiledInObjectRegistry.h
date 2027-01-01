@@ -8,6 +8,8 @@
 #if UE_WITH_CONSTINIT_UOBJECT 
 
 #include "Concepts/DerivedFrom.h"
+#include "Containers/Array.h"
+#include "Containers/Set.h"
 #include "Misc/TVariant.h"
 #include "UObject/CompiledInObjectPtr.h"
 #include "UObject/RegisterCompiledInObjects.h"
@@ -86,6 +88,17 @@ class FCompiledInObjectRegistry
     // Intrinsic classes in various states of construction
     TList<FRegisterIntrinsicClass> IntrinsicClasses;
 
+    // Packages whose name a package added earlier already has: their top level objects moved into that package, and
+    // they are never added to the object hash. Empty unless a module adds types to another module's package. The
+    // modules with such packages never unload, so these packages stay for the life of the program.
+    TSet<const UPackage*> SupersededPackages;
+    // Shared packages (FCompiledInObjects::SharedPackages) that took their name because no package had it yet, e.g.
+    // /Script/Engine in a program without Engine, or before Engine loads. An owning package that registers later moves
+    // its objects into the shared package instead, and the package leaves this list.
+    TArray<UPackage*> AddedSharedPackages;
+    // Whether a module with shared packages registered since the last pass started, so passes without one skip the scan
+    bool bSharedPackagesAdded = false;
+
 public:
     static FCompiledInObjectRegistry& Get()
     {
@@ -133,6 +146,10 @@ public:
 private:
 	// Get the links in the lists of generated and intrinsic objects which have already completed the given construction step.
     [[nodiscard]] FIterationMarker AdvanceConstruction(EConstructionStep Step);
+
+    // Keeps one package per name among the packages before the given links and the packages added before, moving the
+    // top level objects of the others into it. Runs after pointer linking and before any object is added to the hash.
+    void ResolveSharedPackages(FIterationMarker Stop, bool bPassAddsSharedPackages);
     
     // Iterate all objects before the given links and call the functors on the FRegisterCompiledInObjects and FRegisterIntrinsicClass structs
     template<typename... FUNCTORS>

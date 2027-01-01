@@ -381,6 +381,11 @@ namespace EpicGames.UHT.Exporters.CodeGen
 					},
 					builder => builder.Append("\t};\r\n"));
 
+				bool partialsInAnyScope = !registrations.Partials.IsEmpty && registrations.Partials.SoleScope == UhtDefineScope.Invalid && !registrations.Partials.HasNoneScope;
+				if (partialsInAnyScope)
+				{
+					builder.AppendIfAnyScope(registrations.Partials);
+				}
 				builder.AppendInstances(registrations.Partials,
 					builder => builder.Append("\tstatic constexpr FPartialRegisterCompiledInInfo PartialInfo[] = {\r\n"),
 					(builder, partial) =>
@@ -395,6 +400,10 @@ namespace EpicGames.UHT.Exporters.CodeGen
 						combinedHash = IoHash.Combine(combinedHash, hash);
 					},
 					builder => builder.Append("\t};\r\n"));
+				if (partialsInAnyScope)
+				{
+					builder.Append("#endif\r\n");
+				}
 			}
 
 			builder.Append($"}}; // UHT_STATICS \r\n");
@@ -411,18 +420,49 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			}
 			if (Session.IsUsingCompiledInObjectFormat(UhtCompiledInObjectFormat.Params))
 			{
+				// Registering types in a shared package records the sharing module, so it must not happen where none of
+				// those types is compiled
+				List<UhtType>? sharedTypes = package.IsSharedScriptPackage ? [.. registrations.Classes.Instances, .. registrations.ScriptStructs.Instances, .. registrations.Enumerations.Instances] : null;
+				bool wrapRegistration = sharedTypes != null && sharedTypes.Count != 0 && sharedTypes.All(x => x.DefineScope != UhtDefineScope.None);
+
+				bool partialsInAnyScope = !registrations.Partials.IsEmpty && registrations.Partials.SoleScope == UhtDefineScope.Invalid && !registrations.Partials.HasNoneScope;
 				using UhtConditionalMacroBlock block = new(builder, "!UE_WITH_CONSTINIT_UOBJECT", Session.IsUsingMultipleCompiledInObjectFormats);
+				if (wrapRegistration)
+				{
+					builder.AppendIfAnyTypeScope(sharedTypes!);
+				}
 				builder.Append("static FRegisterCompiledInInfo ")
 					.Append(name)
 					.Append($"_{combinedHash}{{\r\n")
 					.Append("\tTEXT(\"")
 					.Append(package.EngineName)
-					.Append("\"),\r\n")
+					.Append("\"),\r\n");
+				if (package.IsSharedScriptPackage)
+				{
+					// The package name doesn't give the module of these types
+					builder.Append($"\tTEXT(\"{package.Module.ShortName}\"),\r\n");
+				}
+				builder
 					.AppendArrayPtrAndCountLine(registrations.Classes, UhtNames.StaticsClassInfoId, 1, ",\r\n")
 					.AppendArrayPtrAndCountLine(registrations.ScriptStructs, UhtNames.StaticsScriptStructInfoId, 1, ",\r\n")
-					.AppendArrayPtrAndCountLine(registrations.Enumerations, UhtNames.StaticsEnumInfoId, 1, ",\r\n")
-					.AppendArrayPtrAndCountLine(registrations.Partials, UhtNames.StaticsPartialInfoId, 1, ",\r\n")
-					.Append("};\r\n");
+					.AppendArrayPtrAndCountLine(registrations.Enumerations, UhtNames.StaticsEnumInfoId, 1, ",\r\n");
+				if (partialsInAnyScope)
+				{
+					builder.AppendIfAnyScope(registrations.Partials)
+						.Append($"\t{UhtNames.StaticsPartialInfoId}, UE_ARRAY_COUNT({UhtNames.StaticsPartialInfoId}),\r\n")
+						.Append("#else\r\n")
+						.Append("\tnullptr, 0,\r\n")
+						.Append("#endif\r\n");
+				}
+				else
+				{
+					builder.AppendArrayPtrAndCountLine(registrations.Partials, UhtNames.StaticsPartialInfoId, 1, ",\r\n");
+				}
+				builder.Append("};\r\n");
+				if (wrapRegistration)
+				{
+					builder.Append("#endif\r\n");
+				}
 			}
 		}
 

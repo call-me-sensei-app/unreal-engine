@@ -918,6 +918,18 @@ namespace UnrealBuildTool
 		public Dictionary<string, HashSet<string>> DisablePluginModules { get; } = new(StringComparer.OrdinalIgnoreCase);
 
 		/// <summary>
+		/// Names of modules that no module of this target may use, whether to link them, to load them by name or only for their headers. The
+		/// build fails and prints the chain of references when one does.
+		/// </summary>
+		public HashSet<string> DisallowedModules { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+		/// <summary>
+		/// Directories whose modules are disallowed in the same way as those in <see cref="DisallowedModules"/>. A module with only a part below
+		/// the directory, such as its platform extension, is disallowed too.
+		/// </summary>
+		public HashSet<DirectoryReference> DisallowedModuleDirectories { get; } = [];
+
+		/// <summary>
 		/// UE 5.9: UE6's switch for monolithic targets that register a module's reflected types only when the module loads
 		/// (UnrealConsole.Target.cs sets it). Accepted so UE6 rules files compile unchanged; UBT does not implement it yet
 		/// and warns when a target sets it.

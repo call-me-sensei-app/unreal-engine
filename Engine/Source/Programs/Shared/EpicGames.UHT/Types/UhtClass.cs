@@ -381,6 +381,18 @@ namespace EpicGames.UHT.Types
 		public UhtSerializerArchiveType SerializerArchiveType { get; set; } = UhtSerializerArchiveType.None;
 
 		/// <summary>
+		/// Number of preprocessor blocks open at the class declaration, while its header is parsed
+		/// </summary>
+		[JsonIgnore]
+		internal int CompilerDirectiveDepth { get; set; } = 0;
+
+		/// <summary>
+		/// Composite compiler directive at the class declaration, while its header is parsed
+		/// </summary>
+		[JsonIgnore]
+		internal UhtCompilerDirective CompilerDirectives { get; set; } = UhtCompilerDirective.None;
+
+		/// <summary>
 		/// Line number of the prolog
 		/// </summary>
 		public int PrologLineNumber { get; set; } = -1;
@@ -1814,6 +1826,12 @@ namespace EpicGames.UHT.Types
 				{
 					this.LogError($"Class '{SourceName}' has an invalid Unreal prefix, expecting '{expectedClassName}'");
 				}
+			}
+
+			// A developer module's class in a runtime module's package must never be needed by a cooked game
+			if (Outer is UhtPackage package && UhtModule.IsDeveloperShareOfRuntimePackage(package) && !ClassFlags.HasAnyFlags(EClassFlags.Optional))
+			{
+				this.LogError($"Class '{SourceName}' of developer module {Module.ShortName} is in the package of runtime module {package.SourceName["/Script/".Length..]}, so it must be Optional");
 			}
 
 			// If we have a super class

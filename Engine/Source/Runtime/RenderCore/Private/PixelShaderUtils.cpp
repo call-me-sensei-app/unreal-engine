@@ -9,12 +9,14 @@
 
 #include "CommonRenderResources.h"
 #include "DataDrivenShaderPlatformInfo.h"
+#include "RenderUtils.h"
 
 IMPLEMENT_SHADER_TYPE(, FPixelShaderUtils::FRasterizeToRectsVS, TEXT("/Engine/Private/RenderGraphUtilities.usf"), TEXT("RasterizeToRectsVS"), SF_Vertex);
 
 bool FPixelShaderUtils::FRasterizeToRectsVS::ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 {
-	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	// The Lumen surface cache passes also use it with the mobile renderer.
+	return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5) || DoesPlatformSupportLumenGI(Parameters.Platform);
 }
 
 // static

@@ -2375,7 +2375,114 @@ namespace EpicGames.UHT.Types
 			}
 
 			Validate((UhtStruct)Outer, this, options);
+			ValidateEditorScopeReferences();
+			ValidateDeveloperShareReferences();
 			return options;
+		}
+
+		/// <summary>
+		/// A type a developer module adds to a runtime module's package is missing from cooked games, which still have the
+		/// package. So in runtime modules only what a cooked game never loads may use it: editor-only properties, functions
+		/// inside #if WITH_EDITOR or WITH_EDITORONLY_DATA, and optional classes and classes inside #if WITH_EDITOR (with their
+		/// partials and functions). Editor, developer and uncooked-only modules are never in a cooked game, so their types may
+		/// use it.
+		/// </summary>
+		private void ValidateDeveloperShareReferences()
+		{
+			const EPackageFlags NonRuntimeFlags = EPackageFlags.EditorOnly | EPackageFlags.Developer | EPackageFlags.UncookedOnly;
+			if (PropertyFlags.HasAnyFlags(EPropertyFlags.EditorOnly) || Module.ScriptPackage.PackageFlags.HasAnyFlags(NonRuntimeFlags))
+			{
+				return;
+			}
+			for (UhtType? outer = Outer; outer != null; outer = outer.Outer)
+			{
+				if (outer.DefineScope.HasAnyFlags(UhtDefineScope.Editor | UhtDefineScope.EditorOnlyData))
+				{
+					return;
+				}
+				UhtClass? classObj = outer is UhtPartial partial ? partial.OwnerClass : outer as UhtClass;
+				if (classObj != null)
+				{
+					if (classObj.ClassFlags.HasAnyFlags(EClassFlags.Optional) || classObj.DefineScope.HasAnyFlags(UhtDefineScope.Editor))
+					{
+						return;
+					}
+					break;
+				}
+			}
+
+			UhtField? field = FindReference(static type => UhtModule.IsDeveloperShareOfRuntimePackage(type.Package));
+			if (field != null)
+			{
+				this.LogError($"'{SourceName}' uses '{field.SourceName}', which developer module {field.Module.ShortName} adds to the package of a runtime module, " +
+					"so it must be editor-only or in an Optional class");
+			}
+		}
+
+		/// <summary>
+		/// A struct or enum declared inside #if WITH_EDITOR is missing from targets without the editor, including those with editor-only
+		/// data. So outside editor and uncooked-only modules only what also exists only with the editor may use it: a class, partial,
+		/// struct or function inside #if WITH_EDITOR. Classes inside #if WITH_EDITOR aren't checked here.
+		/// </summary>
+		private void ValidateEditorScopeReferences()
+		{
+			if (Module.ScriptPackage.PackageFlags.HasAnyFlags(EPackageFlags.EditorOnly | EPackageFlags.UncookedOnly))
+			{
+				return;
+			}
+			for (UhtType? outer = Outer; outer != null; outer = outer.Outer)
+			{
+				if (outer.DefineScope.HasAnyFlags(UhtDefineScope.Editor))
+				{
+					return;
+				}
+			}
+
+			UhtField? field = FindReference(static type => type is UhtScriptStruct or UhtEnum && type.DefineScope.HasAnyFlags(UhtDefineScope.Editor));
+			if (field != null)
+			{
+				this.LogError($"'{SourceName}' uses '{field.SourceName}', which is declared inside #if WITH_EDITOR, so it must be inside #if WITH_EDITOR too " +
+					"(in a class, struct, partial or function declared there)");
+			}
+		}
+
+		/// <summary>
+		/// Return the first type this property or its inner properties reference that matches the predicate
+		/// </summary>
+		private UhtField? FindReference(Func<UhtField, bool> predicate)
+		{
+			MatchingReferenceCollector collector = s_matchingReferenceCollector ??= new();
+			collector.Predicate = predicate;
+			collector.Field = null;
+			CollectReferencesInternal(collector, true, false);
+			return collector.Field;
+		}
+
+		[ThreadStatic]
+		private static MatchingReferenceCollector? s_matchingReferenceCollector;
+
+		/// <summary>
+		/// Finds the first type a property references that matches a predicate
+		/// </summary>
+		private sealed class MatchingReferenceCollector : IUhtReferenceCollector
+		{
+			public Func<UhtField, bool> Predicate { get; set; } = static _ => false;
+			public UhtField? Field { get; set; }
+
+			public void AddObjectReference(UhtObject? obj, UhtSingletonType type) => Check(obj);
+			public void AddDeclaration(UhtObject obj, UhtSingletonType type) => Check(obj);
+			public void AddSingleton(UhtField field) => Check(field);
+			public void AddExportType(UhtField field) => Check(field);
+			public void AddForwardDeclaration(UhtField field) => Check(field);
+			public void AddForwardDeclaration(UhtNamespace? namespaceObj, string? declaration) { }
+
+			private void Check(UhtObject? obj)
+			{
+				if (Field == null && obj is UhtField field && Predicate(field))
+				{
+					Field = field;
+				}
+			}
 		}
 
 		private void LogShadowingError(UhtType shadows)

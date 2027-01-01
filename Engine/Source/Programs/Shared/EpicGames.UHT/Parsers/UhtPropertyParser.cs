@@ -689,6 +689,15 @@ namespace EpicGames.UHT.Parsers
 			if (propertySettings.PropertyCategory == UhtPropertyCategory.Member)
 			{
 				UhtCompilerDirective compilerDirective = args.CurrentCompositeCompilerDirective;
+
+				// A class, partial or struct declared inside #if WITH_EDITOR exists only in editor builds, so its properties exist wherever
+				// it does and aren't editor-only. This also keeps them in the cooked data of an optional class. A property inside its own
+				// #if WITH_EDITORONLY_DATA stays editor-only, as written.
+				if (args.Outer is (UhtClass or UhtPartial or UhtScriptStruct) && args.Outer.DefineScope.HasAnyFlags(UhtDefineScope.Editor))
+				{
+					compilerDirective &= ~UhtCompilerDirective.WithEditor;
+				}
+
 				if (compilerDirective.HasAnyFlags(UhtCompilerDirective.WithEditorOnlyData))
 				{
 					propertySettings.PropertyFlags |= EPropertyFlags.EditorOnly;
@@ -1139,7 +1148,15 @@ namespace EpicGames.UHT.Parsers
 
 		private static void PropertyParsed(UhtPropertyParseArgs args, UhtProperty property, ref UhtToken nameToken)
 		{
-			property.Outer!.AddChild(property);
+			if (property.Session.IsScopeCompiled(property.DefineScope))
+			{
+				property.Outer!.AddChild(property);
+			}
+			else if (property.Outer is UhtClass classObj && property.PropertyFlags.HasAnyFlags(EPropertyFlags.Config))
+			{
+				// The class is a config class in every target, so a partial in another module can have config properties in every target
+				classObj.AddClassFlags(EClassFlags.Config);
+			}
 
 			IUhtTokenReader tokenReader = args.TokenReader;
 

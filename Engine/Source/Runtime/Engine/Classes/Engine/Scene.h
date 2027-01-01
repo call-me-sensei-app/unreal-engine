@@ -13,6 +13,7 @@
 #include "Engine/BlendableInterface.h"
 #include "SceneUtils.h"
 #include "Engine/EngineTypes.h"
+#include "Engine/PostProcessSettingsTypes.h"
 #include "Scene.generated.h"
 
 
@@ -140,37 +141,7 @@ enum class EVignetteType : uint8
 	Oval			= 2 UMETA(DisplayName = "Oval")
 };
 
-USTRUCT(BlueprintType)
-struct FColorGradePerRangeSettings
-{
-	GENERATED_USTRUCT_BODY()
-
-
-	UPROPERTY(Interp, BlueprintReadWrite, Category = "Color Grading", meta = (UIMin = "0.0", UIMax = "2.0", Delta = "0.01", ColorGradingMode = "saturation", SupportDynamicSliderMaxValue = "true", DisplayName = "Saturation"))
-	FVector4 Saturation;
-
-	UPROPERTY(Interp, BlueprintReadWrite, Category = "Color Grading", meta = (UIMin = "0.0", UIMax = "2.0", Delta = "0.01", ColorGradingMode = "contrast", SupportDynamicSliderMaxValue = "true", DisplayName = "Contrast"))
-	FVector4 Contrast;
-
-	UPROPERTY(Interp, BlueprintReadWrite, Category = "Color Grading", meta = (UIMin = "0.01", UIMax = "2.0", Delta = "0.01", ClampMin = "0.01", ColorGradingMode = "gamma", SupportDynamicSliderMaxValue = "true", DisplayName = "Gamma"))
-	FVector4 Gamma;
-
-	UPROPERTY(Interp, BlueprintReadWrite, Category = "Color Grading", meta = (UIMin = "0.0", UIMax = "2.0", Delta = "0.01", ColorGradingMode = "gain", SupportDynamicSliderMaxValue = "true", DisplayName = "Gain"))
-	FVector4 Gain;
-
-	UPROPERTY(Interp, BlueprintReadWrite, Category = "Color Grading", meta = (UIMin = "-1.0", UIMax = "1.0", Delta = "0.001", ColorGradingMode = "offset", SupportDynamicSliderMaxValue = "true", SupportDynamicSliderMinValue = "true", DisplayName = "Offset"))
-	FVector4 Offset;
-
-
-	FColorGradePerRangeSettings()
-	{
-		Saturation = FVector4(1.0f, 1.0f, 1.0f, 1.0f);
-		Contrast = FVector4(1.0f, 1.0f, 1.0f, 1.0f);
-		Gamma = FVector4(1.0f, 1.0f, 1.0f, 1.0f);
-		Gain = FVector4(1.0f, 1.0f, 1.0f, 1.0f);
-		Offset = FVector4(0.0f, 0.0f, 0.0f, 0.0f);
-	}
-};
+// FColorGradePerRangeSettings moved to Layer 1 RenderScene (Engine/PostProcessSettingsTypes.h, ScriptPackage=Engine).
 
 USTRUCT(BlueprintType)
 struct FColorGradingSettings

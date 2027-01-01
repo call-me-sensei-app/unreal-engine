@@ -343,7 +343,8 @@ bool RayTracedTranslucency::IsEnabled(const FViewInfo& View)
 		&& View.Family->EngineShowFlags.Translucency
 		&& View.AntiAliasingMethod != AAM_MSAA
 		&& LumenHardwareRayTracing::IsRayGenSupported(View.GetShaderPlatform())
-		&& Lumen::UseHardwareRayTracing(*View.Family);
+		&& Lumen::UseHardwareRayTracing(*View.Family)
+		&& LumenReflections::ShouldCompileShaders(View.GetShaderPlatform());
 }
 
 bool RayTracedTranslucency::UseForceOpaque()
@@ -436,7 +437,7 @@ class FReflectionClearTracesCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -482,7 +483,7 @@ class FReflectionTraceScreenTexturesCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -517,7 +518,7 @@ class FSetupCompactionIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -557,7 +558,7 @@ class FReflectionCompactTracesCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FShaderPermutationParameters& Parameters)
@@ -643,7 +644,7 @@ class FReflectionSortTracesByMaterialCS : public FGlobalShader
 		{
 			return false;
 		}
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -694,7 +695,7 @@ class FSetupReflectionCompactedTracesIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -743,7 +744,7 @@ class FReflectionTraceMeshSDFsCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -802,7 +803,7 @@ class FReflectionTraceVoxelsCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -872,7 +873,7 @@ class FVisualizeReflectionTracesCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenReflections::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()

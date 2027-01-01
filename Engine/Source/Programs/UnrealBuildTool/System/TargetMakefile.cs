@@ -225,7 +225,7 @@ namespace UnrealBuildTool
 		/// <summary>
 		/// The version number to write
 		/// </summary>
-		public const int CurrentVersion = 45;
+		public const int CurrentVersion = 46;
 
 		/// <summary>
 		/// The time at which the makefile was created

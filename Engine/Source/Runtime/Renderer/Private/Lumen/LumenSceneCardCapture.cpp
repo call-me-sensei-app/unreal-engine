@@ -654,6 +654,8 @@ FMeshPassProcessor* CreateLumenCardCapturePassProcessor(ERHIFeatureLevel::Type F
 }
 
 REGISTER_MESHPASSPROCESSOR_AND_PSOCOLLECTOR(LumenCardCapturePass, CreateLumenCardCapturePassProcessor, EShadingPath::Deferred, EMeshPass::LumenCardCapture, EMeshPassFlags::CachedMeshCommands);
+// Mobile scenes cache their mesh commands for the mobile shading path.
+REGISTER_MESHPASSPROCESSOR_AND_PSOCOLLECTOR(MobileLumenCardCapturePass, CreateLumenCardCapturePassProcessor, EShadingPath::Mobile, EMeshPass::LumenCardCapture, EMeshPassFlags::CachedMeshCommands);
 
 FCardPageRenderData::FCardPageRenderData(
 	const FLumenCard& InLumenCard,

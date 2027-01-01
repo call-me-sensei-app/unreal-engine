@@ -18,6 +18,7 @@
 #include "Containers/SparseSet.h"
 #include "Containers/StaticArray.h"
 #include "Containers/StridedView.h"
+#include "DeferredShadingRendererTypes.h"
 #include "DepthRendering.h"
 #include "DynamicRHI.h"
 #include "DynamicRenderScaling.h"
@@ -42,6 +43,8 @@
 #include "LocalFogVolumeRendering.h"
 #include "AmbientLightingVolumeRendering.h"
 #include "Logging/LogMacros.h"
+#include "Lumen/LumenSceneCardCapture.h"
+#include "Lumen/LumenIndirect.h"
 #include "Lumen/LumenTranslucencyVolumeLighting.h"
 #include "MaterialShared.h"
 #include "Math/Color.h"
@@ -94,6 +97,7 @@
 #include "SceneExtensions.h"
 #include "ScenePrivateBase.h"
 #include "SceneVisibility.h"
+#include "ScreenSpaceDenoise.h"
 #include "Substrate/Substrate.h"
 #include "VirtualShadowMaps/VirtualShadowMapArray.h"
 #include "SceneRendererInterface.h"
@@ -141,6 +145,25 @@ class FVirtualShadowMapClipmap;
 class FShadowProjectionPassParameters;
 class FSceneTextureShaderParameters;
 class FLumenSceneData;
+struct FLumenSceneFrameTemporaries;
+struct FLumenDirectLightingTaskData;
+class FLumenCardUpdateContext;
+class FCardPageRenderData;
+struct FCardCaptureAtlas;
+struct FResampledCardCaptureAtlas;
+class FLumenScreenSpaceBentNormalParameters;
+class FLumenUpsampleParameters;
+class FSSDSignalTextures;
+namespace LumenRadianceCache
+{
+	class FRadianceCacheInputs;
+	class FRadianceCacheInterpolationParameters;
+	class FUpdateInputs;
+}
+namespace LumenRadiosity
+{
+	struct FFrameTemporaries;
+}
 class FShadowSceneRenderer;
 class FGlobalShaderMap;
 class FVirtualTextureUpdater;
@@ -2294,6 +2317,87 @@ private:
  * It is initialized in the game thread by FSceneViewFamily::BeginRender, and then passed to the rendering thread.
  * The rendering thread calls Render(), and deletes the scene renderer when it returns.
  */
+/** Encapsulation of the pipeline state of the renderer that have to deal with very large number of dimensions
+ * and make sure there is no cycle dependencies in the dimensions by setting them ordered by memory offset in the structure.
+ */
+template<typename PermutationVectorType>
+class TPipelineState
+{
+public:
+	TPipelineState()
+	{
+		FPlatformMemory::Memset(&Vector, 0, sizeof(Vector));
+	}
+
+	/** Set a member of the pipeline state committed yet. */
+	template<typename DimensionType>
+	void Set(DimensionType PermutationVectorType::*Dimension, const DimensionType& DimensionValue)
+	{
+		SIZE_T ByteOffset = GetByteOffset(Dimension);
+
+		// Make sure not updating a value of the pipeline already initialized, to ensure there is no cycle in the dependency of the different dimensions.
+		checkf(ByteOffset >= InitializedOffset, TEXT("This member of the pipeline state has already been committed."));
+
+		Vector.*Dimension = DimensionValue;
+
+		// Update the initialised offset to make sure this is not set only once.
+		InitializedOffset = ByteOffset + sizeof(DimensionType);
+	}
+
+	/** Commit the pipeline state to its final immutable value. */
+	void Commit()
+	{
+		// Force the pipeline state to be initialized exactly once.
+		checkf(!IsCommitted(), TEXT("Pipeline state has already been committed."));
+		InitializedOffset = ~SIZE_T(0);
+	}
+
+	/** Returns whether the pipeline state has been fully committed to its final immutable value. */
+	bool IsCommitted() const
+	{
+		return InitializedOffset == ~SIZE_T(0);
+	}
+
+	/** Access a member of the pipeline state, even when the pipeline state hasn't been fully committed to it's final value yet. */
+	template<typename DimensionType>
+	const DimensionType& operator [](DimensionType PermutationVectorType::*Dimension) const
+	{
+		SIZE_T ByteOffset = GetByteOffset(Dimension);
+
+		checkf(ByteOffset < InitializedOffset, TEXT("This dimension has not been initialized yet."));
+
+		return Vector.*Dimension;
+	}
+
+	/** Access the fully committed pipeline state structure. */
+	const PermutationVectorType* operator->() const
+	{
+		// Make sure the pipeline state is committed to catch accesses to uninitialized settings. 
+		checkf(IsCommitted(), TEXT("The pipeline state needs to be fully commited before being able to reference directly the pipeline state structure."));
+		return &Vector;
+	}
+
+	/** Access the fully committed pipeline state structure. */
+	const PermutationVectorType& operator * () const
+	{
+		// Make sure the pipeline state is committed to catch accesses to uninitialized settings. 
+		checkf(IsCommitted(), TEXT("The pipeline state needs to be fully commited before being able to reference directly the pipeline state structure."));
+		return Vector;
+	}
+
+private:
+
+	template<typename DimensionType>
+	static SIZE_T GetByteOffset(DimensionType PermutationVectorType::*Dimension)
+	{
+		return (SIZE_T)(&(((PermutationVectorType*) 0)->*Dimension));
+	}
+
+	PermutationVectorType Vector;
+
+	SIZE_T InitializedOffset = 0;
+};
+
 class FSceneRenderer : public FSceneRendererBase
 {
 public:
@@ -2563,9 +2667,65 @@ public:
 	bool ShouldRenderVolumetricFog() const;
 	void ComputeVolumetricFog(FRDGBuilder& GraphBuilder, const FSceneTextures& SceneTextures);
 
-	virtual bool IsLumenEnabled(const FViewInfo& View) const { return false; }
-	virtual bool IsLumenGIEnabled(const FViewInfo& View) const { return false; }
-	virtual bool AnyViewHasGIMethodSupportingDFAO() const { return true; }
+	FLumenCardRenderer LumenCardRenderer;
+
+	/** Structure that contains the final state of the shading pipeline for a FViewInfo */
+	struct FPerViewPipelineState
+	{
+		EDiffuseIndirectMethod DiffuseIndirectMethod;
+		IScreenSpaceDenoiser::EMode DiffuseIndirectDenoiser;
+
+		// Method to use for ambient occlusion.
+		EAmbientOcclusionMethod AmbientOcclusionMethod;
+
+		// Method to use for reflections.
+		EReflectionsMethod ReflectionsMethod;
+
+		// Method to use for reflections on water.
+		EReflectionsMethod ReflectionsMethodWater;
+
+		// Whether there is planar reflection to compose to the reflection.
+		bool bComposePlanarReflections;
+
+		// Whether need to generate HZB from the depth buffer.
+		bool bFurthestHZB;
+		bool bClosestHZB;
+	};
+
+	/** The committed pipeline state of a view. Valid once the renderer has committed it. */
+	FORCEINLINE const FPerViewPipelineState& GetViewPipelineState(const FViewInfo& View) const
+	{
+		return *ViewPipelineStates[View.SceneRendererPrimaryViewId];
+	}
+
+	bool IsLumenEnabled(const FViewInfo& View) const
+	{
+		return ViewPipelineStates.IsValidIndex(View.SceneRendererPrimaryViewId)
+			&& (GetViewPipelineState(View).DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen || GetViewPipelineState(View).ReflectionsMethod == EReflectionsMethod::Lumen);
+	}
+
+	bool IsLumenGIEnabled(const FViewInfo& View) const
+	{
+		return ViewPipelineStates.IsValidIndex(View.SceneRendererPrimaryViewId)
+			&& GetViewPipelineState(View).DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen;
+	}
+
+	bool AnyViewHasGIMethodSupportingDFAO() const
+	{
+		bool bAnyViewHasGIMethodSupportingDFAO = false;
+
+		for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ViewIndex++)
+		{
+			if (!ViewPipelineStates.IsValidIndex(Views[ViewIndex].SceneRendererPrimaryViewId)
+				|| (GetViewPipelineState(Views[ViewIndex]).DiffuseIndirectMethod != EDiffuseIndirectMethod::Lumen
+					&& GetViewPipelineState(Views[ViewIndex]).DiffuseIndirectMethod != EDiffuseIndirectMethod::LumenPT))
+			{
+				bAnyViewHasGIMethodSupportingDFAO = true;
+			}
+		}
+
+		return bAnyViewHasGIMethodSupportingDFAO;
+	}
 
 	/** Gets a readable light name for use with a draw event. */
 	static void GetLightNameForDrawEvent(const FLightSceneProxy* LightProxy, FString& LightNameWithLevel);
@@ -2591,6 +2751,93 @@ public:
 	}
 
 protected:
+
+	/** Pipeline states that describe the high level topology of the entire renderer.
+	 *
+	 * Once initialized, it becomes immutable for the rest of the execution of the renderer.
+	 * The ViewPipelineStates array corresponds to AllViews in the FSceneRenderer. Use "GetViewPipelineState" or
+	 * "GetViewPipelineStateWritable" to access the pipeline state for a specific View.
+	 */
+	TArray<TPipelineState<FPerViewPipelineState>, TInlineAllocator<1>> ViewPipelineStates;
+
+	FORCEINLINE TPipelineState<FPerViewPipelineState>& GetViewPipelineStateWritable(const FViewInfo& View)
+	{
+		return ViewPipelineStates[View.SceneRendererPrimaryViewId];
+	}
+
+	void BeginUpdateLumenSceneTasks(FRDGBuilder& GraphBuilder, FLumenSceneFrameTemporaries& FrameTemporaries);
+	void UpdateLumenScene(FRDGBuilder& GraphBuilder, FLumenSceneFrameTemporaries& FrameTemporaries);
+	void RenderLumenSceneLighting(FRDGBuilder& GraphBuilder, const FLumenSceneFrameTemporaries& FrameTemporaries, const FLumenDirectLightingTaskData* DirectLightingTaskData);
+
+	void BeginGatherLumenLights(const FLumenSceneFrameTemporaries& FrameTemporaries, FLumenDirectLightingTaskData*& TaskData, IVisibilityTaskData* VisibilityTaskData, UE::Tasks::FTask UpdateLightFunctionAtlasTask);
+
+	void RenderDirectLightingForLumenScene(
+		FRDGBuilder& GraphBuilder,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		const FLumenDirectLightingTaskData* DirectLightingTaskData,
+		const FLumenCardUpdateContext& CardUpdateContext,
+		ERDGPassFlags ComputePassFlags);
+
+	void RenderRadiosityForLumenScene(
+		FRDGBuilder& GraphBuilder,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		const LumenRadiosity::FFrameTemporaries& RadiosityFrameTemporaries,
+		const FLumenCardUpdateContext& CardUpdateContext,
+		ERDGPassFlags ComputePassFlags);
+
+	void ClearLumenSurfaceCacheAtlas(
+		FRDGBuilder& GraphBuilder,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		const FGlobalShaderMap* GlobalShaderMap);
+
+	void DilateCardPageOneTexel(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& View,
+		int32 NumPagesNeedDilation,
+		FRDGBufferSRVRef CardCaptureRectBufferSRV,
+		TConstArrayView<FCardPageRenderData> CardPagesToRender,
+		struct FCardCaptureAtlas& CardCaptureAtlas);
+
+	void UpdateLumenSurfaceCacheAtlas(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& View,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		const TArray<FCardPageRenderData, SceneRenderingAllocator>& CardPagesToRender,
+		FRDGBufferSRVRef CardCaptureRectBufferSRV,
+		const struct FCardCaptureAtlas& CardCaptureAtlas,
+		const struct FResampledCardCaptureAtlas& ResampledCardCaptureAtlas);
+
+	LumenRadianceCache::FUpdateInputs GetLumenTranslucencyGIVolumeRadianceCacheInputs(
+		FRDGBuilder& GraphBuilder,
+		const FViewInfo& View,
+		int32 ViewIndex,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		ERDGPassFlags ComputePassFlags);
+
+	void ComputeLumenTranslucencyGIVolume(
+		FRDGBuilder& GraphBuilder,
+		FViewInfo& View,
+		int32 ViewIndex,
+		const FSceneTextures& SceneTextures,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		LumenRadianceCache::FRadianceCacheInterpolationParameters& RadianceCacheParameters,
+		ERDGPassFlags ComputePassFlags);
+
+	FSSDSignalTextures RenderLumenIrradianceFieldGather(
+		FRDGBuilder& GraphBuilder,
+		const FSceneTextures& SceneTextures,
+		const FLumenSceneFrameTemporaries& FrameTemporaries,
+		FRDGTextureRef LightingChannelsTexture,
+		FViewInfo& View,
+		int32 ViewIndex,
+		FLumenScreenSpaceBentNormalParameters& ScreenSpaceBentNormalParameters,
+		class FLumenUpsampleParameters& UpsampleParameters,
+		LumenRadianceCache::FRadianceCacheInterpolationParameters& TranslucencyVolumeRadianceCacheParameters,
+		ERDGPassFlags ComputePassFlags);
+
+	/** Mark time line for gathering Lumen virtual surface cache feedback. */
+	void BeginGatheringLumenSurfaceCacheFeedback(FRDGBuilder& GraphBuilder, const FViewInfo& View, FLumenSceneFrameTemporaries& FrameTemporaries);
+	void FinishGatheringLumenSurfaceCacheFeedback(FRDGBuilder& GraphBuilder, const FViewInfo& View, FLumenSceneFrameTemporaries& FrameTemporaries, const FMinimalSceneTextures& SceneTextures);
 
 	/** Size of the family. */
 	FIntPoint FamilySize;
@@ -3080,6 +3327,8 @@ protected:
 
 		IVisibilityTaskData* VisibilityTaskData;
 		FDynamicShadowsTaskData* DynamicShadows = nullptr;
+		FLumenDirectLightingTaskData* LumenDirectLighting = nullptr;
+		FLumenSceneFrameTemporaries* LumenFrameTemporaries = nullptr;
 	};
 
 	void InitViews(
@@ -3162,7 +3411,7 @@ protected:
 	void RenderForwardMultiPass(FRDGBuilder& GraphBuilder, class FMobileRenderPassParameters* PassParameters, struct FRenderViewContext& ViewContext, FSceneTextures& SceneTextures, FInstanceCullingManager& InstanceCullingManager, struct FViewOcclusionQueries* ViewOcclusionQueries);
 	
 	void RenderDeferredSinglePass(FRDGBuilder& GraphBuilder, FSceneTextures& SceneTextures, const FSortedLightSetSceneInfo& SortedLightSet, FMobileBasePassTextures& BasePassTextures, FInstanceCullingManager& InstanceCullingManager);
-	void RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FSceneTextures& SceneTextures, const FSortedLightSetSceneInfo& SortedLightSet, FMobileBasePassTextures& BasePassTextures, FInstanceCullingManager& InstanceCullingManager);
+	void RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FSceneTextures& SceneTextures, const FSortedLightSetSceneInfo& SortedLightSet, FMobileBasePassTextures& BasePassTextures, FInstanceCullingManager& InstanceCullingManager, FLumenSceneFrameTemporaries* LumenFrameTemporaries);
 	void RenderDeferredMultiPassDecals(FRDGBuilder& GraphBuilder, FViewInfo& View, int32 DecalViewOffset, uint32 ViewIndex, FSceneTextures& SceneTextures, FInstanceCullingManager& InstanceCullingManager);
 
 	void RenderDistortion(FRDGBuilder& GraphBuilder,

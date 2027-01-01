@@ -116,10 +116,29 @@ namespace EpicGames.UHT.Parsers
 			partial.MetaData.Add("IsPartial", "true");
 			partial.MetaData.Add("OwnerClass", partial.OwnerClassName);
 
-			UhtCompilerDirective compilerDirective = topScope.HeaderParser.GetCurrentCompositeCompilerDirective();
-			partial.DefineScope |= compilerDirective.GetDefaultDefineScopes();
+			// The define scope of a partial comes from the #if around it, which would be wrong for the #else branch
+			const UhtCompilerDirective ScopedDirectives = UhtCompilerDirective.WithEditor | UhtCompilerDirective.WithEditorOnlyData |
+				UhtCompilerDirective.WithTests | UhtCompilerDirective.WithVerseVM | UhtCompilerDirective.WithVerseBPVM;
+			if (topScope.HeaderParser.IsInElseBranchOf(ScopedDirectives))
+			{
+				topScope.TokenReader.LogError($"Partial '{partial.SourceName}' can't be in an #else or #elif branch of an #if WITH_EDITOR, WITH_EDITORONLY_DATA, WITH_TESTS, WITH_VERSE_VM or WITH_VERSE_BPVM block");
+			}
+			else
+			{
+				UhtCompilerDirective compilerDirective = topScope.HeaderParser.GetCurrentCompositeCompilerDirective();
+				partial.DefineScope |= compilerDirective.GetDefaultDefineScopes();
+				// Editor partials can derive from the partials of editor modules, which targets without the editor don't have
+				if (compilerDirective.HasAnyFlags(UhtCompilerDirective.WithEditor))
+				{
+					partial.DefineScope |= UhtDefineScope.Editor;
+				}
+			}
 
-			partial.Outer?.AddChild(partial);
+			// The owner class of a partial that isn't compiled may also be in a module the target doesn't have
+			if (topScope.Session.IsScopeCompiled(partial.DefineScope))
+			{
+				partial.Outer?.AddChild(partial);
+			}
 
 			topScope.HeaderParser.ParseStatements('{', '}', true);
 

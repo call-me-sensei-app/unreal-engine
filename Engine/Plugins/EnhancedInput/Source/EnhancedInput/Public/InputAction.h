@@ -249,6 +249,10 @@ protected:
 	UPROPERTY(BlueprintReadOnly, Category = Action)
 	float ElapsedTriggeredTime = 0.f;
 
+	// Undilated interval supplied to modifiers and triggers in the most recent evaluation.
+	UPROPERTY(BlueprintReadOnly, Transient, Category = Action)
+	float EvaluationDeltaTime = 0.f;
+
 public:
 	FInputActionInstance() = default;
 	UE_API FInputActionInstance(const UInputAction* InSourceAction);
@@ -261,6 +265,9 @@ public:
 
 	// Returns the evaluated trigger state
 	ETriggerState GetEvaluatedActionTriggerState() const;
+
+	/** Undilated seconds for this evaluation only. Zero before the first evaluation. */
+	float GetEvaluationDeltaTime() const { return EvaluationDeltaTime; }
 
 	// Total time the action has been evaluating triggering (Ongoing & Triggered)
 	float GetElapsedTime() const { return ElapsedProcessedTime; }

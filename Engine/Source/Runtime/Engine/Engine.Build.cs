@@ -98,6 +98,8 @@ public class Engine : ModuleRules
 				"Messaging",
 				"MessagingCommon",
 				"RenderCore",
+				"RenderAssets",
+				"RenderScene",
 				"AnalyticsET",
 				"RHI",
 				"Sockets",
@@ -194,6 +196,11 @@ public class Engine : ModuleRules
 		if (Target.bCompileCinematicCamera)
 		{
 			PrivateDependencyModuleNames.Add("CinematicCamera");
+		}
+
+		if (Target.bBuildWithEditorOnlyData)
+		{
+			PublicDependencyModuleNames.Add("MeshBuild");
 		}
 
 		if (Target.bBuildWithEditorOnlyData && Target.bBuildEditor)

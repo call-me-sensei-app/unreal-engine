@@ -97,7 +97,8 @@ void HemisphereConeTraceAgainstTileCulledObjects(uint ObjectIndex, uint OutputBa
 		if (BoxDistance < AOObjectMaxDistance)
 		{
 			float ObjectOccluderRadius = length(DFObjectData.VolumePositionExtent) * .5f * DFObjectData.VolumeScale;
-			float SelfShadowScale = 1.0f / max(DFObjectData.SelfShadowBias, .0001f);
+			float MaxVolumeToWorldScale = max3(DFObjectData.VolumeToWorldScale.x, DFObjectData.VolumeToWorldScale.y, DFObjectData.VolumeToWorldScale.z);
+			float SelfShadowScale = DFObjectData.OneOverVolumeSelfShadowBias / max(MaxVolumeToWorldScale, 0.0001);
 
 			const uint MaxMipIndex = LoadDFAssetData(DFObjectData.AssetIndex, 0).NumMips - 1;
 

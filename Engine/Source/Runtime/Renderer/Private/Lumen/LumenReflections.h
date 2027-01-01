@@ -32,6 +32,8 @@ namespace LumenRadianceCache
 
 namespace LumenReflections
 {
+	bool ShouldCompileShaders(EShaderPlatform Platform, bool bSkipProjectCheck = false);
+
 	BEGIN_SHADER_PARAMETER_STRUCT(FCompositeParameters, )
 		SHADER_PARAMETER(float, MaxRoughnessToTrace)
 		SHADER_PARAMETER(float, MaxRoughnessToTraceForFoliage)

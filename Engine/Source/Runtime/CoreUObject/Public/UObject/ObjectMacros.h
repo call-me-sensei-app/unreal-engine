@@ -1893,6 +1893,12 @@ using FTypeConstructFunc = UObject*(ETypeConstructPhase);
 	Class declaration macros.
 -----------------------------------------------------------------------------*/
 
+namespace UE::CoreUObject::Private
+{
+	template<typename PartialType, typename ClassType>
+	concept CPartialExtendsClassOrItsBase = __is_base_of(typename PartialType::UhtOwnerType, ClassType);
+}
+
 #define DECLARE_CLASS( TClass, TSuperClass, TStaticFlags, TStaticCastFlags, TPackage, TRequiredAPI ) \
 	TRequiredAPI static UClass* GetPrivateStaticClass(ETypeConstructPhase); \
 	DECLARE_CLASS2(TClass, TSuperClass, TStaticFlags, TStaticCastFlags, TPackage, GetPrivateStaticClass )
@@ -1944,6 +1950,12 @@ public: \
 	{ \
 		::operator delete(InMem); \
 	}
+
+#define DECLARE_GET_PARTIAL() \
+	template<typename T> requires UE::CoreUObject::Private::CPartialExtendsClassOrItsBase<T, ThisClass> \
+	T& GetPartial() { const void* UhtThis = this; CA_ASSUME(UhtThis); return *reinterpret_cast<T*>((uint8*)this + T::PartialOffset); } \
+	template<typename T> requires UE::CoreUObject::Private::CPartialExtendsClassOrItsBase<T, ThisClass> \
+	const T& GetPartial() const { const void* UhtThis = this; CA_ASSUME(UhtThis); return *reinterpret_cast<const T*>((const uint8*)this + T::PartialOffset); }
 
 #define DEFINE_FORBIDDEN_DEFAULT_CONSTRUCTOR_CALL(TClass) \
 	static_assert(false, "You have to define " #TClass "::" #TClass "() or " #TClass "::" #TClass "(const FObjectInitializer&). This is required by UObject system to work correctly.");

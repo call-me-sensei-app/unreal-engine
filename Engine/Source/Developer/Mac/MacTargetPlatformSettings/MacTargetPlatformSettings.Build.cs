@@ -22,11 +22,16 @@ public class MacTargetPlatformSettings : ModuleRules
 			}
 		);
 
-		PrivateIncludePathModuleNames.AddRange(
-			new string[] {
-				"Settings"
-			}
-		);
+		// Only a target with Slate can show the settings page
+		if (Target.bUsesSlate)
+		{
+			PrivateDefinitions.Add("MAC_TARGET_WITH_SETTINGS_PAGE=1");
+			PrivateIncludePathModuleNames.Add("Settings");
+		}
+		else
+		{
+			PrivateDefinitions.Add("MAC_TARGET_WITH_SETTINGS_PAGE=0");
+		}
 
 		if (Target.bCompileAgainstEngine)
 		{  

@@ -1057,7 +1057,7 @@ void LumenRadiosity::AddRadiosityPass(
 	LumenSceneData.RadiosityProbeSHBlueAtlas = GraphBuilder.ConvertToExternalTexture(RadiosityFrameTemporaries.ProbeSHBlueAtlas);
 }
 
-void FDeferredShadingSceneRenderer::RenderRadiosityForLumenScene(
+void FSceneRenderer::RenderRadiosityForLumenScene(
 	FRDGBuilder& GraphBuilder, 
 	const FLumenSceneFrameTemporaries& FrameTemporaries,
 	const LumenRadiosity::FFrameTemporaries& RadiosityFrameTemporaries,

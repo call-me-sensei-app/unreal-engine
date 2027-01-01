@@ -27,6 +27,7 @@
 #include "UObject/UObjectPrivate.h"
 #include "UObject/Package.h"
 #include "UObject/ReferenceChainSearch.h"
+#include "UObject/SharedScriptPackages.h"
 #include "Templates/Casts.h"
 #include "UObject/GCObject.h"
 #include "UObject/LinkerLoad.h"
@@ -810,6 +811,36 @@ void RegisterCompiledInInfo(const TCHAR* PackageName, const FClassRegisterCompil
 	}
 }
 
+void RegisterCompiledInInfo(UPackage* (*InOuterRegister)(ETypeConstructPhase), const TCHAR* InPackageName, const TCHAR* InSharingModuleName, FPackageRegistrationInfo& InInfo, const FPackageReloadVersionInfo& InVersionInfo)
+{
+#if WITH_RELOAD
+	check(InOuterRegister);
+	// Keyed by the sharing module too: the owning module and each sharing module reload their part on their own
+	FPackageDeferredRegistry::Get().AddRegistration(InOuterRegister, InSharingModuleName, InPackageName, InInfo, InVersionInfo);
+#endif
+}
+
+void RegisterCompiledInInfo(const TCHAR* PackageName, const TCHAR* InSharingModuleName, const FClassRegisterCompiledInInfo* ClassInfo, size_t NumClassInfo, const FStructRegisterCompiledInInfo* StructInfo, size_t NumStructInfo, const FEnumRegisterCompiledInInfo* EnumInfo, size_t NumEnumInfo, const FPartialRegisterCompiledInInfo* PartialsInfo, size_t NumPartialsInfo)
+{
+	// Before UObjects are initialized no package can be constructed yet. A reload (hot reload, Live Coding) registers
+	// the types of a module that is loaded already again, after the package's own module constructed it. An existing
+	// package counts as constructed by its own module: only a delayed package exists before its module constructs it,
+	// and a module whose package is shared is never delayed.
+#if WITH_RELOAD
+	const bool bReloading = IsReloadActive();
+#else
+	constexpr bool bReloading = false;
+#endif
+	const FName PackageFName(PackageName);
+	const bool bPackageExists = UObjectInitialized() && FindObjectFast<UPackage>(nullptr, PackageFName) != nullptr;
+	const bool bOwnerConstructed = UE::CoreUObject::Private::SharedScriptPackages::Add(FName(InSharingModuleName), PackageFName, bPackageExists);
+	UE_CLOGF(bOwnerConstructed && !bReloading, LogUObjectBase, Fatal,
+		"Module %ls adds types to %ls, which was constructed before the module loaded. A module may only add types to the package of a module that always loads with it, e.g. one that links against it.", InSharingModuleName, PackageName);
+
+	// The types are registered, and delayed, with the package: they load and unload with the package's module
+	RegisterCompiledInInfo(PackageName, ClassInfo, NumClassInfo, StructInfo, NumStructInfo, EnumInfo, NumEnumInfo, PartialsInfo, NumPartialsInfo);
+}
+
 #if UE_WITH_DELAY_REGISTERED_MODULES
 void UClassRegisterAllCompiledInClasses();
 
@@ -1525,6 +1556,14 @@ static void RemoveCompiledInUObjects(TConstArrayView<FName> InModuleNames)
 	DECLARE_SCOPE_CYCLE_COUNTER(TEXT("RemoveCompiledInUObjects"), STAT_RemoveCompiledInUObjects, STATGROUP_ObjectVerbose);
 
 	FlushAsyncLoading();
+
+	// The types that the UHT ScriptPackage specifier puts in the /Script/ package of another module live in that
+	// package's objects and in their own module's memory, so neither module may go while the program runs
+	for (const FName ModuleName : InModuleNames)
+	{
+		UE_CLOGF(UE::CoreUObject::Private::SharedScriptPackages::IsSharingOrSharedModule(ModuleName), LogUObjectBase, Fatal,
+			"Module %ls can't be unloaded: it adds types to the /Script/ package of another module, or another module adds types to its package (the UHT ScriptPackage specifier)", *ModuleName.ToString());
+	}
 
 	TArray<FName> PackageNames;
 	const TArray<UPackage*> Packages = GetScriptPackagesFromModuleNames(InModuleNames, &PackageNames);

@@ -794,7 +794,9 @@ bool ShouldPrepareGlobalDistanceField(const FSceneRenderer* Renderer)
 		return true;
 	}
 
-	if (Renderer->IsLumenEnabled(View) && Lumen::UseGlobalSDFObjectGrid(ViewFamily))
+	// Any view: split-screen views after the first can use Lumen too.
+	if (Renderer->Views.ContainsByPredicate([Renderer](const FViewInfo& InView) { return Renderer->IsLumenEnabled(InView); })
+		&& Lumen::UseGlobalSDFObjectGrid(ViewFamily))
 	{
 		return true;
 	}

@@ -7,7 +7,9 @@
 
 #include "MetalRHIPrivate.h"
 #include "Apple/ScopeAutoreleasePool.h"
+#if WITH_ENGINE
 #include "ScreenRendering.h"
+#endif // WITH_ENGINE
 #include "MetalCommandBuffer.h"
 #include "MetalCommandQueue.h"
 #include "MetalDynamicRHI.h"

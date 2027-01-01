@@ -487,6 +487,11 @@ namespace UnrealBuildTool
 					ProfileFile.GetFileName(), LinkType, bShouldCompileAsDLL);
 				bNoStaticDestructors = false;
 			}
+			if (!bBuildEditor)
+			{
+				// UE6 DisallowedModuleDirectories enforcement: trimmed non-Editor targets refuse Engine/Source/Editor modules.
+				DisallowedModuleDirectories.Add(DirectoryReference.Combine(Unreal.EngineDirectory, "Source", "Editor"));
+			}
 			AppliedTrimProfiles.Add(ProfileName);
 		}
 
@@ -1297,6 +1302,25 @@ namespace UnrealBuildTool
 							{
 								List.Add(Item);
 							}
+						}
+						return;
+					}
+					if (Current is ISet<string> StringSet)
+					{
+						foreach (string Item in Items)
+						{
+							StringSet.Add(Item);
+						}
+						return;
+					}
+					if (Current is ISet<DirectoryReference> DirSet)
+					{
+						foreach (string Item in Items)
+						{
+							DirectoryReference Dir = System.IO.Path.IsPathRooted(Item)
+								? new DirectoryReference(Item)
+								: DirectoryReference.Combine(Unreal.RootDirectory, Item);
+							DirSet.Add(Dir);
 						}
 						return;
 					}

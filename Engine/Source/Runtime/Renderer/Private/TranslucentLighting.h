@@ -128,6 +128,8 @@ private:
 /** Initializes translucency volume lighting shader parameters from an optional textures struct. If null or uninitialized, fallback textures are used. */
 FTranslucencyLightingVolumeParameters GetTranslucencyLightingVolumeParameters(FRDGBuilder& GraphBuilder, const FTranslucencyLightingVolumeTextures& Textures, const FViewInfo& View);
 
+bool RendererHasTranslucencyLightingVolume(EShaderPlatform Platform);
+
 bool IsTranslucencyLightingVolumeUsingVoxelMarkingSupported();
 bool IsTranslucencyLightingVolumeUsingVoxelMarking();
 

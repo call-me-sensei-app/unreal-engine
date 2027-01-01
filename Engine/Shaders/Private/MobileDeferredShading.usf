@@ -81,6 +81,7 @@ void MobileBatchedSimpleLightVS(
 #define USE_HAIR_COMPLEX_TRANSMITTANCE 0
 #endif
 #include "HairStrands/HairStrandsEnvironmentLightingCommon.ush"
+#include "IndirectDiffuseShadingModels.ush"
 
 #if APPLY_SKY_SHADOWING
 #include "SkyLightingDiffuseShared.ush"
@@ -88,6 +89,21 @@ void MobileBatchedSimpleLightVS(
 #endif
 
 #include "/Engine/Private/AmbientLightingVolumes/AmbientLightingVolumeCommon.ush"
+
+#ifndef APPLY_LUMEN_DIFFUSE_INDIRECT
+#define APPLY_LUMEN_DIFFUSE_INDIRECT 0
+#endif
+#if APPLY_LUMEN_DIFFUSE_INDIRECT
+// Lumen diffuse indirect lighting of the opaque surface (irradiance field gather output, full resolution, pre-exposed, without albedo).
+// It replaces the sky light and reflection capture diffuse; reflection captures keep the specular.
+Texture2DArray<float3> LumenDiffuseIndirectTexture;
+// Lumen rough specular of the opaque surface (irradiance field gather output, pre-exposed, incoming radiance along the reflection
+// vector). Replaces the reflection capture specular on rough surfaces (see AccumulateReflection, MOBILE_LUMEN_ROUGH_SPECULAR).
+Texture2DArray<float3> LumenRoughSpecularIndirectTexture;
+// FinalPostProcessSettings.LumenAmbientOcclusionIntensity: scales the screen-space AO on the Lumen diffuse, as in the desktop composite.
+float LumenAmbientOcclusionIntensity;
+#include "Lumen/LumenReflectionsCombine.ush"
+#endif
 
 #ifndef RADIAL_LIGHT_TYPE
 #define RADIAL_LIGHT_TYPE 0
@@ -128,32 +144,14 @@ half ComputeLightFunctionMultiplier(float3 TranslatedWorldPosition)
 half3 SkyLightDiffuseMobile(FGBufferData GBuffer, half3 DiffuseColor, half3 V, inout half IndirectIrradiance)
 {
 	half3 Lighting = 0;
-	half3 SkyDiffuseLookUpNormal = GBuffer.WorldNormal;
+	const FIndirectDiffuseColors Colors = GetIndirectDiffuseColors(GBuffer, DiffuseColor, V, GBuffer.WorldNormal);
+	const half3 SkyDiffuseLookUpNormal = Colors.HairLookupNormal;
+	DiffuseColor = Colors.Front;
 
 	if (GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE)
 	{
 		half3 SubsurfaceLookup = GetSkySHDiffuseSimple(-GBuffer.WorldNormal) * View.SkyLightColor.rgb;
-		half3 SubsurfaceColor = ExtractSubsurfaceColor(GBuffer);
-		Lighting += SubsurfaceLookup * SubsurfaceColor;
-	}
-
-	if (GBuffer.ShadingModelID == SHADINGMODELID_SUBSURFACE || GBuffer.ShadingModelID == SHADINGMODELID_PREINTEGRATED_SKIN)
-	{
-		half3 SubsurfaceColor = ExtractSubsurfaceColor(GBuffer);
-		// Add subsurface energy to diffuse
-		DiffuseColor += SubsurfaceColor;
-	}
-
-	if (GBuffer.ShadingModelID == SHADINGMODELID_HAIR)
-	{
-		const half3 N = GBuffer.WorldNormal;
-		DiffuseColor = EvaluateEnvHair(GBuffer, V, N, SkyDiffuseLookUpNormal);
-	}
-
-	if (GBuffer.ShadingModelID == SHADINGMODELID_CLOTH)
-	{
-		half3 ClothFuzz = ExtractSubsurfaceColor(GBuffer);
-		DiffuseColor += ClothFuzz * GBuffer.CustomData.a;
+		Lighting += SubsurfaceLookup * Colors.Back;
 	}
 
 	// Compute the preconvolved incoming lighting with the bent normal direction
@@ -181,7 +179,39 @@ void ReflectionEnvironmentSkyLighting(
 {
 	half IndirectIrradiance = GBuffer.IndirectIrradiance;
 
+#if APPLY_LUMEN_DIFFUSE_INDIRECT
+	bool bLumenNoSpecular = false;
+	half3 LumenToonDiffuseScale = 1;
+	half3 LumenToonSpecularScale = 1;
+	{
+		half3 DiffuseColor = GBuffer.DiffuseColor;
+		half3 SpecularColor = GBuffer.SpecularColor;
+		const half NoV = saturate(abs(dot(GBuffer.WorldNormal, -CameraVector)) + 1e-5);
+		RemapClearCoatDiffuseAndSpecularColor(GBuffer, NoV, DiffuseColor, SpecularColor);
+		const FIndirectDiffuseColors Colors = GetIndirectDiffuseColors(GBuffer, DiffuseColor, -CameraVector, GBuffer.WorldNormal);
+		const half3 LumenDiffuseColor = Colors.Front + Colors.Back * (1.0f / PI);
+		bLumenNoSpecular = Colors.bNoSpecular;
+		const half LumenDiffuseOcclusion = GBuffer.GBufferAO * lerp(1.0f, GatheredAmbientOcclusion, LumenAmbientOcclusionIntensity);
+		const float3 LumenDiffuse = LumenDiffuseIndirectTexture.Load(int4(int2(SvPosition.xy), 0, 0)) * View.OneOverPreExposure
+			* LumenDiffuseColor * LumenDiffuseOcclusion * LumenToonDiffuseScale;
+		LightAccumulator_Add(DirectLighting, LumenDiffuse, LumenDiffuse, 1.0f, UseSubsurfaceProfile(GBuffer.ShadingModelID));
+	}
+#endif
+
 	// IBL
+#if APPLY_LUMEN_DIFFUSE_INDIRECT
+	{
+		const half3 LumenRoughSpecular = bLumenNoSpecular ? half3(0, 0, 0) : half3(ClampToHalfFloatRange(LumenRoughSpecularIndirectTexture.Load(int4(int2(SvPosition.xy), 0, 0)) * View.OneOverPreExposure));
+		const bool bHasBackfaceDiffuse = GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE || GBuffer.ShadingModelID == SHADINGMODELID_SUBSURFACE;
+		const half LumenRoughSpecularAlpha = bLumenNoSpecular ? 1.0 : 1.0 - LumenCombineReflectionsAlpha(GBuffer.Roughness, bHasBackfaceDiffuse);
+		const float3 LumenIrradiance = LumenDiffuseIndirectTexture.Load(int4(int2(SvPosition.xy), 0, 0)) * View.OneOverPreExposure;
+		const float SkyIrradianceLuminance = Luminance(GetSkySHDiffuse(GBuffer.WorldNormal) * View.SkyLightColor.rgb);
+		const half CaptureSpecularVisibility = SkyIrradianceLuminance > 1e-4f ? saturate(Luminance(LumenIrradiance) / SkyIrradianceLuminance) : 1.0f;
+		GBuffer.GBufferAO *= GatheredAmbientOcclusion;
+		AccumulateReflection(GBuffer, SvPosition, CameraVector, TranslatedWorldPosition, ReflectionVector, IndirectIrradiance, GridIndex,
+			DirectLighting, LumenRoughSpecular, LumenRoughSpecularAlpha, CaptureSpecularVisibility, LumenToonSpecularScale);
+	}
+#else
 	half DiffuseAlpha = 
 		AccumulateReflection(GBuffer
 			, SvPosition
@@ -191,9 +221,10 @@ void ReflectionEnvironmentSkyLighting(
 			, IndirectIrradiance
 			, GridIndex
 			, DirectLighting);
+#endif
 
 	// Diffuse only: a static skylight has its diffuse baked into the lightmaps, but its specular and average brightness are still composited by AccumulateReflection above
-#if ENABLE_DYNAMIC_SKY_LIGHT
+#if ENABLE_DYNAMIC_SKY_LIGHT && !APPLY_LUMEN_DIFFUSE_INDIRECT
 	BRANCH
 	if (DiffuseAlpha > 0.0f)
 	{
@@ -552,10 +583,12 @@ void MobileReflectionEnvironmentSkyLightingPS(
 	half GatheredAmbientOcclusion = 1;
 #if ENABLE_AMBIENT_OCCLUSION
 	GatheredAmbientOcclusion = Texture2DSample(MobileBasePass.AmbientOcclusionTexture, MobileBasePass.AmbientOcclusionSampler, UVAndScreenPos.xy).r;
-	#if ALLOW_STATIC_LIGHTING
+	// The static fraction is for precomputed lighting, which Lumen replaces; the desktop composite also gives Lumen the full AO.
+	#if ALLOW_STATIC_LIGHTING && !APPLY_LUMEN_DIFFUSE_INDIRECT
 		GatheredAmbientOcclusion = lerp(1.0, GatheredAmbientOcclusion, MobileBasePass.AmbientOcclusionStaticFraction);
 	#endif
-	#if ENABLE_SKY_LIGHT || DIFFUSE_FROM_CAPTURE
+	// Lumen applies screen-space AO itself (diffuse and specular separately).
+	#if (ENABLE_SKY_LIGHT || DIFFUSE_FROM_CAPTURE) && !APPLY_LUMEN_DIFFUSE_INDIRECT
 		GBuffer.GBufferAO *= GatheredAmbientOcclusion;
 	#endif
 #endif

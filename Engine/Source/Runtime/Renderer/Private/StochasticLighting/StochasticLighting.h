@@ -33,6 +33,8 @@ private:
 
 namespace StochasticLighting
 {
+	bool ShouldCompileShaders(EShaderPlatform Platform, bool bSkipProjectCheck = false);
+
 	enum class EMaterialSource
 	{
 		GBuffer,

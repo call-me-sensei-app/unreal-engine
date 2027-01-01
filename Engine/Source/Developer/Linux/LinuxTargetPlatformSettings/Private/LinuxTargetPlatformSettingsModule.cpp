@@ -8,7 +8,10 @@
 #include "ILinuxTargetPlatformSettingsModule.h"
 #include "LinuxTargetSettings.h"
 #include "LinuxTargetPlatformSettings.h"
+
+#if LINUX_TARGET_WITH_SETTINGS_PAGE
 #include "ISettingsModule.h"
+#endif
 
 
 #define LOCTEXT_NAMESPACE "FLinuxTargetPlatformSettingsModule"
@@ -59,6 +62,7 @@ public:
 		GConfig->GetArray(TEXT("/Script/LinuxTargetPlatform.LinuxTargetSettings"), TEXT("TargetedRHIs"), TargetSettings->TargetedRHIs, GEngineIni);
 		TargetSettings->AddToRoot();
 
+#if LINUX_TARGET_WITH_SETTINGS_PAGE
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 
 		if (SettingsModule != nullptr)
@@ -69,16 +73,19 @@ public:
 				TargetSettings
 			);
 		}
+#endif
 	}
 
 	virtual void ShutdownModule() override
 	{
+#if LINUX_TARGET_WITH_SETTINGS_PAGE
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 
 		if (SettingsModule != nullptr)
 		{
 			SettingsModule->UnregisterSettings("Project", "Platforms", "Linux");
 		}
+#endif
 
 		if (!GExitPurge)
 		{

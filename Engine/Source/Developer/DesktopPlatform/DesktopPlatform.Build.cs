@@ -12,8 +12,6 @@ public class DesktopPlatform : ModuleRules
 		PrivateIncludePathModuleNames.AddRange(
 			new string[] {
 				"DerivedDataCache",
-				"SlateFontDialog",
-				"SlateFileDialogs",
 				"LauncherPlatform"
 			}
 		);
@@ -26,9 +24,25 @@ public class DesktopPlatform : ModuleRules
 			}
 		);
 		
+		// The file and font dialogs of Linux and of the null platform are Slate windows
+		if (Target.bUsesSlate)
+		{
+			PrivateDefinitions.Add("DESKTOP_PLATFORM_WITH_SLATE=1");
+			PrivateIncludePathModuleNames.AddRange(
+				new string[] {
+					"SlateFileDialogs",
+					"SlateFontDialog",
+				}
+			);
+		}
+		else
+		{
+			PrivateDefinitions.Add("DESKTOP_PLATFORM_WITH_SLATE=0");
+		}
+
 		if (Target.IsInPlatformGroup(UnrealPlatformGroup.Linux))
 		{
-			if(Target.Type == TargetType.Editor)
+			if (Target.Type == TargetType.Editor && Target.bUsesSlate)
 			{
 				DynamicallyLoadedModuleNames.Add("SlateFontDialog");
 			}

@@ -30,6 +30,30 @@ struct FInputActionBinding;
 struct FInputAxisBinding;
 struct FInputKeyBinding;
 
+namespace UE::Input
+{
+	/**
+	 * RAII scope permitting UPlayerInput evaluation (EvaluateKeyMapState / EvaluateInputDelegates)
+	 * on the current thread when it is not the game thread. The evaluation thread checks exist to
+	 * catch accidental cross-thread use of a player input that the game thread owns; a caller that
+	 * evaluates a DEDICATED player input off the game thread (never touched by game-thread
+	 * evaluation, all access externally serialized - e.g. the PhysicsAsyncInput plugin's
+	 * physics-thread listener) opens this scope around the evaluation instead.
+	 *
+	 * Thread-local and counted, so scopes may nest and other threads are unaffected.
+	 */
+	struct FScopedAllowOffGameThreadInputEvaluation
+	{
+		ENGINE_API FScopedAllowOffGameThreadInputEvaluation();
+		ENGINE_API ~FScopedAllowOffGameThreadInputEvaluation();
+
+		FScopedAllowOffGameThreadInputEvaluation(const FScopedAllowOffGameThreadInputEvaluation&) = delete;
+		FScopedAllowOffGameThreadInputEvaluation& operator=(const FScopedAllowOffGameThreadInputEvaluation&) = delete;
+	};
+
+	/** True while the calling thread is inside a FScopedAllowOffGameThreadInputEvaluation scope. */
+	ENGINE_API bool IsOffGameThreadInputEvaluationAllowed();
+}
 
 /** Struct containing mappings for legacy method of binding keys to exec commands. */
 USTRUCT()
@@ -607,6 +631,18 @@ public:
 	ENGINE_API virtual UWorld* GetWorld() const override;
 	//~ End UObject Interface
 
+	/**
+	 * Broadcast at the end of FlushPressedKeys, after this player's key state has been cleared,
+	 * so systems mirroring key state elsewhere (e.g. a physics-thread player input) can flush too.
+	 * Game thread only.
+	 */
+	DECLARE_MULTICAST_DELEGATE_OneParam(FOnPlayerInputFlushed, UPlayerInput&);
+	static ENGINE_API FOnPlayerInputFlushed OnPlayerInputFlushed;
+
+	/** Game-thread notification from PostEvaluateInputStack. The stack view is valid only during the callback. */
+	DECLARE_MULTICAST_DELEGATE_TwoParams(FOnInputStackEvaluated, UPlayerInput&, TConstArrayView<UInputComponent*>);
+	static ENGINE_API FOnInputStackEvaluated OnInputStackEvaluated;
+
 	/** Flushes the current key state. */
 	ENGINE_API virtual void FlushPressedKeys();
 
@@ -681,6 +717,12 @@ public:
 protected:
 	
 	/**
+	 * Reports the source of a touch, motion or gesture sample written directly to key state outside InputKey.
+	 * Called after advancing EventCount. Accumulated samples can have multiple contributors in one update.
+	 */
+	virtual void OnDirectInputSample(const FKey& Key, FInputDeviceId DeviceId, bool bIsRelease, bool bAccumulate) {}
+
+	/**
 	 * Evaluates the current state of the KeyStateMap this tick.
 	 * Should only be called from UPlayerInput::ProcessInputStack
 	 */
@@ -691,6 +733,15 @@ protected:
 	 * This should only be called from UPlayerInput::ProcessInputStack
 	 */
 	ENGINE_API virtual void EvaluateInputDelegates(const TArray<UInputComponent*>& InputComponentStack, const float DeltaTime, const bool bGamePaused, const TArray<TPair<FKey, FKeyState*>>& KeysWithEvents);
+
+	/**
+	 * Called on the game thread after traversing the unblocked stack, before clearing blocked components
+	 * or dispatching deferred legacy delegates. Skipped during asynchronous input evaluation.
+	 * EvaluatedStack is the visited range in original stack order, including the blocker, if any.
+	 * It may be empty or contain invalid entries. Do not retain or modify the stack or reenter evaluation.
+	 * Call Super to broadcast OnInputStackEvaluated.
+	 */
+	ENGINE_API virtual void PostEvaluateInputStack(TConstArrayView<UInputComponent*> EvaluatedStack);
 
 	/** 
 	* Called just before iteration every input component on the stack to process their bound listener delegates.
@@ -726,7 +777,17 @@ public:
 	 * @param: Index is 0 for X axis, 1 for Y axis
 	 * @return the smoothed mouse axis movement
 	 */
+	UE_DEPRECATED(6.0, "Use SmoothMouseAxis instead. It takes the sample count as int32, so counts above 255 do not wrap.")
 	ENGINE_API virtual float SmoothMouse(float aMouse, uint8& SampleCount, int32 Index);
+
+	/**
+	 * Smooth mouse movement, because mouse sampling doesn't match up with tick time.
+	 * @param aMouse is the mouse axis movement received from the platform
+	 * @param SampleCount is the number of mouse samples received this frame
+	 * @param Index is 0 for X axis, 1 for Y axis
+	 * @return the smoothed mouse axis movement
+	 */
+	ENGINE_API virtual float SmoothMouseAxis(float aMouse, int32& SampleCount, int32 Index);
 
 	/**
 	 * Draw important PlayerInput variables on canvas.  HUD will call DisplayDebug() on the current ViewTarget when the ShowDebug exec is used
@@ -845,7 +906,7 @@ private:
 	ENGINE_API void GetChordsForAction(const FInputActionBinding& ActionBinding, const bool bGamePaused, TArray<struct FDelegateDispatchDetails>& FoundChords, TArray<FKey>& KeysToConsume);
 
 	/* Helper function for GetChordsForAction to examine each keymapping that belongs to the ActionBinding
-	 * @param KeyMapping - the key mapping to determine whether it occured
+	 * @param KeyMapping - the key mapping to determine whether it occurred
 	 * @param ActionBinding - the action to determine whether it occurred
 	 * @param bGamePaused - whether the game is currently paused
 	 * @param FoundChords - the list of chord/delegate pairs to add to

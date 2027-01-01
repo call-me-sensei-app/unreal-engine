@@ -48,14 +48,12 @@ void MarkRadianceProbesUsedByTranslucencyVolumeCS(
 
 	if (all(GridCoordinate < TranslucencyGIGridSize))
 	{
-		float3 JitterOffset = 0;
+		float3 JitterOffset = 0.5f;
 
-		// Hack - disable jittering when using the r.Lumen.TranslucencyVolume.ShareRadianceCacheWithOpaque path,
-		// Because LumenIrradianceFieldGather NumFramesToKeepCachedProbes is too short to avoid constantly respawning probes and eating up all the update budget
-		// This could cause skylight to leak in during interpolation
-		if (RadianceCacheClipmapBias == 0 && FROXEL_POS_OFFSET)
+		if (FROXEL_POS_OFFSET)
 		{
-			JitterOffset = FrameJitterOffset.xyz;
+			// Disable jitter as it marks barely used probes in the distance, which are being constantly despawned and spawned
+			// JitterOffset = FrameJitterOffset.xyz;
 		}
 
 		float3 TranslatedWorldPosition = ComputeCellTranslatedWorldPosition(GridCoordinate, JitterOffset);

@@ -25,7 +25,9 @@
 #include "SceneUtils.h"
 #include "GlobalShader.h"
 
+#if WITH_ENGINE
 #include "HardwareInfo.h"
+#endif // WITH_ENGINE
 #include "OpenGLProgramBinaryFileCache.h"
 
 #if PLATFORM_WINDOWS
@@ -1349,7 +1351,7 @@ void FOpenGLDynamicRHI::Init()
 #else
 
 	static const auto CVarStreamingTexturePoolSize = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Streaming.PoolSize"));
-	GTexturePoolSize = (int64)CVarStreamingTexturePoolSize->GetValueOnAnyThread() * 1024 * 1024;
+	GTexturePoolSize = CVarStreamingTexturePoolSize ? (int64)CVarStreamingTexturePoolSize->GetValueOnAnyThread() * 1024 * 1024 : 0;
 
 	UE_LOGF(LogRHI,Log,"Texture pool is %llu MB (of %llu MB total graphics mem)",
 			GTexturePoolSize / 1024 / 1024,
@@ -1365,7 +1367,9 @@ void FOpenGLDynamicRHI::Init()
 	// Profiler validates timing capability, forward this to rest of engine.
 	GSupportsTimestampRenderQueries &= Profiler.bEnabled;
 
+#if WITH_ENGINE
 	FHardwareInfo::RegisterHardwareInfo( NAME_RHI, TEXT( "OpenGL" ) );
+#endif // WITH_ENGINE
 
 	FRenderResource::InitPreRHIResources();
 	GIsRHIInitialized = true;

@@ -11,6 +11,7 @@
 
 #if UE_WITH_CONSTINIT_UOBJECT
 
+#include "Containers/Map.h"
 #include "Logging/StructuredLog.h"
 #include "Misc/FeedbackContext.h"
 #include "Misc/MessageDialog.h"
@@ -18,10 +19,11 @@
 #include "Serialization/AsyncLoadingEvents.h"
 #include "Serialization/LoadTimeTrace.h"
 #include "Templates/Overload.h"
-#include "UObject/CompiledInObjectRegistry.h"
 #include "UObject/Class.h"
+#include "UObject/CompiledInObjectRegistry.h"
 #include "UObject/Field.h"
 #include "UObject/Object.h"
+#include "UObject/SharedScriptPackages.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectPrivate.h"
 #include "VerseVM/VVMVerseClass.h"
@@ -251,12 +253,33 @@ void FCompiledInObjectRegistry::Iterate(FIterationMarker Stop, FUNCTORS&&... FS)
 template<typename FUNCTOR>
 void FCompiledInObjectRegistry::IterateObjects(FIterationMarker Stop, FUNCTOR&& F)
 {
-	Iterate(Stop, 
-		[&F](const FRegisterCompiledInObjects& Generated)
+	Iterate(Stop,
+		[this, &F](const FRegisterCompiledInObjects& Generated)
 		{
-			for (UPackage* Package : Generated.Objects.Packages)
+			// Packages are superseded only in the rare programs where a module adds types to another module's package
+			if (SupersededPackages.IsEmpty())
 			{
-				F(Package);
+				for (UPackage* Package : Generated.Objects.Packages)
+				{
+					F(Package);
+				}
+			}
+			else
+			{
+				for (UPackage* Package : Generated.Objects.Packages)
+				{
+					if (!SupersededPackages.Contains(Package))
+					{
+						F(Package);
+					}
+				}
+			}
+			for (UPackage* Package : Generated.Objects.SharedPackages)
+			{
+				if (!SupersededPackages.Contains(Package))
+				{
+					F(Package);
+				}
 			}
 			for (UClass* Class : Generated.Objects.GetClasses())
 			{
@@ -349,11 +372,134 @@ void FCompiledInObjectRegistry::IterateIntrinsicClasses(FIterationMarker Stop, F
 		});
 }
 
+void FCompiledInObjectRegistry::ResolveSharedPackages(FIterationMarker Stop, bool bPassAddsSharedPackages)
+{
+	// Most passes have no shared package, and most programs never have one. An owner's package only needs resolving
+	// when a shared package already took its name.
+	if (!bPassAddsSharedPackages && AddedSharedPackages.IsEmpty())
+	{
+		return;
+	}
+
+	// A module's top level objects are the only objects whose outer is one of its packages
+	auto MoveObjects = [](const FRegisterCompiledInObjects& Reg, const UPackage* From, UPackage* To)
+	{
+		for (TConstArrayView<UObject*> Objects : { Reg.Objects.Classes, Reg.Objects.Structs, Reg.Objects.Enums, Reg.Objects.Others })
+		{
+			for (UObject* Object : Objects)
+			{
+				if (Object && Object->OuterPrivate.GetNoResolve() == From)
+				{
+					Object->OuterPrivate = To;
+				}
+			}
+		}
+	};
+
+	// The names that are shared, usually only /Script/Engine. Only packages with one of them need resolving, so the
+	// other packages of the pass, one or more per module, cost a short compare and are never put in a map.
+	TArray<FName, TInlineAllocator<4>> SharedNames;
+	Iterate(Stop, [&SharedNames](const FRegisterCompiledInObjects& Reg)
+	{
+		for (UPackage* Package : Reg.Objects.SharedPackages)
+		{
+			SharedNames.AddUnique(Package->GetUninitializedName());
+		}
+	});
+	for (const UPackage* Package : AddedSharedPackages)
+	{
+		SharedNames.AddUnique(Package->GetFName());
+	}
+
+	// The owning modules' packages go first, so in a pass with both, a package keeps its owner's object and flags
+	TMap<FName, UPackage*, TInlineSetAllocator<4>> PackagesByName;
+	Iterate(Stop, [this, &SharedNames, &PackagesByName, &MoveObjects](const FRegisterCompiledInObjects& Reg)
+	{
+		for (UPackage* Package : Reg.Objects.Packages)
+		{
+			const FName Name = Package->GetUninitializedName();
+			if (!SharedNames.Contains(Name))
+			{
+				continue;
+			}
+			const int32 AddedIndex = AddedSharedPackages.IndexOfByPredicate([Name](const UPackage* AddedPackage) { return AddedPackage->GetFName() == Name; });
+			if (AddedIndex != INDEX_NONE)
+			{
+				// From here on the package is the owner's: a sharing module of a later pass loaded after the owner
+				UPackage* SharedPackage = AddedSharedPackages[AddedIndex];
+				AddedSharedPackages.RemoveAtSwap(AddedIndex);
+				MoveObjects(Reg, Package, SharedPackage);
+				SharedPackage->SetPackageFlags(Package->GetPackageFlags());
+#if WITH_EDITORONLY_DATA
+				// The owner's GUID replaces the one the sharing modules made
+				SharedPackage->SetPersistentGuid(Package->GetPersistentGuid());
+#endif
+				SupersededPackages.Add(Package);
+				PackagesByName.Add(Name, SharedPackage);
+			}
+			else
+			{
+				PackagesByName.Add(Name, Package);
+			}
+		}
+	});
+
+	Iterate(Stop, [this, &PackagesByName, &MoveObjects](const FRegisterCompiledInObjects& Reg)
+	{
+		checkf(Reg.Objects.SharedPackages.IsEmpty() || Reg.Objects.SharingModuleName, TEXT("Generated code gives every module with shared packages its name"));
+		for (UPackage* Package : Reg.Objects.SharedPackages)
+		{
+			const FName Name = Package->GetUninitializedName();
+			// The owner-before-sharer check is the one below: packages of earlier passes are known here
+			UE::CoreUObject::Private::SharedScriptPackages::Add(FName(Reg.Objects.SharingModuleName), Name, /*bPackageExists*/ false);
+
+			UPackage* Target = PackagesByName.FindRef(Name);
+			if (!Target)
+			{
+				// A package of an earlier pass is one that a sharing module added. The owner's package of an earlier pass
+				// means this module loaded after the owner, so they don't load together.
+				Target = FindObjectFast<UPackage>(nullptr, Name);
+				UE_CLOGF(Target && !AddedSharedPackages.Contains(Target), LogUObjectBootstrap, Fatal,
+					"Module %ls adds types to %ls, which was constructed before the module loaded. A module may only add types to the package of a module that always loads with it, e.g. one that links against it.",
+					Reg.Objects.SharingModuleName, *Name.ToString());
+			}
+#if WITH_EDITORONLY_DATA
+			// UHT gives every package the GUID (BodiesHash, DeclarationsHash, 0, 0). As with packages that are not
+			// constinit, the owning module's GUID wins; without it the sharing modules combine theirs, with D one.
+			const FGuid SharedGuid = Package->GetPersistentGuid();
+#endif
+			if (Target)
+			{
+				MoveObjects(Reg, Package, Target);
+				SupersededPackages.Add(Package);
+#if WITH_EDITORONLY_DATA
+				const FGuid TargetGuid = Target->GetPersistentGuid();
+				if (TargetGuid.D == 1u)
+				{
+					Target->SetPersistentGuid(FGuid(TargetGuid.A ^ SharedGuid.A, TargetGuid.B ^ SharedGuid.B, 0u, 1u));
+				}
+#endif
+			}
+			else
+			{
+				PackagesByName.Add(Name, Package);
+				AddedSharedPackages.Add(Package);
+#if WITH_EDITORONLY_DATA
+				Package->SetPersistentGuid(FGuid(SharedGuid.A, SharedGuid.B, 0u, 1u));
+#endif
+			}
+		}
+	});
+}
+
 /** Initialize the name and index of all pending objects and add them to the object hash. */
 void FCompiledInObjectRegistry::AddAndHashObjects()
 {
 	SCOPED_BOOT_TIMING("FDeferredRegistry::AddAndHashPendingRegistrants");
 	FIterationMarker Stop = AdvanceConstruction(EConstructionStep::AddObjects);
+	// This pass takes the registrations made until now, so it takes their shared packages too
+	const bool bPassAddsSharedPackages = bSharedPackagesAdded;
+	bSharedPackagesAdded = false;
 
 	{
 		TArray<UClass*> PartialClasses;
@@ -386,6 +532,10 @@ void FCompiledInObjectRegistry::AddAndHashObjects()
 		{
 			UE::CoreUObject::Private::FCompiledInObjectLinker Linker(Reg.Objects.LinkedModules);
 			for (UPackage* Package : Reg.Objects.Packages)
+			{
+				Package->LinkCompiledInPointerFields(Linker);
+			}
+			for (UPackage* Package : Reg.Objects.SharedPackages)
 			{
 				Package->LinkCompiledInPointerFields(Linker);
 			}
@@ -429,6 +579,9 @@ void FCompiledInObjectRegistry::AddAndHashObjects()
 		}
 	);
 #endif // !IS_MONOLITHIC
+
+	// Needs the linked outers, and must move objects to their package before they are hashed under it
+	ResolveSharedPackages(Stop, bPassAddsSharedPackages);
 
 	IterateObjects(Stop, [](UObject* Obj)
 	{
@@ -849,6 +1002,7 @@ void FCompiledInObjectRegistry::AddObjects(FRegisterCompiledInObjects* Info)
 	// Insert new objects at the head of the list - AlreadyAdded/AlreadyConstructed keeps track of what we've already processed
 	Info->ListNext = GeneratedObjects.Head;
 	GeneratedObjects.Head = Info;
+	bSharedPackagesAdded |= !Info->Objects.SharedPackages.IsEmpty();
 }
 
 void FCompiledInObjectRegistry::AddIntrinsicClass(FRegisterIntrinsicClass* Info)

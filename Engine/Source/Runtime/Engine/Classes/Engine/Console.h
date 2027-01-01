@@ -319,6 +319,18 @@ class UConsole
 
 private:
 
+#if ALLOW_CONSOLE
+	/**
+	 * Add or remove the gameplay input block of this console (FGenericPlatformInputPump::AddGameplayInputBlock).
+	 * The console holds it while it is open, because it consumes keys in the viewport, which input consumers
+	 * on other threads do not pass through.
+	 */
+	void SetGameplayInputBlocked(bool bBlocked);
+
+	/** Whether this console holds a gameplay input block. */
+	bool bBlocksGameplayInput = false;
+#endif
+
 	bool InputKey_InputLine(FInputDeviceId DeviceId, FKey Key, EInputEvent Event, float AmountDepressed = 1.f, bool bGamepad = false);
 
 	// interface FOutputDevice

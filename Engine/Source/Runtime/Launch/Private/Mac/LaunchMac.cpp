@@ -173,6 +173,7 @@ void EngineFullCrashHandler(const FGenericCrashContext& GenericContext)
 
 - (IBAction)requestQuit:(id)Sender
 {
+#if WITH_ENGINE
 	GameThreadCall(^{
 		if (GEngine)
 		{
@@ -193,6 +194,10 @@ void EngineFullCrashHandler(const FGenericCrashContext& GenericContext)
 			}
 		}
 	}, false);
+#else // WITH_ENGINE
+	// Request the exit here because nothing runs game thread calls when the game can't render
+	RequestEngineExit(TEXT("Mac RequestQuit"));
+#endif // WITH_ENGINE
 }
 
 - (IBAction)showAboutWindow:(id)Sender

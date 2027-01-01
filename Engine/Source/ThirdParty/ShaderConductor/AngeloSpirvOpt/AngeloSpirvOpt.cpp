@@ -14,7 +14,7 @@
 
 namespace
 {
-	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4706u; // angelo/main SPIRV-Tools a70c3a09 (post-driver-patch Android Mode 2/3 + RegisterPressureSchedulePass, strict symbol export isolation, debug-preserve mode)
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4707u; // angelo/main SPIRV-Tools 8eb6de52 (post-driver-patch Android Mode 2/3 + RegisterPressureSchedulePass, E3/volatile/alias/dominance/IEEE-754/occupancy fixes, strict symbol export isolation, debug-preserve mode)
 
 	bool IsRpScheduleEnabled()
 	{
@@ -188,7 +188,7 @@ extern "C"
 			Optimizer.RegisterPass(spvtools::CreateVectorDCEPass());
 			if (IsRpScheduleEnabled())
 			{
-				// Verified in SPIRV-Tools a70c3a09: RegisterPressureSchedulePass pins implicit-LOD, derivatives,
+				// Verified in SPIRV-Tools 8eb6de52: RegisterPressureSchedulePass pins implicit-LOD, derivatives,
 				// barriers, OpGroupNonUniform*, OpSampledImage, stores, and atomics (zero CFG mutations).
 				Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulePass());
 			}

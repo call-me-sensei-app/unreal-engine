@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Text.Json.Serialization;
 using EpicGames.Core;
@@ -1086,6 +1087,21 @@ namespace EpicGames.UHT.Types
 		{
 			options = base.Validate(options);
 
+			// A struct inside #if WITH_EDITOR is missing from targets without the editor, so outside editor and uncooked-only modules
+			// only a struct declared there too may derive from it
+			if (SuperScriptStruct != null && SuperScriptStruct.DefineScope.HasAnyFlags(UhtDefineScope.Editor) && !DefineScope.HasAnyFlags(UhtDefineScope.Editor)
+				&& !Module.ScriptPackage.PackageFlags.HasAnyFlags(EPackageFlags.EditorOnly | EPackageFlags.UncookedOnly))
+			{
+				this.LogError($"'{SourceName}' derives from '{SuperScriptStruct.SourceName}', which is declared inside #if WITH_EDITOR, so it must be inside #if WITH_EDITOR too");
+			}
+
+			// A NoExport struct in another module's package is constructed with that package, and this module constructs the package
+			// only through the classes, structs and enums it registers there, which must exist wherever the NoExport struct does
+			if (ScriptStructFlags.HasAnyFlags(EStructFlags.NoExport) && Package.IsSharedScriptPackage && !Package.Children.Any(IsRegisteredWithThis))
+			{
+				this.LogError($"ScriptPackage on the NoExport struct '{SourceName}' needs a class, exported struct or enum of this module in the same package and scope");
+			}
+
 			if (ScriptStructFlags.HasAnyFlags(EStructFlags.Immutable))
 			{
 				if (HeaderFile != Session.NoExportTypesHeader)
@@ -1122,6 +1138,18 @@ namespace EpicGames.UHT.Types
 			ValidateProperties();
 
 			return options |= UhtValidationOptions.Shadowing | UhtValidationOptions.Deprecated;
+		}
+
+		/// <summary>
+		/// True if the type registers with its package in every build this struct is in: a non-intrinsic class, an exported struct
+		/// or an enum with no scope or this struct's scope
+		/// </summary>
+		private bool IsRegisteredWithThis(UhtType type)
+		{
+			bool registers = type is UhtEnum
+				|| (type is UhtClass classObj && classObj.ClassType != UhtClassType.NativeInterface && !classObj.ClassFlags.HasAnyFlags(EClassFlags.Intrinsic))
+				|| (type is UhtScriptStruct scriptStruct && !scriptStruct.ScriptStructFlags.HasAnyFlags(EStructFlags.NoExport));
+			return registers && (type.DefineScope == UhtDefineScope.None || type.DefineScope == DefineScope);
 		}
 
 		void ValidateProperties()

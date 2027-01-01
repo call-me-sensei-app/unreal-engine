@@ -25,12 +25,6 @@ public class MacTargetPlatformControls : ModuleRules
 			}
 		);
 
-		PrivateIncludePathModuleNames.AddRange(
-			new string[] {
-				"Settings"
-			}
-		);
-
 		if (Target.bCompileAgainstEngine)
 		{
             PublicIncludePathModuleNames.Add("Engine");

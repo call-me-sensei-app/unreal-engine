@@ -4,7 +4,9 @@
 #include "MetalProfiler.h"
 #include "MetalRHIPrivate.h"
 #include "MetalDynamicRHI.h"
+#if WITH_ENGINE
 #include "EngineGlobals.h"
+#endif // WITH_ENGINE
 #include "StaticBoundShaderState.h"
 #include "MetalCommandBuffer.h"
 #include "MetalRHIContext.h"

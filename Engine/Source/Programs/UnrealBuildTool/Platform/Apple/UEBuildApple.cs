@@ -210,10 +210,13 @@ namespace UnrealBuildTool
 				Target.bChainPCHs = false;
 			}
 
-			if (Target.bCompileAgainstEngine)
+			if (Target.bCompileAgainstEngine || Target.Type != TargetType.Program || Target.ExtraModuleNames.Contains("MetalRHI"))
 			{
 				Target.GlobalDefinitions.Add("HAS_METAL=1");
-				Target.ExtraModuleNames.Add("MetalRHI");
+				if (!Target.ExtraModuleNames.Contains("MetalRHI"))
+				{
+					Target.ExtraModuleNames.Add("MetalRHI");
+				}
 			}
 			else
 			{

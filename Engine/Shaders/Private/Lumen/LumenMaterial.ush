@@ -742,6 +742,8 @@ FLumenMaterialData InternalReadMaterialData_GBuffer(uint2 InPixelPos)
 	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
 	FGBufferData GBufferData = DecodeGBufferData(GBufferA, GBufferB, GBufferC, GBufferD, float4(1, 1, 1, 1), GBufferF, float4(0, 0, 0, 0), 0.0f, 0u, SceneDepth, true, CheckerFromPixelPos(InPixelPos));
 	return InternalReadMaterialData_GBuffer(GBufferData, DeviceZ, ScreenUV);
+#elif SHADING_PATH_MOBILE
+	return InternalReadMaterialData_GBuffer(GetGBufferData(ScreenUV), DeviceZ, ScreenUV);
 #else
 	return InternalReadMaterialData_GBuffer(GetGBufferDataUint(InPixelPos), DeviceZ, ScreenUV);
 #endif
@@ -774,6 +776,8 @@ FLumenMaterialData InternalReadMaterialData_GBuffer(float2 InUV)
 	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
 	FGBufferData GBufferData = DecodeGBufferData(GBufferA, GBufferB, GBufferC, GBufferD, float4(1, 1, 1, 1), GBufferF, float4(0, 0, 0, 0), 0.0f, 0u, SceneDepth, true, CheckerFromSceneColorUV(InUV));
 	return InternalReadMaterialData_GBuffer(GBufferData, DeviceZ, InUV);
+#elif SHADING_PATH_MOBILE
+	return InternalReadMaterialData_GBuffer(GetGBufferData(InUV), DeviceZ, InUV);
 #else
 	return InternalReadMaterialData_GBuffer(GetScreenSpaceData(InUV).GBuffer, DeviceZ, InUV);
 #endif
@@ -797,6 +801,9 @@ FLumenMaterialData ReadMaterialDataFromSceneTextures(uint2 InPixelPos, float2 In
 {
 #if SUBSTRATE_GBUFFER_FORMAT==1
 	return InternalReadMaterialData_Substrate(InPixelPos, false);
+#elif SHADING_PATH_MOBILE
+	float DeviceZ = LookupDeviceZ(InPixelPos);
+	return InternalReadMaterialData_GBuffer(GetGBufferData(InBufferUV), DeviceZ, InBufferUV);
 #else
 	float DeviceZ = LookupDeviceZ(InPixelPos);
 	return InternalReadMaterialData_GBuffer(GetGBufferDataFromSceneTextures(InBufferUV), DeviceZ, InBufferUV);

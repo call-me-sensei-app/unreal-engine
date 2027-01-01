@@ -21,12 +21,6 @@ public class WindowsTargetPlatformSettings : ModuleRules
             }
 		);
 
-		PrivateIncludePathModuleNames.AddRange(
-			new string[] {
-				"Settings"
-			}
-		);
-
 		PublicIncludePathModuleNames.AddRange(
 			new string[] {
 				"AudioPlatformConfiguration"

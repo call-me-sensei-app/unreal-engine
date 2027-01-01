@@ -285,11 +285,21 @@ void FMultiThreadedInputMessageHandler::OnMovedWindow(const TSharedRef<FGenericW
 
 bool FMultiThreadedInputMessageHandler::OnWindowActivationChanged(const TSharedRef<FGenericWindow>& Window, const EWindowActivation ActivationType)
 {
+	// Deactivation is the async lane's equivalent of Slate's flush-on-focus-loss: consumers stop
+	// receiving releases for keys held across the deactivation, so tell them to drop held state.
+	if (ActivationType == EWindowActivation::Deactivate)
+	{
+		FGenericPlatformInputPump::Get().NotifyInputFlushAllConsumers(EInputFlushReason::WindowDeactivated);
+	}
 	return InnerHandler->OnWindowActivationChanged(Window, ActivationType);
 }
 
 bool FMultiThreadedInputMessageHandler::OnApplicationActivationChanged(const bool IsActive)
 {
+	if (!IsActive)
+	{
+		FGenericPlatformInputPump::Get().NotifyInputFlushAllConsumers(EInputFlushReason::ApplicationDeactivated);
+	}
 	return InnerHandler->OnApplicationActivationChanged(IsActive);
 }
 

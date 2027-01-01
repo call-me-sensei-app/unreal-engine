@@ -332,6 +332,8 @@ namespace EpicGames.UHT.Parsers
 		{
 			public UhtCompilerDirective _element;
 			public UhtCompilerDirective _composite;
+			public bool _isElseBranch;
+			public bool _isOrCondition;
 		}
 
 		/// <summary>
@@ -530,12 +532,58 @@ namespace EpicGames.UHT.Parsers
 		}
 
 		/// <summary>
+		/// Number of preprocessor blocks open at the current position
+		/// </summary>
+		public int CompilerDirectiveDepth => _compilerDirectives.Count;
+
+		/// <summary>
 		/// Get the current compiler directive without any parent scopes merged in
 		/// </summary>
 		/// <returns>Current compiler directive</returns>
 		public UhtCompilerDirective GetCurrentNonCompositeCompilerDirective()
 		{
 			return _compilerDirectives.Count > 0 ? _compilerDirectives[^1]._element : UhtCompilerDirective.None;
+		}
+
+		/// <summary>
+		/// Test if the current position is inside an #else or #elif branch of one of the given compiler directives.
+		/// The composite directive keeps the directive of the #if in those branches.
+		/// </summary>
+		/// <param name="compilerDirectives">Directives to test</param>
+		/// <returns>True if inside such a branch</returns>
+		public bool IsInElseBranchOf(UhtCompilerDirective compilerDirectives)
+		{
+			foreach (CompilerDirective compilerDirective in _compilerDirectives)
+			{
+				if (compilerDirective._isElseBranch && compilerDirective._element.HasAnyFlags(compilerDirectives))
+				{
+					return true;
+				}
+			}
+			return false;
+		}
+
+		/// <summary>
+		/// Test if the current position is inside #if WITH_EDITOR and not in its #else or #elif branch. A class, struct or enum
+		/// declared there exists only in targets with the editor. A condition such as WITH_EDITOR || X doesn't count: it can
+		/// be true without the editor.
+		/// </summary>
+		/// <returns>True if inside such a block</returns>
+		public bool IsInEditorBranch()
+		{
+			bool inEditorBranch = false;
+			foreach (CompilerDirective compilerDirective in _compilerDirectives)
+			{
+				if (compilerDirective._element.HasAnyFlags(UhtCompilerDirective.WithEditor))
+				{
+					if (compilerDirective._isElseBranch)
+					{
+						return false;
+					}
+					inEditorBranch |= !compilerDirective._isOrCondition;
+				}
+			}
+			return inEditorBranch;
 		}
 
 		#region ITokenPreprocessor implementation
@@ -673,6 +721,8 @@ namespace EpicGames.UHT.Parsers
 			{
 				if (topScope.ScopeType is UhtClass classObj)
 				{
+					// Taken at the declaration's first token: skipping the declaration can read a directive that follows it
+					int declarationDirectiveDepth = topScope.HeaderParser.CompilerDirectiveDepth;
 					using UhtTokenRecorder recorder = new(topScope, ref token);
 					topScope.SkipDeclaration(token);
 					if (recorder.Stop())
@@ -688,7 +738,7 @@ namespace EpicGames.UHT.Parsers
 							}
 							else if (classObj.ClassType == UhtClassType.Class)
 							{
-								if (topScope.HeaderParser.CheckForSerialize(classObj, declaration))
+								if (topScope.HeaderParser.CheckForSerialize(classObj, declaration, declarationDirectiveDepth))
 								{
 								}
 							}
@@ -934,7 +984,8 @@ namespace EpicGames.UHT.Parsers
 			else if (directive.IsValue("if"))
 			{
 				checkClearComments = true;
-				PushCompilerDirective(ParserConditional(lineTokenReader));
+				UhtCompilerDirective newCompilerDirective = ParserConditional(lineTokenReader);
+				PushCompilerDirective(newCompilerDirective, isOrCondition: HasOrOperator(lineTokenReader));
 				if (IsRestrictedDirective(GetCurrentNonCompositeCompilerDirective()))
 				{
 					CheckRestrictedMode();
@@ -955,7 +1006,7 @@ namespace EpicGames.UHT.Parsers
 					throw new UhtException(TokenReader, directive.InputLine,
 						$"Mixing {oldCompilerDirective.GetCompilerDirectiveText()} with {newCompilerDirective.GetCompilerDirectiveText()} in an #elif preprocessor block is not supported");
 				}
-				PushCompilerDirective(newCompilerDirective);
+				PushCompilerDirective(newCompilerDirective, isElseBranch: true);
 				if (IsRestrictedDirective(GetCurrentNonCompositeCompilerDirective()))
 				{
 					CheckRestrictedMode();
@@ -988,7 +1039,7 @@ namespace EpicGames.UHT.Parsers
 					case UhtCompilerDirective.WithHotReload:
 						throw new UhtException(TokenReader, directive.InputLine, "Can not use WITH_HOT_RELOAD with an #else clause");
 					default:
-						PushCompilerDirective(oldCompilerDirective);
+						PushCompilerDirective(oldCompilerDirective, isElseBranch: true);
 						break;
 				}
 				if (IsRestrictedDirective(GetCurrentNonCompositeCompilerDirective()))
@@ -1173,14 +1224,50 @@ namespace EpicGames.UHT.Parsers
 		}
 
 		/// <summary>
+		/// Read the rest of an #if line that started with a define and test if the condition can be true without it: an ||
+		/// outside parentheses, or a bitwise | outside parentheses and before any &amp;&amp;. WITH_EDITOR &amp;&amp; (A || B) and
+		/// WITH_EDITOR &amp;&amp; A | B still need WITH_EDITOR.
+		/// </summary>
+		private static bool HasOrOperator(UhtTokenBufferReader lineTokenReader)
+		{
+			bool hasOrOperator = false;
+			bool hasAndOperator = false;
+			int depth = 0;
+			for (UhtToken token = lineTokenReader.GetToken(); !token.TokenType.IsEndType(); token = lineTokenReader.GetToken())
+			{
+				if (token.IsSymbol('('))
+				{
+					++depth;
+				}
+				else if (token.IsSymbol(')'))
+				{
+					--depth;
+				}
+				else if (depth == 0 && token.IsSymbol("&&"))
+				{
+					hasAndOperator = true;
+				}
+				else if (depth == 0 && (token.IsSymbol("||") || (token.IsSymbol('|') && !hasAndOperator)))
+				{
+					hasOrOperator = true;
+				}
+			}
+			return hasOrOperator;
+		}
+
+		/// <summary>
 		/// Add a new compiler directive to the stack
 		/// </summary>
 		/// <param name="compilerDirective">Directive to be added</param>
-		private void PushCompilerDirective(UhtCompilerDirective compilerDirective)
+		/// <param name="isElseBranch">True for the #else and #elif branches</param>
+		/// <param name="isOrCondition">True if the #if condition has an || operator, so it may be true without the directive</param>
+		private void PushCompilerDirective(UhtCompilerDirective compilerDirective, bool isElseBranch = false, bool isOrCondition = false)
 		{
 			CompilerDirective newCompileDirective = new();
 			newCompileDirective._element = compilerDirective;
 			newCompileDirective._composite = GetCurrentCompositeCompilerDirective() | compilerDirective;
+			newCompileDirective._isElseBranch = isElseBranch;
+			newCompileDirective._isOrCondition = isOrCondition;
 			_compilerDirectives.Add(newCompileDirective);
 		}
 
@@ -1432,7 +1519,7 @@ namespace EpicGames.UHT.Parsers
 			return false;
 		}
 
-		bool CheckForSerialize(UhtClass classObj, UhtDeclaration declaration)
+		bool CheckForSerialize(UhtClass classObj, UhtDeclaration declaration, int declarationDirectiveDepth)
 		{
 			using UhtTokenReplayReaderBorrower borrowedReader = new(HeaderFile, HeaderFile.Data.Memory, declaration.Tokens, UhtTokenType.EndOfDeclaration);
 			IUhtTokenReader replayReader = borrowedReader.Reader;
@@ -1498,10 +1585,18 @@ namespace EpicGames.UHT.Parsers
 			if (archiveType != UhtSerializerArchiveType.None)
 			{
 				// Found what we want!
-				if (declaration.CompilerDirectives == UhtCompilerDirective.None || declaration.CompilerDirectives == UhtCompilerDirective.WithEditorOnlyData)
+				// A class declared inside #if WITH_EDITOR exists only in editor builds, so a Serialize declared directly in its body,
+				// inside no block of its own, exists wherever the class does
+				UhtCompilerDirective compilerDirectives = declaration.CompilerDirectives;
+				if (classObj.DefineScope.HasAnyFlags(UhtDefineScope.Editor) && declarationDirectiveDepth == classObj.CompilerDirectiveDepth
+					&& compilerDirectives == classObj.CompilerDirectives)
+				{
+					compilerDirectives = UhtCompilerDirective.None;
+				}
+				if (compilerDirectives == UhtCompilerDirective.None || compilerDirectives == UhtCompilerDirective.WithEditorOnlyData)
 				{
 					classObj.SerializerArchiveType |= archiveType;
-					classObj.SerializerDefineScope = declaration.CompilerDirectives == UhtCompilerDirective.None ? UhtDefineScope.None : UhtDefineScope.EditorOnlyData;
+					classObj.SerializerDefineScope = compilerDirectives == UhtCompilerDirective.None ? UhtDefineScope.None : UhtDefineScope.EditorOnlyData;
 				}
 				else
 				{

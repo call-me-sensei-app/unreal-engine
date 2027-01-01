@@ -8,7 +8,7 @@
 #include "Misc/App.h"
 #include "Settings/TcpMessagingSettings.h"
 
-#if WITH_EDITOR
+#if TCP_MESSAGING_WITH_SETTINGS_PAGE
 	#include "ISettingsModule.h"
 	#include "ISettingsSection.h"
 #endif
@@ -103,7 +103,7 @@ public:
 			return;
 		}
 
-#if WITH_EDITOR
+#if TCP_MESSAGING_WITH_SETTINGS_PAGE
 		// register settings
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 
@@ -120,7 +120,7 @@ public:
 				SettingsSection->OnModified().BindRaw(this, &FTcpMessagingModule::HandleSettingsSaved);
 			}
 		}
-#endif // WITH_EDITOR
+#endif // TCP_MESSAGING_WITH_SETTINGS_PAGE
 
 		// register application events
 		const UTcpMessagingSettings* Settings = GetDefault<UTcpMessagingSettings>();
@@ -139,7 +139,7 @@ public:
 		FCoreDelegates::ApplicationHasReactivatedDelegate.RemoveAll(this);
 		FCoreDelegates::ApplicationWillDeactivateDelegate.RemoveAll(this);
 
-#if WITH_EDITOR
+#if TCP_MESSAGING_WITH_SETTINGS_PAGE
 		// unregister settings
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 

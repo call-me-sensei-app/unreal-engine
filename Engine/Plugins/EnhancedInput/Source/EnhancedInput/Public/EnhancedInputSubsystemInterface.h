@@ -32,17 +32,6 @@ class UEnhancedInputSubsystemInterface : public UInterface
 	GENERATED_BODY()
 };
 
-UENUM()
-enum class EInputMappingRebuildType : uint8
-{
-	// No rebuild required.
-	None,
-	// Standard mapping rebuild. Retains existing triggers and modifiers for actions that were previously mapped.
-	Rebuild,
-	// If you have made changes to the triggers/modifiers associated with a UInputAction that was previously mapped a flush is required to reset the tracked data for that action.
-	RebuildWithFlush,
-};
-
 /** Passed in as params for Adding/Remove input contexts */
 USTRUCT(BlueprintType)
 struct FModifyContextOptions
@@ -392,6 +381,14 @@ public:
 
 	/** Logs warnings for any currently applied Input Mapping Contexts that have a tracked RegistrationTrackingMode to detect leaks */
 	UE_API void ValidateTrackedMappingContextsAreUnregistered() const;
+
+	/** Returns the currently active continuous input injections (read-only view for async input listeners). */
+	const TMap<TObjectPtr<const UInputAction>, FInjectedInput>& GetActiveContinuousInputInjections() const
+	{
+		return const_cast<IEnhancedInputSubsystemInterface*>(this)->GetContinuouslyInjectedInputs();
+	}
+
+	friend class UEnhancedPlayerInput;
 	
 protected:
 

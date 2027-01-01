@@ -1530,6 +1530,12 @@ FTranslucencyLightingVolumeParameters GetTranslucencyLightingVolumeParameters(FR
 	return Parameters;
 }
 
+bool RendererHasTranslucencyLightingVolume(EShaderPlatform Platform)
+{
+	// The mobile renderer has no translucency lighting volume.
+	return !IsMobilePlatform(Platform);
+}
+
 bool IsTranslucencyLightingVolumeUsingVoxelMarkingSupported()
 {
 	return CVarTranslucencyLightingVolumeMarkVoxelsSupported.GetValueOnAnyThread();

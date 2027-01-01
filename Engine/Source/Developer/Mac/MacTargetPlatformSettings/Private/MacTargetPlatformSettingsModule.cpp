@@ -4,7 +4,6 @@
 #include "CoreMinimal.h"
 #include "GenericMacTargetPlatformSettings.h"
 #include "Modules/ModuleManager.h"
-#include "ISettingsModule.h"
 #include "Interfaces/ITargetPlatformSettingsModule.h"
 #include "Modules/ModuleManager.h"
 #include "MacTargetSettings.h"
@@ -15,6 +14,10 @@
 
 #if WITH_ENGINE
 #include "CookedEditorTargetPlatformSettings.h"
+#endif
+
+#if MAC_TARGET_WITH_SETTINGS_PAGE
+#include "ISettingsModule.h"
 #endif
 
 #define LOCTEXT_NAMESPACE "FMacTargetPlatformSettingsModule"
@@ -107,6 +110,7 @@ public:
         ProjectSettings = NewObject<UXcodeProjectSettings>(GetTransientPackage(), "XcodeProjectSettings", RF_Standalone);
         ProjectSettings->AddToRoot();
 
+#if MAC_TARGET_WITH_SETTINGS_PAGE
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 
 		if (SettingsModule != nullptr)
@@ -123,11 +127,13 @@ public:
             );
 		}
 #endif
+#endif
 	}
 
 	virtual void ShutdownModule() override
 	{
 #if WITH_ENGINE
+#if MAC_TARGET_WITH_SETTINGS_PAGE
 		ISettingsModule* SettingsModule = FModuleManager::GetModulePtr<ISettingsModule>("Settings");
 
 		if (SettingsModule != nullptr)
@@ -135,6 +141,7 @@ public:
 			SettingsModule->UnregisterSettings("Project", "Platforms", "Mac");
             SettingsModule->UnregisterSettings("Project", "Platforms", "Xcode");
 		}
+#endif
 
 		if (!GExitPurge)
 		{

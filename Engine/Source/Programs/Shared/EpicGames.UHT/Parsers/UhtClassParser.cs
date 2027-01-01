@@ -143,7 +143,22 @@ namespace EpicGames.UHT.Parsers
 					UhtCompilerDirective compilerDirective = topScope.HeaderParser.GetCurrentCompositeCompilerDirective();
 					classObj.DefineScope |= compilerDirective.GetDefaultDefineScopes();
 
-					classObj.Outer?.AddChild(classObj);
+					// A class inside #if WITH_EDITOR exists only in targets with the editor. A class in the #else branch is the one
+					// without the editor, so it stays unscoped there.
+					bool inEditorBranch = topScope.HeaderParser.IsInEditorBranch();
+					if (inEditorBranch)
+					{
+						classObj.DefineScope |= UhtDefineScope.Editor;
+					}
+					classObj.CompilerDirectiveDepth = topScope.HeaderParser.CompilerDirectiveDepth;
+					classObj.CompilerDirectives = compilerDirective;
+
+					// In a target without the editor the class isn't compiled, and its parent and the types it uses may be in modules the
+					// target doesn't have, so it isn't added: nothing resolves, validates or generates code for it
+					if (!inEditorBranch || (topScope.Session.TargetSettings?.WithEditor ?? true))
+					{
+						classObj.Outer?.AddChild(classObj);
+					}
 
 					topScope.AddModuleRelativePathToMetaData();
 

@@ -437,7 +437,15 @@ namespace EpicGames.UHT.Utils
 
 			string packageName = _reader.ReadString();
 			EPackageFlags flags = (EPackageFlags)_reader.ReadUInt64();
-			UhtPackage package = Header.Module.CreatePackage(packageName, flags);
+			bool isSharedScriptPackage = _reader.ReadBoolean();
+			// A package of another module (ScriptPackage specifier) is restored as a shared package, which takes its flags
+			// from this module's kind
+			UhtPackage package = isSharedScriptPackage ? Header.Module.GetSharedScriptPackage(packageName) : Header.Module.CreatePackage(packageName, flags);
+			// The cache doesn't know the modules' kinds, which may have changed since the header was parsed
+			if (isSharedScriptPackage && Header.Module.GetSharedScriptPackageKindError(package) is string kindError)
+			{
+				Header.LogError(kindError);
+			}
 			_packages.Add(package);
 			return package;
 		}
@@ -896,6 +904,7 @@ namespace EpicGames.UHT.Utils
 			_writer.WriteInt32(index);
 			_writer.WriteString(package.SourceName);
 			_writer.WriteUInt64((ulong)package.PackageFlags);
+			_writer.WriteBoolean(package.IsSharedScriptPackage);
 		}
 
 		/// <summary>
@@ -1048,7 +1057,7 @@ namespace EpicGames.UHT.Utils
 		/// </summary>
 		public const string CacheFilename = ".inputcache.data";
 
-		private const int CacheVersion = 2;
+		private const int CacheVersion = 3;
 		private readonly Dictionary<string, UhtInputFile> _files = [];
 		private readonly ReadOnlyMemory<byte> _data;
 

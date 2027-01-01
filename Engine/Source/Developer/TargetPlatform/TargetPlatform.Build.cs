@@ -26,11 +26,9 @@ public class TargetPlatform : ModuleRules
 		PublicIncludePathModuleNames.Add("TextureFormat");
 		PublicDependencyModuleNames.Add("TextureFormat");
 
-		PrivateIncludePathModuleNames.Add("Engine");
-		PrivateIncludePathModuleNames.Add("PhysicsCore");
-
 		if (Target.bCompileAgainstEngine)
 		{
+			PrivateIncludePathModuleNames.Add("Engine");
 			PrivateDependencyModuleNames.Add("Engine");
 		}
 

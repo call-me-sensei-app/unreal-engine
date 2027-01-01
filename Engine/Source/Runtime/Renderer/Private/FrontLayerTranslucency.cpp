@@ -127,7 +127,8 @@ class FFrontLayerTranslucencyClearGBufferPS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform)
+		// The mobile renderer has no front-layer translucency pass.
+		return (DoesPlatformSupportLumenGI(Parameters.Platform) && !IsMobilePlatform(Parameters.Platform))
 			|| ShouldCompileMegaLightsShaders(Parameters.Platform);
 	}
 
@@ -160,7 +161,7 @@ IMPLEMENT_STATIC_UNIFORM_BUFFER_STRUCT(FFrontLayerTranslucencyGBufferPassUniform
 
 bool FFrontLayerTranslucencyGBufferVS::ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& Parameters)
 {
-	return DoesPlatformSupportLumenGI(Parameters.Platform) && IsTranslucentBlendMode(Parameters.MaterialParameters) && Parameters.MaterialParameters.bIsTranslucencySurface;
+	return DoesPlatformSupportLumenGI(Parameters.Platform) && !IsMobilePlatform(Parameters.Platform) && IsTranslucentBlendMode(Parameters.MaterialParameters) && Parameters.MaterialParameters.bIsTranslucencySurface;
 }
 
 void FFrontLayerTranslucencyGBufferVS::ModifyCompilationEnvironment(const FMeshMaterialShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -175,7 +176,7 @@ IMPLEMENT_MATERIAL_SHADER_TYPE(, FFrontLayerTranslucencyGBufferVS, TEXT("/Engine
 
 bool FFrontLayerTranslucencyGBufferPS::ShouldCompilePermutation(const FMeshMaterialShaderPermutationParameters& Parameters)
 {
-	return DoesPlatformSupportLumenGI(Parameters.Platform) && IsTranslucentBlendMode(Parameters.MaterialParameters) && Parameters.MaterialParameters.bIsTranslucencySurface;
+	return DoesPlatformSupportLumenGI(Parameters.Platform) && !IsMobilePlatform(Parameters.Platform) && IsTranslucentBlendMode(Parameters.MaterialParameters) && Parameters.MaterialParameters.bIsTranslucencySurface;
 }
 
 void FFrontLayerTranslucencyGBufferPS::ModifyCompilationEnvironment(const FMeshMaterialShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)

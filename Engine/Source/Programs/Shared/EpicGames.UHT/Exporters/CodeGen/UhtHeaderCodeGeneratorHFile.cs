@@ -740,6 +740,8 @@ namespace EpicGames.UHT.Exporters.CodeGen
 			using (UhtMacroCreator macro = new(builder, this, partial, GeneratedBodyMacroSuffix))
 			{
 				builder.Append('\t').Append(Module.Api).Append("static int32 PartialOffset; \\\r\n");
+				// GetPartial checks the object it's called on against this. An overriding partial hides the one of the partial it overrides
+				builder.Append("\tusing UhtOwnerType = ").Append(partial.OwnerClassName).Append("; \\\r\n");
 				builder.Append('\t').Append(partial.OwnerClassName).Append("& GetOwner() {");
 				builder.Append(" return *reinterpret_cast<").Append(partial.OwnerClassName).Append("*>((uint8*)this - PartialOffset); } \\\r\n");
 				builder.Append("\tconst ").Append(partial.OwnerClassName).Append("& GetOwner() const {");
@@ -1727,11 +1729,11 @@ namespace EpicGames.UHT.Exporters.CodeGen
 				}
 			}
 
-			// Only generate GetPartial<>() if parent is not partial (i.e., this is the first partial class in the hierarchy)
-			if (classObj.ClassFlags.HasFlag(EClassFlags.Partial) && (classObj.SuperClass == null || !classObj.SuperClass.ClassFlags.HasFlag(EClassFlags.Partial)))
+			// Every class that can have partials gets its own GetPartial<>(), since the one it would inherit rejects the partials that extend this class.
+			// The flag is inherited, so this includes derived classes that don't specify Partial themselves
+			if (classObj.ClassFlags.HasAnyFlags(EClassFlags.Partial))
 			{
-				builder.Append("\ttemplate<typename T> T& GetPartial() { return *reinterpret_cast<T*>((uint8*)this + T::PartialOffset); } \\\r\n");
-				builder.Append("\ttemplate<typename T> const T& GetPartial() const { return *reinterpret_cast<const T*>((const uint8*)this + T::PartialOffset); } \\\r\n");
+				builder.Append("\tDECLARE_GET_PARTIAL() \\\r\n");
 			}
 
 			return builder;

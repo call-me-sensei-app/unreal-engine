@@ -406,6 +406,7 @@ void GenericApplication::InitializeInputProcessing()
 	//    modal windows; no analog coalescing.
 	GameThreadInputEventConsumer = MakeShared<FGameThreadInputEventConsumer>(RealHandler, /*bCoalesceAnalogAxis*/ true);
 	FGenericPlatformInputPump::Get().RegisterConsumer(GameThreadInputEventConsumer.ToSharedRef(), EInputEventChannel::Game);
+	FGenericPlatformInputPump::Get().SetGameThreadInputConsumer(GameThreadInputEventConsumer);
 
 	PlatformInputEventConsumer = MakeShared<FGameThreadInputEventConsumer>(RealHandler, /*bCoalesceAnalogAxis*/ false);
 	FGenericPlatformInputPump::Get().RegisterConsumer(PlatformInputEventConsumer.ToSharedRef(), EInputEventChannel::Platform);
@@ -468,6 +469,7 @@ void GenericApplication::ShutdownInputProcessing()
 
 	if (GameThreadInputEventConsumer.IsValid())
 	{
+		FGenericPlatformInputPump::Get().SetGameThreadInputConsumer(nullptr);
 		FGenericPlatformInputPump::Get().UnregisterConsumer(GameThreadInputEventConsumer.ToSharedRef());
 		GameThreadInputEventConsumer.Reset();
 	}

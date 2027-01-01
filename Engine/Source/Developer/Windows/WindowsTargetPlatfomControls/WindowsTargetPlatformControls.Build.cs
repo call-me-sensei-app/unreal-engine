@@ -26,7 +26,6 @@ public class WindowsTargetPlatformControls : ModuleRules
 
 		PrivateIncludePathModuleNames.AddRange(
 			new string[] {
-				"Settings",
 				"WindowsTargetPlatformSettings"
 			}
 		);

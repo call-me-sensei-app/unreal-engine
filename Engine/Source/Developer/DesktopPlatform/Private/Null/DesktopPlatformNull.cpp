@@ -7,7 +7,6 @@
 #include "HAL/FileManager.h"
 #include "HAL/ThreadHeartBeat.h"
 #include "Internationalization/Regex.h"
-#include "ISlateFileDialogModule.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/FeedbackContext.h"
 #include "Misc/FeedbackContextMarkup.h"
@@ -16,8 +15,11 @@
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 
+#if DESKTOP_PLATFORM_WITH_SLATE
+#include "ISlateFileDialogModule.h"
 #if PLATFORM_LINUX
-#include "ISlateFontDialogModule.h" 
+#include "ISlateFontDialogModule.h"
+#endif
 #endif
 
 #define LOCTEXT_NAMESPACE "DesktopPlatform"
@@ -37,6 +39,7 @@ FDesktopPlatformNull::~FDesktopPlatformNull()
 
 bool FDesktopPlatformNull::OpenFileDialog(const void* ParentWindowHandle, const FString& DialogTitle, const FString& DefaultPath, const FString& DefaultFile, const FString& FileTypes, uint32 Flags, TArray<FString>& OutFilenames, int32& OutFilterIndex)
 {
+#if DESKTOP_PLATFORM_WITH_SLATE
 	if (!FModuleManager::Get().IsModuleLoaded("SlateFileDialogs"))
 	{
 		FModuleManager::Get().LoadModule("SlateFileDialogs");
@@ -48,12 +51,14 @@ bool FDesktopPlatformNull::OpenFileDialog(const void* ParentWindowHandle, const 
 	{
 		return FileDialog->OpenFileDialog(ParentWindowHandle, DialogTitle, DefaultPath, DefaultFile, FileTypes, Flags, OutFilenames, OutFilterIndex);
 	}
+#endif
 
 	return false;
 }
 
 bool FDesktopPlatformNull::OpenFileDialog(const void* ParentWindowHandle, const FString& DialogTitle, const FString& DefaultPath, const FString& DefaultFile, const FString& FileTypes, uint32 Flags, TArray<FString>& OutFilenames)
 {
+#if DESKTOP_PLATFORM_WITH_SLATE
 	if (!FModuleManager::Get().IsModuleLoaded("SlateFileDialogs"))
 	{
 		FModuleManager::Get().LoadModule("SlateFileDialogs");
@@ -65,12 +70,14 @@ bool FDesktopPlatformNull::OpenFileDialog(const void* ParentWindowHandle, const 
 	{
 		return FileDialog->OpenFileDialog(ParentWindowHandle, DialogTitle, DefaultPath, DefaultFile, FileTypes, Flags, OutFilenames);
 	}
+#endif
 
 	return false;
 }
 
 bool FDesktopPlatformNull::SaveFileDialog(const void* ParentWindowHandle, const FString& DialogTitle, const FString& DefaultPath, const FString& DefaultFile, const FString& FileTypes, uint32 Flags, TArray<FString>& OutFilenames)
 {
+#if DESKTOP_PLATFORM_WITH_SLATE
 	if (!FModuleManager::Get().IsModuleLoaded("SlateFileDialogs"))
 	{
 		FModuleManager::Get().LoadModule("SlateFileDialogs");
@@ -82,12 +89,14 @@ bool FDesktopPlatformNull::SaveFileDialog(const void* ParentWindowHandle, const 
 	{
 		return FileDialog->SaveFileDialog(ParentWindowHandle, DialogTitle, DefaultPath, DefaultFile, FileTypes, Flags, OutFilenames);
 	}
+#endif
 
 	return false;
 }
 
 bool FDesktopPlatformNull::OpenDirectoryDialog(const void* ParentWindowHandle, const FString& DialogTitle, const FString& DefaultPath, FString& OutFolderName)
 {
+#if DESKTOP_PLATFORM_WITH_SLATE
 	if (!FModuleManager::Get().IsModuleLoaded("SlateFileDialogs"))
 	{
 		FModuleManager::Get().LoadModule("SlateFileDialogs");
@@ -99,13 +108,14 @@ bool FDesktopPlatformNull::OpenDirectoryDialog(const void* ParentWindowHandle, c
 	{
 		return FileDialog->OpenDirectoryDialog(ParentWindowHandle, DialogTitle, DefaultPath, OutFolderName);
 	}
+#endif
 
 	return false;
 }
 
 bool FDesktopPlatformNull::OpenFontDialog(const void* ParentWindowHandle, FString& OutFontName, float& OutHeight, EFontImportFlags& OutFlags)
 {
-#if PLATFORM_LINUX
+#if DESKTOP_PLATFORM_WITH_SLATE && PLATFORM_LINUX
 	if (!FModuleManager::Get().IsModuleLoaded("SlateFontDialog"))
 	{
 		FModuleManager::Get().LoadModule("SlateFontDialog");

@@ -18,6 +18,7 @@
 #include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "GenericPlatform/GenericPlatformInputDeviceMapper.h"
+#include "DeepCopyPtrArray.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(EnhancedInputSubsystemInterface)
 
@@ -25,24 +26,14 @@
  * See EnhancedInputSubsystemInterfaceDebug.cpp for debug specific functionality.
  */
 
-static constexpr int32 GGlobalAxisConfigMode_Default = 0;
-static constexpr int32 GGlobalAxisConfigMode_All = 1;
-static constexpr int32 GGlobalAxisConfigMode_None = 2;
-
-static int32 GGlobalAxisConfigMode = 0;
-static FAutoConsoleVariableRef GCVarGlobalAxisConfigMode(
-	TEXT("input.GlobalAxisConfigMode"),
-	GGlobalAxisConfigMode,
-	TEXT("Whether or not to apply Global Axis Config settings. 0 = Default (Mouse Only), 1 = All, 2 = None")
-);
-
-static bool bRespectIMCPriorityForTriggers = true;
-static FAutoConsoleVariableRef CVarRespectIMCPriorityForTriggers(
-	TEXT("input.bRespectIMCPriortyForTriggers"),
-	bRespectIMCPriorityForTriggers,
-	TEXT("If true, then when an IMC with the same triggers but a higher priority is added, the triggers on the higher priority IMC will be used.\n")
-		 TEXT("This CVar will be removed in a future release.")
-);
+namespace UE::EnhancedInput::Private
+{
+	extern const int32 GGlobalAxisConfigMode_Default;
+	extern const int32 GGlobalAxisConfigMode_All;
+	extern const int32 GGlobalAxisConfigMode_None;
+	extern int32 GGlobalAxisConfigMode;
+	extern bool bRespectIMCPriorityForTriggers;
+}
 
 static bool bTrackKeysForAllActionMappings = false;
 static FAutoConsoleVariableRef GCVarTrackKeysForAllActionMappings(
@@ -50,32 +41,6 @@ static FAutoConsoleVariableRef GCVarTrackKeysForAllActionMappings(
 	bTrackKeysForAllActionMappings,
 	TEXT("If true, keep track of ALL keys mapped to each action, regardless of whether that mapping has been configured to consume legacy keys. This is needed for Enhanced Input bindings to respect legacy key consumption.")
 );
-
-template<typename T>
-void DeepCopyPtrArray(const TArray<T*>& From, TArray<T*>& To)
-{
-	To.Empty(From.Num());
-	for (T* ToDuplicate : From)
-	{
-		if (ToDuplicate)
-		{
-			To.Add(DuplicateObject<T>(ToDuplicate, nullptr));
-		}
-	}
-}
-
-template<typename T>
-void DeepCopyPtrArray(const TArray<T*>& From, TArray<TObjectPtr<T>>& To)
-{
-	To.Empty(From.Num());
-	for (T* ToDuplicate : From)
-	{
-		if (ToDuplicate)
-		{
-			To.Add(DuplicateObject<T>(ToDuplicate, nullptr));
-		}
-	}
-}
 
 void IEnhancedInputSubsystemInterface::InitalizeUserSettings()
 {
@@ -150,8 +115,8 @@ void IEnhancedInputSubsystemInterface::StartContinuousInputInjectionForAction(co
 	FInjectedInput& Injection = GetContinuouslyInjectedInputs().FindOrAdd(Action);
 
 	Injection.RawValue = RawValue;
-	DeepCopyPtrArray<UInputModifier>(Modifiers, Injection.Modifiers);
-	DeepCopyPtrArray<UInputTrigger>(Triggers, Injection.Triggers);
+	UE::EnhancedInput::Private::DeepCopyPtrArray<UInputModifier>(Modifiers, Injection.Modifiers);
+	UE::EnhancedInput::Private::DeepCopyPtrArray<UInputTrigger>(Triggers, Injection.Triggers);
 }
 
 void IEnhancedInputSubsystemInterface::StartContinuousInputInjectionForPlayerMapping(const FName MappingName, FInputActionValue RawValue, const TArray<UInputModifier*>& Modifiers, const TArray<UInputTrigger*>& Triggers)
@@ -624,13 +589,13 @@ void IEnhancedInputSubsystemInterface::ApplyAxisPropertyModifiers(UEnhancedPlaye
 	//	return;
 	//}
 
-	if (GGlobalAxisConfigMode_None == GGlobalAxisConfigMode)
+	if (UE::EnhancedInput::Private::GGlobalAxisConfigMode_None == UE::EnhancedInput::Private::GGlobalAxisConfigMode)
 	{
 		return;
 	}
 
 	// TODO: This function is causing issues with gamepads, applying a hidden 0.25 deadzone modifier by default. Apply it to mouse inputs only until a better system is in place.
-	if (GGlobalAxisConfigMode_All != GGlobalAxisConfigMode &&
+	if (UE::EnhancedInput::Private::GGlobalAxisConfigMode_All != UE::EnhancedInput::Private::GGlobalAxisConfigMode &&
 		!Mapping.Key.IsMouseButton())
 	{
 		return;
@@ -945,12 +910,12 @@ void IEnhancedInputSubsystemInterface::RebuildControlMappings()
 					FEnhancedActionKeyMapping& NewMapping = PlayerInput->EnhancedActionMappings[NewMappingIndex];
 
 					// Re-instance modifiers
-					DeepCopyPtrArray<UInputModifier>(Mapping.Modifiers, MutableView(NewMapping.Modifiers));
+					UE::EnhancedInput::Private::DeepCopyPtrArray<UInputModifier>(Mapping.Modifiers, MutableView(NewMapping.Modifiers));
 
 					ApplyAxisPropertyModifiers(PlayerInput, NewMapping);
 
 					// Re-instance triggers
-					DeepCopyPtrArray<UInputTrigger>(Mapping.Triggers, MutableView(NewMapping.Triggers));
+					UE::EnhancedInput::Private::DeepCopyPtrArray<UInputTrigger>(Mapping.Triggers, MutableView(NewMapping.Triggers));
 
 					if (bHasChords)
 					{
@@ -1028,7 +993,7 @@ void IEnhancedInputSubsystemInterface::RebuildControlMappings()
 				// Fix for UE-270589: Use triggers from the new (potentially higher-priority) IMC,
 				// but transfer runtime state from the old triggers to prevent false transitions.
 				// Equals() ensures triggers match in class and order, so index pairing is safe.
-				if (bRespectIMCPriorityForTriggers)
+				if (UE::EnhancedInput::Private::bRespectIMCPriorityForTriggers)
 				{
 					// Transfer runtime state (LastValue, HeldDuration, etc.) from old triggers
 					// to new ones via OnTriggerReinstanced before replacement. This prevents

@@ -19,6 +19,7 @@
 #include "ShaderPrintParameters.h"
 #include "SceneViewState.h"
 #include "../StochasticLighting/StochasticLighting.h"
+#include "TranslucentLighting.h"
 #include "DeferredShadingRenderer.h"
 #include "LogRenderer.h"
 
@@ -636,6 +637,12 @@ void LumenScreenProbeGather::SetupTileClassifyParameters(const FViewInfo& View, 
 	OutParameters.LumenHistoryNormalCosThreshold = FMath::Cos(GLumenScreenProbeTemporalHistoryNormalThreshold * (float)PI / 180.0f);
 }
 
+bool LumenScreenProbeGather::ShouldCompileShaders(EShaderPlatform Platform)
+{
+	return DoesPlatformSupportLumenGI(Platform)
+		&& StochasticLighting::ShouldCompileShaders(Platform);
+}
+
 bool LumenScreenProbeGather::UseRejectBasedOnNormal()
 {
 	return GLumenScreenProbeGather != 0
@@ -719,21 +726,6 @@ FAutoConsoleVariableRef CVarRadianceCacheProbeReprojectionRadiusScale(
 	ECVF_RenderThreadSafe
 );
 
-static TAutoConsoleVariable<int32> CVarRadianceCacheNumFramesToKeepCachedProbes(
-	TEXT("r.Lumen.ScreenProbeGather.RadianceCache.NumFramesToKeepCachedProbes"),
-	8,
-	TEXT("Number of frames to keep unused probes in cache. Higher values enable more reuse between frames, but too high values will cause filtering from stale probes."),
-	ECVF_Scalability | ECVF_RenderThreadSafe
-);
-
-int32 GRadianceCacheStats = 0;
-FAutoConsoleVariableRef CVarRadianceCacheStats(
-	TEXT("r.Lumen.ScreenProbeGather.RadianceCache.Stats"),
-	GRadianceCacheStats,
-	TEXT("GPU print out Radiance Cache update stats."),
-	ECVF_RenderThreadSafe
-);
-
 bool LumenScreenProbeGather::UseRadianceCache(EShaderPlatform ShaderPlatform)
 {
 	if (IsShaderFeatureDisabledForTarget(ShaderPlatform, UE::ShaderFeatureMask::LumenLeanPermutations))
@@ -802,10 +794,7 @@ namespace LumenScreenProbeGatherRadianceCache
 		const float LightingUpdateSpeed = FMath::Clamp(View.FinalPostProcessSettings.LumenFinalGatherLightingUpdateSpeed, .5f, 4.0f);
 		const float EditingBudgetScale = View.Family->bCurrentlyBeingEdited ? 10.0f : 1.0f;
 		Parameters.NumProbesToTraceBudget = FMath::RoundToInt(CVarRadianceCacheNumProbesToTraceBudget.GetValueOnRenderThread() * LightingUpdateSpeed * EditingBudgetScale);
-		Parameters.RadianceCacheStats = GRadianceCacheStats;
 		Parameters.UseSkyVisibility = LumenScreenProbeGather::UseRadianceCacheSkyVisibility() ? 1 : 0;
-		// We need to keep radiance cache probes for many frames since they are only placed on screen probes which are jittered, to avoid invalidating the cache constantly
-		Parameters.NumFramesToKeepCachedProbes = CVarRadianceCacheNumFramesToKeepCachedProbes.GetValueOnRenderThread();
 		return Parameters;
 	}
 };
@@ -835,7 +824,7 @@ class FScreenProbeDownsampleDepthUniformCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize() 
@@ -872,7 +861,7 @@ class FScreenProbeAdaptivePlacementMarkCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()
@@ -922,7 +911,7 @@ class FScreenProbeAdaptivePlacementSpawnCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()
@@ -957,7 +946,7 @@ class FSetupAdaptiveProbeIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -980,7 +969,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static uint32 GetGroupSize()
@@ -1018,7 +1007,7 @@ public:
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()
@@ -1048,7 +1037,7 @@ class FInitScreenProbeTileIndirectArgsCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -1099,7 +1088,7 @@ class FScreenProbeTileClassificationBuildListsCS : public FGlobalShader
 			return false;
 		}
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1143,7 +1132,7 @@ class FScreenProbeIntegrateClearUnusedTileDataCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 };
 
@@ -1205,7 +1194,7 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 			{
 				return false;
 			}
-			return DoesPlatformSupportLumenGI(Parameters.Platform);
+			return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 		}
 		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
 			|| IsMetalMobilePlatform(Parameters.Platform)
@@ -1219,7 +1208,7 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 				return false;
 			}
 		}
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -1387,7 +1376,7 @@ class FScreenProbeTemporalReprojectionCS : public FGlobalShader
 			}
 		}
 
-		const bool bCompile = DoesPlatformSupportLumenGI(Parameters.Platform);
+		const bool bCompile = LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 
 #if WITH_EDITOR
 		if (bCompile)
@@ -1396,7 +1385,7 @@ class FScreenProbeTemporalReprojectionCS : public FGlobalShader
 		}
 #endif
 
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize() 
@@ -1437,7 +1426,7 @@ class FLumenScreenProbeSubstrateDebugPass : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static int32 GetGroupSize()
@@ -1470,7 +1459,7 @@ class FScreenProbeGatherDebugCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return DoesPlatformSupportLumenGI(Parameters.Platform);
+		return LumenScreenProbeGather::ShouldCompileShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -2287,7 +2276,10 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenFinalGather(
 			ComputePassFlags);
 	}
 
-	ComputeLumenTranslucencyGIVolume(GraphBuilder, View, ViewIndex, SceneTextures, FrameTemporaries, TranslucencyVolumeRadianceCacheParameters, ComputePassFlags);
+	if (RendererHasTranslucencyLightingVolume(View.GetShaderPlatform()))
+	{
+		ComputeLumenTranslucencyGIVolume(GraphBuilder, View, ViewIndex, SceneTextures, FrameTemporaries, TranslucencyVolumeRadianceCacheParameters, ComputePassFlags);
+	}
 
 	return Outputs;
 }
@@ -2694,8 +2686,6 @@ FSSDSignalTextures FDeferredShadingSceneRenderer::RenderLumenScreenProbeGather(
 				RadianceCacheConfiguration,
 				View,
 				ViewIndex,
-				nullptr,
-				nullptr,
 				MoveTemp(GraphicsMarkUsedRadianceCacheProbesCallbacks),
 				MoveTemp(ComputeMarkUsedRadianceCacheProbesCallbacks),
 				RadianceProbeIndirectionTexture));

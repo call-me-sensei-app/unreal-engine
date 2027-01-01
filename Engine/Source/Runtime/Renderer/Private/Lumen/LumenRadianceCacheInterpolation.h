@@ -36,7 +36,6 @@ namespace LumenRadianceCache
 		SHADER_PARAMETER(uint32, IrradianceProbeResolution)
 		SHADER_PARAMETER(uint32, OcclusionProbeResolution)
 		SHADER_PARAMETER(uint32, NumProbesToTraceBudget)
-		SHADER_PARAMETER(uint32, RadianceCacheStats)
 		SHADER_PARAMETER(uint32, NumFramesToKeepCachedProbes)
 	END_SHADER_PARAMETER_STRUCT()
 

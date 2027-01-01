@@ -27,28 +27,11 @@ void RadianceCacheUpdateStatsCS(
 {
 	if (all(DispatchThreadId == 0))
 	{
-		FShaderPrintContext Context = InitShaderPrintContext(true, float2(0.1, 0.1));
-		Newline(Context);
-
-		LOOP
-		for (uint BucketIndex = 0; BucketIndex < PRIORITY_HISTOGRAM_SIZE; ++BucketIndex)
-		{
-			Print(Context, PriorityHistogram[BucketIndex]);
-
-			if ((BucketIndex + 1) % 8 == 0)
-			{
-				Newline(Context);
-			}
-			else
-			{
-				PrintSymbol(Context, _SPC_);
-			}
-		}
+		FShaderPrintContext Context = InitShaderPrintContext(true, float2(0.05, 0.05));
 
 		const uint MaxUpdateBucketIndex = MaxUpdateBucket[0];
 		const uint LocalMaxTracesFromMaxUpdateBucket = MaxTracesFromMaxUpdateBucket[0];
 
-		Newline(Context);
 		Print(Context, TEXT("MaxBucket "));
 		Print(Context, MaxUpdateBucketIndex);
 
@@ -90,16 +73,58 @@ void RadianceCacheUpdateStatsCS(
 		Print(Context, MaxNumProbes);
 
 		Newline(Context);
-		Print(Context, TEXT("ProbesInAtlas "));
+		Print(Context, TEXT("ProbesInAtlas    "));
 		uint NumProbesInAtlas = ProbeAllocator[0] - ProbeFreeListAllocator[0];
 		Print(Context, NumProbesInAtlas, Select(NumProbesInAtlas >= MaxNumProbes - 1, FontRed, FontWhite));
 
 		Newline(Context);
-		Print(Context, TEXT("Allocator "));
+		Print(Context, TEXT("Allocator        "));
 		Print(Context, ProbeAllocator[0]);
 
 		Newline(Context);
-		Print(Context, TEXT("FreeList "));
+		Print(Context, TEXT("FreeList         "));
 		Print(Context, ProbeFreeListAllocator[0]);
+
+		AddTextBackground(Context, float4(0.0f, 0.0f, 0.0f, 0.25f));
+
+		Newline(Context);
+		Newline(Context);
+		const float2 HistogramPanelMin = Context.Pos;
+		Print(Context, TEXT("Priority histogram"));
+		Newline(Context);
+
+		const float BarStep = Context.Config.FontSpacing.x;
+		const float2 HistogramMin = Context.Pos;
+		const float2 HistogramSize = float2(PRIORITY_HISTOGRAM_SIZE * BarStep, 15.0f * Context.Config.FontSpacing.y);
+
+		const float2 PanelPadding = Context.Config.FontSize;
+		AddFilledQuadSS(Context, (HistogramPanelMin - PanelPadding) * Context.Config.Resolution, (HistogramMin + HistogramSize + PanelPadding) * Context.Config.Resolution, float4(0.0f, 0.0f, 0.0f, 0.25f));
+
+		const float InvMaxBucketValue = 1.0f / (5.0f * max(GetProbeTraceCostBudget(), 1u));
+
+		for (uint BucketIndex = 0; BucketIndex < PRIORITY_HISTOGRAM_SIZE; ++BucketIndex)
+		{
+			const float BarHeight = saturate(PriorityHistogram[BucketIndex] * InvMaxBucketValue) * HistogramSize.y;
+			const float2 BarMin = float2(HistogramMin.x + (BucketIndex + 0.1f) * BarStep, HistogramMin.y + HistogramSize.y - BarHeight);
+			const float2 BarMax = float2(BarMin.x + 0.8f * BarStep, HistogramMin.y + HistogramSize.y);
+
+			// Green - fully traced, yellow - partially traced max update bucket, gray - not traced
+			float4 BarColor = float4(0.5f, 0.5f, 0.5f, 1.0f);
+			if (BucketIndex < MaxUpdateBucketIndex)
+			{
+				BarColor = float4(0.0f, 1.0f, 0.0f, 1.0f);
+			}
+			else if (BucketIndex == MaxUpdateBucketIndex)
+			{
+				BarColor = float4(1.0f, 1.0f, 0.0f, 1.0f);
+			}
+
+			AddFilledQuadSS(Context, BarMin * Context.Config.Resolution, BarMax * Context.Config.Resolution, BarColor);
+		}
+
+		// Per frame trace cost budget line
+		const float BudgetHeight = saturate(GetProbeTraceCostBudget() * InvMaxBucketValue) * HistogramSize.y;
+		const float BudgetY = HistogramMin.y + HistogramSize.y - BudgetHeight;
+		AddLineSS(Context, float2(HistogramMin.x, BudgetY) * Context.Config.Resolution, float2(HistogramMin.x + HistogramSize.x, BudgetY) * Context.Config.Resolution, float4(1.0f, 0.0f, 0.0f, 1.0f));
 	}
 }

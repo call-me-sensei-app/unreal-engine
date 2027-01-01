@@ -55,10 +55,8 @@ void CullObjectsForViewCS(
 		if (DistanceToViewSq < Square(AOMaxViewDistance + DFObjectBounds.SphereRadius)
 			&& ViewFrustumIntersectSphere(TranslatedCenter, DFObjectBounds.SphereRadius + AOObjectMaxDistance))
 		{
-			FDFObjectData DFObjectData = LoadDFObjectData(SourceIndex);
-
-            if ((DFObjectData.MinMaxDrawDistance2.x < 0.0001 || DistanceToViewSq > DFObjectData.MinMaxDrawDistance2.x)
-                && (DFObjectData.MinMaxDrawDistance2.y < 0.0001 || DistanceToViewSq < DFObjectData.MinMaxDrawDistance2.y))
+            if ((DFObjectBounds.MinMaxDrawDistance2.x < 0.0001 || DistanceToViewSq > DFObjectBounds.MinMaxDrawDistance2.x)
+                && (DFObjectBounds.MinMaxDrawDistance2.y < 0.0001 || DistanceToViewSq < DFObjectBounds.MinMaxDrawDistance2.y))
             {
                 uint DestIndex;
                 InterlockedAdd(NumGroupObjects, 1U, DestIndex);

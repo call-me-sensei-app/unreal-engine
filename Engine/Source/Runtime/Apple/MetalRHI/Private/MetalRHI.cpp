@@ -41,9 +41,11 @@
 #include "Math/UnrealMathUtility.h"
 #include "MetalShaderResources.h"
 #include "MetalLLM.h"
+#if WITH_ENGINE
 #include "Engine/RendererSettings.h"
-#include "MetalTransitionData.h"
 #include "EngineGlobals.h"
+#endif // WITH_ENGINE
+#include "MetalTransitionData.h"
 #include "MetalBindlessDescriptors.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "MetalResourceCollection.h"
@@ -584,7 +586,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	else
 	{
 		static const auto CVarStreamingTexturePoolSize = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Streaming.PoolSize"));
-		GTexturePoolSize = (int64)CVarStreamingTexturePoolSize->GetValueOnAnyThread() * 1024 * 1024;
+		GTexturePoolSize = CVarStreamingTexturePoolSize ? (int64)CVarStreamingTexturePoolSize->GetValueOnAnyThread() * 1024 * 1024 : 0;
 
 		UE_LOGF(LogRHI,Log,"Texture pool is %llu MB (of %llu MB total graphics mem)",
 			   GTexturePoolSize / 1024 / 1024,
@@ -1107,6 +1109,12 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	{
 		EnumAddFlags(GPixelFormats[InPixelFormat].Capabilities, EPixelFormatCapabilities::TypedUAVLoad | EPixelFormatCapabilities::TypedUAVStore);
 	};
+
+	if (MTLDevice->supportsFamily(MTL::GPUFamilyApple3))
+	{
+		EnumAddFlags(GPixelFormats[PF_FloatR11G11B10].Capabilities, EPixelFormatCapabilities::TypedUAVStore);
+		EnumAddFlags(GPixelFormats[PF_FloatRGB].Capabilities, EPixelFormatCapabilities::TypedUAVStore);
+	}
 
 	switch (MTLDevice->readWriteTextureSupport())
 	{
@@ -1704,13 +1712,11 @@ void* FMetalDynamicRHI::RHIGetNativeComputeQueue()
 
 uint16 FMetalDynamicRHI::RHIGetPlatformTextureMaxSampleCount()
 {
-	TArray<ECompositingSampleCount::Type> SamplesArray{ ECompositingSampleCount::Type::One, ECompositingSampleCount::Type::Two, ECompositingSampleCount::Type::Four, ECompositingSampleCount::Type::Eight };
+	static constexpr uint16 SamplesArray[] = { 1, 2, 4, 8 };
 
-	uint16 PlatformMaxSampleCount = ECompositingSampleCount::Type::One;
-	for (auto sampleIt = SamplesArray.CreateConstIterator(); sampleIt; ++sampleIt)
+	uint16 PlatformMaxSampleCount = 1;
+	for (uint16 sample : SamplesArray)
 	{
-		int sample = *sampleIt;
-
 #if PLATFORM_IOS || PLATFORM_MAC
 		if (!Device->GetDevice()->supportsTextureSampleCount(sample))
 		{

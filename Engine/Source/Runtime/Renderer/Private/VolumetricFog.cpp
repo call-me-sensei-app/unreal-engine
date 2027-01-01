@@ -2174,13 +2174,15 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			const bool bUseMegaLights = View.GetMegaLightsVolume().Texture != nullptr && MegaLights::IsEnabled(ViewFamily);
 			const bool bUseGlobalDistanceField = UseGlobalDistanceField() && Scene->DistanceFieldSceneData.NumObjectsInBuffer > 0;
 
+			// Fog gets no Lumen GI on mobile, so it keeps distance field sky occlusion.
+			const bool bAnyViewHasGIMethodSupportingDFAO = (FeatureLevel == ERHIFeatureLevel::ES3_1) ? true : AnyViewHasGIMethodSupportingDFAO();
 			const bool bUseDistanceFieldSkyOcclusion =
 				ViewFamily.EngineShowFlags.AmbientOcclusion
 				&& !bUseLumenGI
 				&& Scene->SkyLight
 				&& Scene->SkyLight->bCastShadows
 				&& Scene->SkyLight->bCastVolumetricShadow
-				&& ShouldRenderDistanceFieldAO(Views, ViewFamily.EngineShowFlags, AnyViewHasGIMethodSupportingDFAO())
+				&& ShouldRenderDistanceFieldAO(Views, ViewFamily.EngineShowFlags, bAnyViewHasGIMethodSupportingDFAO)
 				&& SupportsDistanceFieldAO(View.GetFeatureLevel(), View.GetShaderPlatform())
 				&& bUseGlobalDistanceField
 				&& Views.Num() == 1

@@ -10,19 +10,20 @@ namespace UnrealBuildTool.Rules
 			// Uncomment this line to make for easier debugging
 	        //OptimizeCode = CodeOptimization.Never;
 	        
-            PrivateDependencyModuleNames.AddRange(
-				new string[] {
-                    "ApplicationCore",
-					"Core",
-					"CoreUObject",
-                    "Engine",
-					"InputCore",
-					"Slate",
-                    "SlateCore",
-                    "DeveloperSettings",
-                    "GameplayTags",
-                }
-            );
-        }
-    }
+			PublicDependencyModuleNames.AddRange([
+				"GameplayTags",
+			]);
+
+            PrivateDependencyModuleNames.AddRange([
+                "ApplicationCore",
+				"Core",
+				"CoreUObject",
+                "Engine",
+				"InputCore",
+				"Slate",
+                "SlateCore",
+                "DeveloperSettings",
+            ]);
+		}
+	}
 }

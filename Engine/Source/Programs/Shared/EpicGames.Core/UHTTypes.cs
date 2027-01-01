@@ -150,6 +150,8 @@ namespace EpicGames.Core
 			CompiledInObjectFormat = Enum.Parse<UhtCompiledInObjectFormat>(reader.ReadString()!);
 			GenerateEnumMaxValues = reader.ReadBool();
 			ValidateModuleDependencies = reader.ReadBool();
+			WithEditor = reader.ReadBool();
+			WithEditorOnlyData = reader.ReadBool();
 			TypeDenyListFile = reader.ReadString();
 			FunctionKeepListFile = reader.ReadString();
 			TypeDenyListModules = reader.ReadString();
@@ -162,6 +164,8 @@ namespace EpicGames.Core
 			writer.WriteString(CompiledInObjectFormat.ToString());
 			writer.WriteBool(GenerateEnumMaxValues);
 			writer.WriteBool(ValidateModuleDependencies);
+			writer.WriteBool(WithEditor);
+			writer.WriteBool(WithEditorOnlyData);
 			writer.WriteString(TypeDenyListFile);
 			writer.WriteString(FunctionKeepListFile);
 			writer.WriteString(TypeDenyListModules);
@@ -174,6 +178,8 @@ namespace EpicGames.Core
 			writer.WriteString(CompiledInObjectFormat.ToString());
 			writer.WriteBoolean(GenerateEnumMaxValues);
 			writer.WriteBoolean(ValidateModuleDependencies);
+			writer.WriteBoolean(WithEditor);
+			writer.WriteBoolean(WithEditorOnlyData);
 		}
 
 		/// <summary>
@@ -193,6 +199,18 @@ namespace EpicGames.Core
 		/// dependencies which are needed because of generated code (e.g. FStructBaseChain references)
 		/// </summary>
 		public bool ValidateModuleDependencies { get; set; } = false;
+
+		/// <summary>
+		/// True if the target compiles with WITH_EDITOR=1. Types and functions declared inside #if WITH_EDITOR are only part of such targets.
+		/// </summary>
+		public bool WithEditor { get; set; } = true;
+
+		/// <summary>
+		/// False if UBT compiles the target with WITH_EDITORONLY_DATA=0, except for programs without the engine. Properties and functions declared
+		/// inside #if WITH_EDITORONLY_DATA are not part of such targets. True doesn't mean the data is compiled: it can be off in some
+		/// configurations of a program and on some platforms.
+		/// </summary>
+		public bool WithEditorOnlyData { get; set; } = true;
 
 		/// <summary>
 		/// Full path of a file of UCLASS, USTRUCT and UENUM source names (one per line, '#' starts a comment) that UHT leaves
@@ -324,6 +342,12 @@ namespace EpicGames.Core
 		/// True if the current target is a game target
 		/// </summary>
 		public bool IsGameTarget { get; set; } = false;
+
+		/// <summary>
+		/// True if the current target is an editor target. Programs compiled with WITH_EDITOR aren't, so their editor partials are only
+		/// validated in editor targets.
+		/// </summary>
+		public bool IsEditorTarget { get; set; } = false;
 
 		/// <summary>
 		/// The engine path on the local machine

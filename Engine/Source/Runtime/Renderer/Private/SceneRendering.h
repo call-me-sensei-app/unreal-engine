@@ -3310,6 +3310,12 @@ public:
 	/** Whether platform requires multiple render-passes for SceneColor rendering */
 	static bool RequiresMultiPass(int32 NumMSAASamples, EShaderPlatform ShaderPlatform);
 
+	/**
+	 * Whether shadows are read from the screen space shadow mask: the platform always renders it, or a shadow term that only exists in screen space is enabled at runtime
+	 * Terms that depend on the lights are only included when the scene is given
+	 */
+	static bool UsesShadowMask(EShaderPlatform ShaderPlatform, ERHIFeatureLevel::Type FeatureLevel, const FScene* Scene = nullptr);
+
 	/** Check if custom depth pass should be rendered with current view info */
 	static bool ShouldRenderCustomDepth(const FViewInfo& View);
 
@@ -3435,8 +3441,6 @@ protected:
 	FRenderTargetBindingSlots InitRenderTargetBindings_Forward(FRDGTextureRef ViewFamilyTexture, FSceneTextures& SceneTextures);
 	FColorTargets GetColorTargets_Deferred(FSceneTextures& SceneTextures);
 
-	void GatherShadowPointLights(const FViewInfo& View, const FSortedLightSetSceneInfo& SortedLightSet, TArray<int32, TInlineAllocator<8>>& OutShadowPointLightIndexes);
-
 private:
 	const bool bGammaSpace;
 	const bool bDeferredShading;
@@ -3458,6 +3462,7 @@ private:
 	bool bRequiresSceneDepthAux;
 	bool bEnableClusteredLocalLights;
 	bool bEnableClusteredReflections;
+	bool bUsesShadowMask;
 	bool bRequiresShadowProjections;
 	bool bAdrenoOcclusionMode;
 	bool bEnableDistanceFieldAO;

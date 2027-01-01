@@ -559,6 +559,52 @@ IMPLEMENT_ONEPASS_POINT_SHADOW_PROJECTION_PIXEL_SHADER(3, true, false);
 IMPLEMENT_ONEPASS_POINT_SHADOW_PROJECTION_PIXEL_SHADER(4, true, false);
 IMPLEMENT_ONEPASS_POINT_SHADOW_PROJECTION_PIXEL_SHADER(5, true, false);
 
+/** Pixel shader used to project point light shadows rendered into a 2D atlas of cube faces, see UsePointLightShadowAtlas. */
+template <uint32 Quality>
+class TPointLightShadowAtlasProjectionPS : public TOnePassPointShadowProjectionPS<Quality, false, false>
+{
+	DECLARE_SHADER_TYPE(TPointLightShadowAtlasProjectionPS, Global);
+public:
+
+	TPointLightShadowAtlasProjectionPS() {}
+
+	TPointLightShadowAtlasProjectionPS(const ShaderMetaType::CompiledShaderInitializerType& Initializer) :
+		TOnePassPointShadowProjectionPS<Quality, false, false>(Initializer)
+	{
+		ShadowDepthAtlasTexture.Bind(Initializer.ParameterMap, TEXT("ShadowDepthAtlasTexture"));
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		TOnePassPointShadowProjectionPS<Quality, false, false>::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("POINT_LIGHT_SHADOW_ATLAS"), 1);
+	}
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return DoesPlatformSupportPointLightShadowAtlas(Parameters.Platform);
+	}
+
+	void SetParameters(
+		FRHIBatchedShaderParameters& BatchedParameters,
+		int32 ViewIndex,
+		const FViewInfo& View,
+		const FProjectedShadowInfo* ShadowInfo)
+	{
+		TOnePassPointShadowProjectionPS<Quality, false, false>::SetParameters(BatchedParameters, ViewIndex, View, ShadowInfo, nullptr);
+		SetTextureParameter(BatchedParameters, ShadowDepthAtlasTexture, ShadowInfo->RenderTargets.DepthTarget->GetRHI());
+	}
+
+private:
+	LAYOUT_FIELD(FShaderResourceParameter, ShadowDepthAtlasTexture);
+};
+
+IMPLEMENT_SHADER_TYPE(template<>, TPointLightShadowAtlasProjectionPS<1>, TEXT("/Engine/Private/ShadowProjectionPixelShader.usf"), TEXT("MainOnePassPointLightPS"), SF_Pixel);
+IMPLEMENT_SHADER_TYPE(template<>, TPointLightShadowAtlasProjectionPS<2>, TEXT("/Engine/Private/ShadowProjectionPixelShader.usf"), TEXT("MainOnePassPointLightPS"), SF_Pixel);
+IMPLEMENT_SHADER_TYPE(template<>, TPointLightShadowAtlasProjectionPS<3>, TEXT("/Engine/Private/ShadowProjectionPixelShader.usf"), TEXT("MainOnePassPointLightPS"), SF_Pixel);
+IMPLEMENT_SHADER_TYPE(template<>, TPointLightShadowAtlasProjectionPS<4>, TEXT("/Engine/Private/ShadowProjectionPixelShader.usf"), TEXT("MainOnePassPointLightPS"), SF_Pixel);
+IMPLEMENT_SHADER_TYPE(template<>, TPointLightShadowAtlasProjectionPS<5>, TEXT("/Engine/Private/ShadowProjectionPixelShader.usf"), TEXT("MainOnePassPointLightPS"), SF_Pixel);
+
 // Implements a pixel shader for directional light PCSS.
 #define IMPLEMENT_SHADOW_PROJECTION_PIXEL_SHADER(Quality,UseFadePlane) \
 	typedef TDirectionalPercentageCloserShadowProjectionPS<Quality, UseFadePlane> TDirectionalPercentageCloserShadowProjectionPS##Quality##UseFadePlane; \
@@ -1668,6 +1714,22 @@ static void SetPointLightShaderTempl(FRHICommandList& RHICmdList, FGraphicsPipel
 	SetShaderParametersLegacyPS(RHICmdList, PixelShader, ViewIndex, View, ShadowInfo, HairStrandsUniformBuffer);
 }
 
+template <uint32 Quality>
+static void SetPointLightShadowAtlasShaderTempl(FRHICommandList& RHICmdList, FGraphicsPipelineStateInitializer& GraphicsPSOInit, int32 ViewIndex, const FViewInfo& View, const FProjectedShadowInfo* ShadowInfo)
+{
+	TShaderMapRef<FShadowVolumeBoundProjectionVS> VertexShader(View.ShaderMap);
+	TShaderMapRef<TPointLightShadowAtlasProjectionPS<Quality>> PixelShader(View.ShaderMap);
+
+	GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GetVertexDeclarationFVector4();
+	GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+	GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+
+	SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, 0);
+
+	SetShaderParametersLegacyVS(RHICmdList, VertexShader, View, ShadowInfo, EShadowProjectionVertexShaderFlags::None);
+	SetShaderParametersLegacyPS(RHICmdList, PixelShader, ViewIndex, View, ShadowInfo);
+}
+
 void FProjectedShadowInfo::RenderOnePassPointLightProjection(
 	FRDGBuilder& GraphBuilder,
 	const FShadowProjectionPassParameters& CommonPassParameters,
@@ -1795,6 +1857,19 @@ void FProjectedShadowInfo::RenderOnePassPointLightProjection(
 			case 3: SetPointLightShaderTempl<3, false, true>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this, HairStrandsUniformBuffer); break;
 			case 4: SetPointLightShaderTempl<4, false, true>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this, HairStrandsUniformBuffer); break;
 			case 5: SetPointLightShaderTempl<5, false, true>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this, HairStrandsUniformBuffer); break;
+			default:
+				check(0);
+			}
+		}
+		else if (bPointLightShadowAtlas)
+		{
+			switch (LocalQuality)
+			{
+			case 1: SetPointLightShadowAtlasShaderTempl<1>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this); break;
+			case 2: SetPointLightShadowAtlasShaderTempl<2>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this); break;
+			case 3: SetPointLightShadowAtlasShaderTempl<3>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this); break;
+			case 4: SetPointLightShadowAtlasShaderTempl<4>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this); break;
+			case 5: SetPointLightShadowAtlasShaderTempl<5>(RHICmdList, GraphicsPSOInit, ViewIndex, View, this); break;
 			default:
 				check(0);
 			}
@@ -2671,6 +2746,7 @@ FRDGTextureRef FMobileSceneRenderer::RenderMobileShadowProjections(FRDGBuilder& 
 	FShadowMaskTexture SubPixelShadowMask {};
 
 	const FMinimalSceneTextures& SceneTextures = GetActiveSceneTextures();
+	const bool bLocalLightsUseShadowMask = !IsMobileDeferredShadingEnabled(ShaderPlatform) || GetMobileLocalLightShadowMethod(ShaderPlatform) == EMobileLocalLightShadowMethod::ShadowMask;
 	for (const FLightSceneInfoCompact& LightSceneInfoCompact : Scene->Lights)
 	{
 		const FLightSceneInfo* LightSceneInfo = LightSceneInfoCompact.LightSceneInfo;
@@ -2678,18 +2754,20 @@ FRDGTextureRef FMobileSceneRenderer::RenderMobileShadowProjections(FRDGBuilder& 
 		const FVisibleLightInfo& VisibleLightInfo = VisibleLightInfos[LightSceneInfo->Id];
 		const FLightSceneProxy* LightSceneProxy = LightSceneInfo->Proxy;
 
-		const bool bProjectingForForwardShading = !(IsMobileDeferredShadingEnabled(ShaderPlatform) && LightSceneProxy->GetLightType() == LightType_Point);
+		// Each light writes the shadow mask channel assigned to it
+		const bool bProjectingForForwardShading = true;
 
-		// Other than point light, local light shadows don't render to shadow mask texture on mobile deferred
-		if (LightSceneProxy->GetLightType() == LightType_Directional || LightSceneProxy->GetLightType() == LightType_Point || !IsMobileDeferredShadingEnabled(ShaderPlatform))
+		// Local lights that filter their shadow map in the light shader do not read the mask
+		// Lights that did not get a channel have nowhere to write
+		if ((LightSceneProxy->GetLightType() == LightType_Directional || bLocalLightsUseShadowMask) && LightSceneInfo->GetDynamicShadowMapChannel() != INDEX_NONE)
 		{
 			RenderShadowProjections(GraphBuilder, SceneTextures,
 				ShadowMask,
 				SubPixelShadowMask,
 				LightSceneInfo,
 				bProjectingForForwardShading);
+			RenderCapsuleDirectShadows(GraphBuilder, *LightSceneInfo, ShadowMask, VisibleLightInfo.CapsuleShadowsToProject, bProjectingForForwardShading);
 		}
-		RenderCapsuleDirectShadows(GraphBuilder, *LightSceneInfo, ShadowMask, VisibleLightInfo.CapsuleShadowsToProject, bProjectingForForwardShading);
 	}
 
 	return ScreenShadowMaskTexture;
@@ -2776,6 +2854,24 @@ FViewMatrices FProjectedShadowInfo::GetShadowDepthRenderingViewMatrices(int32 Cu
 	}
 
 	return FViewMatrices(MatricesInitializer);
+}
+
+FIntRect FProjectedShadowInfo::GetPointLightShadowAtlasFaceRect(int32 FaceIndex) const
+{
+	check(bPointLightShadowAtlas && FaceIndex >= 0 && FaceIndex < 6);
+	const FIntPoint Min((FaceIndex % 3) * ResolutionX, (FaceIndex / 3) * ResolutionY);
+	return FIntRect(Min, Min + FIntPoint(ResolutionX, ResolutionY));
+}
+
+FMatrix FProjectedShadowInfo::GetPointLightShadowAtlasMatrix(int32 FaceIndex) const
+{
+	check(bPointLightShadowAtlas && FaceIndex >= 0 && FaceIndex < 6);
+	const FMatrix ClipToAtlasUV(
+		FPlane(0.5f / 3.0f, 0, 0, 0),
+		FPlane(0, -0.5f / 2.0f, 0, 0),
+		FPlane(0, 0, 1, 0),
+		FPlane(((FaceIndex % 3) + 0.5f) / 3.0f, ((FaceIndex / 3) + 0.5f) / 2.0f, 0, 1));
+	return OnePassShadowViewProjectionMatrices[FaceIndex] * ClipToAtlasUV;
 }
 
 

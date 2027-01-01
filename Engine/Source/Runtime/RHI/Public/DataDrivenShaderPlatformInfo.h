@@ -125,7 +125,7 @@ class FGenericDataDrivenShaderPlatformInfo
 	uint32 bSupportsInlineRayTracing : 1;
 	uint32 bInlineRayTracingRequiresBindless : 1;
 	uint32 bSupportsRayTracingShaders : 1;
-	uint32 bSupportsVertexShaderLayer : 1;
+	uint32 bSupportsVertexShaderLayer : int32(ERHIFeatureSupport::NumBits); // Requires run-time check of GRHISupportsArrayIndexFromAnyShader when RuntimeDependent.
 	uint32 bSupportsBindless : 1;
 	uint32 bSupportsDescriptorRange : 1;
 	uint32 StaticShaderBindingLayoutSupport : int32(ERHIStaticShaderBindingLayoutSupport::NumBits);
@@ -781,10 +781,10 @@ public:
 		return Infos[Platform].bSupportsFFTBloom;
 	}
 
-	static inline const bool GetSupportsVertexShaderLayer(const FStaticShaderPlatform Platform)
+	static inline const ERHIFeatureSupport GetSupportsVertexShaderLayer(const FStaticShaderPlatform Platform)
 	{
 		check(IsValid(Platform));
-		return Infos[Platform].bSupportsVertexShaderLayer;
+		return ERHIFeatureSupport(Infos[Platform].bSupportsVertexShaderLayer);
 	}
 
 	static inline const bool GetSupportsBindless(const FStaticShaderPlatform Platform)
@@ -1233,9 +1233,13 @@ inline bool RHISupportsVolumeTextures(const FStaticFeatureLevel FeatureLevel)
 	return FeatureLevel >= ERHIFeatureLevel::SM5;
 }
 
+/**
+ * Whether shaders for this platform can write the render target layer from a vertex shader.
+ * Note: run-time users should always check GRHISupportsArrayIndexFromAnyShader as well, unless the platform declares RuntimeGuaranteed.
+ **/
 inline bool RHISupportsVertexShaderLayer(const FStaticShaderPlatform Platform)
 {
-	return FDataDrivenShaderPlatformInfo::GetSupportsVertexShaderLayer(Platform);
+	return FDataDrivenShaderPlatformInfo::GetSupportsVertexShaderLayer(Platform) != ERHIFeatureSupport::Unsupported;
 }
 
 /** Return true if and only if the GPU support rendering to volume textures (2D Array, 3D) is guaranteed supported for a target platform.

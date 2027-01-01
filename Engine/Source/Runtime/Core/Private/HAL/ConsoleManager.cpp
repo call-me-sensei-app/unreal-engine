@@ -4228,7 +4228,8 @@ static TAutoConsoleVariable<int32> CVarContactShadows(
 	TEXT("r.ContactShadows"),
 	1,
 	TEXT(" 0: disabled.\n"
-		 " 1: enabled.\n"),
+		 " 1: enabled.\n"
+		 "Mobile forward shading requires a full depth prepass for contact shadows (r.Mobile.EarlyZPass=1).\n"),
 	ECVF_Scalability | ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarContactShadowsNonShadowCastingIntensity(

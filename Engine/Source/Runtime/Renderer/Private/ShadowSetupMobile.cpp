@@ -656,26 +656,3 @@ void FMobileSceneRenderer::BuildCSMVisibilityState(FLightSceneInfo* LightSceneIn
 		}
 	}
 }
-
-void FMobileSceneRenderer::GatherShadowPointLights(
-	const FViewInfo& View,
-	const FSortedLightSetSceneInfo& SortedLightSet,
-	TArray<int32, TInlineAllocator<8>>& OutShadowPointLightIndexes)
-{
-	if (!FReadOnlyCVARCache::EnablePointLightShadows(ShaderPlatform))
-	{
-		return;
-	}
-
-	int32 NumLights = SortedLightSet.SortedLights.Num();
-	for (int32 LightIdx = SortedLightSet.UnbatchedLightStart; LightIdx < NumLights; ++LightIdx)
-	{
-		const FSortedLightSceneInfo& SortedLight = SortedLightSet.SortedLights[LightIdx];
-		const FLightSceneInfo& LightSceneInfo = *SortedLight.LightSceneInfo;
-
-		if (LightSceneInfo.IsAValidShadowPointLight(View, VisibleLightInfos, ShaderPlatform))
-		{
-			OutShadowPointLightIndexes.Add(LightIdx);
-		}
-	}
-}

@@ -430,6 +430,7 @@ FMobileSceneRenderer::FMobileSceneRenderer(const FSceneViewFamily* InViewFamily,
 	bKeepDepthContent = false;
 	bModulatedShadowsInUse = false;
 	bShouldRenderCustomDepth = false;
+	bUsesShadowMask = false;
 	bRequiresShadowProjections = false;
 	bEnableDistanceFieldAO = false;
 	bShouldRenderVolumetricFog = false;
@@ -702,11 +703,10 @@ void FMobileSceneRenderer::InitViews(
 
 	bShouldRenderVelocities = ShouldRenderVelocities();
 
-	static auto CVarMobileSupportInsetShadows = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Mobile.SupportInsetShadows"));
-	const bool bInsetShadows = (CVarMobileSupportInsetShadows != nullptr && CVarMobileSupportInsetShadows->GetInt() != 0);
+	bUsesShadowMask = UsesShadowMask(ShaderPlatform, FeatureLevel, Scene);
 
 	// Runtime reflection captures should support shadows.  Offline reflection captures do not.
-	bRequiresShadowProjections = (MobileUsesShadowMaskTexture(ShaderPlatform) || bInsetShadows)
+	bRequiresShadowProjections = bUsesShadowMask
 		&& ViewFamily.EngineShowFlags.Lighting
 		&& (!Views[0].bIsReflectionCapture || Views[0].IsRuntimeReflectionCapture())
 		&& !Views[0].bIsPlanarReflection
@@ -2860,7 +2860,7 @@ void FMobileSceneRenderer::RenderDeferredSinglePass(FRDGBuilder& GraphBuilder, F
 				RHICmdList.NextSubpass();
 				if (bRenderDeferredLighting)
 				{
-					MobileDeferredShadingPass(RHICmdList, ViewContext.ViewIndex, Views.Num(), View, *Scene, SortedLightSet, VisibleLightInfos, MobileSSRQuality);
+					MobileDeferredShadingPass(RHICmdList, ViewContext.ViewIndex, Views.Num(), View, *Scene, SortedLightSet, VisibleLightInfos, MobileSSRQuality, bUsesShadowMask);
 				}
 
 				if (bUsingPixelLocalStorage)
@@ -3208,11 +3208,6 @@ void FMobileSceneRenderer::RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FS
 		const EMobileSSRQuality MobileSSRQuality = ActiveMobileSSRQuality(View, bShouldRenderVelocities);
 		const bool bRenderDeferredLighting = ViewFamily.EngineShowFlags.Lighting && ViewFamily.EngineShowFlags.DeferredLighting;
 
-		// Determine if a shadow point light is present.
-		TArray<int32, TInlineAllocator<8>> ShadowPointLightIndexes;
-		GatherShadowPointLights(View, SortedLightSet, ShadowPointLightIndexes);
-		const bool bSeparateShadowPointLights = (ShadowPointLightIndexes.Num() > 0);
-
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "LightingAndFog", ViewIndex);
 
@@ -3225,35 +3220,8 @@ void FMobileSceneRenderer::RenderDeferredMultiPass(FRDGBuilder& GraphBuilder, FS
 					[this, PassParameters, ViewContext, MobileSSRQuality, LumenGI, &SortedLightSet](FRHICommandList& RHICmdList)
 					{
 						FViewInfo& View = *ViewContext.ViewInfo;
-						MobileDeferredShadingPass(RHICmdList, ViewContext.ViewIndex, Views.Num(), View, *Scene, SortedLightSet, VisibleLightInfos, MobileSSRQuality, PassParameters->BentNormalAOTexture, LumenGI);
+						MobileDeferredShadingPass(RHICmdList, ViewContext.ViewIndex, Views.Num(), View, *Scene, SortedLightSet, VisibleLightInfos, MobileSSRQuality, bUsesShadowMask, PassParameters->BentNormalAOTexture, LumenGI);
 					});
-
-
-				if (bSeparateShadowPointLights)
-				{
-					for (int32 Index = 0; Index < ShadowPointLightIndexes.Num(); ++Index)
-					{
-						const FSortedLightSceneInfo& SortedLight = SortedLightSet.SortedLights[ShadowPointLightIndexes[Index]];
-						const FLightSceneInfo& LightSceneInfo = *SortedLight.LightSceneInfo;
-
-						RDG_EVENT_SCOPE(GraphBuilder, "PointLightShadow_%s", LightSceneInfo.Proxy->GetOwnerNameOrLabel());
-						{
-							ClearMobileScreenSpaceShadows(GraphBuilder, View, LightSceneInfo.Proxy, BasePassTextures.ScreenSpaceShadowMaskTexture);
-							FShadowMaskTexture ShadowMask {BasePassTextures.ScreenSpaceShadowMaskTexture};
-							FShadowMaskTexture SubPixelShadowMask {};
-							RenderShadowProjections(GraphBuilder, SceneTextures, ShadowMask, SubPixelShadowMask, &LightSceneInfo, false);
-
-							GraphBuilder.AddPass(
-								RDG_EVENT_NAME("PointLightShadowPass"),
-								PassParameters,
-								ERDGPassFlags::Raster,
-								[this, &View, LightSceneInfo](FRHICommandList& RHICmdList)
-								{
-									MobileDeferredRenderLocalLight(RHICmdList, *Scene, View, LightSceneInfo, VisibleLightInfos);
-								});
-						}
-					}
-				}
 			}
 
 			GraphBuilder.AddPass(
@@ -3480,6 +3448,37 @@ int32 FMobileSceneRenderer::ComputeNumOcclusionQueriesToBatch() const
 bool FMobileSceneRenderer::ShouldRenderCustomDepth(const FViewInfo& View)
 {
 	return GetCustomDepthStencilUsage(View).bUsesCustomDepthStencil;
+}
+
+bool FMobileSceneRenderer::UsesShadowMask(EShaderPlatform ShaderPlatform, ERHIFeatureLevel::Type FeatureLevel, const FScene* Scene)
+{
+	extern bool SupportsDistanceFieldShadows(ERHIFeatureLevel::Type FeatureLevel, EShaderPlatform ShaderPlatform);
+
+	static const auto CVarMobileSupportInsetShadows = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Mobile.SupportInsetShadows"));
+	const bool bInsetShadows = (CVarMobileSupportInsetShadows != nullptr && CVarMobileSupportInsetShadows->GetInt() != 0);
+	if (MobileUsesShadowMaskTexture(ShaderPlatform) || bInsetShadows || SupportsDistanceFieldShadows(FeatureLevel, ShaderPlatform))
+	{
+		return true;
+	}
+
+	// Contact shadows of directional lights only exist in the shadow mask. Deferred shading that always runs lighting in its own pass can switch to it at runtime
+	// FIXME: GL does not support writing to rg32f images, see RenderMobileScreenSpaceShadows
+	if (Scene != nullptr && IsMobileDeferredShadingEnabled(ShaderPlatform) && !MobileAllowFramebufferFetch(ShaderPlatform) && !IsOpenGLPlatform(ShaderPlatform))
+	{
+		static const auto* ContactShadowsCVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.ContactShadows"));
+		if (ContactShadowsCVar == nullptr || ContactShadowsCVar->GetValueOnRenderThread() != 0)
+		{
+			for (const FLightSceneInfo* LightSceneInfo : Scene->MobileDirectionalLights)
+			{
+				if (LightSceneInfo != nullptr && LightSceneInfo->Proxy->CastsDynamicShadow() && LightSceneInfo->Proxy->GetContactShadowLength() > 0.0f)
+				{
+					return true;
+				}
+			}
+		}
+	}
+
+	return false;
 }
 
 // Whether we need a separate render-passes for translucency, decals etc

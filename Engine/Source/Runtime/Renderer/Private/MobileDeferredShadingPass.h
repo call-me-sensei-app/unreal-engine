@@ -27,13 +27,6 @@ struct FMobileLumenGI
 	bool IsValid() const { return DiffuseIndirect != nullptr && RoughSpecularIndirect != nullptr; }
 };
 
-void MobileDeferredRenderLocalLight(
-	FRHICommandList& RHICmdList,
-	const FScene& Scene,
-	const FViewInfo& View,
-	const FLightSceneInfo& LightSceneInfo,
-	const FVisibleLightInfoArray& VisibleLightInfos);
-
 void MobileDeferredShadingPass(
 	FRHICommandList& RHICmdList,
 	int32 ViewIndex,
@@ -43,5 +36,6 @@ void MobileDeferredShadingPass(
 	const FSortedLightSetSceneInfo& SortedLightSet,
 	const FVisibleLightInfoArray& VisibleLightInfos,
 	EMobileSSRQuality MobileSSRQuality,
+	bool bUsesShadowMask,
 	FRDGTextureRef DynamicBentNormalAOTexture = nullptr,
 	const FMobileLumenGI& LumenGI = FMobileLumenGI());

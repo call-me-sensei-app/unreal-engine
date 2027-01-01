@@ -328,7 +328,7 @@ void FGenericDataDrivenShaderPlatformInfo::ParseDataDrivenShaderInfo(const FConf
 	GET_SECTION_BOOL_HELPER(bRequiresReverseCullingOnMobile);
 	GET_SECTION_BOOL_HELPER(bOverrideFMaterial_NeedsGBufferEnabled);
 	GET_SECTION_BOOL_HELPER(bSupportsFFTBloom);
-	GET_SECTION_BOOL_HELPER(bSupportsVertexShaderLayer);
+	GET_SECTION_SUPPORT_HELPER(bSupportsVertexShaderLayer);
 	GET_SECTION_BOOL_HELPER(bSupportsBindless);
 	GET_SECTION_BOOL_HELPER(bSupportsDescriptorRange);
 	GET_SECTION_STATIC_SHADER_BINDING_LAYOUT_SUPPORT_HELPER(StaticShaderBindingLayoutSupport);
@@ -649,7 +649,8 @@ void FGenericDataDrivenShaderPlatformInfo::UpdatePreviewPlatforms()
 				else
 				{
 					PREVIEW_DISABLE_IF_RUNTIME_UNSUPPORTED(bSupportsInstancedStereo);
-					PREVIEW_DISABLE_IF_RUNTIME_UNSUPPORTED(bSupportsVertexShaderLayer);
+					// ERHIFeatureSupport: the preview can't promise more than the editor's platform does
+					PreviewInfo.bSupportsVertexShaderLayer = FMath::Min<uint32>(PreviewInfo.bSupportsVertexShaderLayer, RuntimeInfo.bSupportsVertexShaderLayer);
 				}
 
 				// Settings that should be kept true if the runtime also supports it.

@@ -134,11 +134,12 @@ FLightSceneProxy::FLightSceneProxy(const FLightSceneProxyDesc& InLightDesc)
 		LightFunctionMaterial = InLightDesc.LightFunctionMaterial->GetRenderProxy();
 	}
 
-	if (bCastDynamicShadow && IsMobilePlatform(SceneInterface->GetShaderPlatform()))
+	const EShaderPlatform ShaderPlatform = SceneInterface->GetShaderPlatform();
+	if (bCastDynamicShadow && IsMobilePlatform(ShaderPlatform))
 	{
-		if ((GetLightType() == LightType_Point && !DoesRuntimeSupportOnePassPointLightShadows(SceneInterface->GetShaderPlatform()))
+		if ((GetLightType() == LightType_Point && !DoesRuntimeSupportPointLightShadows(ShaderPlatform))
 			|| GetLightType() == LightType_Rect
-			|| (GetLightType() == LightType_Spot && !IsMobileMovableSpotlightShadowsEnabled(SceneInterface->GetShaderPlatform())))
+			|| (GetLightType() == LightType_Spot && !IsMobileMovableSpotlightShadowsEnabled(ShaderPlatform)))
 		{
 			bCastDynamicShadow = false;
 		}

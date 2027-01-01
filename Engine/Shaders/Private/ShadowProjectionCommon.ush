@@ -31,6 +31,16 @@ float4x4 ShadowViewProjectionMatrices[6];
 
 float InvShadowmapResolution;
 
+// The cube faces are in a 3x2 grid of a 2D shadow map instead of a cube map, for devices that can't render a cube map in one pass.
+// ShadowViewProjectionMatrices then transform to the UV of each face in the atlas, and the depth is not reversed.
+#ifndef POINT_LIGHT_SHADOW_ATLAS
+#define POINT_LIGHT_SHADOW_ATLAS 0
+#endif
+
+#if POINT_LIGHT_SHADOW_ATLAS
+Texture2D ShadowDepthAtlasTexture;
+#endif
+
 // @param SideVector needs to be scale with InvShadowmapResolution
 // @param UpVector needs to be scale with InvShadowmapResolution
 float CubePCF3x3Quarter(float3 NormalizedLightVector, float3 SideVector, float3 UpVector, float CompareDistance, float Bias = 0)
@@ -244,11 +254,96 @@ float CubemapHardwarePCF(
 	return 1.0f - Shadow;
 }
 
+#if POINT_LIGHT_SHADOW_ATLAS
+
+#if SHADOW_QUALITY <= 2
+	#define POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES 1
+#elif SHADOW_QUALITY == 3
+	#define POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES 5
+	#define POINT_LIGHT_SHADOW_ATLAS_SAMPLES DiscSamples5
+#elif SHADOW_QUALITY == 4
+	#define POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES 12
+	#define POINT_LIGHT_SHADOW_ATLAS_SAMPLES DiscSamples12
+#else
+	#define POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES 29
+	#define POINT_LIGHT_SHADOW_ATLAS_SAMPLES DiscSamples29
+#endif
+
+/** Same as CubemapHardwarePCF for a point light shadow atlas. */
+float PointLightShadowAtlasHardwarePCF(float3 WorldPosition, float3 LightPosition, float LightInvRadius, float DepthBias, float SlopeDepthBias)
+{
+	float Shadow = 1;
+
+	float3 WorldSampleToLightVec = LightPosition - WorldPosition.xyz;
+	float Distance = length(WorldSampleToLightVec);
+
+	BRANCH
+	// Skip pixels outside of the light's influence
+	if (Distance * LightInvRadius < 1.0f)
+	{
+		// Figure out which cube face we're sampling from
+		float3 AbsLightVector = abs(WorldSampleToLightVec);
+		float MaxCoordinate = max(AbsLightVector.x, max(AbsLightVector.y, AbsLightVector.z));
+
+		int CubeFaceIndex = 0;
+		if (MaxCoordinate == AbsLightVector.x)
+		{
+			CubeFaceIndex = AbsLightVector.x == WorldSampleToLightVec.x ? 0 : 1;
+		}
+		else if (MaxCoordinate == AbsLightVector.y)
+		{
+			CubeFaceIndex = AbsLightVector.y == WorldSampleToLightVec.y ? 2 : 3;
+		}
+		else
+		{
+			CubeFaceIndex = AbsLightVector.z == WorldSampleToLightVec.z ? 4 : 5;
+		}
+
+		// Transform the Light-relative position into the atlas (The light shadow view is pre-translated wrt the main view)
+		float4 ShadowPosition = mul(float4(-WorldSampleToLightVec, 1), ShadowViewProjectionMatrices[CubeFaceIndex]);
+		float2 ShadowUV = ShadowPosition.xy / ShadowPosition.w;
+
+		// Calculate the Z buffer value that would have been stored for this position in the shadow map
+		float CompareDistance = ShadowPosition.z / ShadowPosition.w;
+		float ShadowDepthBias = (DepthBias + SlopeDepthBias) / ShadowPosition.w;
+
+#if POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES == 1
+
+		Shadow = ShadowDepthAtlasTexture.SampleCmpLevelZero(ShadowDepthCubeTextureSampler, ShadowUV, CompareDistance - ShadowDepthBias);
+
+#else
+
+		// The cube map taps are offset by InvShadowmapResolution on the unit sphere, which is half a texel of a face. The atlas is 3x2 faces.
+		// Each face has a border wide enough for these taps, see PointLightShadowAtlasFaceBorder
+		float2 SampleScale = 0.5f * InvShadowmapResolution * float2(1.0f / 3.0f, 1.0f / 2.0f);
+
+		Shadow = 0;
+		UNROLL for (int i = 0; i < POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES; ++i)
+		{
+			Shadow += ShadowDepthAtlasTexture.SampleCmpLevelZero(
+				ShadowDepthCubeTextureSampler,
+				ShadowUV + POINT_LIGHT_SHADOW_ATLAS_SAMPLES[i] * SampleScale,
+				CompareDistance - ShadowDepthBias * length(POINT_LIGHT_SHADOW_ATLAS_SAMPLES[i]));
+		}
+		Shadow /= POINT_LIGHT_SHADOW_ATLAS_NUM_SAMPLES;
+
+#endif
+	}
+
+	return Shadow;
+}
+
+#endif // POINT_LIGHT_SHADOW_ATLAS
+
 float CubemapHardwarePCF(
 	float3 WorldPosition, float3 LightPosition, float LightInvRadius, float DepthBias, float SlopeDepthBias, float MaxSlopeDepthBias)
 {
+#if POINT_LIGHT_SHADOW_ATLAS
+	return PointLightShadowAtlasHardwarePCF(WorldPosition, LightPosition, LightInvRadius, DepthBias, SlopeDepthBias);
+#else
 	return CubemapHardwarePCF(ShadowDepthCubeTexture, ShadowDepthCubeTextureSampler, ShadowViewProjectionMatrices, InvShadowmapResolution,
 		WorldPosition, LightPosition, LightInvRadius, DepthBias, SlopeDepthBias, MaxSlopeDepthBias);
+#endif
 }
 
 // Fast overload when caller already computed WorldSampleToLightVec (LightPos - WorldPos), NormalizedLightVector, and proved Distance * LightInvRadius < 1.

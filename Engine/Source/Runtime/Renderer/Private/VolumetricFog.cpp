@@ -829,9 +829,11 @@ const FProjectedShadowInfo* GetShadowForInjectionIntoVolumetricFog(const FVisibl
 	{
 		FProjectedShadowInfo* ProjectedShadowInfo = VisibleLightInfo.ShadowsToProject[ShadowIndex];
 
+		// The volume shadowing shaders sample point light shadows as cube maps
 		if (ProjectedShadowInfo->bAllocated
 			&& ProjectedShadowInfo->bWholeSceneShadow
-			&& !ProjectedShadowInfo->bRayTracedDistanceField)
+			&& !ProjectedShadowInfo->bRayTracedDistanceField
+			&& !ProjectedShadowInfo->bPointLightShadowAtlas)
 		{
 			return ProjectedShadowInfo;
 		}

@@ -558,7 +558,7 @@ void MainOnePassPointLightPS(
 
 	float FadedShadow = lerp(1.0f, Shadow, ShadowFadeFraction);
 
-#if FORWARD_SHADING
+#if FORWARD_SHADING || SHADING_PATH_MOBILE
 	float LightInfluenceMask = GetLightInfluenceMask(TranslateWorldPosition);
 	FadedShadow = lerp(1, FadedShadow, LightInfluenceMask);
 	OutColor = EncodeLightAttenuation(FadedShadow);

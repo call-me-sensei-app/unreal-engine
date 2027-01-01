@@ -1389,6 +1389,29 @@ static FIntPoint GetTranslucentShadowDepthTextureResolution()
 	return ShadowDepthResolution;
 }
 
+static TAutoConsoleVariable<int32> CVarMobileForcePointLightShadowAtlas(
+	TEXT("r.Mobile.ForcePointLightShadowAtlas"),
+	0,
+	TEXT("Render point light shadows into a 2D atlas of cube faces on devices that could render a cube map in one pass.\n")
+	TEXT("For testing the path used by devices that can't. Has no effect on platforms that don't compile the atlas shaders."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe);
+
+bool DoesPlatformSupportPointLightShadowAtlas(const FStaticShaderPlatform Platform)
+{
+	return IsMobilePlatform(Platform)
+		&& FReadOnlyCVARCache::EnablePointLightShadows(Platform)
+		&& FDataDrivenShaderPlatformInfo::GetSupportsVertexShaderLayer(Platform) != ERHIFeatureSupport::RuntimeGuaranteed;
+}
+
+bool UsePointLightShadowAtlas(EShaderPlatform Platform)
+{
+	return DoesPlatformSupportPointLightShadowAtlas(Platform)
+		&& (!DoesRuntimeSupportOnePassPointLightShadows(Platform) || CVarMobileForcePointLightShadowAtlas.GetValueOnAnyThread() != 0);
+}
+
+// Texels around each face of a point light shadow atlas that the filter taps can read, see PointLightShadowAtlasHardwarePCF
+static constexpr int32 PointLightShadowAtlasFaceBorder = 2;
+
 /** Returns an index in the range [0, NumCubeShadowDepthSurfaces) given an input resolution. */
 static int32 GetCubeShadowDepthZIndex(ERHIFeatureLevel::Type FeatureLevel, int32 ShadowResolution)
 {
@@ -1460,6 +1483,7 @@ FProjectedShadowInfo::FProjectedShadowInfo()
 	, bDepthsCached(false)
 	, bDirectionalLight(false)
 	, bOnePassPointLightShadow(false)
+	, bPointLightShadowAtlas(false)
 	, bVSM(false)
 	, bWholeSceneShadow(false)
 	, bTranslucentShadow(false)
@@ -1671,6 +1695,7 @@ void FProjectedShadowInfo::SetupWholeSceneProjection(
 	ResolutionY = InResolutionY;
 	bDirectionalLight = InLightSceneInfo->Proxy->GetLightType() == LightType_Directional;
 	bOnePassPointLightShadow = Initializer.bOnePassPointLightShadow;
+	bPointLightShadowAtlas = bOnePassPointLightShadow && UsePointLightShadowAtlas(InLightSceneInfo->Scene->GetShaderPlatform());
 	bRayTracedDistanceField = Initializer.bRayTracedDistanceField;
 	bWholeSceneShadow = true;
 	bTransmission = InLightSceneInfo->Proxy->Transmission();
@@ -1798,7 +1823,16 @@ void FProjectedShadowInfo::SetupWholeSceneProjection(
 
 		const FLightSceneProxy& LightProxy = *(GetLightSceneInfo().Proxy);
 
-		OnePassShadowFaceProjectionMatrix = FReversedZPerspectiveMatrix(PI / 4.0f, 1, 1, 1, LightProxy.GetRadius());
+		if (bPointLightShadowAtlas)
+		{
+			// The face covers a bit more than 90 degrees, the extra texels are the border the filter taps read
+			const float InnerResolution = FMath::Max(int32(ResolutionX) - 2 * PointLightShadowAtlasFaceBorder, 1);
+			OnePassShadowFaceProjectionMatrix = FPerspectiveMatrix(FMath::Atan(ResolutionX / InnerResolution), 1, 1, 1, LightProxy.GetRadius());
+		}
+		else
+		{
+			OnePassShadowFaceProjectionMatrix = FReversedZPerspectiveMatrix(PI / 4.0f, 1, 1, 1, LightProxy.GetRadius());
+		}
 
 		// Light projection and bounding volume is set up relative to the light position
 		// the view pre-translation (relative to light) is added later, when rendering & sampling.
@@ -1806,7 +1840,8 @@ void FProjectedShadowInfo::SetupWholeSceneProjection(
 
 		OnePassShadowViewMatrices.Empty(6);
 		OnePassShadowViewProjectionMatrices.Empty(6);
-		const FMatrix ScaleMatrix = FScaleMatrix(FVector(1, -1, 1));
+		// Cube faces are mirrored and drawn with reversed culling. Atlas faces are drawn and sampled with the same matrices, so they need neither
+		const FMatrix ScaleMatrix = bPointLightShadowAtlas ? FMatrix::Identity : FScaleMatrix(FVector(1, -1, 1));
 
 		// fill in the caster frustum with the far plane from every face
 		CasterOuterFrustum.Planes.Empty();
@@ -3417,7 +3452,26 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 	}
 
 	bool bEnableSingleInstanceGPUCulling = HasVirtualShadowMap() || bOnePassPointLightShadow;
-	if (bOnePassPointLightShadow)
+	if (bPointLightShadowAtlas)
+	{
+		// Every face pass draws the same instances, so they are culled against a box around the light instead of the face frustums
+		const float Radius = ShadowBounds.W;
+		FViewMatrices::FMinimalInitializer MatricesInitializer;
+		MatricesInitializer.ViewOrigin = -PreShadowTranslation;
+		MatricesInitializer.ViewRotationMatrix = FMatrix::Identity;
+		MatricesInitializer.ProjectionMatrix = FReversedZOrthoMatrix(Radius, Radius, 0.5f / Radius, Radius);
+		MatricesInitializer.ConstrainedViewRect = FIntRect(FIntPoint::ZeroValue, GetPointLightShadowAtlasSize());
+
+		Nanite::FPackedViewParams Params = BaseParams;
+		Params.ViewMatrices = FViewMatrices(MatricesInitializer);
+		Params.PrevViewMatrices = Params.ViewMatrices;
+		Params.ViewRect = MatricesInitializer.ConstrainedViewRect;
+		// The size of a caster in this view says nothing about the size of its shadow
+		Params.Flags &= ~(NANITE_VIEW_FLAG_NEAR_CLIP | NANITE_VIEW_MIN_SCREEN_RADIUS_CULL);
+		Nanite::SetCullingViewOverrides(ShadowDepthView, Params);
+		ViewIds.Add(InstanceCullingManager.RegisterView(Params));
+	}
+	else if (bOnePassPointLightShadow)
 	{
 		const FLightSceneProxy* LightProxy = GetLightSceneInfo().Proxy;
 		const bool bIsRectLight = LightProxy && (LightProxy->GetLightType() == LightType_Rect);
@@ -3607,7 +3661,7 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 		}
 	}
 	// Note: Needed to support legacy, non-GPU-Scene culled, primitives, this is merely used to allocate enough space for CPU-side replication.
-	const bool bMayUseHostCubeFaceReplication = bOnePassPointLightShadow && !HasVirtualShadowMap();
+	const bool bMayUseHostCubeFaceReplication = bOnePassPointLightShadow && !bPointLightShadowAtlas && !HasVirtualShadowMap();
 	// Note: Iteracts with FShadowDepthPassMeshProcessor::Process and must be an overestimate of the actual replication done there.
 	const uint32 InstanceFactor = bMayUseHostCubeFaceReplication ? 6 : 1;
 
@@ -4822,8 +4876,12 @@ void ComputeWholeSceneShadowCacheModes(
 
 	FCSMSceneExtension& CSMShadowScene = Scene->GetExtension<FCSMSceneExtension>();
 
+	const EShaderPlatform ShaderPlatform = Scene->GetShaderPlatform();
+	// The shadow map of a point light shadow atlas holds 3x2 faces of the shadow resolution
+	const FIntPoint ShadowMapFaces = (bCubeShadowMap && UsePointLightShadowAtlas(ShaderPlatform)) ? FIntPoint(3, 2) : FIntPoint(1, 1);
+
 	if (GCacheWholeSceneShadows 
-		&& (!bCubeShadowMap || RHISupportsGeometryShaders(GShaderPlatformForFeatureLevel[Scene->GetFeatureLevel()]) || (RHISupportsVertexShaderLayer(Scene->GetShaderPlatform()) && GRHISupportsArrayIndexFromAnyShader)))
+		&& (!bCubeShadowMap || RHISupportsGeometryShaders(ShaderPlatform) || DoesRuntimeSupportPointLightShadows(ShaderPlatform)))
 	{
 		TArray<FCachedShadowMapData>* CachedShadowMapDatas = CSMShadowScene.GetCachedShadowMapDatas(LightSceneInfo->Id);
 
@@ -4835,7 +4893,7 @@ void ComputeWholeSceneShadowCacheModes(
 			if (InOutProjectedShadowInitializer.IsCachedShadowValid(CachedShadowMapData->Initializer) 
 				&& CachedShadowMapData->bCachedShadowMapHasNaniteGeometry)
 			{
-				if (CachedShadowMapData->ShadowMap.IsValid() && CachedShadowMapData->ShadowMap.GetSize() == InOutShadowMapSize)
+				if (CachedShadowMapData->ShadowMap.IsValid() && CachedShadowMapData->ShadowMap.GetSize() == InOutShadowMapSize * ShadowMapFaces)
 				{
 					OutNumShadowMaps = 1;
 					OutCacheModes[0] = SDCM_MovablePrimitivesOnly;
@@ -4846,9 +4904,9 @@ void ComputeWholeSceneShadowCacheModes(
 					[&]()
 					{
 						// Check if update is caused by resolution change
-						if (CanFallbackToOldShadowMapCache(CachedShadowMapData->ShadowMap, MaxShadowResolution))
+						if (CanFallbackToOldShadowMapCache(CachedShadowMapData->ShadowMap, MaxShadowResolution * ShadowMapFaces))
 						{
-							FIntPoint ExistingShadowMapSize = CachedShadowMapData->ShadowMap.GetSize();
+							FIntPoint ExistingShadowMapSize = CachedShadowMapData->ShadowMap.GetSize() / ShadowMapFaces;
 							bool bOverBudget = *NumCachesUpdatedThisFrame > MaxCacheUpdatesAllowed;
 							bool bRejectedByGuardBand = false;
 
@@ -4878,7 +4936,7 @@ void ComputeWholeSceneShadowCacheModes(
 							if (bOverBudget || bRejectedByGuardBand)
 							{
 								// Fallback to existing shadow cache
-								InOutShadowMapSize = CachedShadowMapData->ShadowMap.GetSize();
+								InOutShadowMapSize = CachedShadowMapData->ShadowMap.GetSize() / ShadowMapFaces;
 								InOutProjectedShadowInitializer = CachedShadowMapData->Initializer;
 								OutNumShadowMaps = 1;
 								OutCacheModes[0] = SDCM_MovablePrimitivesOnly;
@@ -6023,6 +6081,14 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 					{
 						// Round to a resolution that is supported for one pass point light shadows
 						SizeX = SizeY = GetCubeShadowDepthZResolution(FeatureLevel, GetCubeShadowDepthZIndex(FeatureLevel, MaxDesiredResolution));
+
+						if (UsePointLightShadowAtlas(ShaderPlatform))
+						{
+							// The atlas is 3x2 faces and has to fit a 2D render target. A face also has to be larger than its borders
+							const int32 MaxAtlasSizeX = FMath::Min<int32>(GMaxTextureDimensions, GMaxShadowDepthBufferSizeX);
+							const int32 MaxAtlasSizeY = FMath::Min<int32>(GMaxTextureDimensions, GMaxShadowDepthBufferSizeY);
+							SizeX = SizeY = FMath::Clamp(SizeX, PointLightShadowAtlasFaceBorder * 4, FMath::Min(MaxAtlasSizeX / 3, MaxAtlasSizeY / 2));
+						}
 					}
 
 					int32 NumShadowMaps = 1;
@@ -6438,7 +6504,7 @@ void FSceneRenderer::GatherShadowDynamicMeshElements(FDynamicShadowsTaskData& Ta
 		int32 NumShadowViews = 0;
 		for (FProjectedShadowInfo* ProjectedShadowInfo : TaskData.ShadowsToGather)
 		{
-			NumShadowViews += ProjectedShadowInfo->bOnePassPointLightShadow ? 6 : 1;
+			NumShadowViews += (ProjectedShadowInfo->bOnePassPointLightShadow && !ProjectedShadowInfo->bPointLightShadowAtlas) ? 6 : 1;
 		}
 
 		UE::Tasks::FTask MeshCollectorsTask = UE::Tasks::Launch(UE_SOURCE_LOCATION, [&InstanceCullingManager = TaskData.InstanceCullingManager, NumShadowViews]
@@ -8060,7 +8126,7 @@ void FSceneRenderer::AllocateCSMDepthTargets(
 
 void FSceneRenderer::AllocateOnePassPointLightDepthTargets(FRHICommandListBase& RHICmdList, TConstArrayView<FProjectedShadowInfo*> WholeScenePointShadows)
 {
-	if (FeatureLevel >= ERHIFeatureLevel::SM5 || DoesRuntimeSupportOnePassPointLightShadows(ShaderPlatform))
+	if (FeatureLevel >= ERHIFeatureLevel::SM5 || DoesRuntimeSupportPointLightShadows(ShaderPlatform))
 	{
 		FCSMSceneExtension& CSMShadowScene = Scene->GetExtension<FCSMSceneExtension>();
 		for (int32 ShadowIndex = 0; ShadowIndex < WholeScenePointShadows.Num(); ShadowIndex++)
@@ -8082,9 +8148,19 @@ void FSceneRenderer::AllocateOnePassPointLightDepthTargets(FRHICommandListBase& 
 				SortedShadowsForShadowDepthPass.ShadowMapCubemaps.AddDefaulted();
 				FSortedShadowMapAtlas& ShadowMapCubemap = SortedShadowsForShadowDepthPass.ShadowMapCubemaps.Last();
 
-				FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::CreateCubemapDesc(ProjectedShadowInfo->ResolutionX, PF_ShadowDepth, FClearValueBinding::DepthFar, TexCreate_None, TexCreate_DepthStencilTargetable | TexCreate_NoFastClear | TexCreate_ShaderResource, false, 1, 1, false));
-				Desc.Flags |= GFastVRamConfig.ShadowPointLight;
-				GRenderTargetPool.FindFreeElement(RHICmdList, Desc, ShadowMapCubemap.RenderTargets.DepthTarget, TEXT("CubeShadowDepthZ") );
+				if (ProjectedShadowInfo->bPointLightShadowAtlas)
+				{
+					// The faces are drawn like the cascades of a directional light, so the far plane is at depth 1
+					FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::Create2DDesc(ProjectedShadowInfo->GetPointLightShadowAtlasSize(), PF_ShadowDepth, FClearValueBinding::DepthOne, TexCreate_None, TexCreate_DepthStencilTargetable | TexCreate_ShaderResource, false, 1, false));
+					Desc.Flags |= GFastVRamConfig.ShadowPointLight;
+					GRenderTargetPool.FindFreeElement(RHICmdList, Desc, ShadowMapCubemap.RenderTargets.DepthTarget, TEXT("PointLightShadowAtlasDepthZ"));
+				}
+				else
+				{
+					FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::CreateCubemapDesc(ProjectedShadowInfo->ResolutionX, PF_ShadowDepth, FClearValueBinding::DepthFar, TexCreate_None, TexCreate_DepthStencilTargetable | TexCreate_NoFastClear | TexCreate_ShaderResource, false, 1, 1, false));
+					Desc.Flags |= GFastVRamConfig.ShadowPointLight;
+					GRenderTargetPool.FindFreeElement(RHICmdList, Desc, ShadowMapCubemap.RenderTargets.DepthTarget, TEXT("CubeShadowDepthZ") );
+				}
 
 				if (ProjectedShadowInfo->CacheMode == SDCM_StaticPrimitivesOnly)
 				{
@@ -8444,6 +8520,7 @@ void FSceneRenderer::FilterDynamicShadows(FDynamicShadowsTaskData& TaskData)
 	const bool bMobile = Scene->GetFeatureLevel() < ERHIFeatureLevel::SM5;
 	// Whether to merge spot light shadows into directional light atlas
 	const bool bMergeMobileDynamicSpotlightShadows = bMobile && !IsMobileDeferredShadingEnabled(ShaderPlatform);
+	const bool bUsesShadowMaskTexture = IsForwardShadingEnabled(ShaderPlatform) || (bMobile && MobileUsesShadowMaskTexture(ShaderPlatform));
 	
 	TArray<FProjectedShadowInfo*, SceneRenderingAllocator> WholeSceneDirectionalShadowsForLight;
 	TArray<FProjectedShadowInfo*, SceneRenderingAllocator> MobileDynamicSpotlightShadows;
@@ -8514,8 +8591,7 @@ void FSceneRenderer::FilterDynamicShadows(FDynamicShadowsTaskData& TaskData)
 				bShadowIsVisible = false;
 			}
 
-			if ((IsForwardShadingEnabled(ShaderPlatform) || (IsMobilePlatform(ShaderPlatform) && MobileUsesShadowMaskTexture(ShaderPlatform)))
-				&& ProjectedShadowInfo->GetLightSceneInfo().GetDynamicShadowMapChannel() == -1)
+			if (bUsesShadowMaskTexture && ProjectedShadowInfo->GetLightSceneInfo().GetDynamicShadowMapChannel() == -1)
 			{
 				// With forward shading, dynamic shadows are projected into channels of the light attenuation texture based on their assigned DynamicShadowMapChannel
 				bShadowIsVisible = false;
@@ -8526,7 +8602,7 @@ void FSceneRenderer::FilterDynamicShadows(FDynamicShadowsTaskData& TaskData)
 				&& !ProjectedShadowInfo->HasVirtualShadowMap()
 				&& !ProjectedShadowInfo->bRayTracedDistanceField
 				&& ProjectedShadowInfo->bOnePassPointLightShadow
-				&& !DoesRuntimeSupportOnePassPointLightShadows(ShaderPlatform))
+				&& !DoesRuntimeSupportPointLightShadows(ShaderPlatform))
 			{
 				// Also note this to produce a log message & on-screen warning
 				MarkUnsupportedOnePassShadow(ProjectedShadowInfo->GetLightSceneInfo().Id);

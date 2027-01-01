@@ -152,6 +152,12 @@ enum class EShadowDepthType
 
 ENUM_CLASS_FLAGS(EShadowDepthType);
 
+/** Whether shaders are compiled for point light shadows rendered into a 2D atlas of cube faces. Only the mobile renderer has them, and only where one pass point light shadows are not guaranteed. */
+extern bool DoesPlatformSupportPointLightShadowAtlas(const FStaticShaderPlatform Platform);
+
+/** Whether the running device renders point light shadows into a 2D atlas of cube faces instead of a cube map in one pass. */
+extern bool UsePointLightShadowAtlas(EShaderPlatform Platform);
+
 extern EMeshPass::Type GetShadowMeshPassType(EShadowDepthType ShadowDepthType);
 
 extern bool UseCachedMeshDrawCommands(EShadowDepthType ShadowDepthType);
@@ -453,6 +459,9 @@ public:
 	/** Whether the shadow is a point light shadow that renders all faces of a cubemap in one pass. */
 	uint32 bOnePassPointLightShadow : 1;
 
+	/** Whether the cube faces of a point light shadow are rendered one by one into a 3x2 grid of a 2D shadow map, see UsePointLightShadowAtlas. */
+	uint32 bPointLightShadowAtlas : 1;
+
 	/** Conservative 6-bit mask of cubemap faces that have at least one movable caster not occluded by CachedData.StaticMinDepthGrid. */
 	uint8 CachedStaticVisibleCubeFaceMask = 0x3Fu;
 
@@ -598,6 +607,14 @@ public:
 	 *                                           flip used when creating OnePassShadowViewMatrices. This is also done when sampling the VSM.
 	 */
 	FViewMatrices GetShadowDepthRenderingViewMatrices(int32 CubeFaceIndex = -1, bool bUseForVSMCubeFaceWorkaround = false) const;
+
+	/** Size of the 2D shadow map of a point light shadow atlas. ResolutionX and ResolutionY are the size of one face. */
+	FIntPoint GetPointLightShadowAtlasSize() const { return FIntPoint(ResolutionX * 3, ResolutionY * 2); }
+
+	FIntRect GetPointLightShadowAtlasFaceRect(int32 FaceIndex) const;
+
+	/** Transforms a position relative to the light to the UV and depth of a face in the point light shadow atlas. */
+	FMatrix GetPointLightShadowAtlasMatrix(int32 FaceIndex) const;
 
 	float GetShaderDepthBias() const { return ShaderDepthBias; }
 	float GetShaderSlopeDepthBias() const { return ShaderSlopeDepthBias; }
@@ -864,7 +881,8 @@ public:
 	{
 		EShadowDepthType ShadowDepthType = bVSM ? EShadowDepthType::VSM : EShadowDepthType::None;
 
-		if (bDirectionalLight)
+		// The faces of a point light shadow atlas are drawn with the directional depth shaders, see SetupPointLightShadowAtlasFaceUniformBuffer
+		if (bDirectionalLight || bPointLightShadowAtlas)
 		{
 			ShadowDepthType |= EShadowDepthType::Directional;
 		}
@@ -1578,7 +1596,8 @@ public:
 
 		FRHITexture* ShadowDepthTextureValue = GBlackTextureDepthCube->TextureRHI;
 		
-		if (ShadowInfo)
+		// A point light shadow atlas is a 2D texture that its shader binds itself, see TPointLightShadowAtlasProjectionPS
+		if (ShadowInfo && !ShadowInfo->bPointLightShadowAtlas)
 		{
 			if (FRHITexture* Texture = ShadowInfo->RenderTargets.DepthTarget->GetRHI())
 			{
@@ -1610,7 +1629,7 @@ public:
 			TypeCastedMatrices.AddUninitialized(NumUsableMatrices);
 			for (int32 i = 0; i < NumUsableMatrices; i++)
 			{
-				TypeCastedMatrices[i] = FMatrix44f(ShadowInfo->OnePassShadowViewProjectionMatrices[i]);		// LWC_TODO: Precision loss?
+				TypeCastedMatrices[i] = FMatrix44f(ShadowInfo->bPointLightShadowAtlas ? ShadowInfo->GetPointLightShadowAtlasMatrix(i) : ShadowInfo->OnePassShadowViewProjectionMatrices[i]);		// LWC_TODO: Precision loss?
 			}
 			if (NumUsableMatrices < NumShaderMatrices)
 			{

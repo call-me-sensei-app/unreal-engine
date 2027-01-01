@@ -145,7 +145,7 @@ class FEmitCubemapShadowVS : public FNaniteGlobalShader
 		{
 			FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-			const bool bSupportsVertexShaderLayer = FDataDrivenShaderPlatformInfo::GetSupportsVertexShaderLayer(Parameters.Platform);
+			const bool bSupportsVertexShaderLayer = RHISupportsVertexShaderLayer(Parameters.Platform);
 			return (PermutationVector.Get<FUseGeometryShader>() || bSupportsVertexShaderLayer);
 		}
 		return false;

@@ -2190,6 +2190,20 @@ void FScene::AssignAvailableShadowMapChannelForLight(FLightSceneInfo* LightScene
 		// This is related to the USE_FADE_PLANE feature that encodes the CSM blend factor the alpha channel.
 		Helper.DisableChannel(3);
 	}
+	else if (IsMobilePlatform(GetShaderPlatform()))
+	{
+		if (!IsStaticLightingAllowed())
+		{
+			// Mobile shaders compiled without static lighting read directional light shadows from channel 0
+			Helper.DisableChannel(0);
+		}
+
+		if (!IsMobileDeferredShadingEnabled(GetShaderPlatform()))
+		{
+			// The mobile base pass reads three channels of the shadow mask
+			Helper.DisableChannel(3);
+		}
+	}
 
 	Helper.UpdateAvailableChannels(Lights, LightSceneInfo);
 
@@ -2295,7 +2309,12 @@ void FScene::AddLightSceneInfo_RenderThread(FLightSceneInfo* LightSceneInfo)
 
 	if (IsMobilePlatform(ShaderPlatform) && LightSceneInfo->Proxy->CastsDynamicShadow())
 	{
-		if (IsStaticLightingAllowed() && MobileUsesShadowMaskTexture(ShaderPlatform))
+		// Directional light shadows can be projected into the screen space shadow mask at runtime, shaders compiled without static lighting read them from channel 0
+		// Local light shadows need a channel when they are projected into the mask
+		const bool bLocalLightShadows = (LightType == LightType_Spot) ? IsMobileMovableSpotlightShadowsEnabled(ShaderPlatform) : (LightType == LightType_Point && FReadOnlyCVARCache::EnablePointLightShadows(ShaderPlatform));
+		const bool bLocalLightUsesShadowMask = !bDirectionalLight && bLocalLightShadows && GetMobileLocalLightShadowMethod(ShaderPlatform) == EMobileLocalLightShadowMethod::ShadowMask;
+		const bool bUsesShadowMaskChannel = IsStaticLightingAllowed() ? (bDirectionalLight || MobileUsesShadowMaskTexture(ShaderPlatform)) : bLocalLightUsesShadowMask;
+		if (bUsesShadowMaskChannel)
 		{
 			AssignAvailableShadowMapChannelForLight(LightSceneInfo);
 		}

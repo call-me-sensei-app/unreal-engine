@@ -21,6 +21,7 @@
 #include <android/looper.h>
 #include <jni.h>
 
+#include <atomic>  // EPIC CHANGE
 #include <map>
 
 #include "JNIUtil.h"
@@ -58,6 +59,16 @@ bool SwappyDisplayManager::usesMinSdkOrLater(SdkVersion sdkVersion) {
     return sdkVersion.sdkInt >= MIN_SDK_VERSION;
 }
 
+// EPIC CHANGE BEGIN: 0001 forced the Java DisplayManager on every SDK. Keep that as the
+// default, but let the app restore the upstream choice (native refresh rate callback and
+// ANativeWindow_setFrameRate on SDK 31+). Read when a Swappy instance initializes.
+static std::atomic<bool> sForceJavaDisplayManager{true};
+
+void SwappyDisplayManager::setForceJavaDisplayManager(bool force) {
+    sForceJavaDisplayManager = force;
+}
+// EPIC CHANGE END
+
 bool SwappyDisplayManager::useSwappyDisplayManager(SdkVersion sdkVersion) {
     // SwappyDisplayManager uses APIs introduced in SDK 23 and we get spurious
     // window messages for SDK < 28, so restrict here.
@@ -69,8 +80,9 @@ bool SwappyDisplayManager::useSwappyDisplayManager(SdkVersion sdkVersion) {
     // support in NDK. SDK 30 has partial native support
     // (AChoreographer_registerRefreshRateCallback) but lacks synchronization
     // with DisplayManager to query app/sf offsets
-    return true;//!(sdkVersion.sdkInt >= 31 ||
-             //(sdkVersion.sdkInt == 30  && sdkVersion.previewSdkInt == 1));
+    return sForceJavaDisplayManager ||  // EPIC CHANGE
+           !(sdkVersion.sdkInt >= 31 ||
+             (sdkVersion.sdkInt == 30 && sdkVersion.previewSdkInt == 1));
 }
 
 SwappyDisplayManager::SwappyDisplayManager(JavaVM *vm, jobject mainActivity)

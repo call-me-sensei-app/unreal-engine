@@ -55,7 +55,7 @@ class Settings {
     void setSwapDuration(uint64_t swapNs);
     void setUseAffinity(bool);
 
-    const DisplayTimings& getDisplayTimings() const;
+    DisplayTimings getDisplayTimings() const;  // EPIC CHANGE: a copy taken under the lock
     std::chrono::nanoseconds getSwapDuration() const;
     bool getUseAffinity() const;
 

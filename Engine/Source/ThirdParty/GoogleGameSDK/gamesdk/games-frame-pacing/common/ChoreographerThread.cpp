@@ -66,6 +66,9 @@ using PFN_AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTi
 using PFN_AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos =
     int64_t (*)(const AChoreographerFrameCallbackData *data, size_t index);
 
+using PFN_AChoreographerFrameCallbackData_getFrameTimeNanos =
+    int64_t (*)(const AChoreographerFrameCallbackData *data);
+
 using PFN_AChoreographer_registerRefreshRateCallback =
     void (*)(AChoreographer *choreographer,
              AChoreographer_refreshRateCallback callback, void *data);
@@ -108,6 +111,8 @@ class NDKChoreographerThread : public ChoreographerThread {
     PFN_AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos
         mAChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos =
             nullptr;
+    PFN_AChoreographerFrameCallbackData_getFrameTimeNanos
+        mAChoreographerFrameCallbackData_getFrameTimeNanos = nullptr;
     PFN_AChoreographer_registerRefreshRateCallback
         mAChoreographer_registerRefreshRateCallback = nullptr;
     PFN_AChoreographer_unregisterRefreshRateCallback
@@ -172,6 +177,11 @@ NDKChoreographerThread::NDKChoreographerThread(
             dlsym(mLibAndroid,
                   "AChoreographerFrameCallbackData_"
                   "getFrameTimelineDeadlineNanos"));
+
+    // Optional: without it the filter falls back to the callback arrival time.
+    mAChoreographerFrameCallbackData_getFrameTimeNanos =
+        reinterpret_cast<PFN_AChoreographerFrameCallbackData_getFrameTimeNanos>(
+            dlsym(mLibAndroid, "AChoreographerFrameCallbackData_getFrameTimeNanos"));
 
     if (!mAChoreographer_getInstance ||
         !mAChoreographer_postFrameCallbackDelayed) {
@@ -307,15 +317,30 @@ void NDKChoreographerThread::scheduleNextFrameCallback() {
             const auto sfToVsyncDelay =
                 std::chrono::nanoseconds(expectedVsync - expectedDeadline);
 
-            me->onChoreographer(sfToVsyncDelay);
+            std::optional<std::chrono::steady_clock::time_point> vsyncTime;
+            if (me->mAChoreographerFrameCallbackData_getFrameTimeNanos) {
+                vsyncTime = std::chrono::steady_clock::time_point(
+                    std::chrono::nanoseconds(
+                        me->mAChoreographerFrameCallbackData_getFrameTimeNanos(
+                            frameData)));
+            }
+
+            me->onChoreographer(sfToVsyncDelay, vsyncTime);
         };
 
         mAChoreographer_postVsyncCallback(mChoreographer, frameCallback, this);
     } else {
         AChoreographer_frameCallback frameCallback = [](long frameTimeNanos,
                                                         void *data) {
+            // This (deprecated) callback passes the time as a long, which is
+            // too small on 32-bit ABIs; only trust it where long is 64-bit.
+            std::optional<std::chrono::steady_clock::time_point> vsyncTime;
+            if (sizeof(long) >= sizeof(int64_t)) {
+                vsyncTime = std::chrono::steady_clock::time_point(
+                    std::chrono::nanoseconds(frameTimeNanos));
+            }
             reinterpret_cast<NDKChoreographerThread *>(data)->onChoreographer(
-                std::nullopt);
+                std::nullopt, vsyncTime);
         };
 
         mAChoreographer_postFrameCallbackDelayed(mChoreographer, frameCallback,
@@ -328,10 +353,11 @@ class JavaChoreographerThread : public ChoreographerThread {
     JavaChoreographerThread(JavaVM *vm, jobject jactivity,
                             ChoreographerCallback onChoreographer);
     ~JavaChoreographerThread() override;
-    static void onChoreographer(jlong cookie);
+    static void onChoreographer(jlong cookie, jlong frameTimeNanos);
     void onChoreographer(
-        std::optional<std::chrono::nanoseconds> sfToVsyncDelay) override {
-        ChoreographerThread::onChoreographer(sfToVsyncDelay);
+        std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+        std::optional<std::chrono::steady_clock::time_point> vsyncTime) override {
+        ChoreographerThread::onChoreographer(sfToVsyncDelay, vsyncTime);
     };
 
    private:
@@ -409,19 +435,23 @@ void JavaChoreographerThread::scheduleNextFrameCallback() {
     env->CallVoidMethod(mJobj, mJpostFrameCallback);
 }
 
-void JavaChoreographerThread::onChoreographer(jlong cookie) {
+void JavaChoreographerThread::onChoreographer(jlong cookie,
+                                              jlong frameTimeNanos) {
     JavaChoreographerThread *me =
         reinterpret_cast<JavaChoreographerThread *>(cookie);
-    me->onChoreographer(std::nullopt);
+    // Java's frameTimeNanos uses the System.nanoTime() base (CLOCK_MONOTONIC),
+    // the same clock as std::chrono::steady_clock on Android.
+    me->onChoreographer(std::nullopt,
+                        std::chrono::steady_clock::time_point(
+                            std::chrono::nanoseconds(frameTimeNanos)));
 }
 
 extern "C" {
 
 JNIEXPORT void JNICALL
 Java_com_google_androidgamesdk_ChoreographerCallback_nOnChoreographer(
-    JNIEnv * /*env*/, jobject /*this*/, jlong cookie,
-    jlong /*frameTimeNanos*/) {
-    JavaChoreographerThread::onChoreographer(cookie);
+    JNIEnv * /*env*/, jobject /*this*/, jlong cookie, jlong frameTimeNanos) {
+    JavaChoreographerThread::onChoreographer(cookie, frameTimeNanos);
 }
 
 }  // extern "C"
@@ -515,7 +545,7 @@ void NoChoreographerThread::looperThread() {
         }
 
         std::this_thread::sleep_until(wakeTime);
-        mCallback(std::nullopt);
+        mCallback(std::nullopt, std::nullopt);
     }
     SWAPPY_LOGI("Terminating choreographer thread");
 }
@@ -555,7 +585,8 @@ void ChoreographerThread::postFrameCallbacks() {
 }
 
 void ChoreographerThread::onChoreographer(
-    std::optional<std::chrono::nanoseconds> sfToVsyncDelay) {
+    std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+    std::optional<std::chrono::steady_clock::time_point> vsyncTime) {
     TRACE_CALL();
 
     {
@@ -566,7 +597,7 @@ void ChoreographerThread::onChoreographer(
             scheduleNextFrameCallback();
         }
     }
-    mCallback(sfToVsyncDelay);
+    mCallback(sfToVsyncDelay, vsyncTime);
 }
 
 std::unique_ptr<ChoreographerThread>

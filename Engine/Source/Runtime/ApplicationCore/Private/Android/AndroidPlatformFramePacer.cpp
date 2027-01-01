@@ -72,6 +72,38 @@ TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyGPUFrameTim
 	TEXT("Android Swappy GPU Frame Time Fence in milliseconds. Defaulted to 200 ms"),
 	ECVF_Default);
 
+TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyForceJavaDisplayManager(
+	TEXT("a.Swappy.ForceJavaDisplayManager"),
+	1,
+	TEXT("1 to have Swappy follow refresh rate changes through its Java DisplayManager on every Android version (default).\n")
+	TEXT("0 to use the NDK refresh rate callback and ANativeWindow_setFrameRate on Android 12+, as upstream Swappy does.\n")
+	TEXT("Read when Swappy initializes (Vulkan swapchain creation, OpenGL startup)."),
+	ECVF_Default);
+
+// Swappy ChoreographerFilter switches. Pushed to Swappy before each Swappy init and whenever they change
+// (ApplySwappyFilterSettings in AndroidSwappyLoader.cpp). Swappy's running filter threads pick a change up within a frame.
+TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyFilterVsyncTime(
+	TEXT("a.Swappy.FilterVsyncTime"),
+	1,
+	TEXT("1 to have Swappy's Choreographer filter time each callback by the vsync time Android passes with it (default).\n")
+	TEXT("0 to use the time the callback arrived, as upstream Swappy does. Arrival times include a varying delivery delay that can\n")
+	TEXT("leave the filter ticking at half the display rate."),
+	ECVF_Default);
+
+TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyFilterPeriodClamp(
+	TEXT("a.Swappy.FilterPeriodClamp"),
+	1,
+	TEXT("1 to keep the period of Swappy's Choreographer filter timers within 10% of the reported refresh period (default).\n")
+	TEXT("0 to let it drift without a limit, as upstream Swappy does."),
+	ECVF_Default);
+
+TAutoConsoleVariable<int32> FAndroidPlatformRHIFramePacer::CVarSwappyFilterLogging(
+	TEXT("a.Swappy.FilterLogging"),
+	0,
+	TEXT("1 to have each Swappy Choreographer filter thread log a summary every second (logcat tag SwappyFilter).\n")
+	TEXT("One-time filter diagnostics are logged regardless."),
+	ECVF_Default);
+
 IAndroidFramePacer* FAndroidPlatformRHIFramePacer::FramePacer = nullptr;
 TAtomic<int32> FAndroidPlatformRHIFramePacer::InternalFramePace{ 0 };
 

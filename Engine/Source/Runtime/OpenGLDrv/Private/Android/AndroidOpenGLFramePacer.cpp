@@ -136,6 +136,9 @@ void FAndroidOpenGLFramePacer::InitSwappy()
 		if (ensure(Env))
 		{
 			FPlatformMisc::LowLevelOutputDebugStringf(TEXT("Init Swappy: version %d"), Swappy_version());
+			Swappy_setForceJavaDisplayManager(FAndroidPlatformRHIFramePacer::CVarSwappyForceJavaDisplayManager.GetValueOnAnyThread() != 0);
+			extern void ApplySwappyFilterSettings();
+			ApplySwappyFilterSettings();
 			SwappyGL_init(Env, FJavaWrapper::GameActivityThis);
 
 			AndroidGL::SetSwappyPostWaitCallback();

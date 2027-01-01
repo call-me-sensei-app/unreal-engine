@@ -133,6 +133,39 @@ void Swappy_setThreadFunctions(const SwappyThreadFunctions* thread_functions);
  */
 const char* Swappy_versionString();
 
+// EPIC CHANGE BEGIN
+/**
+ * @brief Use the Java DisplayManager for refresh rate changes and display mode
+ * selection on every SDK (true, the default), or only below SDK 31 as upstream
+ * does (false: SDK 31+ uses the NDK refresh rate callback and
+ * ANativeWindow_setFrameRate). Applies to Swappy instances initialized after
+ * the call.
+ */
+void Swappy_setForceJavaDisplayManager(bool force);
+// EPIC CHANGE END
+
+// EPIC CHANGE BEGIN
+/**
+ * @brief Choreographer filter switches. They can be called from any thread at
+ * any time, before or after init; running filter threads pick up a change
+ * within a frame. The values last for the life of the process.
+ *
+ * Swappy_setFilterUseVsyncTime: time Choreographer callbacks by the vsync time
+ * Android passes with them (true, the default) or by their arrival time
+ * (false, upstream behaviour).
+ *
+ * Swappy_setFilterPeriodClamp: keep each filter timer's period within 10% of
+ * the reported refresh period (true, the default).
+ *
+ * Swappy_setFilterLogging: log a per-second summary from each filter thread,
+ * logcat tag SwappyFilter (false, the default). One-time diagnostics are
+ * always logged.
+ */
+void Swappy_setFilterUseVsyncTime(bool enabled);
+void Swappy_setFilterPeriodClamp(bool enabled);
+void Swappy_setFilterLogging(bool enabled);
+// EPIC CHANGE END
+
 /**
  * @brief Swappy frame statistics, collected if toggled on with
  * ::SwappyGL_enableStats or ::SwappyVk_enableStats.

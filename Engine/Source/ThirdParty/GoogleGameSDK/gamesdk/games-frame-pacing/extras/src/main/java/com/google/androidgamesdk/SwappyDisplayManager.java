@@ -31,6 +31,11 @@ public class SwappyDisplayManager implements DisplayManager.DisplayListener {
     private DisplayManager mDisplayManager;
     private WindowManager mWindowManager;
     private Display.Mode mCurrentMode;
+    // EPIC CHANGE BEGIN: timings last reported to native code
+    private float mLastReportedRefreshRate;
+    private long mLastReportedAppVsyncOffset;
+    private long mLastReportedPresentationDeadline;
+    // EPIC CHANGE END
 
     private LooperThread mLooper;
 
@@ -105,6 +110,16 @@ public class SwappyDisplayManager implements DisplayManager.DisplayListener {
             mLooper = new LooperThread();
             mLooper.start();
             mDisplayManager.registerDisplayListener(this, mLooper.mHandler);
+            // EPIC CHANGE BEGIN: native code read the timings before this object existed, so
+            // report the current ones once; later changes arrive as onDisplayChanged on the same looper
+            final int displayId = display.getDisplayId();
+            mLooper.mHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    onDisplayChanged(displayId);
+                }
+            });
+            // EPIC CHANGE END
         }
     }
 
@@ -178,7 +193,16 @@ public class SwappyDisplayManager implements DisplayManager.DisplayListener {
             boolean resolutionChanged =
                     (newMode.getPhysicalWidth() != mCurrentMode.getPhysicalWidth()) |
                     (newMode.getPhysicalHeight() != mCurrentMode.getPhysicalHeight());
-            boolean refreshRateChanged = (newRefreshRate != mCurrentMode.getRefreshRate());
+            // EPIC CHANGE BEGIN: getRefreshRate() is the app's render rate, which can
+            // change while the mode stays the same (overlays, frame rate overrides). Comparing it with
+            // the previous mode's rate reported the drop but never the return, so native code kept the
+            // stale period until the next real mode switch. Compare with what was last reported instead.
+            final long appVsyncOffsetNanos = display.getAppVsyncOffsetNanos();
+            final long vsyncPresentationDeadlineNanos = display.getPresentationDeadlineNanos();
+            boolean refreshRateChanged = (newRefreshRate != mLastReportedRefreshRate) ||
+                    (appVsyncOffsetNanos != mLastReportedAppVsyncOffset) ||
+                    (vsyncPresentationDeadlineNanos != mLastReportedPresentationDeadline);
+            // EPIC CHANGE END
             mCurrentMode = newMode;
 
             if (resolutionChanged) {
@@ -186,14 +210,15 @@ public class SwappyDisplayManager implements DisplayManager.DisplayListener {
             }
 
             if (refreshRateChanged) {
-                final long appVsyncOffsetNanos = display.getAppVsyncOffsetNanos();
-                final long vsyncPresentationDeadlineNanos =
-                        mWindowManager.getDefaultDisplay().getPresentationDeadlineNanos();
-
                 final long vsyncPeriodNanos = (long)(ONE_S_IN_NS / newRefreshRate);
                 final long sfVsyncOffsetNanos =
                         vsyncPeriodNanos - (vsyncPresentationDeadlineNanos - ONE_MS_IN_NS);
 
+                // EPIC CHANGE BEGIN
+                mLastReportedRefreshRate = newRefreshRate;
+                mLastReportedAppVsyncOffset = appVsyncOffsetNanos;
+                mLastReportedPresentationDeadline = vsyncPresentationDeadlineNanos;
+                // EPIC CHANGE END
                 nOnRefreshPeriodChanged(mCookie,
                                      vsyncPeriodNanos,
                                      appVsyncOffsetNanos,

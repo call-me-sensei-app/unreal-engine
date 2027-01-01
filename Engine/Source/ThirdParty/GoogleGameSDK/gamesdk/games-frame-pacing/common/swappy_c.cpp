@@ -18,6 +18,9 @@
 
 #include "swappy/swappy_common.h"
 
+#include "ChoreographerFilter.h"   // EPIC CHANGE
+#include "SwappyDisplayManager.h"  // EPIC CHANGE
+
 extern "C" {
 
 void SWAPPY_VERSION_SYMBOL() {
@@ -33,5 +36,25 @@ const char* Swappy_versionString() {
                             SWAPPY_BUGFIX_VERSION, AGDK_GIT_COMMIT);
     return version;
 }
+
+// EPIC CHANGE BEGIN
+void Swappy_setForceJavaDisplayManager(bool force) {
+    swappy::SwappyDisplayManager::setForceJavaDisplayManager(force);
+}
+// EPIC CHANGE END
+
+// EPIC CHANGE BEGIN: ChoreographerFilter switches
+void Swappy_setFilterUseVsyncTime(bool enabled) {
+    swappy::ChoreographerFilter::setUseVsyncTime(enabled);
+}
+
+void Swappy_setFilterPeriodClamp(bool enabled) {
+    swappy::ChoreographerFilter::setPeriodClamp(enabled);
+}
+
+void Swappy_setFilterLogging(bool enabled) {
+    swappy::ChoreographerFilter::setLogging(enabled);
+}
+// EPIC CHANGE END
 
 }  // extern "C"

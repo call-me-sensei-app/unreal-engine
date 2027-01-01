@@ -40,8 +40,11 @@ class ChoreographerThread {
     static constexpr int CTNativeMethodsSize = 1;
 
     using RefreshRateChangedCallback = std::function<void()>;
+    // vsyncTime is the vsync timestamp Android passed with the callback
+    // (frameTimeNanos), when the callback path provides one.
     using ChoreographerCallback = std::function<void(
-        std::optional<std::chrono::nanoseconds> sfToVsyncDelay)>;
+        std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+        std::optional<std::chrono::steady_clock::time_point> vsyncTime)>;
 
     static std::unique_ptr<ChoreographerThread> createChoreographerThread(
         Type type, JavaVM* vm, jobject jactivity,
@@ -58,7 +61,8 @@ class ChoreographerThread {
     ChoreographerThread(ChoreographerCallback onChoreographer);
     virtual void scheduleNextFrameCallback() REQUIRES(mWaitingMutex) = 0;
     virtual void onChoreographer(
-        std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
+        std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+        std::optional<std::chrono::steady_clock::time_point> vsyncTime);
 
     std::mutex mWaitingMutex;
     int mCallbacksBeforeIdle GUARDED_BY(mWaitingMutex) = 0;

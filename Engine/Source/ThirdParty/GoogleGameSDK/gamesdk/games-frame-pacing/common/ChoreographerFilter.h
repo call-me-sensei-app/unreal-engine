@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>  // EPIC CHANGE
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -37,7 +38,16 @@ class ChoreographerFilter {
     ~ChoreographerFilter();
 
     void onChoreographer(
-        std::optional<std::chrono::nanoseconds> sfToVsyncDelay);
+        std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+        std::optional<std::chrono::steady_clock::time_point> vsyncTime);
+
+    // EPIC CHANGE BEGIN: filter switches (Swappy_setFilter*).
+    // Process-wide and read by the running filter threads, so they can be set
+    // from any thread, before or after init.
+    static void setUseVsyncTime(bool enabled);
+    static void setPeriodClamp(bool enabled);
+    static void setLogging(bool enabled);
+    // EPIC CHANGE END
 
    private:
     void launchThreadsLocked();
@@ -53,14 +63,22 @@ class ChoreographerFilter {
 
     std::mutex mMutex;
     std::condition_variable mCondition;
-    bool mIsRunning = true;
+    // Workers also read the stop flag outside the callback lock.
+    std::atomic<bool> mIsRunning{true};
     int64_t mSequenceNumber = 0;
     std::chrono::steady_clock::time_point mLastTimestamp;
     std::optional<std::chrono::nanoseconds> mSfToVsyncDelay;
+    // EPIC CHANGE BEGIN: diagnostics, guarded by mMutex and
+    // reset each time the threads launch
+    int64_t mFallbackCount = 0;
+    bool mLoggedFirstCallback = false;
+    bool mLoggedFirstFallback = false;
+    // EPIC CHANGE END
 
     std::mutex mWorkMutex;
     std::chrono::steady_clock::time_point mLastWorkRun;
-    std::chrono::nanoseconds mWorkDuration;
+    // The next sleep may be scheduled by the other worker.
+    std::atomic<std::chrono::nanoseconds> mWorkDuration{std::chrono::nanoseconds{0}};
 
     std::chrono::nanoseconds mRefreshPeriod;
     std::chrono::nanoseconds mAppToSfDelay;

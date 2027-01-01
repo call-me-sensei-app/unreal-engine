@@ -75,6 +75,10 @@ struct FAndroidPlatformRHIFramePacer : public FGenericPlatformRHIFramePacer
 
 	static TAutoConsoleVariable<int32> CVarUseSwappyForFramePacing;
 	static TAutoConsoleVariable<int32> CVarSwappyGPUFrameTimeFence;
+	static TAutoConsoleVariable<int32> CVarSwappyForceJavaDisplayManager;
+	static TAutoConsoleVariable<int32> CVarSwappyFilterVsyncTime;
+	static TAutoConsoleVariable<int32> CVarSwappyFilterPeriodClamp;
+	static TAutoConsoleVariable<int32> CVarSwappyFilterLogging;
 	static TAutoConsoleVariable<int32> CVarSupportNonVSyncMultipleFrameRates;
 
 	// Legacy pacer stuff

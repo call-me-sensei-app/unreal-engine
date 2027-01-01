@@ -40,6 +40,7 @@ class SwappyDisplayManager {
 
     static bool useSwappyDisplayManager(SdkVersion sdkVersion);
     static bool usesMinSdkOrLater(SdkVersion sdkVersion);
+    static void setForceJavaDisplayManager(bool force);  // EPIC CHANGE
 
     SwappyDisplayManager(JavaVM*, jobject mainActivity);
     ~SwappyDisplayManager();

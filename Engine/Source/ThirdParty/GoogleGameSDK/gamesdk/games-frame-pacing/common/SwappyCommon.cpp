@@ -167,14 +167,22 @@ SwappyCommon::SwappyCommon(JNIEnv* env, jobject jactivity)
 
     mChoreographerThread = ChoreographerThread::createChoreographerThread(
         ChoreographerThread::Type::Swappy, mJVM, jactivity,
-        [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay) {
-            mChoreographerFilter->onChoreographer(sfToVsyncDelay);
+        [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+               std::optional<std::chrono::steady_clock::time_point> vsyncTime) {
+            mChoreographerFilter->onChoreographer(sfToVsyncDelay, vsyncTime);
         },
         [this] { onRefreshRateChanged(); }, mCommonSettings.sdkVersion);
     if (!mChoreographerThread->isInitialized()) {
         SWAPPY_LOGE("failed to initialize ChoreographerThread");
         return;
     }
+    // EPIC CHANGE BEGIN: publish the initial timings before SwappyDisplayManager exists,
+    // so they cannot overwrite a newer value it reports
+    Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
+    Settings::getInstance()->setDisplayTimings({mCommonSettings.refreshPeriod,
+                                                mCommonSettings.appVsyncOffset,
+                                                mCommonSettings.sfVsyncOffset});
+    // EPIC CHANGE END
     if (USE_DISPLAY_MANAGER &&
         SwappyDisplayManager::usesMinSdkOrLater(mCommonSettings.sdkVersion)) {
         mDisplayManager =
@@ -186,11 +194,6 @@ SwappyCommon::SwappyCommon(JNIEnv* env, jobject jactivity)
             return;
         }
     }
-
-    Settings::getInstance()->addListener([this]() { onSettingsChanged(); });
-    Settings::getInstance()->setDisplayTimings({mCommonSettings.refreshPeriod,
-                                                mCommonSettings.appVsyncOffset,
-                                                mCommonSettings.sfVsyncOffset});
 
     mInitialRefreshPeriod = mCommonSettings.refreshPeriod;
     SWAPPY_LOGI(
@@ -218,8 +221,9 @@ SwappyCommon::SwappyCommon(const SwappyCommonSettings& settings)
     mUsingExternalChoreographer = true;
     mChoreographerThread = ChoreographerThread::createChoreographerThread(
         ChoreographerThread::Type::App, nullptr, nullptr,
-        [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay) {
-            mChoreographerFilter->onChoreographer(sfToVsyncDelay);
+        [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+               std::optional<std::chrono::steady_clock::time_point> vsyncTime) {
+            mChoreographerFilter->onChoreographer(sfToVsyncDelay, vsyncTime);
         },
         [] {}, mCommonSettings.sdkVersion);
 
@@ -297,8 +301,10 @@ void SwappyCommon::onChoreographer(int64_t frameTimeNanos) {
         mUsingExternalChoreographer = true;
         mChoreographerThread = ChoreographerThread::createChoreographerThread(
             ChoreographerThread::Type::App, nullptr, nullptr,
-            [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay) {
-                mChoreographerFilter->onChoreographer(sfToVsyncDelay);
+            [this](std::optional<std::chrono::nanoseconds> sfToVsyncDelay,
+                   std::optional<std::chrono::steady_clock::time_point> vsyncTime) {
+                mChoreographerFilter->onChoreographer(sfToVsyncDelay,
+                                                      vsyncTime);
             },
             [this] { onRefreshRateChanged(); }, mCommonSettings.sdkVersion);
     }
@@ -820,10 +826,9 @@ int SwappyCommon::calculateSwapInterval(nanoseconds frameTime,
 }
 
 void SwappyCommon::setPreferredRefreshPeriod(nanoseconds frameTime) {
-    const bool useSwappyDisplayManager =
-        SwappyDisplayManager::useSwappyDisplayManager(mCommonSettings.sdkVersion);
-
-    if (!useSwappyDisplayManager && mANativeWindow_setFrameRate && mWindow) {
+    // EPIC CHANGE: mANativeWindow_setFrameRate is only loaded when init chose the native
+    // path, so the choice stays fixed for this instance even if Swappy_setForceJavaDisplayManager changes
+    if (mANativeWindow_setFrameRate && mWindow) {
         auto frameRate = 1e9f / frameTime.count();
 
         frameRate = std::min(frameRate, 1e9f / (mSwapDuration).count());

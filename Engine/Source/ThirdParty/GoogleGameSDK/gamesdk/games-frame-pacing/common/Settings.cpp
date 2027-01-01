@@ -65,7 +65,8 @@ void Settings::setUseAffinity(bool tf) {
     notifyListeners();
 }
 
-const Settings::DisplayTimings& Settings::getDisplayTimings() const {
+// EPIC CHANGE: return a copy taken under the lock, not a reference read after unlocking
+Settings::DisplayTimings Settings::getDisplayTimings() const {
     std::lock_guard<std::mutex> lock(mMutex);
     return mDisplayTimings;
 }

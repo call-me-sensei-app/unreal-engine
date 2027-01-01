@@ -1193,6 +1193,9 @@ VkResult FVulkanAndroidPlatform::CreateSwapchainKHR(FVulkanPlatformWindowContext
 				check(WindowHandle);
 								
 				uint64_t RefreshDuration; // in nanoseconds
+				Swappy_setForceJavaDisplayManager(FAndroidPlatformRHIFramePacer::CVarSwappyForceJavaDisplayManager.GetValueOnAnyThread() != 0);
+				extern void ApplySwappyFilterSettings();
+				ApplySwappyFilterSettings();
 				SwappyVk_initAndGetRefreshCycleDuration(Env, FJavaWrapper::GameActivityThis, PhysicalDevice, Device, *Swapchain, &RefreshDuration);
 				SwappyVk_setWindow(Device, *Swapchain, WindowHandle);	
 				SwappyVk_setAutoSwapInterval(false);

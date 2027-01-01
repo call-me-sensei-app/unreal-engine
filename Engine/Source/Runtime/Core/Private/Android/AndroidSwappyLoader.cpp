@@ -2,6 +2,8 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "AndroidSwappyLoader.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeLock.h"
 
 #undef VK_NO_PROTOTYPES
 #include "swappy/swappyVk.h"
@@ -67,7 +69,11 @@
 	macro(SwappyGL_enableBlockingWait) \
 	macro(Swappy_version) \
 	macro(Swappy_setThreadFunctions) \
-	macro(Swappy_versionString)
+	macro(Swappy_versionString) \
+	macro(Swappy_setForceJavaDisplayManager) \
+	macro(Swappy_setFilterUseVsyncTime) \
+	macro(Swappy_setFilterPeriodClamp) \
+	macro(Swappy_setFilterLogging)
 
 // Function pointer typedefs such as: typedef void (*FPTR_SwappyGL_destroy)();
 #define DECLARE_SWAPPY_FPTR(func) typedef decltype(&func) FPTR_##func;
@@ -79,9 +85,12 @@ APPLY_SWAPPY_FUNCTIONS(DECLARE_SWAPPY_FPTR)
 APPLY_SWAPPY_FUNCTIONS(DEFINE_SWAPPY_FPTR)
 #undef DEFINE_SWAPPY_FPTR
 
+// The console sink can run while the renderer is resolving the exports.
+static FCriticalSection GSwappyFilterLock;
 static void* SwappyLibHandle;
 void LoadSwappy()
 {
+	FScopeLock Lock(&GSwappyFilterLock);
 	check(!SwappyLibHandle);
 	SwappyLibHandle = dlopen("libswappy.so", RTLD_NOW | RTLD_LOCAL);
 	if (!SwappyLibHandle)
@@ -104,6 +113,7 @@ void LoadSwappy()
 
 void UnloadSwappy()
 {
+	FScopeLock Lock(&GSwappyFilterLock);
 	if (!SwappyLibHandle)
 	{
 		return;
@@ -133,6 +143,60 @@ const char* Swappy_versionString()
 {
 	return fpSwappy_versionString();
 }
+
+void Swappy_setForceJavaDisplayManager(bool force)
+{
+	if (fpSwappy_setForceJavaDisplayManager)
+	{
+		fpSwappy_setForceJavaDisplayManager(force);
+	}
+}
+
+void Swappy_setFilterUseVsyncTime(bool enabled)
+{
+	if (fpSwappy_setFilterUseVsyncTime)
+	{
+		fpSwappy_setFilterUseVsyncTime(enabled);
+	}
+}
+
+void Swappy_setFilterPeriodClamp(bool enabled)
+{
+	if (fpSwappy_setFilterPeriodClamp)
+	{
+		fpSwappy_setFilterPeriodClamp(enabled);
+	}
+}
+
+void Swappy_setFilterLogging(bool enabled)
+{
+	if (fpSwappy_setFilterLogging)
+	{
+		fpSwappy_setFilterLogging(enabled);
+	}
+}
+
+// Apply live changes from the console sink, and reapply at each Swappy init
+// to cover values set before the library loaded.
+void ApplySwappyFilterSettings()
+{
+	FScopeLock Lock(&GSwappyFilterLock);
+	if (!SwappyLibHandle)
+	{
+		return;
+	}
+
+	auto GetBool = [](const TCHAR* Name, bool bDefault)
+	{
+		IConsoleVariable* CVar = IConsoleManager::Get().FindConsoleVariable(Name);
+		return CVar ? CVar->GetInt() != 0 : bDefault;
+	};
+	Swappy_setFilterUseVsyncTime(GetBool(TEXT("a.Swappy.FilterVsyncTime"), true));
+	Swappy_setFilterPeriodClamp(GetBool(TEXT("a.Swappy.FilterPeriodClamp"), true));
+	Swappy_setFilterLogging(GetBool(TEXT("a.Swappy.FilterLogging"), false));
+}
+
+static FAutoConsoleVariableSink GApplySwappyFilterSettingsSink(FConsoleCommandDelegate::CreateStatic(&ApplySwappyFilterSettings));
 
 void SwappyVk_determineDeviceExtensions(
 	VkPhysicalDevice physicalDevice, uint32_t availableExtensionCount,

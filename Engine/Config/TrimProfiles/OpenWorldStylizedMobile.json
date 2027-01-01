@@ -1,0 +1,233 @@
+{
+	"Description": "UE 5.9 reusable cross-platform trim profile for stylized / anime open-world cities and modular mini-games across Android, iOS, Web (Wasm), macOS, Linux, and Win64. Keeps hot runtime/rendering/FastGeo modules at -O3 while optimizing cold modules for size (-Oz/-Os), enables FastGeoStreaming + EnhancedInput + ACLPlugin + Niagara by default (all auto-pruned or expanded by AutoTrim per project), strips heavy unused subsystems (CEF3, ChaosVD, RewindDebugger, HairStrands, HeterogeneousVolumes, VolumetricClouds, LensFlare, MotionBlur), and pairs cleanly with Tier 0 (GLES/WebGL2), Tier 1 (UE6 backported r.Mobile.Lumen Mobile Deferred GI), and Tier 2 (Lumen + MegaLights + Substrate). Opt in via ApplyTrimProfile(\"OpenWorldStylizedMobile\") or Config/AutoTrim.json BaseProfiles.",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"// EnablePlugins": "Lean open-world stylized base set; AutoTrim automatically promotes or prunes FastGeoStreaming, GaussianSplat, MassGameplay/MassCrowd/MassAI, Mover, DaySequence, DynamicWind, Niagara, and Media per project.",
+	"EnablePlugins": [
+		"EnhancedInput",
+		"ACLPlugin",
+		"FastGeoStreaming",
+		"Niagara"
+	],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileCEF3": false,
+	"bWithServerCode": false,
+	"bCompileNavmeshSegmentLinks": false,
+	"bCompileNavmeshClusterLinks": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileAsioSSLSupport": false,
+	"bEnableTraceSecureConnection": false,
+	"bCompileWithAccessibilitySupport": false,
+	"bCompileHairStrands": false,
+	"bCompileHeterogeneousVolumes": false,
+	"bCompileVolumetricClouds": false,
+	"bCompileLensFlare": false,
+	"bCompileMotionBlur": false,
+	"OptimizationLevel": "Speed",
+	"bIdenticalCodeFolding": true,
+	"bNoStaticDestructors": true,
+	"bWithGCBarrier": false,
+	"OptimizeForSizeModules": [
+		"Json",
+		"JsonUtilities",
+		"XmlParser",
+		"HTTP",
+		"SSL",
+		"Sockets",
+		"Networking",
+		"NetCore",
+		"Messaging",
+		"IrisCore",
+		"TypedElementFramework",
+		"TypedElementRuntime",
+		"NNE",
+		"ChaosVDRuntime",
+		"GameplayTags",
+		"ImageCore",
+		"TimeManagement",
+		"Constraints",
+		"LevelSequence",
+		"CookOnTheFly",
+		"Analytics",
+		"AnalyticsET",
+		"AssetRegistry",
+		"PakFile",
+		"SandboxFile",
+		"InstallBundleManager",
+		"Projects",
+		"Serialization",
+		"DeveloperSettings",
+		"EngineSettings",
+		"MoviePlayer",
+		"MoviePlayerProxy",
+		"Overlay",
+		"PreLoadScreen",
+		"BuildSettings",
+		"ImageWrapper",
+		"ClothingSystemRuntimeInterface",
+		"CinematicCamera",
+		"Media",
+		"MediaAssets",
+		"MediaUtils",
+		"AudioExtensions",
+		"Icmp",
+		"SessionServices",
+		"HeadMountedDisplay",
+		"MRMesh",
+		"SynthBenchmark",
+		"MovieScene",
+		"MovieSceneTracks"
+	],
+	"OptimizeForSizeAndSpeedModules": [
+		"Slate",
+		"SlateRHIRenderer",
+		"UMG",
+		"NavigationSystem",
+		"AIModule",
+		"Foliage",
+		"GeometryCore",
+		"MeshDescription",
+		"StaticMeshDescription",
+		"SkeletalMeshDescription",
+		"EnhancedInput",
+		"Niagara",
+		"NiagaraCore"
+	],
+	"GlobalDefinitions": [
+		"AGGRESSIVE_MEMORY_SAVING=1",
+		"UE_PACK_FUOBJECT_ITEM=1",
+		"UE_LEAN_RUNTIME=1",
+		"UE_LEAN_AUDIO_DECODERS=1",
+		"LIBSAMPLERATE_WITHOUT_SINC=1"
+	],
+	"Platforms": {
+		"Android": {
+			"MinArm64CpuTarget": "Armv8_2A",
+			"EnablePlugins": [
+				"AndroidDeviceProfileSelector",
+				"AndroidPermission",
+				"AndroidMedia",
+				"AndroidMoviePlayer"
+			],
+			"OptimizeForSizeModules": [
+				"AndroidLocalNotification",
+				"AndroidRuntimeSettings",
+				"AndroidDeviceProfileSelector",
+				"AndroidDeviceProfileSelectorRuntime",
+				"AndroidPermission",
+				"AndroidMedia",
+				"AndroidMoviePlayer"
+			],
+			"GlobalDefinitions": [
+				"UE_MOBILE_LEAN_RUNTIME=1",
+				"UE_ANDROID_LEAN_RUNTIME=1",
+				"UE_MOBILE_LEAN_AUDIO_DECODERS=1",
+				"UE_ANDROID_LEAN_AUDIO_DECODERS=1",
+				"UE_MB3_MAX_MEMORY_PER_POOL_SIZE_MB=512",
+				"UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT=8388608"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true,
+				"GlobalDefinitions": [
+					"UE_ANDROID_NO_UNWIND_TABLES=1"
+				]
+			}
+		},
+		"IOS": {
+			"EnablePlugins": [
+				"IOSDeviceProfileSelector",
+				"AvfMedia",
+				"AppleMoviePlayer"
+			],
+			"OptimizeForSizeModules": [
+				"IOSRuntimeSettings",
+				"IOSDeviceProfileSelector",
+				"IOSLocalNotification",
+				"AvfMedia",
+				"AppleMoviePlayer"
+			],
+			"GlobalDefinitions": [
+				"UE_MOBILE_LEAN_RUNTIME=1",
+				"UE_MOBILE_LEAN_AUDIO_DECODERS=1",
+				"UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT=8388608"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Wasm": {
+			"OptimizationLevel": "Size",
+			"bCompileICU": false,
+			"WasmPlatform": {
+				"InitialMemoryMB": 160,
+				"MaximumMemoryMB": 2048,
+				"bHonorSizeOptimization": true,
+				"bClosureCompiler": true,
+				"bICU": false,
+				"bAggressiveBinaryenSize": true,
+				"bStripOodleData": true,
+				"bNoStaticDestructorsNone": true,
+				"LTO": "thin",
+				"bModernWasmISA": false,
+				"ExtraLinkArgs": "-flto -Wl,-u,__wasi_fd_sync"
+			},
+			"Shipping": {
+				"WasmPlatform": {
+					"LinkOptimization": "-Oz"
+				}
+			},
+			"GlobalDefinitions": [
+				"UE_MOBILE_LEAN_RUNTIME=1",
+				"UE_MOBILE_LEAN_AUDIO_DECODERS=1"
+			]
+		},
+		"Mac": {
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Linux": {
+			"ISPCTargetsX64": [
+				"avx2",
+				"sse4"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		},
+		"Win64": {
+			"bNoStaticDestructors": false,
+			"ISPCTargetsX64": [
+				"avx2",
+				"sse4"
+			]
+		}
+	},
+	"Development": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Test": {
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full"
+	},
+	"Shipping": {
+		"bUseAdaptiveUnityBuild": false,
+		"bUseGameplayDebugger": false,
+		"UnityOptimizeForSizeListFile": "Config/TrimProfiles/MobileColdFiles.txt",
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full",
+		"GlobalDefinitions": [
+			"UE_WITH_CVAR_HELP_TEXT=0"
+		]
+	}
+}

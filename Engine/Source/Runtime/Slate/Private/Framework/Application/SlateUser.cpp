@@ -1349,6 +1349,14 @@ void FSlateUser::UpdateTooltip(const FMenuStack& MenuStack, bool bCanSpawnNewToo
 		return;
 	}
 
+	// A hidden cursor cannot open a tooltip. With none up there is nothing to update.
+	if (!bCanDrawCursor && !bAllowTooltipsWithHiddenCursor
+		&& !ActiveTooltipInfo.Tooltip.IsValid() && !ActiveTooltipInfo.SourceWidget.IsValid()
+		&& !ActiveTooltipInfo.TooltipVisualizer.IsValid() && !TooltipWindowPtr.IsValid())
+	{
+		return;
+	}
+
 	SCOPE_CYCLE_COUNTER(STAT_SlateUpdateTooltip);
 
 	const double MotionLessDurationBeforeAllowingNewToolTip = 0.05;

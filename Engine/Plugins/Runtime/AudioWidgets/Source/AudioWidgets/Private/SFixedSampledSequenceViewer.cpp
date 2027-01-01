@@ -270,11 +270,17 @@ void SFixedSampledSequenceViewer::UpdateGridMetrics()
 {
 	check(GridService)
 	GridMetrics = GridService->GetGridMetrics();
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceViewer::SetHideGrid(const bool InHideGrid)
 {
+	if (bHideGrid == InHideGrid)
+	{
+		return;
+	}
 	bHideGrid = InHideGrid;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceViewer::OnStyleUpdated(const FSampledSequenceViewerStyle UpdatedStyle)
@@ -290,4 +296,5 @@ void SFixedSampledSequenceViewer::OnStyleUpdated(const FSampledSequenceViewerSty
 	SequenceLineThickness = UpdatedStyle.SequenceLineThickness;
 	DesiredWidth = UpdatedStyle.DesiredWidth;
 	DesiredHeight = UpdatedStyle.DesiredHeight;
+	Invalidate(EInvalidateWidgetReason::Layout);
 }

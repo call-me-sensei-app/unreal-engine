@@ -95,6 +95,7 @@ uint32 SMeshWidget::AddMesh(USlateVectorArtData& InMeshData)
 		NewRenderData.RenderingResourceHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle( *NewRenderData.Brush );
 	}
 	SlateMeshToSlateRenderData(InMeshData, NewRenderData.VertexData, NewRenderData.IndexData);
+	Invalidate(EInvalidateWidgetReason::Paint);
 	return RenderData.Num()-1;
 }
 
@@ -128,6 +129,7 @@ UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 		UMaterialInstanceDynamic* NewMID = UMaterialInstanceDynamic::Create(Material, nullptr);
 		MeshRenderData.Brush->SetResourceObject(NewMID);
 		MeshRenderData.RenderingResourceHandle = FSlateApplication::Get().GetRenderer()->GetResourceHandle(*MeshRenderData.Brush);
+		Invalidate(EInvalidateWidgetReason::Paint);
 		return NewMID;
 	}
 	else
@@ -139,6 +141,10 @@ UMaterialInstanceDynamic* SMeshWidget::ConvertToMID(uint32 MeshId)
 
 void SMeshWidget::ClearRuns(int32 NumRuns)
 {
+	if (RenderRuns.Num() > 0)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
 	RenderRuns.Reset(NumRuns);
 }
 
@@ -148,6 +154,7 @@ void SMeshWidget::EnableInstancing(uint32 MeshId, int32 InitialSize)
 	if (!RenderData[MeshId].PerInstanceBuffer.IsValid())
 	{
 		RenderData[MeshId].PerInstanceBuffer = FModuleManager::Get().GetModuleChecked<ISlateRHIRendererModule>(SlateRHIModuleName).CreateInstanceBuffer(InitialSize);
+		Invalidate(EInvalidateWidgetReason::Paint);
 	}
 }
 
@@ -155,6 +162,7 @@ void SMeshWidget::UpdatePerInstanceBuffer(uint32 MeshId, FSlateInstanceBufferDat
 {
 	EnableInstancing(MeshId, Data.Num());
 	RenderData[MeshId].PerInstanceBuffer->Update(Data);
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 

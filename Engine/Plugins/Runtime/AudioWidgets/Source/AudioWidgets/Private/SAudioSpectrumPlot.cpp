@@ -516,7 +516,16 @@ FReply SAudioSpectrumPlot::OnMouseMove(const FGeometry& MyGeometry, const FPoint
 		// If not bound to an external function, set SelectedFrequency from the mouse hover position:
 		const FAudioSpectrumPlotScaleInfo ScaleInfo(MyGeometry.GetLocalSize(), FrequencyAxisScale.Get(), ViewMinFrequency.Get(), ViewMaxFrequency.Get(), ViewMinSoundLevel.Get(), ViewMaxSoundLevel.Get());
 		const FVector2f MouseMoveLocation = MyGeometry.AbsoluteToLocal(MouseEvent.GetScreenSpacePosition());
-		SelectedFrequency = ScaleInfo.LocalXToFrequency(MouseMoveLocation.X);
+		const float HoverFrequency = ScaleInfo.LocalXToFrequency(MouseMoveLocation.X);
+		// The crosshair is the only thing that draws the hover frequency.
+		if (bDisplayCrosshair.Get())
+		{
+			SetSelectedFrequency(HoverFrequency);
+		}
+		else
+		{
+			SelectedFrequency = HoverFrequency;
+		}
 	}
 
 	return FReply::Unhandled();
@@ -527,8 +536,95 @@ void SAudioSpectrumPlot::OnMouseLeave(const FPointerEvent& MouseEvent)
 	if (!SelectedFrequency.IsBound())
 	{
 		// If not bound to an external function, clear SelectedFrequency when mouse is no longer hovering over the plot widget:
-		SelectedFrequency = NullOpt;
+		SetSelectedFrequency(NullOpt);
 	}
+}
+
+bool SAudioSpectrumPlot::ComputeVolatility() const
+{
+	// The spectrum data is polled when painting, and a bound attribute can change without an invalidation.
+	return SCompoundWidget::ComputeVolatility() || OnGetAudioSpectrumData.IsBound()
+		|| ViewMinFrequency.IsBound() || ViewMaxFrequency.IsBound() || ViewMinSoundLevel.IsBound() || ViewMaxSoundLevel.IsBound()
+		|| TiltExponent.IsBound() || TiltPivotFrequency.IsBound() || SelectedFrequency.IsBound() || bDisplayCrosshair.IsBound()
+		|| bDisplayFrequencyAxisLabels.IsBound() || bDisplaySoundLevelAxisLabels.IsBound() || bDisplayFrequencyGridLines.IsBound() || bDisplaySoundLevelGridLines.IsBound()
+		|| FrequencyAxisScale.IsBound() || FrequencyAxisPixelBucketMode.IsBound()
+		|| BackgroundColor.IsBound() || GridColor.IsBound() || AxisLabelColor.IsBound() || CrosshairColor.IsBound() || SpectrumColor.IsBound();
+}
+
+void SAudioSpectrumPlot::SetViewMinFrequency(float InViewMinFrequency)
+{
+	SetAttribute(ViewMinFrequency, TAttribute<float>(InViewMinFrequency), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetViewMaxFrequency(float InViewMaxFrequency)
+{
+	SetAttribute(ViewMaxFrequency, TAttribute<float>(InViewMaxFrequency), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetViewMinSoundLevel(float InViewMinSoundLevel)
+{
+	SetAttribute(ViewMinSoundLevel, TAttribute<float>(InViewMinSoundLevel), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetViewMaxSoundLevel(float InViewMaxSoundLevel)
+{
+	SetAttribute(ViewMaxSoundLevel, TAttribute<float>(InViewMaxSoundLevel), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetTiltExponent(float InTiltExponent)
+{
+	SetAttribute(TiltExponent, TAttribute<float>(InTiltExponent), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetTiltPivotFrequency(float InTiltPivotFrequency)
+{
+	SetAttribute(TiltPivotFrequency, TAttribute<float>(InTiltPivotFrequency), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetSelectedFrequency(TOptional<float> InSelectedFrequency)
+{
+	SetAttribute(SelectedFrequency, TAttribute<TOptional<float>>(InSelectedFrequency), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetDisplayCrosshair(bool bInDisplayCrosshair)
+{
+	SetAttribute(bDisplayCrosshair, TAttribute<bool>(bInDisplayCrosshair), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetDisplayFrequencyAxisLabels(bool bInDisplayFrequencyAxisLabels)
+{
+	SetAttribute(bDisplayFrequencyAxisLabels, TAttribute<bool>(bInDisplayFrequencyAxisLabels), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetDisplaySoundLevelAxisLabels(bool bInDisplaySoundLevelAxisLabels)
+{
+	SetAttribute(bDisplaySoundLevelAxisLabels, TAttribute<bool>(bInDisplaySoundLevelAxisLabels), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetDisplayFrequencyGridLines(bool bInDisplayFrequencyGridLines)
+{
+	SetAttribute(bDisplayFrequencyGridLines, TAttribute<bool>(bInDisplayFrequencyGridLines), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetDisplaySoundLevelGridLines(bool bInDisplaySoundLevelGridLines)
+{
+	SetAttribute(bDisplaySoundLevelGridLines, TAttribute<bool>(bInDisplaySoundLevelGridLines), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetFrequencyAxisScale(EAudioSpectrumPlotFrequencyAxisScale InFrequencyAxisScale)
+{
+	SetAttribute(FrequencyAxisScale, TAttribute<EAudioSpectrumPlotFrequencyAxisScale>(InFrequencyAxisScale), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::SetFrequencyAxisPixelBucketMode(EAudioSpectrumPlotFrequencyAxisPixelBucketMode InFrequencyAxisPixelBucketMode)
+{
+	SetAttribute(FrequencyAxisPixelBucketMode, TAttribute<EAudioSpectrumPlotFrequencyAxisPixelBucketMode>(InFrequencyAxisPixelBucketMode), EInvalidateWidgetReason::Paint);
+}
+
+void SAudioSpectrumPlot::UnbindOnGetAudioSpectrumData()
+{
+	OnGetAudioSpectrumData.Unbind();
+	Invalidate(EInvalidateWidgetReason::Volatility);
 }
 
 FAudioSpectrumPlotScaleInfo SAudioSpectrumPlot::GetScaleInfo() const
@@ -968,7 +1064,7 @@ TSharedRef<SWidget> SAudioSpectrumPlot::BuildDefaultContextMenu()
 					{
 						if (!bDisplayFrequencyAxisLabels.IsBound())
 						{
-							bDisplayFrequencyAxisLabels = !bDisplayFrequencyAxisLabels.Get();
+							SetDisplayFrequencyAxisLabels(!bDisplayFrequencyAxisLabels.Get());
 						}
 
 						OnDisplayFrequencyAxisLabelsButtonToggled.ExecuteIfBound();
@@ -991,7 +1087,7 @@ TSharedRef<SWidget> SAudioSpectrumPlot::BuildDefaultContextMenu()
 					{
 						if (!bDisplaySoundLevelAxisLabels.IsBound())
 						{
-							bDisplaySoundLevelAxisLabels = !bDisplaySoundLevelAxisLabels.Get();
+							SetDisplaySoundLevelAxisLabels(!bDisplaySoundLevelAxisLabels.Get());
 						}
 
 						OnDisplaySoundLevelAxisLabelsButtonToggled.ExecuteIfBound();
@@ -1030,7 +1126,7 @@ void SAudioSpectrumPlot::BuildTiltSpectrumSubMenu(FMenuBuilder& SubMenu)
 					{
 						if (!TiltExponent.IsBound())
 						{
-							TiltExponent = TiltExponentValue;
+							SetTiltExponent(TiltExponentValue);
 						}
 
 						OnTiltSpectrumMenuEntryClicked.ExecuteIfBound(EnumValue);
@@ -1064,7 +1160,7 @@ void SAudioSpectrumPlot::BuildFrequencyAxisScaleSubMenu(FMenuBuilder& SubMenu)
 					{
 						if (!FrequencyAxisScale.IsBound())
 						{
-							FrequencyAxisScale = EnumValue;
+							SetFrequencyAxisScale(EnumValue);
 						}
 
 						OnFrequencyAxisScaleMenuEntryClicked.ExecuteIfBound(EnumValue);
@@ -1098,7 +1194,7 @@ void SAudioSpectrumPlot::BuildFrequencyAxisPixelBucketModeSubMenu(FMenuBuilder& 
 					{
 						if (!FrequencyAxisPixelBucketMode.IsBound())
 						{
-							FrequencyAxisPixelBucketMode = EnumValue;
+							SetFrequencyAxisPixelBucketMode(EnumValue);
 						}
 
 						OnFrequencyAxisPixelBucketModeMenuEntryClicked.ExecuteIfBound(EnumValue);

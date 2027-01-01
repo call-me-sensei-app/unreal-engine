@@ -209,16 +209,27 @@ void SFixedSampledSequenceRuler::UpdateGridMetrics()
 {
 	check(GridService)
 	GridMetrics = GridService->GetGridMetrics();
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceRuler::UpdateDisplayUnit(const ESampledSequenceDisplayUnit InDisplayUnit)
 {
+	if (DisplayUnit == InDisplayUnit)
+	{
+		return;
+	}
 	DisplayUnit = InDisplayUnit;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceRuler::SetPlayheadPosition(const float InNewPosition)
 {
+	if (PlayheadPosition == InNewPosition)
+	{
+		return;
+	}
 	PlayheadPosition = InNewPosition;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceRuler::OnStyleUpdated(const FFixedSampleSequenceRulerStyle UpdatedStyle)
@@ -234,6 +245,7 @@ void SFixedSampledSequenceRuler::OnStyleUpdated(const FFixedSampleSequenceRulerS
 	DesiredWidth = UpdatedStyle.DesiredWidth;
 	DesiredHeight = UpdatedStyle.DesiredHeight;
 	TicksTextOffset = UpdatedStyle.TicksTextOffset;
+	Invalidate(EInvalidateWidgetReason::Layout);
 }
 
 FReply SFixedSampledSequenceRuler::LaunchContextMenu()
@@ -244,7 +256,12 @@ FReply SFixedSampledSequenceRuler::LaunchContextMenu()
 
 void SFixedSampledSequenceRuler::SetPlayheadVisible(bool Enable)
 {
+	if (bDisplayPlayhead == Enable)
+	{
+		return;
+	}
 	bDisplayPlayhead = Enable;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceRuler::DrawPlayheadHandle(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32& LayerId) const

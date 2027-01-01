@@ -188,20 +188,20 @@ public:
 	/** Constructs this widget with InArgs */
 	UE_API void Construct(const FArguments& InArgs);
 
-	void SetViewMinFrequency(float InViewMinFrequency) { ViewMinFrequency = InViewMinFrequency; }
-	void SetViewMaxFrequency(float InViewMaxFrequency) { ViewMaxFrequency = InViewMaxFrequency; }
-	void SetViewMinSoundLevel(float InViewMinSoundLevel) { ViewMinSoundLevel = InViewMinSoundLevel; }
-	void SetViewMaxSoundLevel(float InViewMaxSoundLevel) { ViewMaxSoundLevel = InViewMaxSoundLevel; }
-	void SetTiltExponent(float InTiltExponent) { TiltExponent = InTiltExponent; }
-	void SetTiltPivotFrequency(float InTiltPivotFrequency) { TiltPivotFrequency = InTiltPivotFrequency; }
-	void SetSelectedFrequency(TOptional<float> InSelectedFrequency) { SelectedFrequency = InSelectedFrequency; }
-	void SetDisplayCrosshair(bool bInDisplayCrosshair) { bDisplayCrosshair = bInDisplayCrosshair; }
-	void SetDisplayFrequencyAxisLabels(bool bInDisplayFrequencyAxisLabels) { bDisplayFrequencyAxisLabels = bInDisplayFrequencyAxisLabels; }
-	void SetDisplaySoundLevelAxisLabels(bool bInDisplaySoundLevelAxisLabels) { bDisplaySoundLevelAxisLabels = bInDisplaySoundLevelAxisLabels; }
-	void SetDisplayFrequencyGridLines(bool bInDisplayFrequencyGridLines) { bDisplayFrequencyGridLines = bInDisplayFrequencyGridLines; }
-	void SetDisplaySoundLevelGridLines(bool bInDisplaySoundLevelGridLines) { bDisplaySoundLevelGridLines = bInDisplaySoundLevelGridLines; }
-	void SetFrequencyAxisScale(EAudioSpectrumPlotFrequencyAxisScale InFrequencyAxisScale) { FrequencyAxisScale = InFrequencyAxisScale; }
-	void SetFrequencyAxisPixelBucketMode(EAudioSpectrumPlotFrequencyAxisPixelBucketMode InFrequencyAxisPixelBucketMode) { FrequencyAxisPixelBucketMode = InFrequencyAxisPixelBucketMode; }
+	UE_API void SetViewMinFrequency(float InViewMinFrequency);
+	UE_API void SetViewMaxFrequency(float InViewMaxFrequency);
+	UE_API void SetViewMinSoundLevel(float InViewMinSoundLevel);
+	UE_API void SetViewMaxSoundLevel(float InViewMaxSoundLevel);
+	UE_API void SetTiltExponent(float InTiltExponent);
+	UE_API void SetTiltPivotFrequency(float InTiltPivotFrequency);
+	UE_API void SetSelectedFrequency(TOptional<float> InSelectedFrequency);
+	UE_API void SetDisplayCrosshair(bool bInDisplayCrosshair);
+	UE_API void SetDisplayFrequencyAxisLabels(bool bInDisplayFrequencyAxisLabels);
+	UE_API void SetDisplaySoundLevelAxisLabels(bool bInDisplaySoundLevelAxisLabels);
+	UE_API void SetDisplayFrequencyGridLines(bool bInDisplayFrequencyGridLines);
+	UE_API void SetDisplaySoundLevelGridLines(bool bInDisplaySoundLevelGridLines);
+	UE_API void SetFrequencyAxisScale(EAudioSpectrumPlotFrequencyAxisScale InFrequencyAxisScale);
+	UE_API void SetFrequencyAxisPixelBucketMode(EAudioSpectrumPlotFrequencyAxisPixelBucketMode InFrequencyAxisPixelBucketMode);
 	void SetAllowContextMenu(bool bInAllowContextMenu) { bAllowContextMenu = bInAllowContextMenu; }
 
 	UE_API TSharedRef<const FExtensionBase> AddContextMenuExtension(EExtensionHook::Position HookPosition, const TSharedPtr<FUICommandList>& CommandList, const FMenuExtensionDelegate& MenuExtensionDelegate);
@@ -214,7 +214,7 @@ public:
 	UE_API virtual void OnMouseLeave(const FPointerEvent& MouseEvent) override;
 	// End SWidget overrides.
 
-	void UnbindOnGetAudioSpectrumData() { OnGetAudioSpectrumData.Unbind(); }
+	UE_API void UnbindOnGetAudioSpectrumData();
 
 	UE_API FAudioSpectrumPlotScaleInfo GetScaleInfo() const;
 
@@ -223,6 +223,7 @@ public:
 private:
 	// Begin SWidget overrides.
 	UE_API virtual int32 OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled) const override;
+	UE_API virtual bool ComputeVolatility() const override;
 	// End SWidget overrides.
 
 	UE_API int32 DrawSolidBackgroundRectangle(const FGeometry& AllottedGeometry, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle) const;

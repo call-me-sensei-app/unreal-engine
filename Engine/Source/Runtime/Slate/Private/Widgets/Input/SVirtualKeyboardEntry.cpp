@@ -7,6 +7,13 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Text/TextEditHelper.h"
 
+SLATE_IMPLEMENT_WIDGET(SVirtualKeyboardEntry)
+void SVirtualKeyboardEntry::PrivateRegisterAttributes(FSlateAttributeInitializer& AttributeInitializer)
+{
+	// The text is drawn greyed out while disabled.
+	AttributeInitializer.OverrideInvalidationReason("EnabledState", FSlateAttributeDescriptor::FInvalidateWidgetReasonAttribute{EInvalidateWidgetReason::Paint});
+}
+
 /** Constructor */
 SVirtualKeyboardEntry::SVirtualKeyboardEntry()
 	: ScrollHelper(),
@@ -35,6 +42,7 @@ void SVirtualKeyboardEntry::Construct( const FArguments& InArgs )
 	KeyboardType = InArgs._KeyboardType;
 	VirtualKeyboardOptions = InArgs._VirtualKeyboardOptions;
 	bEnableIntegratedKeyboard = InArgs._EnableIntegratedKeyboard;
+	UpdateVolatilePrepass();
 }
 
 void SVirtualKeyboardEntry::SetText(const TAttribute< FText >& InNewText)
@@ -46,6 +54,11 @@ void SVirtualKeyboardEntry::SetText(const TAttribute< FText >& InNewText)
 	// updated text after we've fired our 'text changed' callbacks
 	if (!Text.IsBound())
 	{
+		// The text drives the desired size.
+		if (!Text.Get().ToString().Equals(EditedText.ToString(), ESearchCase::CaseSensitive))
+		{
+			Invalidate(EInvalidateWidgetReason::Layout);
+		}
 		Text.Set(EditedText);
 	}
 
@@ -60,6 +73,10 @@ void SVirtualKeyboardEntry::SetTextFromVirtualKeyboard(const FText& InNewText, E
 	// If it is bound, we'll assume that OnTextChanged will handle the update.
 	if (!Text.IsBound())
 	{
+		if (!Text.Get().ToString().Equals(InNewText.ToString(), ESearchCase::CaseSensitive))
+		{
+			Invalidate(EInvalidateWidgetReason::Layout);
+		}
 		Text.Set(InNewText);
 	}
 
@@ -103,7 +120,13 @@ bool SVirtualKeyboardEntry::HasTextChangedFromOriginal() const
  */
 void SVirtualKeyboardEntry::SetFont( const TAttribute< FSlateFontInfo >& InNewFont )
 {
+	if (Font.IdenticalTo(InNewFont))
+	{
+		return;
+	}
 	Font = InNewFont;
+	UpdateVolatilePrepass();
+	Invalidate(EInvalidateWidgetReason::Layout);
 }
 
 /**
@@ -140,6 +163,18 @@ void SVirtualKeyboardEntry::Tick( const FGeometry& AllottedGeometry, const doubl
 
 	// We'll draw with the 'focused' look if we're either focused or we have a context menu summoned
 	const bool bShouldAppearFocused = HasKeyboardFocus();
+}
+
+bool SVirtualKeyboardEntry::ComputeVolatility() const
+{
+	// A bound color can change without an invalidation. The bound attributes that affect the size use a volatile prepass instead.
+	return SLeafWidget::ComputeVolatility() || ColorAndOpacity.IsBound();
+}
+
+void SVirtualKeyboardEntry::UpdateVolatilePrepass()
+{
+	// A volatile prepass measures the widget every frame and tells the parent when the size changes.
+	SetVolatilePrepass(Text.IsBound() || HintText.IsBound() || Font.IsBound() || KeyboardType.IsBound() || MinDesiredWidth.IsBound());
 }
 
 /**

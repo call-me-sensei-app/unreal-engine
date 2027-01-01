@@ -26,6 +26,8 @@ class UCurveFloat;
 class SRadialSlider
 	: public SLeafWidget
 {
+	SLATE_DECLARE_WIDGET_API(SRadialSlider, SLeafWidget, ADVANCEDWIDGETS_API)
+
 public:
 
 	SLATE_BEGIN_ARGS(SRadialSlider)
@@ -201,19 +203,19 @@ public:
 	ADVANCEDWIDGETS_API void SetCustomDefaultValue(const TAttribute<float>& InValueAttribute);
 	
 	/** Set the SliderRange attribute */
-	void SetSliderRange(const FRuntimeFloatCurve& InSliderRange) { SliderRange = InSliderRange; }
+	ADVANCEDWIDGETS_API void SetSliderRange(const FRuntimeFloatCurve& InSliderRange);
 
 	/** Set the SliderHandleStartAngle and SliderHandleEndAngle attributes. If the new SliderHandleStartAngle is more than the new SliderHandleEndAngle, SliderHandleEndAngle will be changed to equal SliderHandleStartAngle. */
 	ADVANCEDWIDGETS_API void SetSliderHandleStartAngleAndSliderHandleEndAngle(float InSliderHandleStartAngle, float InSliderHandleEndAngle);
 	
 	/** Set the AngularOffset attribute */
-	void SetAngularOffset(float InAngularOffset) { AngularOffset = InAngularOffset; }
+	ADVANCEDWIDGETS_API void SetAngularOffset(float InAngularOffset);
 
 	/** Set the HandStartEndRatio. Clamped to 0.0 to 1.0, and if the start ratio is more than the end ratio, end ratio will be set to the start ratio.  */
 	ADVANCEDWIDGETS_API void SetHandStartEndRatio(FVector2D InHandStartEndRatio);
 
 	/** Set the ValueTags attribute */
-	void SetValueTags(const TArray<float>& InValueTags) { ValueTags = InValueTags; }
+	ADVANCEDWIDGETS_API void SetValueTags(const TArray<float>& InValueTags);
 
 	/** Set the Locked attribute */
 	ADVANCEDWIDGETS_API void SetLocked(const TAttribute<bool>& InLocked);
@@ -260,6 +262,7 @@ public:
 
 	ADVANCEDWIDGETS_API virtual int32 OnPaint( const FPaintArgs& Args, const FGeometry& AllottedGeometry, const FSlateRect& MyCullingRect, FSlateWindowElementList& OutDrawElements, int32 LayerId, const FWidgetStyle& InWidgetStyle, bool bParentEnabled ) const override;
 	ADVANCEDWIDGETS_API virtual FVector2D ComputeDesiredSize(float) const override;
+	ADVANCEDWIDGETS_API virtual bool ComputeVolatility() const override;
 	ADVANCEDWIDGETS_API virtual FReply OnMouseButtonDown( const FGeometry& MyGeometry, const FPointerEvent& MouseEvent ) override;
 	ADVANCEDWIDGETS_API virtual FReply OnMouseButtonUp( const FGeometry& MyGeometry, const FPointerEvent& MouseEvent ) override;
 	ADVANCEDWIDGETS_API virtual FReply OnMouseMove( const FGeometry& MyGeometry, const FPointerEvent& MouseEvent ) override;

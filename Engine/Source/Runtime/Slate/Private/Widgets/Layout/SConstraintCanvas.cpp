@@ -27,6 +27,18 @@ void SConstraintCanvas::FSlot::Construct(const FChildren& SlotOwner, FSlotArgume
 		AutoSizeAttr = MoveTemp(InArgs._AutoSize);
 	}
 	ZOrder = InArgs._ZOrder.Get(ZOrder);
+	if (HasBoundAttribute())
+	{
+		UpdateOwnerVolatilePrepass();
+	}
+}
+
+void SConstraintCanvas::FSlot::UpdateOwnerVolatilePrepass()
+{
+	if (SWidget* OwnerWidget = FSlotBase::GetOwnerWidget())
+	{
+		static_cast<SConstraintCanvas*>(OwnerWidget)->UpdateVolatilePrepass();
+	}
 }
 
 void SConstraintCanvas::FSlot::SetZOrder(float InZOrder)
@@ -181,6 +193,7 @@ SConstraintCanvas::FScopedWidgetSlotArguments SConstraintCanvas::AddSlot()
 void SConstraintCanvas::ClearChildren()
 {
 	Children.Empty();
+	SetVolatilePrepass(false);
 }
 
 int32 SConstraintCanvas::RemoveSlot( const TSharedRef<SWidget>& SlotWidget )
@@ -191,7 +204,12 @@ int32 SConstraintCanvas::RemoveSlot( const TSharedRef<SWidget>& SlotWidget )
 	{
 		if (SlotWidget == Children[SlotIdx].GetWidget())
 		{
+			const bool bWasBound = Children[SlotIdx].HasBoundAttribute();
 			Children.RemoveAt(SlotIdx);
+			if (bWasBound)
+			{
+				UpdateVolatilePrepass();
+			}
 			return SlotIdx;
 		}
 	}
@@ -352,6 +370,21 @@ int32 SConstraintCanvas::OnPaint( const FPaintArgs& Args, const FGeometry& Allot
 	}
 
 	return MaxLayerId;
+}
+
+void SConstraintCanvas::UpdateVolatilePrepass()
+{
+	// Slot attributes are not TSlateAttributes, so a bound one can move a child or change the canvas size without an invalidation.
+	// A volatile prepass measures and repaints the canvas every frame, and tells the parent when the size changes.
+	for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
+	{
+		if (Children[ChildIndex].HasBoundAttribute())
+		{
+			SetVolatilePrepass(true);
+			return;
+		}
+	}
+	SetVolatilePrepass(false);
 }
 
 FVector2D SConstraintCanvas::ComputeDesiredSize( float ) const

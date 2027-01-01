@@ -18,7 +18,7 @@ static FORCEINLINE float GetScaleFactor(const FGeometry& Geometry)
 	return (Geometry.GetDrawSize().GetMax() / DesiredWidth) * UndoDPIScaling;
 }
 
-FORCEINLINE float SVirtualJoystick::GetBaseOpacity()
+FORCEINLINE float SVirtualJoystick::GetBaseOpacity() const
 {
 	return (State == State_Active || State == State_CountingDownToInactive) ? ActiveOpacity : InactiveOpacity;
 }
@@ -45,10 +45,15 @@ void SVirtualJoystick::HandleDisplayMetricsChanged(const FDisplayMetrics& NewDis
 	{
 		Controls[ControlIndex].bHasBeenPositioned = false;
 	}
+	if (bVisible && Controls.Num() > 0)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
 }
 
 void SVirtualJoystick::SetGlobalParameters(float InActiveOpacity, float InInactiveOpacity, float InTimeUntilDeactive, float InTimeUntilReset, float InActivationDelay, bool InbPreventReCenter, float InStartupDelay)
 {
+	const bool bWasAnimating = IsAnimating();
 	ActiveOpacity = InActiveOpacity;
 	InactiveOpacity = InInactiveOpacity;
 	TimeUntilDeactive = InTimeUntilDeactive;
@@ -61,6 +66,10 @@ void SVirtualJoystick::SetGlobalParameters(float InActiveOpacity, float InInacti
 	if (StartupDelay > 0.f)
 	{
 		State = State_WaitForStart;
+	}
+	if (IsAnimating() != bWasAnimating)
+	{
+		Invalidate(EInvalidateWidgetReason::Volatility);
 	}
 }
 
@@ -183,7 +192,12 @@ FReply SVirtualJoystick::OnTouchStarted(const FGeometry& MyGeometry, const FPoin
 				// Align Joystick inside of Screen
 				AlignBoxIntoScreen(LocalCoord, Control.CorrectedVisualSize, MyGeometry.GetLocalSize());
 
+				const bool bWasAnimating = IsAnimating();
 				Control.CapturedPointerIndex = Event.GetPointerIndex();
+				if (IsAnimating() != bWasAnimating)
+				{
+					Invalidate(EInvalidateWidgetReason::Volatility);
+				}
 
 				if (ActivationDelay == 0.f)
 				{
@@ -251,8 +265,13 @@ FReply SVirtualJoystick::OnTouchEnded(const FGeometry& MyGeometry, const FPointe
 		if (Control.CapturedPointerIndex == Event.GetPointerIndex())
 		{
 			// release and center the joystick
+			const bool bWasAnimating = IsAnimating();
 			Control.ThumbPosition = FVector2D(0, 0);
 			Control.CapturedPointerIndex = -1;
+			if (IsAnimating() != bWasAnimating)
+			{
+				Invalidate(EInvalidateWidgetReason::Volatility);
+			}
 
 			// send one more joystick update for the centering
 			Control.bSendOneMoreEvent = true;
@@ -338,8 +357,14 @@ bool SVirtualJoystick::HandleTouch(int32 ControlIndex, const FVector2D& LocalCoo
 
 void SVirtualJoystick::Tick(const FGeometry& AllottedGeometry, const double InCurrentTime, const float InDeltaTime)
 {
+	const bool bWasAnimating = IsAnimating();
+
 	if (State == State_WaitForStart || State == State_CountingDownToStart)
 	{
+		if (bVisible && CurrentOpacity != 0.f)
+		{
+			Invalidate(EInvalidateWidgetReason::Paint);
+		}
 		CurrentOpacity = 0.f;
 	}
 	else
@@ -533,6 +558,10 @@ void SVirtualJoystick::Tick(const FGeometry& AllottedGeometry, const double InCu
 					{
 						Controls[ControlIndex].Reset();
 					}
+					if (bVisible)
+					{
+						Invalidate(EInvalidateWidgetReason::Paint);
+					}
 
 					// finally, go inactive
 					State = State_Inactive;
@@ -540,10 +569,19 @@ void SVirtualJoystick::Tick(const FGeometry& AllottedGeometry, const double InCu
 				break;
 		}
 	}
+
+	if (IsAnimating() != bWasAnimating)
+	{
+		Invalidate(EInvalidateWidgetReason::Volatility);
+	}
 }
 
 void SVirtualJoystick::SetJoystickVisibility(const bool bInVisible, const bool bInFade)
 {
+	const bool bWasAnimating = IsAnimating();
+	const bool bWasVisible = bVisible;
+	const float OldOpacity = CurrentOpacity;
+
 	// if we aren't fading, then just set the current opacity to desired
 	if (!bInFade)
 	{
@@ -558,6 +596,14 @@ void SVirtualJoystick::SetJoystickVisibility(const bool bInVisible, const bool b
 	}
 
 	bVisible = bInVisible;
+	if (IsAnimating() != bWasAnimating)
+	{
+		Invalidate(EInvalidateWidgetReason::Volatility);
+	}
+	else if (bVisible != bWasVisible || CurrentOpacity != OldOpacity)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
 
 	//Update slate visibility - we still want to tick, so we use HitTestInvisible to avoid blocking other UI
 	SetVisibility(bVisible ? EVisibility::Visible : EVisibility::HitTestInvisible);
@@ -567,11 +613,48 @@ void SVirtualJoystick::AddControl(const FControlInfo& Control)
 {
 	FControlData& ControlData = Controls.AddDefaulted_GetRef();
 	ControlData.Info = Control;
+	if (bVisible)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
 }
 
 void SVirtualJoystick::ClearControls()
 {
+	if (Controls.IsEmpty())
+	{
+		return;
+	}
+	const bool bWasAnimating = IsAnimating();
 	Controls.Empty();
+	if (IsAnimating() != bWasAnimating)
+	{
+		Invalidate(EInvalidateWidgetReason::Volatility);
+	}
+	else if (bVisible)
+	{
+		Invalidate(EInvalidateWidgetReason::Paint);
+	}
+}
+
+bool SVirtualJoystick::IsAnimating() const
+{
+	// Nothing is drawn while hidden, and Tick holds the opacity at zero until the startup delay ends.
+	if (!bVisible || State == State_WaitForStart || State == State_CountingDownToStart)
+	{
+		return false;
+	}
+	if (!FMath::IsNearlyEqual(CurrentOpacity, GetBaseOpacity(), UE_KINDA_SMALL_NUMBER))
+	{
+		return true;
+	}
+	return Controls.ContainsByPredicate([](const FControlData& Control) { return Control.CapturedPointerIndex != -1; });
+}
+
+bool SVirtualJoystick::ComputeVolatility() const
+{
+	// Touch input and Tick move the thumb and fade the controls without invalidating.
+	return SLeafWidget::ComputeVolatility() || IsAnimating();
 }
 
 void SVirtualJoystick::SetControls(const TArray<FControlInfo>& InControls)

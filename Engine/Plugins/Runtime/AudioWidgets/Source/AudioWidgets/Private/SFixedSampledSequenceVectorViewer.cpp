@@ -26,6 +26,7 @@ void SFixedSampledSequenceVectorViewer::UpdateView(TArrayView<const float> InSam
 	SampleData   = InSampleData;
 	NumChannels  = InNumChannels;
 	bForceRedraw = true;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 FVector2D SFixedSampledSequenceVectorViewer::ComputeDesiredSize(float) const
@@ -89,11 +90,17 @@ void SFixedSampledSequenceVectorViewer::OnStyleUpdated(const FSampledSequenceVec
 {
 	LineColor     = UpdatedStyle.LineColor;
 	LineThickness = UpdatedStyle.LineThickness;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 void SFixedSampledSequenceVectorViewer::SetScaleFactor(const float InScaleFactor)
 {
+	if (ScaleFactor == InScaleFactor)
+	{
+		return;
+	}
 	ScaleFactor = InScaleFactor;
+	Invalidate(EInvalidateWidgetReason::Paint);
 }
 
 #undef LOCTEXT_NAMESPACE

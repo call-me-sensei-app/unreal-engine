@@ -66,6 +66,7 @@ public:
 	inline void AddRenderRun(uint32 InMeshIndex, uint32 InInstanceOffset, uint32 InNumInstances)
 	{
 		RenderRuns.Add(FRenderRun(InMeshIndex, InInstanceOffset, InNumInstances));
+		Invalidate(EInvalidateWidgetReason::Paint);
 	}
 
 	/** Enable hardware instancing */

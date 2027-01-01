@@ -71,7 +71,12 @@ void SObjectWidget::ResetWidget()
 		const bool bReleaseChildren = true;
 		WidgetObject->ReleaseSlateResources(bReleaseChildren);
 
+		const bool bHadScriptPaint = HasScriptPaint();
 		WidgetObject = nullptr;
+		if (bHadScriptPaint)
+		{
+			Invalidate(EInvalidateWidgetReason::Volatility);
+		}
 
 #if SLATE_VERBOSE_NAMED_EVENTS
 		DebugTickEventName = TEXT("");
@@ -148,6 +153,17 @@ int32 SObjectWidget::OnPaint(const FPaintArgs& Args, const FGeometry& AllottedGe
 	}
 	
 	return MaxLayer;
+}
+
+bool SObjectWidget::HasScriptPaint() const
+{
+	return WidgetObject && WidgetObject->bHasScriptImplementedPaint && WidgetObject->GetClass()->IsFunctionImplementedInScript(GET_FUNCTION_NAME_CHECKED(UUserWidget, OnPaint));
+}
+
+bool SObjectWidget::ComputeVolatility() const
+{
+	// A script OnPaint usually draws state that changes without an invalidation.
+	return SCompoundWidget::ComputeVolatility() || HasScriptPaint();
 }
 
 FVector2D SObjectWidget::ComputeDesiredSize(float LayoutScaleMultiplier) const

@@ -789,6 +789,15 @@ public:
 
 	static void InternalLockWrite(FVulkanContextCommon& Context, FVulkanTexture* Surface, const VkBufferImageCopy& Region, VulkanRHI::FStagingBuffer* StagingBuffer, bool bNeedsTransitions);
 
+	/** Whether this volume is stored uncompressed and its compressed uploads are decoded (see FVulkanDevice::RequiresVolumeDecode). */
+	bool IsDecodedVolume() const
+	{
+		return bDecodedVolume;
+	}
+
+	/** Records copies of compressed buffer data into the image, decoding them for a decoded volume. The image must be in TRANSFER_DST_OPTIMAL. */
+	void CopyBufferToImage(VkCommandBuffer CommandBuffer, VkBuffer Buffer, TConstArrayView<VkBufferImageCopy> Regions);
+
 	const FVulkanCpuReadbackBuffer* GetCpuReadbackBuffer() const { return CpuReadbackBuffer; }
 
 	virtual void UpdateLinkedViews(const FVulkanContextArray& Contexts) override;
@@ -817,6 +826,9 @@ public:
 
 private:
 	void InternalMoveSurface(FVulkanDevice& InDevice, FVulkanCommandListContext& Context, VulkanRHI::FVulkanAllocation& DestAllocation);
+	void DecodeBufferToVolume(VkCommandBuffer CommandBuffer, VkBuffer Buffer, const VkBufferImageCopy& Region);
+
+	bool bDecodedVolume = false;
 
 	static const VkImageUsageFlags DefaultImageUsageFlags = 0;
 	void InitViews(VkImageUsageFlags ViewUsageFlags, VkSamplerYcbcrConversion SamplerYcbcrConversion = VK_NULL_HANDLE);

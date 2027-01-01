@@ -1252,6 +1252,8 @@ void FVulkanDevice::SetupFormats()
 		}
 	}
 
+	SetupVolumeDecodeFormats();
+
 #if UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
 
 	// Print the resulting pixel format support
@@ -1324,6 +1326,61 @@ void FVulkanDevice::SetupFormats()
 		}
 	}
 #endif  // UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT
+}
+
+void FVulkanDevice::SetupVolumeDecodeFormats()
+{
+	// Same query as the Image3D device analytics, with the flags FVulkanTexture gives volumes; sRGB volumes are also mutable.
+	auto IsVolumeSupported = [this](VkFormat Format, VkImageCreateFlags ExtraFlags)
+	{
+		constexpr VkImageUsageFlags Usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+		VkImageFormatProperties Properties = {};
+		return VulkanRHI::vkGetPhysicalDeviceImageFormatProperties(PhysicalDevice, Format, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_OPTIMAL, Usage,
+			VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT | ExtraFlags, &Properties) == VK_SUCCESS;
+	};
+
+	auto HasOptimalTilingFeatures = [this](VkFormat Format, VkFormatFeatureFlags Features)
+	{
+		return VKHasAllFlags(GetFormatProperties(Format).optimalTilingFeatures, Features);
+	};
+
+	TStringBuilder<256> DecodedFormatNames;
+	for (int32 PixelFormatIndex = 0; PixelFormatIndex < PF_MAX; ++PixelFormatIndex)
+	{
+		const EPixelFormat UEFormat = static_cast<EPixelFormat>(PixelFormatIndex);
+		if (!GPixelFormats[UEFormat].Supported || !IsAnyBlockCompressedPixelFormat(UEFormat))
+		{
+			continue;
+		}
+
+		const VkFormat Format = UEToVkTextureFormat(UEFormat, false);
+		const VkFormat SRGBFormat = UEToVkTextureFormat(UEFormat, true);
+		// sRGB volumes are always created mutable, even when the sRGB format is the linear one.
+		if (IsVolumeSupported(Format, 0) && IsVolumeSupported(SRGBFormat, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
+		{
+			continue;
+		}
+
+		// The decode blits 2D slices into the volume.
+		const EPixelFormat DecodedFormat = GetVolumeDecodedFormat(UEFormat);
+		const bool bCanDecode = HasOptimalTilingFeatures(Format, VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+			&& HasOptimalTilingFeatures(SRGBFormat, VK_FORMAT_FEATURE_BLIT_SRC_BIT)
+			&& HasOptimalTilingFeatures(UEToVkTextureFormat(DecodedFormat, false), VK_FORMAT_FEATURE_BLIT_DST_BIT)
+			&& HasOptimalTilingFeatures(UEToVkTextureFormat(DecodedFormat, true), VK_FORMAT_FEATURE_BLIT_DST_BIT);
+		if (!bCanDecode)
+		{
+			UE_LOGF(LogVulkanRHI, Warning, "Volume textures in %ls are unsupported: the device rejects them and can't blit them to %ls.", GPixelFormats[UEFormat].Name, GPixelFormats[DecodedFormat].Name);
+			continue;
+		}
+
+		VolumeDecodeFormats[UEFormat] = true;
+		DecodedFormatNames << (DecodedFormatNames.Len() ? TEXT(", ") : TEXT("")) << GPixelFormats[UEFormat].Name;
+	}
+
+	if (DecodedFormatNames.Len())
+	{
+		UE_LOGF(LogVulkanRHI, Log, "Volume textures in these compressed formats will be decoded on upload: %ls", DecodedFormatNames.ToString());
+	}
 }
 
 const VkFormatProperties& FVulkanDevice::GetFormatProperties(VkFormat InFormat) const

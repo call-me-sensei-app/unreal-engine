@@ -447,6 +447,18 @@ public:
 
 	const VkFormatProperties& GetFormatProperties(VkFormat InFormat) const;
 
+	/** Whether volumes of this format are stored uncompressed and decoded on upload, because the device can't create them natively. */
+	bool RequiresVolumeDecode(EPixelFormat UEFormat) const
+	{
+		return VolumeDecodeFormats[UEFormat];
+	}
+
+	/** The uncompressed format a decoded volume is stored in. HDR formats keep their range in half float. */
+	static EPixelFormat GetVolumeDecodedFormat(EPixelFormat UEFormat)
+	{
+		return IsHDR(UEFormat) ? PF_FloatRGBA : PF_R8G8B8A8;
+	}
+
 	VulkanRHI::FDeviceMemoryManager& GetDeviceMemoryManager()
 	{
 		return DeviceMemoryManager;
@@ -726,6 +738,9 @@ private:
 
 	VkComponentMapping PixelFormatComponentMapping[PF_MAX];
 
+	// Never changed after SetupFormats.
+	bool VolumeDecodeFormats[PF_MAX] = {};
+
 	TMap<uint32, TRefCountPtr<FVulkanSamplerState>> SamplerMap;
 
 	FVulkanCommandListContext* ImmediateContext;
@@ -739,6 +754,7 @@ private:
 	TArray<const ANSICHAR*>			DeviceExtensions;
 
 	void SetupFormats();
+	void SetupVolumeDecodeFormats();
 
 #if VULKAN_SUPPORTS_VALIDATION_CACHE
 	VkValidationCacheEXT ValidationCache = VK_NULL_HANDLE;

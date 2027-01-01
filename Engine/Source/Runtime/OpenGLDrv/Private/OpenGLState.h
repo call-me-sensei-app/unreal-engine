@@ -138,6 +138,17 @@ public:
 	FOpenGLDepthStencilStateData Data;
 };
 
+// Dual source blend factors, the same values in desktop OpenGL and GL_EXT_blend_func_extended
+inline constexpr GLenum GLSource1Color = 0x88F9;
+inline constexpr GLenum GLInverseSource1Color = 0x88FA;
+inline constexpr GLenum GLSource1Alpha = 0x8589;
+inline constexpr GLenum GLInverseSource1Alpha = 0x88FB;
+
+inline bool IsGLDualSourceBlendFactor(GLenum BlendFactor)
+{
+	return BlendFactor == GLSource1Color || BlendFactor == GLInverseSource1Color || BlendFactor == GLSource1Alpha || BlendFactor == GLInverseSource1Alpha;
+}
+
 struct FOpenGLBlendStateData
 {
 	struct FRenderTarget

@@ -60,6 +60,7 @@ struct FOpenGLES : public FOpenGLBase
 	static FORCEINLINE bool SupportsShaderFramebufferFetch() { return bSupportsShaderFramebufferFetch; }
 	static FORCEINLINE bool SupportsShaderMRTFramebufferFetch() { return bSupportsShaderMRTFramebufferFetch; }
 	static FORCEINLINE bool SupportsShaderFramebufferFetchProgrammableBlending() { return bSupportsShaderFramebufferFetchProgrammableBlending; }
+	static FORCEINLINE bool SupportsDualSrcBlending() { return bSupportsDualSrcBlending; }
 	static FORCEINLINE bool SupportsShaderDepthStencilFetch() { return bSupportsShaderDepthStencilFetch; }
 	static FORCEINLINE bool SupportsPixelLocalStorage() { return bSupportsPixelLocalStorage; }
 	static FORCEINLINE bool SupportsMultisampledRenderToTexture() { return bSupportsMultisampledRenderToTexture; }
@@ -726,6 +727,9 @@ public:
 
 	/** Framebuffer fetch can be used to do programmable blending without running into driver issues */
 	static bool bSupportsShaderFramebufferFetchProgrammableBlending;
+
+	/** GL_EXT_blend_func_extended */
+	static bool bSupportsDualSrcBlending;
 
 	/** GL_OES_vertex_type_10_10_10_2 */
 	static bool bSupportsRGB10A2;

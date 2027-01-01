@@ -1581,6 +1581,17 @@ void FOpenGLDynamicRHI::SetPendingBlendStateForActiveRenderTargets()
 				}
 			}
 		}
+		else if (FOpenGL::SupportsSeparateAlphaBlend()
+			&& (IsGLDualSourceBlendFactor(CachedRenderTargetBlendState.ColorSourceBlendFactor) || IsGLDualSourceBlendFactor(CachedRenderTargetBlendState.ColorDestBlendFactor)
+				|| IsGLDualSourceBlendFactor(CachedRenderTargetBlendState.AlphaSourceBlendFactor) || IsGLDualSourceBlendFactor(CachedRenderTargetBlendState.AlphaDestBlendFactor)))
+		{
+			// A dual source blend function left on a draw buffer is an error once a framebuffer with several color attachments is bound, even with blending disabled
+			FOpenGL::BlendFuncSeparatei(RenderTargetIndex, GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
+			CachedRenderTargetBlendState.ColorSourceBlendFactor = GL_ONE;
+			CachedRenderTargetBlendState.ColorDestBlendFactor = GL_ZERO;
+			CachedRenderTargetBlendState.AlphaSourceBlendFactor = GL_ONE;
+			CachedRenderTargetBlendState.AlphaDestBlendFactor = GL_ZERO;
+		}
 
 		CachedRenderTargetBlendState.bSeparateAlphaBlendEnable = RenderTargetBlendState.bSeparateAlphaBlendEnable;
 

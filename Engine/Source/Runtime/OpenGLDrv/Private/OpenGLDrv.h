@@ -523,6 +523,12 @@ private:
 	/** Cached mip-limits for textures when ARB_texture_view is unavailable */
 	TMap<GLuint, TPair<GLenum, GLenum>> TextureMipLimits;
 
+	/** Created on first use by DecodeVolumeRegion and released in Cleanup. */
+	GLuint VolumeDecodeProgram = 0;
+	GLint VolumeDecodeSourceTextureLocation = -1;
+	GLuint VolumeDecodeFramebuffer = 0;
+	bool bVolumeDecodeProgramFailed = false;
+
 	/** Underlying platform-specific data */
 	struct FPlatformOpenGLDevice* PlatformDevice = nullptr;
 
@@ -590,6 +596,12 @@ public:
 	UE_API void InternalSetShaderBufferUAV(GLint UAVIndex, GLuint Resource);
 	UE_API void InternalSetSamplerStates(GLint TextureIndex, FOpenGLSamplerState* SamplerState);
 	UE_API void InitializeGLTextureInternal(FOpenGLTexture* Texture, void const* BulkDataPtr, uint64 BulkDataSize);
+
+	/**
+	 * Uploads compressed slices into a volume whose storage is uncompressed (see InitOpenGLVolumeDecodeFormats), decoding each slice on the GPU.
+	 * SourceData follows the current GL_PIXEL_UNPACK_BUFFER binding, like the glTex* calls.
+	 */
+	UE_API void DecodeVolumeRegion(FOpenGLTexture* Texture, uint32 MipIndex, const FUintVector3& DestOffset, const FUintVector3& Extent, const void* SourceData, uint32 SourceSliceSize);
 
 	UE_API void ClearCachedAttributeState(int32 PositionAttrib, int32 TexCoordsAttrib);
 

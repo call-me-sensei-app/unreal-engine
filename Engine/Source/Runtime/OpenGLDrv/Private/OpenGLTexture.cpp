@@ -23,7 +23,12 @@
 
 #if PLATFORM_ANDROID
 #include "ThirdParty/Android/detex/AndroidETC.h"
+#include "Android/AndroidEGL.h"
+
+extern bool AndroidThunkCpp_IsXRImmersiveHMDApplication();
 #endif //PLATFORM_ANDROID
+
+extern bool GDisableOpenGLDebugOutput;
 
 static TAutoConsoleVariable<int32> CVarDeferTextureCreation(
 	TEXT("r.OpenGL.DeferTextureCreation"),
@@ -112,6 +117,215 @@ int64 GOpenGLDedicatedVideoMemory = 0;
 // In bytes. Never changed after RHI init. Our estimate of the amount of memory that we can use for graphics resources in total.
 int64 GOpenGLTotalGraphicsMemory = 0;
 
+// Never changed after RHI init.
+static bool GOpenGLVolumeDecodeFormats[PF_MAX] = {};
+
+static inline bool RequiresVolumeDecode(GLenum Target, EPixelFormat Format)
+{
+	return Target == GL_TEXTURE_3D && GOpenGLVolumeDecodeFormats[Format];
+}
+
+// HDR formats keep their range in half float. The rest decode to 8 bits, which drops the extra precision of the EAC R11/RG11 formats.
+static inline EPixelFormat GetVolumeDecodedPixelFormat(EPixelFormat Format)
+{
+	return IsHDR(Format) ? PF_FloatRGBA : PF_R8G8B8A8;
+}
+
+static inline GLenum GetVolumeDecodedGLFormat(EPixelFormat Format, bool bSRGB)
+{
+	// Formats without an sRGB variant (EAC) hold linear data, so the decoded copy must stay linear too.
+	const FOpenGLTextureFormat& SourceFormat = GOpenGLTextureFormats[Format];
+	const bool bDecodedSRGB = bSRGB && SourceFormat.InternalFormat[1] != SourceFormat.InternalFormat[0];
+	return GOpenGLTextureFormats[GetVolumeDecodedPixelFormat(Format)].InternalFormat[bDecodedSRGB];
+}
+
+// Decoded volumes are stored uncompressed, so size them by the decoded format.
+static uint64 CalcOpenGLTextureMemorySize(const FRHITextureDesc& Desc, uint32 FirstMipIndex = 0)
+{
+	if (Desc.IsTexture3D() && GOpenGLVolumeDecodeFormats[Desc.Format])
+	{
+		FRHITextureDesc DecodedDesc = Desc;
+		DecodedDesc.Format = GetVolumeDecodedPixelFormat(Desc.Format);
+		return DecodedDesc.CalcMemorySizeEstimate(FirstMipIndex);
+	}
+	return Desc.CalcMemorySizeEstimate(FirstMipIndex);
+}
+
+#if PLATFORM_ANDROID
+FOpenGLErrorProbeScope::FOpenGLErrorProbeScope()
+{
+#if USE_ANDROID_EGL_NO_ERROR_CONTEXT
+	// XR apps may get a KHR_no_error context (see AndroidEGL.cpp), where rejected calls are undefined behavior and glGetError reports nothing.
+	if (AndroidThunkCpp_IsXRImmersiveHMDApplication())
+	{
+		return;
+	}
+#endif
+
+	// A pending error would read as a rejected call, so drain it and refuse to probe if the queue never empties (e.g. GL_CONTEXT_LOST).
+	constexpr int32 MaxStaleErrors = 16;
+	int32 NumStaleErrors = 0;
+	GLenum FirstStaleError = GL_NO_ERROR;
+	GLenum Error = glGetError();
+	while (Error != GL_NO_ERROR && NumStaleErrors < MaxStaleErrors)
+	{
+		FirstStaleError = NumStaleErrors == 0 ? Error : FirstStaleError;
+		++NumStaleErrors;
+		Error = glGetError();
+	}
+
+	if (NumStaleErrors > 0)
+	{
+		UE_LOGF(LogRHI, Log, "Found %d pending GL error(s) before a GL error probe, first was 0x%x.", NumStaleErrors, FirstStaleError);
+	}
+	if (Error != GL_NO_ERROR)
+	{
+		UE_LOGF(LogRHI, Log, "Skipping a GL error probe because GL errors are still pending (0x%x).", Error);
+		return;
+	}
+
+	// KHR_debug may deliver messages after the probe, past the debug output guard below, unless delivery is synchronous.
+	bForcedSynchronousDebugOutput = IsOGLDebugOutputEnabled() && glDebugMessageCallbackKHR != nullptr && !glIsEnabled(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+	if (bForcedSynchronousDebugOutput)
+	{
+		glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+	}
+
+	// Probes raise GL errors on purpose; keep the debug callback from reporting them.
+	bPreviousDisableDebugOutput = GDisableOpenGLDebugOutput;
+	GDisableOpenGLDebugOutput = true;
+
+	glGetIntegerv(GL_TEXTURE_BINDING_3D, &PreviousTexture3D);
+	glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &PreviousUnpackBuffer);
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+
+	// The debug state calls above can raise errors on some contexts, which the first probe would read as its own.
+	for (int32 Index = 0; Index < MaxStaleErrors && glGetError() != GL_NO_ERROR; ++Index)
+	{
+	}
+
+	bCanProbe = true;
+}
+
+FOpenGLErrorProbeScope::~FOpenGLErrorProbeScope()
+{
+	if (!bCanProbe)
+	{
+		return;
+	}
+
+	// Restore the raw GL bindings so the RHI's cached state stays valid.
+	glBindTexture(GL_TEXTURE_3D, PreviousTexture3D);
+	glBindBuffer(GL_PIXEL_UNPACK_BUFFER, PreviousUnpackBuffer);
+
+	GDisableOpenGLDebugOutput = bPreviousDisableDebugOutput;
+	if (bForcedSynchronousDebugOutput)
+	{
+		glDisable(GL_DEBUG_OUTPUT_SYNCHRONOUS_KHR);
+	}
+}
+
+uint32 ProbeCompressedTexture3DStorage(GLenum Format, GLsizei BlockWidth, GLsizei BlockHeight, GLsizei BlockBytes)
+{
+	constexpr GLsizei NumBlocksXY = 2;
+	constexpr GLsizei Depth = 2;
+	const GLsizei Width = NumBlocksXY * BlockWidth;
+	const GLsizei Height = NumBlocksXY * BlockHeight;
+
+	GLuint Texture = 0;
+	glGenTextures(1, &Texture);
+	glBindTexture(GL_TEXTURE_3D, Texture);
+
+	uint32 Bits = 0;
+	FOpenGL::TexStorage3D(GL_TEXTURE_3D, 1, Format, Width, Height, Depth, GL_RGBA, GL_UNSIGNED_BYTE);
+	if (glGetError() == GL_NO_ERROR)
+	{
+		Bits |= 1u;
+
+		TArray<uint8> BlockData;
+		BlockData.SetNumZeroed(NumBlocksXY * NumBlocksXY * Depth * BlockBytes);
+		FOpenGL::CompressedTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, Width, Height, Depth, Format, BlockData.Num(), BlockData.GetData());
+		if (glGetError() == GL_NO_ERROR)
+		{
+			Bits |= 2u;
+		}
+	}
+
+	glDeleteTextures(1, &Texture);
+	return Bits;
+}
+#endif // PLATFORM_ANDROID
+
+void InitOpenGLVolumeDecodeFormats()
+{
+	if (!FOpenGL::SupportsTexture3D())
+	{
+		return;
+	}
+
+#if PLATFORM_ANDROID
+	// Extension strings can't be trusted: some drivers advertise ASTC HDR yet reject ASTC volumes.
+	FOpenGLErrorProbeScope ProbeScope;
+	if (!ProbeScope.CanProbe())
+	{
+		UE_LOGF(LogRHI, Log, "Can't probe compressed volume texture support, so compressed volumes will be decoded.");
+	}
+#endif
+
+	TStringBuilder<256> DecodedFormatNames;
+	for (int32 FormatIndex = 0; FormatIndex < PF_MAX; ++FormatIndex)
+	{
+		const EPixelFormat Format = static_cast<EPixelFormat>(FormatIndex);
+		const FOpenGLTextureFormat& GLFormat = GOpenGLTextureFormats[Format];
+		if (!GLFormat.bCompressed || !GPixelFormats[Format].Supported)
+		{
+			continue;
+		}
+
+#if PLATFORM_ANDROID
+		bool bDecode = !ProbeScope.CanProbe();
+		const FPixelFormatInfo& FormatInfo = GPixelFormats[Format];
+		for (int32 SRGBIndex = 0; SRGBIndex < 2 && !bDecode; ++SRGBIndex)
+		{
+			const GLenum InternalFormat = GLFormat.InternalFormat[SRGBIndex];
+			if (InternalFormat != GL_NONE && (SRGBIndex == 0 || InternalFormat != GLFormat.InternalFormat[0]))
+			{
+				bDecode = ProbeCompressedTexture3DStorage(InternalFormat, FormatInfo.BlockSizeX, FormatInfo.BlockSizeY, FormatInfo.BlockBytes) != 3u;
+			}
+		}
+#else
+		// Desktop FOpenGL::TexStorage3D can silently fall back to glTexImage3D, so rely on the spec, which keeps ETC2/EAC and plain ASTC off GL_TEXTURE_3D.
+		const bool bDecode = IsETCBlockCompressedPixelFormat(Format) || IsASTCBlockCompressedTextureFormat(Format);
+#endif
+
+#if PLATFORM_ANDROID
+		// The decode copies slices with glCopyImageSubData, which Android only loads on ES 3.2.
+		if (bDecode && glCopyImageSubData == nullptr)
+		{
+			UE_LOGF(LogRHI, Warning, "Volume textures in %ls are unsupported: the driver rejects them and glCopyImageSubData isn't available to decode them.", GPixelFormats[Format].Name);
+			continue;
+		}
+#endif
+
+		if (bDecode && IsHDR(Format) && !FOpenGL::SupportsColorBufferHalfFloat())
+		{
+			UE_LOGF(LogRHI, Warning, "Volume textures in %ls are unsupported: the driver rejects them and can't render the half float decode target.", GPixelFormats[Format].Name);
+			continue;
+		}
+
+		if (bDecode)
+		{
+			GOpenGLVolumeDecodeFormats[Format] = true;
+			DecodedFormatNames << (DecodedFormatNames.Len() ? TEXT(", ") : TEXT("")) << GPixelFormats[Format].Name;
+		}
+	}
+
+	if (DecodedFormatNames.Len())
+	{
+		UE_LOGF(LogRHI, Log, "Volume textures in these compressed formats will be decoded on upload: %ls", DecodedFormatNames.ToString());
+	}
+}
+
 void FOpenGLTexture::UpdateTextureStats(FOpenGLTexture* Texture, bool bAllocating)
 {
 	const FRHITextureDesc& Desc = Texture->GetDesc();
@@ -136,7 +350,7 @@ void FOpenGLTexture::UpdateTextureStats(FOpenGLTexture* Texture, bool bAllocatin
 FDynamicRHI::FRHICalcTextureSizeResult FOpenGLDynamicRHI::RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex)
 {
 	FDynamicRHI::FRHICalcTextureSizeResult Result;
-	Result.Size = Desc.CalcMemorySizeEstimate(FirstMipIndex);
+	Result.Size = CalcOpenGLTextureMemorySize(Desc, FirstMipIndex);
 	Result.Align = 1;
 	return Result;
 }
@@ -255,7 +469,7 @@ FOpenGLTextureDesc::FOpenGLTextureDesc(FRHITextureDesc const& InDesc)
 		&& FMath::IsPowerOfTwo(InDesc.Extent.Y)
 		&& FMath::IsPowerOfTwo(InDesc.Depth);
 
-	MemorySize = InDesc.CalcMemorySizeEstimate();
+	MemorySize = CalcOpenGLTextureMemorySize(InDesc);
 
 	// Determine the attachment point for the texture.	
 	if (EnumHasAnyFlags(InDesc.Flags, TexCreate_RenderTargetable | TexCreate_CPUReadback))
@@ -510,6 +724,83 @@ static inline bool IsAstcLdrRGBAFormat(GLenum Format)
 	return Format >= GL_COMPRESSED_RGBA_ASTC_4x4_KHR && Format <= GL_COMPRESSED_RGBA_ASTC_12x12_KHR;
 }
 
+static GLuint CompileVolumeDecodeShader(GLenum Type, const ANSICHAR* Source)
+{
+	const GLuint Shader = glCreateShader(Type);
+	glShaderSource(Shader, 1, &Source, nullptr);
+	glCompileShader(Shader);
+
+	GLint CompileStatus = GL_FALSE;
+	glGetShaderiv(Shader, GL_COMPILE_STATUS, &CompileStatus);
+	if (CompileStatus != GL_TRUE)
+	{
+		ANSICHAR InfoLog[1024] = {};
+		glGetShaderInfoLog(Shader, UE_ARRAY_COUNT(InfoLog), nullptr, InfoLog);
+		UE_LOGF(LogRHI, Error, "Failed to compile the volume decode shader: %s", InfoLog);
+		glDeleteShader(Shader);
+		return 0;
+	}
+	return Shader;
+}
+
+static GLuint CreateVolumeDecodeProgram()
+{
+#if PLATFORM_ANDROID
+	#define UE_VOLUME_DECODE_GLSL_VERSION "#version 300 es\n"
+#else
+	#define UE_VOLUME_DECODE_GLSL_VERSION "#version 330\n"
+#endif
+
+	// A single triangle covering the viewport, with no vertex inputs.
+	static const ANSICHAR* VertexSource =
+		UE_VOLUME_DECODE_GLSL_VERSION
+		"void main()\n"
+		"{\n"
+		"	vec2 Position = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));\n"
+		"	gl_Position = vec4(Position * 2.0 - 1.0, 0.0, 1.0);\n"
+		"}\n";
+
+	// texelFetch keeps the decode exact and independent of the sampler bound on the unit.
+	static const ANSICHAR* FragmentSource =
+		UE_VOLUME_DECODE_GLSL_VERSION
+		"precision highp float;\n"
+		"uniform highp sampler2D SourceTexture;\n"
+		"layout(location = 0) out vec4 OutColor;\n"
+		"void main()\n"
+		"{\n"
+		"	OutColor = texelFetch(SourceTexture, ivec2(gl_FragCoord.xy), 0);\n"
+		"}\n";
+
+#undef UE_VOLUME_DECODE_GLSL_VERSION
+
+	const GLuint VertexShader = CompileVolumeDecodeShader(GL_VERTEX_SHADER, VertexSource);
+	const GLuint FragmentShader = CompileVolumeDecodeShader(GL_FRAGMENT_SHADER, FragmentSource);
+	GLuint Program = 0;
+	if (VertexShader && FragmentShader)
+	{
+		Program = glCreateProgram();
+		glAttachShader(Program, VertexShader);
+		glAttachShader(Program, FragmentShader);
+		glLinkProgram(Program);
+
+		GLint LinkStatus = GL_FALSE;
+		glGetProgramiv(Program, GL_LINK_STATUS, &LinkStatus);
+		if (LinkStatus != GL_TRUE)
+		{
+			ANSICHAR InfoLog[1024] = {};
+			glGetProgramInfoLog(Program, UE_ARRAY_COUNT(InfoLog), nullptr, InfoLog);
+			UE_LOGF(LogRHI, Error, "Failed to link the volume decode program: %s", InfoLog);
+			glDeleteProgram(Program);
+			Program = 0;
+		}
+	}
+
+	// Shaders are flagged for deletion and freed along with the program.
+	glDeleteShader(VertexShader);
+	glDeleteShader(FragmentShader);
+	return Program;
+}
+
 uint32 GTotalTexStorageSkipped = 0;
 uint32 GTotalCompressedTexStorageSkipped = 0;
 
@@ -653,7 +944,7 @@ void FOpenGLDynamicRHI::InitializeGLTextureInternal(FOpenGLTexture* Texture, voi
 
 		if (FOpenGL::SupportsASTCDecodeMode())
 		{
-			if (IsAstcLdrRGBAFormat(GLFormat.InternalFormat[bSRGB]))
+			if (IsAstcLdrRGBAFormat(GLFormat.InternalFormat[bSRGB]) && !RequiresVolumeDecode(Target, Desc.Format))
 			{
 				glTexParameteri(Target, TEXTURE_ASTC_DECODE_PRECISION_EXT, GL_RGBA8);
 			}
@@ -758,14 +1049,22 @@ void FOpenGLDynamicRHI::InitializeGLTextureInternal(FOpenGLTexture* Texture, voi
 						Target == GL_TEXTURE_CUBE_MAP_ARRAY ? Desc.ArraySize * 6 :
 						Desc.ArraySize;
 
-					FOpenGL::TexStorage3D(Target, Desc.NumMips, GLFormat.InternalFormat[bSRGB], Desc.Extent.X, Desc.Extent.Y, SizeZ, GLFormat.Format, GLFormat.Type);
+					const bool bDecodeVolume = RequiresVolumeDecode(Target, Desc.Format);
+					const GLenum StorageFormat = bDecodeVolume ? GetVolumeDecodedGLFormat(Desc.Format, bSRGB) : GLFormat.InternalFormat[bSRGB];
+
+					FOpenGL::TexStorage3D(Target, Desc.NumMips, StorageFormat, Desc.Extent.X, Desc.Extent.Y, SizeZ, GLFormat.Format, GLFormat.Type);
+					GL_CHECK();
 
 					// Texture created with immutable storage. Now fill in the bulk data.
 					if (BulkDataPtr)
 					{
 						EnumerateSubresources(BulkDataPtr, [&](GLenum CurrentTarget, FUintVector3 MipExtent, uint32 MipIndex, uint32 ArraySlice, void const* MipSliceData, uint32 MipSliceSize)
 						{
-							if (GLFormat.bCompressed)
+							if (bDecodeVolume)
+							{
+								DecodeVolumeRegion(Texture, MipIndex, FUintVector3(0, 0, ArraySlice), MipExtent, MipSliceData, MipSliceSize / MipExtent.Z);
+							}
+							else if (GLFormat.bCompressed)
 							{
 								glCompressedTexSubImage3D(
 									CurrentTarget,
@@ -934,7 +1233,11 @@ void FOpenGLTexture::FillGLTextureImage(const FOpenGLTextureFormat& GLFormat, bo
 	{
 		const GLsizei Depth = GetDesc().IsTexture3D() ? static_cast<GLsizei>(MipExtents.Z) : 1;
 
-		if (GLFormat.bCompressed)
+		if (RequiresVolumeDecode(Target, GetFormat()))
+		{
+			FOpenGLDynamicRHI::Get().DecodeVolumeRegion(this, MipIndex, FUintVector3(0, 0, ArrayIndex), FUintVector3(MipExtents.X, MipExtents.Y, Depth), BufferOrPBOOffset, ImageSize / Depth);
+		}
+		else if (GLFormat.bCompressed)
 		{
 			FOpenGL::CompressedTexSubImage3D(
 				Target,
@@ -1698,6 +2001,144 @@ void FOpenGLDynamicRHI::RHIUpdateTexture2D(FRHICommandListBase& RHICmdList, FRHI
 	});
 }
 
+void FOpenGLDynamicRHI::DecodeVolumeRegion(FOpenGLTexture* Texture, uint32 MipIndex, const FUintVector3& DestOffset, const FUintVector3& Extent, const void* SourceData, uint32 SourceSliceSize)
+{
+	VERIFY_GL_SCOPE();
+	check(Texture->Target == GL_TEXTURE_3D);
+
+	if (VolumeDecodeProgram == 0 && !bVolumeDecodeProgramFailed)
+	{
+		VolumeDecodeProgram = CreateVolumeDecodeProgram();
+		bVolumeDecodeProgramFailed = VolumeDecodeProgram == 0;
+		if (VolumeDecodeProgram)
+		{
+			VolumeDecodeSourceTextureLocation = glGetUniformLocation(VolumeDecodeProgram, "SourceTexture");
+			glGenFramebuffers(1, &VolumeDecodeFramebuffer);
+		}
+	}
+	if (VolumeDecodeProgram == 0)
+	{
+		return;
+	}
+
+	const EPixelFormat Format = Texture->GetFormat();
+	const FOpenGLTextureFormat& GLFormat = GOpenGLTextureFormats[Format];
+	const FOpenGLTextureFormat& DecodedGLFormat = GOpenGLTextureFormats[GetVolumeDecodedPixelFormat(Format)];
+	// Decode with the linear variants; the raw copy into the volume reapplies sRGB when the storage is sRGB.
+	const GLenum CompressedSliceFormat = GLFormat.InternalFormat[0];
+	const GLint TextureUnit = FOpenGL::GetMaxCombinedTextureImageUnits() - 1;
+
+	// Extents are rounded up to whole blocks, which can overhang the smallest mips.
+	const FRHITextureDesc& Desc = Texture->GetDesc();
+	const uint32 CopyWidth = FMath::Min<uint32>(Extent.X, FMath::Max<uint32>(Desc.Extent.X >> MipIndex, 1) - DestOffset.X);
+	const uint32 CopyHeight = FMath::Min<uint32>(Extent.Y, FMath::Max<uint32>(Desc.Extent.Y >> MipIndex, 1) - DestOffset.Y);
+	const uint32 CopyDepth = FMath::Min<uint32>(Extent.Z, FMath::Max<uint32>(Desc.Depth >> MipIndex, 1) - DestOffset.Z);
+
+	GLuint SliceTextures[2];
+	glGenTextures(UE_ARRAY_COUNT(SliceTextures), SliceTextures);
+	const GLuint CompressedSlice = SliceTextures[0];
+	const GLuint DecodedSlice = SliceTextures[1];
+
+	CachedSetupTextureStage(TextureUnit, GL_TEXTURE_2D, DecodedSlice, 0, 1);
+	FOpenGL::TexStorage2D(GL_TEXTURE_2D, 1, DecodedGLFormat.InternalFormat[0], Extent.X, Extent.Y, DecodedGLFormat.Format, DecodedGLFormat.Type, TexCreate_None);
+	CachedSetupTextureStage(TextureUnit, GL_TEXTURE_2D, CompressedSlice, 0, 1);
+	FOpenGL::TexStorage2D(GL_TEXTURE_2D, 1, CompressedSliceFormat, Extent.X, Extent.Y, GLFormat.Format, GLFormat.Type, TexCreate_None);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, VolumeDecodeFramebuffer);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, DecodedSlice, 0);
+	glUseProgram(VolumeDecodeProgram);
+	glUniform1i(VolumeDecodeSourceTextureLocation, TextureUnit);
+	glViewport(0, 0, Extent.X, Extent.Y);
+
+	// The FBO has no depth/stencil attachment, so only state affecting color output is overridden, then restored from ContextState.
+	const FOpenGLBlendStateData::FRenderTarget& CachedBlendState = ContextState.BlendState.RenderTargets[0];
+	const bool bColorWriteMaskOverridden = !(CachedBlendState.ColorWriteMaskR && CachedBlendState.ColorWriteMaskG && CachedBlendState.ColorWriteMaskB && CachedBlendState.ColorWriteMaskA);
+	if (ContextState.bScissorEnabled)
+	{
+		glDisable(GL_SCISSOR_TEST);
+	}
+	if (ContextState.RasterizerState.CullMode != GL_NONE)
+	{
+		glDisable(GL_CULL_FACE);
+	}
+	const bool bFillModeOverridden = FOpenGL::SupportsPolygonMode() && ContextState.RasterizerState.FillMode != GL_FILL;
+	if (bFillModeOverridden)
+	{
+		FOpenGL::PolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+	}
+	if (CachedBlendState.bAlphaBlendEnable)
+	{
+		FOpenGL::DisableIndexed(GL_BLEND, 0);
+	}
+	if (bColorWriteMaskOverridden)
+	{
+		FOpenGL::ColorMaskIndexed(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	}
+	for (int32 AttributeIndex = 0; AttributeIndex < NUM_OPENGL_VERTEX_STREAMS; ++AttributeIndex)
+	{
+		if (ContextState.GetVertexAttrEnabled(AttributeIndex))
+		{
+			glDisableVertexAttribArray(AttributeIndex);
+		}
+	}
+
+	for (uint32 SliceIndex = 0; SliceIndex < CopyDepth; ++SliceIndex)
+	{
+		glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Extent.X, Extent.Y, CompressedSliceFormat, SourceSliceSize, static_cast<const uint8*>(SourceData) + SliceIndex * SourceSliceSize);
+		glDrawArrays(GL_TRIANGLES, 0, 3);
+		FOpenGL::CopyImageSubData(DecodedSlice, GL_TEXTURE_2D, 0, 0, 0, 0,
+			Texture->GetResource(), GL_TEXTURE_3D, MipIndex, DestOffset.X, DestOffset.Y, DestOffset.Z + SliceIndex,
+			CopyWidth, CopyHeight, 1);
+	}
+	GL_CHECK();
+
+	for (int32 AttributeIndex = 0; AttributeIndex < NUM_OPENGL_VERTEX_STREAMS; ++AttributeIndex)
+	{
+		if (ContextState.GetVertexAttrEnabled(AttributeIndex))
+		{
+			glEnableVertexAttribArray(AttributeIndex);
+		}
+	}
+	if (bColorWriteMaskOverridden)
+	{
+		FOpenGL::ColorMaskIndexed(0, CachedBlendState.ColorWriteMaskR, CachedBlendState.ColorWriteMaskG, CachedBlendState.ColorWriteMaskB, CachedBlendState.ColorWriteMaskA);
+	}
+	if (CachedBlendState.bAlphaBlendEnable)
+	{
+		FOpenGL::EnableIndexed(GL_BLEND, 0);
+	}
+	if (ContextState.RasterizerState.CullMode != GL_NONE)
+	{
+		glEnable(GL_CULL_FACE);
+	}
+	if (bFillModeOverridden)
+	{
+		FOpenGL::PolygonMode(GL_FRONT_AND_BACK, ContextState.RasterizerState.FillMode);
+	}
+	if (ContextState.bScissorEnabled)
+	{
+		glEnable(GL_SCISSOR_TEST);
+	}
+	glViewport(
+		ContextState.Viewport.Min.X,
+		ContextState.Viewport.Min.Y,
+		ContextState.Viewport.Max.X - ContextState.Viewport.Min.X,
+		ContextState.Viewport.Max.Y - ContextState.Viewport.Min.Y);
+
+	// glUseProgram overrides a bound program pipeline on desktop GL, so it has to be cleared rather than just marked stale.
+	glUseProgram(0);
+	ContextState.Program = -1;
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+	ContextState.Framebuffer = (GLuint)-1;
+
+	InvalidateTextureResourceInCache(CompressedSlice);
+	InvalidateTextureResourceInCache(DecodedSlice);
+	glDeleteTextures(UE_ARRAY_COUNT(SliceTextures), SliceTextures);
+
+	// Callers expect the volume to still be bound on the upload unit.
+	CachedSetupTextureStage(TextureUnit, GL_TEXTURE_3D, Texture->GetResource(), -1, Texture->GetNumMips());
+}
+
 void FOpenGLDynamicRHI::RHIUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHITexture* TextureRHI, uint32 MipIndex, const FUpdateTextureRegion3D& UpdateRegion, uint32 SourceRowPitch, uint32 SourceDepthPitch, const uint8* SourceData)
 {
 	uint8* RHITSourceData = nullptr;
@@ -1734,7 +2175,14 @@ void FOpenGLDynamicRHI::RHIUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHI
 
 		const bool bSRGB = EnumHasAnyFlags(Texture->GetFlags(), TexCreate_SRGB);
 
-		if (GLFormat.bCompressed)
+		if (RequiresVolumeDecode(Texture->Target, PixelFormat))
+		{
+			DecodeVolumeRegion(Texture, MipIndex,
+				FUintVector3(UpdateRegion.DestX, UpdateRegion.DestY, UpdateRegion.DestZ),
+				FUintVector3(UpdateRegion.Width, UpdateRegion.Height, UpdateRegion.Depth),
+				SourceData, SourceDepthPitch);
+		}
+		else if (GLFormat.bCompressed)
 		{
 			FOpenGL::CompressedTexSubImage3D(
 				Texture->Target,
@@ -1752,6 +2200,7 @@ void FOpenGLDynamicRHI::RHIUpdateTexture3D(FRHICommandListBase& RHICmdList, FRHI
 
 			FOpenGL::TexSubImage3D(Texture->Target, MipIndex, UpdateRegion.DestX, UpdateRegion.DestY, UpdateRegion.DestZ, UpdateRegion.Width, UpdateRegion.Height, UpdateRegion.Depth, GLFormat.Format, GLFormat.Type, SourceData);
 		}
+		GL_CHECK();
 
 		glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 		glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, 0);

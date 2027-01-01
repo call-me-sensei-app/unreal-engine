@@ -187,6 +187,10 @@ static GLenum TranslateBlendFactor(EBlendFactor BlendFactor)
 	case BF_InverseDestColor: return GL_ONE_MINUS_DST_COLOR;
 	case BF_ConstantBlendFactor: return GL_CONSTANT_COLOR;
 	case BF_InverseConstantBlendFactor: return GL_ONE_MINUS_CONSTANT_COLOR;
+	case BF_Source1Color: return GLSource1Color;
+	case BF_InverseSource1Color: return GLInverseSource1Color;
+	case BF_Source1Alpha: return GLSource1Alpha;
+	case BF_InverseSource1Alpha: return GLInverseSource1Alpha;
 	default: return GL_ZERO;
 	};
 }
@@ -218,6 +222,10 @@ static EBlendFactor TranslateBlendFactor(GLenum BlendFactor)
 	case GL_ONE_MINUS_DST_COLOR: return BF_InverseDestColor;
 	case GL_CONSTANT_COLOR: return BF_ConstantBlendFactor;
 	case GL_ONE_MINUS_CONSTANT_COLOR: return BF_InverseConstantBlendFactor;
+	case GLSource1Color: return BF_Source1Color;
+	case GLInverseSource1Color: return BF_InverseSource1Color;
+	case GLSource1Alpha: return BF_Source1Alpha;
+	case GLInverseSource1Alpha: return BF_InverseSource1Alpha;
 	default: return BF_Zero;
 	};
 }

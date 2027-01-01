@@ -88,6 +88,7 @@ public:
 	static FORCEINLINE bool SupportsVolumeTextureRendering()			{ return false; }
 	static FORCEINLINE bool SupportsShaderFramebufferFetch()			{ return false; }
 	static FORCEINLINE bool SupportsShaderFramebufferFetchProgrammableBlending() { return false; }
+	static FORCEINLINE bool SupportsDualSrcBlending()					{ return false; }
 	static FORCEINLINE bool SupportsShaderMRTFramebufferFetch()			{ return false; }
 	static FORCEINLINE bool SupportsShaderDepthStencilFetch()			{ return false; }
 	static FORCEINLINE bool SupportsPixelLocalStorage()					{ return false; }

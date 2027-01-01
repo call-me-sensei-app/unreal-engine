@@ -259,6 +259,37 @@ struct FOpenGLTextureFormat
 
 extern FOpenGLTextureFormat OPENGLDRV_API GOpenGLTextureFormats[PF_MAX];
 
+/** Picks the compressed formats whose volumes are stored uncompressed and decoded on upload. Needs the format table and a current context. */
+void InitOpenGLVolumeDecodeFormats();
+
+#if PLATFORM_ANDROID
+/** Readies GL for probes that read rejected calls back from glGetError, and restores the state it touched on destruction. */
+class FOpenGLErrorProbeScope
+{
+public:
+	UE_NONCOPYABLE(FOpenGLErrorProbeScope);
+
+	FOpenGLErrorProbeScope();
+	~FOpenGLErrorProbeScope();
+
+	/** False when glGetError can't be trusted, e.g. on a KHR_no_error context or with errors that won't drain. */
+	bool CanProbe() const
+	{
+		return bCanProbe;
+	}
+
+private:
+	GLint PreviousTexture3D = 0;
+	GLint PreviousUnpackBuffer = 0;
+	bool bCanProbe = false;
+	bool bForcedSynchronousDebugOutput = false;
+	bool bPreviousDisableDebugOutput = false;
+};
+
+/** Returns bit 0 if TexStorage3D accepted the compressed format and bit 1 if an upload then succeeded. Call inside an FOpenGLErrorProbeScope. */
+uint32 ProbeCompressedTexture3DStorage(GLenum Format, GLsizei BlockWidth, GLsizei BlockHeight, GLsizei BlockBytes);
+#endif
+
 inline uint32 FindMaxMipmapLevel(uint32 Size)
 {
 	uint32 MipCount = 1;

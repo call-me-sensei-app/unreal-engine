@@ -93,7 +93,7 @@ class FGenericDataDrivenShaderPlatformInfo
 	uint32 bNeedsOfflineCompiler : 1;
 	uint32 bSupportsComputeFramework : 1;
 	uint32 bSupportsAnisotropicMaterials : 1;
-	uint32 bSupportsDualSourceBlending : 1;
+	uint32 bSupportsDualSourceBlending : int32(ERHIFeatureSupport::NumBits); // Requires run-time check of GSupportsDualSrcBlending when RuntimeDependent.
 	uint32 bRequiresGeneratePrevTransformBuffer : 1;
 	uint32 bRequiresRenderTargetDuringRaster : 1;
 	uint32 bRequiresDisableForwardLocalLights : 1;
@@ -601,10 +601,10 @@ public:
 		return Infos[Platform].bSupportsGen5TemporalAA;
 	}
 
-	static inline const bool GetSupportsDualSourceBlending(const FStaticShaderPlatform Platform)
+	static inline const ERHIFeatureSupport GetSupportsDualSourceBlending(const FStaticShaderPlatform Platform)
 	{
 		check(IsValid(Platform));
-		return Infos[Platform].bSupportsDualSourceBlending;
+		return ERHIFeatureSupport(Infos[Platform].bSupportsDualSourceBlending);
 	}
 
 	static inline const bool GetRequiresGeneratePrevTransformBuffer(const FStaticShaderPlatform Platform)
@@ -1188,7 +1188,7 @@ inline bool RHISupportsShaderPipelines(const FStaticShaderPlatform Platform)
 inline bool RHISupportsDualSourceBlending(const FStaticShaderPlatform Platform)
 {
 	// Check if the platform supports dual src blending from DDPI
-	return FDataDrivenShaderPlatformInfo::GetSupportsDualSourceBlending(Platform);
+	return FDataDrivenShaderPlatformInfo::GetSupportsDualSourceBlending(Platform) != ERHIFeatureSupport::Unsupported;
 }
 
 // helper to check that the shader platform supports creating a UAV off an index buffer.

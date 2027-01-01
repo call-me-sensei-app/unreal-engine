@@ -288,7 +288,7 @@ void FVulkanTexture::InternalLockWrite(FVulkanContextCommon& Context, FVulkanTex
 		Barrier.Execute(CmdBuffer);
 	}
 
-	VulkanRHI::vkCmdCopyBufferToImage(StagingCommandBuffer, StagingBuffer->GetHandle(), Surface->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Region);
+	Surface->CopyBufferToImage(StagingCommandBuffer, StagingBuffer->GetHandle(), MakeArrayView(&Region, 1));
 
 	if (bNeedsTransitions)
 	{
@@ -311,6 +311,150 @@ void FVulkanTexture::InternalLockWrite(FVulkanContextCommon& Context, FVulkanTex
 	}
 
 	Surface->Device->GetStagingManager().ReleaseBuffer(&Context, StagingBuffer);
+}
+
+void FVulkanTexture::CopyBufferToImage(VkCommandBuffer CommandBuffer, VkBuffer Buffer, TConstArrayView<VkBufferImageCopy> Regions)
+{
+	if (!bDecodedVolume)
+	{
+		VulkanRHI::vkCmdCopyBufferToImage(CommandBuffer, Buffer, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.Num(), Regions.GetData());
+		return;
+	}
+
+	for (const VkBufferImageCopy& Region : Regions)
+	{
+		DecodeBufferToVolume(CommandBuffer, Buffer, Region);
+	}
+}
+
+void FVulkanTexture::DecodeBufferToVolume(VkCommandBuffer CommandBuffer, VkBuffer Buffer, const VkBufferImageCopy& Region)
+{
+	const FRHITextureDesc& Desc = GetDesc();
+	const FPixelFormatInfo& FormatInfo = GPixelFormats[Desc.Format];
+	const uint32 Depth = Region.imageExtent.depth;
+	if (Depth == 0)
+	{
+		return;
+	}
+
+	// Blits into a 3D image can't read array layers, so the slices are tiled across one compressed 2D image.
+	const uint32 SliceWidth = FMath::DivideAndRoundUp<uint32>(Region.imageExtent.width, FormatInfo.BlockSizeX) * FormatInfo.BlockSizeX;
+	const uint32 SliceHeight = FMath::DivideAndRoundUp<uint32>(Region.imageExtent.height, FormatInfo.BlockSizeY) * FormatInfo.BlockSizeY;
+	const uint32 MaxDimension = Device->GetLimits().maxImageDimension2D;
+	// Real devices don't allow 3D images wider than 2D ones, so this only guards against a broken limits report.
+	if (!ensureMsgf(Region.imageExtent.width <= MaxDimension && Region.imageExtent.height <= MaxDimension,
+		TEXT("Can't decode a %ux%u slice of volume texture '%s': it exceeds maxImageDimension2D (%u)."), Region.imageExtent.width, Region.imageExtent.height, *GetName().ToString(), MaxDimension))
+	{
+		return;
+	}
+	// Tiles are block aligned, but the last column and row end unrounded at the atlas edge, so a slice at the device limit still fits.
+	const uint32 SlicesPerRow = FMath::Min<uint32>(1 + (MaxDimension - Region.imageExtent.width) / SliceWidth, Depth);
+	const uint64 MaxSlicesPerAtlas = uint64(SlicesPerRow) * (1 + (MaxDimension - Region.imageExtent.height) / SliceHeight);
+
+	// Deep volumes can overflow one atlas, so decode them in batches of slices.
+	if (Depth > MaxSlicesPerAtlas)
+	{
+		const uint32 BufferRowLength = Region.bufferRowLength ? Region.bufferRowLength : Region.imageExtent.width;
+		const uint32 BufferImageHeight = Region.bufferImageHeight ? Region.bufferImageHeight : Region.imageExtent.height;
+		const uint64 BufferSlicePitch = uint64(FMath::DivideAndRoundUp<uint32>(BufferRowLength, FormatInfo.BlockSizeX))
+			* FMath::DivideAndRoundUp<uint32>(BufferImageHeight, FormatInfo.BlockSizeY) * FormatInfo.BlockBytes;
+		for (uint32 FirstSlice = 0; FirstSlice < Depth; FirstSlice += static_cast<uint32>(MaxSlicesPerAtlas))
+		{
+			VkBufferImageCopy BatchRegion = Region;
+			BatchRegion.bufferOffset += FirstSlice * BufferSlicePitch;
+			BatchRegion.imageOffset.z += static_cast<int32>(FirstSlice);
+			BatchRegion.imageExtent.depth = FMath::Min<uint32>(static_cast<uint32>(MaxSlicesPerAtlas), Depth - FirstSlice);
+			DecodeBufferToVolume(CommandBuffer, Buffer, BatchRegion);
+		}
+		return;
+	}
+
+	const uint32 NumRows = FMath::DivideAndRoundUp(Depth, SlicesPerRow);
+
+	// Matching the volume's sRGB-ness makes the blit decode and re-encode with the same transfer function.
+	const bool bSRGBImage = EnumHasAllFlags(Desc.Flags, TexCreate_SRGB) && !EnumHasAnyFlags(Desc.Flags, TexCreate_UAV);
+
+	VkImageCreateInfo SourceCreateInfo;
+	ZeroVulkanStruct(SourceCreateInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+	SourceCreateInfo.imageType = VK_IMAGE_TYPE_2D;
+	SourceCreateInfo.format = UEToVkTextureFormat(Desc.Format, bSRGBImage);
+	SourceCreateInfo.extent = { (SlicesPerRow - 1) * SliceWidth + Region.imageExtent.width, (NumRows - 1) * SliceHeight + Region.imageExtent.height, 1 };
+	SourceCreateInfo.mipLevels = 1;
+	SourceCreateInfo.arrayLayers = 1;
+	SourceCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+	SourceCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+	SourceCreateInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	SourceCreateInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	SourceCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+	VkImage SourceImage = VK_NULL_HANDLE;
+	VERIFYVULKANRESULT(VulkanRHI::vkCreateImage(Device->GetHandle(), &SourceCreateInfo, VULKAN_CPU_ALLOCATOR, &SourceImage));
+
+	VkMemoryRequirements SourceMemoryRequirements;
+	VulkanRHI::vkGetImageMemoryRequirements(Device->GetHandle(), SourceImage, &SourceMemoryRequirements);
+
+	VulkanRHI::FVulkanAllocation SourceAllocation;
+	if (!Device->GetMemoryManager().AllocateImageMemory(SourceAllocation, SourceMemoryRequirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VulkanRHI::EVulkanAllocationMetaImageOther, false, __FILE__, __LINE__))
+	{
+		checkNoEntry();
+	}
+	SourceAllocation.BindImage(Device, SourceImage);
+
+	// A zero row length or image height means the buffer is tightly packed to the region, which the rounded slice extent preserves.
+	const uint32 BufferRowLength = Region.bufferRowLength ? Region.bufferRowLength : Region.imageExtent.width;
+	const uint32 BufferImageHeight = Region.bufferImageHeight ? Region.bufferImageHeight : Region.imageExtent.height;
+	const uint64 BufferSlicePitch = uint64(FMath::DivideAndRoundUp<uint32>(BufferRowLength, FormatInfo.BlockSizeX))
+		* FMath::DivideAndRoundUp<uint32>(BufferImageHeight, FormatInfo.BlockSizeY) * FormatInfo.BlockBytes;
+
+	TArray<VkBufferImageCopy, TInlineAllocator<16>> SliceCopies;
+	TArray<VkImageBlit, TInlineAllocator<16>> SliceBlits;
+	SliceCopies.Reserve(Depth);
+	SliceBlits.Reserve(Depth);
+	for (uint32 SliceIndex = 0; SliceIndex < Depth; ++SliceIndex)
+	{
+		const int32 TileX = static_cast<int32>((SliceIndex % SlicesPerRow) * SliceWidth);
+		const int32 TileY = static_cast<int32>((SliceIndex / SlicesPerRow) * SliceHeight);
+		const int32 DestZ = Region.imageOffset.z + static_cast<int32>(SliceIndex);
+
+		VkBufferImageCopy& SliceCopy = SliceCopies.AddZeroed_GetRef();
+		SliceCopy.bufferOffset = Region.bufferOffset + SliceIndex * BufferSlicePitch;
+		SliceCopy.bufferRowLength = Region.bufferRowLength;
+		SliceCopy.bufferImageHeight = Region.bufferImageHeight;
+		SliceCopy.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		SliceCopy.imageOffset = { TileX, TileY, 0 };
+		// Partial blocks are only legal where the copy ends at the image edge.
+		SliceCopy.imageExtent = { FMath::Min<uint32>(SliceWidth, SourceCreateInfo.extent.width - TileX), FMath::Min<uint32>(SliceHeight, SourceCreateInfo.extent.height - TileY), 1 };
+
+		VkImageBlit& SliceBlit = SliceBlits.AddZeroed_GetRef();
+		SliceBlit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		SliceBlit.srcOffsets[0] = { TileX, TileY, 0 };
+		SliceBlit.srcOffsets[1] = { TileX + static_cast<int32>(Region.imageExtent.width), TileY + static_cast<int32>(Region.imageExtent.height), 1 };
+		SliceBlit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, Region.imageSubresource.mipLevel, 0, 1 };
+		SliceBlit.dstOffsets[0] = { Region.imageOffset.x, Region.imageOffset.y, DestZ };
+		SliceBlit.dstOffsets[1] = { Region.imageOffset.x + static_cast<int32>(Region.imageExtent.width), Region.imageOffset.y + static_cast<int32>(Region.imageExtent.height), DestZ + 1 };
+	}
+
+	const VkImageSubresourceRange SourceRange = FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1);
+	{
+		FVulkanPipelineBarrier Barrier;
+		Barrier.AddImageLayoutTransition(SourceImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SourceRange);
+		Barrier.Execute(CommandBuffer);
+	}
+
+	VulkanRHI::vkCmdCopyBufferToImage(CommandBuffer, Buffer, SourceImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SliceCopies.Num(), SliceCopies.GetData());
+
+	{
+		FVulkanPipelineBarrier Barrier;
+		Barrier.AddImageLayoutTransition(SourceImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, SourceRange);
+		Barrier.Execute(CommandBuffer);
+	}
+
+	// Same-size nearest blits are exact copies apart from the format conversion.
+	VulkanRHI::vkCmdBlitImage(CommandBuffer, SourceImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, SliceBlits.Num(), SliceBlits.GetData(), VK_FILTER_NEAREST);
+
+	// Both are freed once the GPU is done with them.
+	Device->GetDeferredDeletionQueue().EnqueueResource(FVulkanDeferredDeletionQueue::EType::Image, SourceImage);
+	Device->GetMemoryManager().FreeVulkanAllocation(SourceAllocation);
 }
 
 void FVulkanTexture::ErrorInvalidViewType() const
@@ -451,7 +595,9 @@ void FVulkanTexture::GenerateImageCreateInfo(
 	bool bIsTransientResource)
 {
 	const VkPhysicalDeviceProperties& DeviceProperties = InDevice.GetDeviceProperties();
-	const FPixelFormatInfo& FormatInfo = GPixelFormats[InDesc.Format];
+	// Volumes the device rejects are stored in the decoded format, so memory requirements and views follow it.
+	const EPixelFormat StoredFormat = (InDesc.IsTexture3D() && InDevice.RequiresVolumeDecode(InDesc.Format)) ? FVulkanDevice::GetVolumeDecodedFormat(InDesc.Format) : InDesc.Format;
+	const FPixelFormatInfo& FormatInfo = GPixelFormats[StoredFormat];
 	VkFormat TextureFormat = (VkFormat)FormatInfo.PlatformFormat;
 
 	const ETextureCreateFlags UEFlags = InDesc.Flags;
@@ -503,8 +649,10 @@ void FVulkanTexture::GenerateImageCreateInfo(
 		break;
 	}
 
-	VkFormat srgbFormat = UEToVkTextureFormat(InDesc.Format, EnumHasAllFlags(UEFlags, TexCreate_SRGB));
-	VkFormat nonSrgbFormat = UEToVkTextureFormat(InDesc.Format, false);
+	// A decoded volume is sRGB only if its source format has an sRGB variant (EAC doesn't).
+	const bool bSRGBStorage = EnumHasAllFlags(UEFlags, TexCreate_SRGB) && (StoredFormat == InDesc.Format || UEToVkTextureFormat(InDesc.Format, true) != UEToVkTextureFormat(InDesc.Format, false));
+	VkFormat srgbFormat = UEToVkTextureFormat(StoredFormat, bSRGBStorage);
+	VkFormat nonSrgbFormat = UEToVkTextureFormat(StoredFormat, false);
 
 	ImageCreateInfo.format = EnumHasAnyFlags(UEFlags, TexCreate_UAV) ? nonSrgbFormat : srgbFormat;
 
@@ -581,7 +729,7 @@ void FVulkanTexture::GenerateImageCreateInfo(
 		}
 
 		ImageCreateInfo.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
-		if (bHasUAVFormat && IsAnyBlockCompressedPixelFormat(InDesc.Format) && !IsAnyBlockCompressedPixelFormat(InDesc.UAVFormat))
+		if (bHasUAVFormat && IsAnyBlockCompressedPixelFormat(StoredFormat) && !IsAnyBlockCompressedPixelFormat(InDesc.UAVFormat))
 		{
 			ImageCreateInfo.flags |= VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
 		}
@@ -2434,7 +2582,8 @@ void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRH
 			const bool bSingleSample = (Desc.NumSamples <= 1);
 			const bool bMultiPlanar = UE::VulkanTexture::IsMultiPlanarVulkanFormat(Desc.Format, Self->StorageFormat);
 			const uint64 BufferCapacity = UploadBuffer ? static_cast<uint64>(UploadBuffer->GetSize()) : 0ull;
-			const uint64 MipOffsetAlign = UE::VulkanTexture::GetStagingMipOffsetAlignment(Desc.Format, Self->StorageFormat, CopyAspect);
+			const VkFormat StagingFormat = Self->IsDecodedVolume() ? UEToVkTextureFormat(Desc.Format, false) : Self->StorageFormat;
+			const uint64 MipOffsetAlign = UE::VulkanTexture::GetStagingMipOffsetAlignment(Desc.Format, StagingFormat, CopyAspect);
 
 			TArray<VkBufferImageCopy, TInlineAllocator<12>> Regions;
 			bool bCanCopy = (UploadBuffer != nullptr) && bSingleAspect && !bMultiPlanar && bHasTransferDst && bSingleSample && (Desc.NumMips > 0) && (Desc.NumMips <= 32u) && (LayerCount > 0);
@@ -2450,7 +2599,7 @@ void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRH
 						break;
 					}
 					uint64 MipSize = 0;
-					if (!UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, Self->StorageFormat, MipIndex, MipSize, CopyAspect)
+					if (!UE::VulkanTexture::CalculateCheckedPhysicalMipSize(Desc, StagingFormat, MipIndex, MipSize, CopyAspect)
 						|| MipSize > (MAX_uint64 / LayerCount))
 					{
 						UE_LOG(LogVulkanRHI, Error, TEXT("UploadInitialData physical mip size overflow on mip %u; skipping copy and clearing."), MipIndex);
@@ -2493,7 +2642,7 @@ void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRH
 					Barrier.Execute(CmdBuffer);
 				}
 
-				VulkanRHI::vkCmdCopyBufferToImage(StagingCommandBuffer, UploadBuffer->GetHandle(), Self->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, Regions.Num(), Regions.GetData());
+				Self->CopyBufferToImage(StagingCommandBuffer, UploadBuffer->GetHandle(), Regions);
 				// Unconditional Sync2 post-upload barrier (even when FinalLayout == TRANSFER_DST_OPTIMAL) prevents TRANSFER_WRITE -> TRANSFER_WRITE WAW hazards.
 				UE::VulkanTexture::EmitPostUploadImageBarrier(CmdBuffer, *Self, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, FinalLayout, SubresourceRange);
 			}
@@ -2535,6 +2684,7 @@ void FVulkanTexture::UploadInitialData(FRHICommandListBase& RHICmdList, VulkanRH
 bool FVulkanTexture::HostUploadInitialData(FRHICommandListBase& RHICmdList, const uint8* BulkData, uint64 BulkDataSize, VkImageLayout TargetLayout)
 {
 	if (!Device->GetOptionalExtensions().HasEXTHostImageCopy
+		|| bDecodedVolume
 		|| !BulkData
 		|| Image == VK_NULL_HANDLE
 		|| CpuReadbackBuffer != nullptr
@@ -2708,15 +2858,19 @@ FRHITextureInitializer FVulkanDynamicRHI::RHICreateTextureInitializer(FRHIComman
 		&& (CreateResult.Texture->GetCpuReadbackBuffer() == nullptr)
 		&& !EnumHasAnyFlags(CreateDesc.Flags, TexCreate_CPUReadback);
 
-	const VkFormat PhysicalFormat = CreateResult.Texture ? CreateResult.Texture->StorageFormat : VK_FORMAT_UNDEFINED;
+	const bool bDecodedVolume = CreateResult.Texture && CreateResult.Texture->IsDecodedVolume();
+	const VkFormat PhysicalFormat = bDecodedVolume
+		? UEToVkTextureFormat(CreateDesc.Format, false)
+		: (CreateResult.Texture ? CreateResult.Texture->StorageFormat : VK_FORMAT_UNDEFINED);
 	const VkImageAspectFlags InitCopyAspect = CreateResult.Texture ? CreateResult.Texture->GetFullAspectMask() : VK_IMAGE_ASPECT_COLOR_BIT;
 	const bool bMultiPlanar = UE::VulkanTexture::IsMultiPlanarVulkanFormat(CreateDesc.Format, PhysicalFormat);
 	const bool bPhysicalMatchesLogical = UE::VulkanTexture::DoesPhysicalLayoutMatchLogical(CreateDesc.Format, PhysicalFormat, InitCopyAspect);
 	const bool bConvertibleFallback = !bMultiPlanar && !bPhysicalMatchesLogical && UE::VulkanTexture::HasConvertiblePhysicalFallback(CreateDesc.Format, PhysicalFormat);
 
 	// Restrict host image copies to single-aspect single-sample single-plane color images with HOST_TRANSFER usage
-	// and matching physical/logical texel layout.
+	// and matching physical/logical texel layout. Host copies can't decode volumes.
 	const bool bUseHostImageCopies = bHasImage
+		&& !bDecodedVolume
 		&& Device->GetOptionalExtensions().HasEXTHostImageCopy
 		&& !CreateResult.bClear
 		&& !bMultiPlanar
@@ -3766,6 +3920,7 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	const bool bIsTransientImage = (InTransientHeapAllocation != nullptr && InTransientHeapAllocation->IsValid());
 	FImageCreateInfo ImageCreateInfo;
 	FVulkanTexture::GenerateImageCreateInfo(ImageCreateInfo, InDevice, InCreateDesc, &StorageFormat, &ViewFormat, false, bIsTransientImage);
+	bDecodedVolume = InCreateDesc.IsTexture3D() && InDevice.RequiresVolumeDecode(InCreateDesc.Format);
 
 	VERIFYVULKANRESULT(VulkanRHI::vkCreateImage(InDevice.GetHandle(), &ImageCreateInfo.ImageCreateInfo, VULKAN_CPU_ALLOCATOR, &Image));
 
@@ -4386,6 +4541,7 @@ void FVulkanTexture::AliasTextureResources(FTextureRHIRef& SrcTextureRHI)
 	DefaultView = SrcTexture->DefaultView;
 	PartialView = SrcTexture->PartialView;
 	AliasedTexture = SrcTexture;
+	bDecodedVolume = SrcTexture->bDecodedVolume;
 }
 
 void FVulkanTexture::UpdateLinkedViews(const FVulkanContextArray& Contexts)
@@ -4587,6 +4743,11 @@ void FVulkanCommandListContext::RHICopyTexture(FRHITexture* SourceTexture, FRHIT
 	{
 		checkf(CopyInfo.DestSliceIndex == 0, TEXT("Slices not supported in TexCreate_CPUReadback textures"));
 		checkf(CopyInfo.DestPosition.IsZero(), TEXT("Destination position not supported in TexCreate_CPUReadback textures"));
+		// The readback buffer is sized for the compressed format, so copying the decoded texels would overrun it.
+		if (!ensureMsgf(!Source->IsDecodedVolume(), TEXT("Readback of decoded volume textures is not supported.")))
+		{
+			return;
+		}
 		FIntVector Size = CopyInfo.Size;
 		if (Size == FIntVector::ZeroValue)
 		{

@@ -297,7 +297,7 @@ void FGenericDataDrivenShaderPlatformInfo::ParseDataDrivenShaderInfo(const FConf
 	GET_SECTION_BOOL_HELPER(bNeedsOfflineCompiler);
 	GET_SECTION_BOOL_HELPER(bSupportsComputeFramework);
 	GET_SECTION_BOOL_HELPER(bSupportsAnisotropicMaterials);
-	GET_SECTION_BOOL_HELPER(bSupportsDualSourceBlending);
+	GET_SECTION_SUPPORT_HELPER(bSupportsDualSourceBlending);
 	GET_SECTION_BOOL_HELPER(bRequiresGeneratePrevTransformBuffer);
 	GET_SECTION_BOOL_HELPER(bRequiresRenderTargetDuringRaster);
 	GET_SECTION_BOOL_HELPER(bRequiresDisableForwardLocalLights);

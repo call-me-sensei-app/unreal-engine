@@ -1998,6 +1998,17 @@ bool GenerateGlslShader(std::string& OutString, GLSLCompileParameters& GLSLCompi
 		if (MainPos != std::string::npos)
 		{
 			MainPos += strlen("#version 320 es");
+
+			// Ensure GL_EXT_blend_func_extended is required when dual-source blending outputs are emitted
+			// (safety net when using a prebuilt libShaderConductor before spirv_glsl.cpp is rebuilt).
+			if (GLSLCompileParams.Version == GLSL_ES3_1_ANDROID
+				&& OutString.find("index = ") != std::string::npos
+				&& OutString.find("GL_EXT_blend_func_extended") == std::string::npos)
+			{
+				const char* DualSrcExtension = "\n#extension GL_EXT_blend_func_extended : require";
+				OutString.insert(MainPos, DualSrcExtension);
+				MainPos += strlen(DualSrcExtension);
+			}
 		}
 
 		// Framebuffer Depth Fetch
@@ -2043,6 +2054,17 @@ bool GenerateGlslShader(std::string& OutString, GLSLCompileParameters& GLSLCompi
 					{
 						std::string DepthBufferIndex = bIsDeferred ? "4" : "1";
 						std::string DepthBufferOutVarString = "out_var_SV_Target" + DepthBufferIndex;
+
+						// Dual source blending declares its second output under this name at location 0, fetch depth through a separate variable
+						size_t DualSrcOutVarPos = OutString.find(DepthBufferOutVarString + ";");
+						if (DualSrcOutVarPos != std::string::npos)
+						{
+							size_t DualSrcLayoutPos = OutString.rfind("layout", DualSrcOutVarPos);
+							if (DualSrcLayoutPos != std::string::npos && OutString.find("index = ", DualSrcLayoutPos) < DualSrcOutVarPos)
+							{
+								DepthBufferOutVarString = "out_var_SceneDepthAux";
+							}
+						}
 
 						// Insert function declaration to handle retrieving depth
 						OutString.insert(MainPos, "float GLFetchDepthBuffer()\n"

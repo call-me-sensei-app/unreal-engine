@@ -133,7 +133,11 @@ void FVulkanShaderResourceView::UpdateView(const FVulkanContextArray& Contexts)
 		VulkanViewDesc.ViewType = GetVkImageViewTypeForDimensionSRV(Info.Dimension, Texture->GetViewType());
 		VulkanViewDesc.AspectFlags = Texture->GetPartialAspectMask();
 		VulkanViewDesc.UEFormat = Info.Format;
-		VulkanViewDesc.Format = UEToVkTextureFormat(Info.Format, Info.bSRGB);
+		// Decoded volumes keep the original UEFormat so their component mapping still applies.
+		// Decoded volumes of formats without an sRGB variant (EAC) are stored linear.
+		const bool bDecodedVolume = Texture->IsDecodedVolume();
+		const bool bViewSRGB = Info.bSRGB && (!bDecodedVolume || UEToVkTextureFormat(Info.Format, true) != UEToVkTextureFormat(Info.Format, false));
+		VulkanViewDesc.Format = UEToVkTextureFormat(bDecodedVolume ? FVulkanDevice::GetVolumeDecodedFormat(Info.Format) : Info.Format, bViewSRGB);
 		VulkanViewDesc.FirstMip = Info.MipRange.First;
 		VulkanViewDesc.NumMips = Info.MipRange.Num;
 		VulkanViewDesc.ArraySliceIndex = ArrayFirst;

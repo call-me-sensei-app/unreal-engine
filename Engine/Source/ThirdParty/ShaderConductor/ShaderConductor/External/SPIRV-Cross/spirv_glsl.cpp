@@ -2193,7 +2193,13 @@ string CompilerGLSL::layout_for_variable(const SPIRVariable &var)
 	}
 
 	if (flags.get(DecorationIndex))
+	{
+		// UE Change Begin: Dual source blending outputs need GL_EXT_blend_func_extended in ESSL
+		if (options.es)
+			require_extension_internal("GL_EXT_blend_func_extended");
+		// UE Change End: Dual source blending outputs need GL_EXT_blend_func_extended in ESSL
 		attr.push_back(join("index = ", get_decoration(var.self, DecorationIndex)));
+	}
 
 	// Do not emit set = decoration in regular GLSL output, but
 	// we need to preserve it in Vulkan GLSL mode.

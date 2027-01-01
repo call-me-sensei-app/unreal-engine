@@ -86,6 +86,16 @@ static FAutoConsoleVariableRef GCVarInputAttachmentShaderRead(
 	ECVF_ReadOnly
 );
 
+int32 GVulkanAllowDualSrcBlending = 1;
+static FAutoConsoleVariableRef GCVarAllowDualSrcBlending(
+	TEXT("r.Vulkan.AllowDualSrcBlending"),
+	GVulkanAllowDualSrcBlending,
+	TEXT("Whether to use dual source blending when the device supports it\n")
+	TEXT("0 report it as unsupported on platforms where support is RuntimeDependent, renderers use their fallback\n")
+	TEXT("1 use it when the device has the dualSrcBlend feature (default)\n"),
+	ECVF_ReadOnly
+);
+
 int32 GVulkanEnableTransientResourceAllocator = 1;
 static FAutoConsoleVariableRef GCVarEnableTransientResourceAllocator(
 	TEXT("r.Vulkan.EnableTransientResourceAllocator"),
@@ -1069,7 +1079,9 @@ void FVulkanDynamicRHI::InitInstance()
 		GMaxTextureArrayLayers = Props.limits.maxImageArrayLayers;
 		GRHISupportsBaseVertexIndex = true;
 		GSupportsSeparateRenderTargetBlendState = true;
-		GSupportsDualSrcBlending = Features.Core_1_0.dualSrcBlend == VK_TRUE;
+		// Only platforms with RuntimeDependent support have a fallback to switch to
+		const bool bDisableDualSrcBlending = GVulkanAllowDualSrcBlending == 0 && FDataDrivenShaderPlatformInfo::GetSupportsDualSourceBlending(GMaxRHIShaderPlatform) == ERHIFeatureSupport::RuntimeDependent;
+		GSupportsDualSrcBlending = !bDisableDualSrcBlending && Features.Core_1_0.dualSrcBlend == VK_TRUE;
 		GRHISupportsSeparateDepthStencilCopyAccess = Device->SupportsParallelRendering();
 		GRHIGlobals.bSupportsBindless = Device->SupportsBindless() && FDataDrivenShaderPlatformInfo::GetSupportsBindless(GMaxRHIShaderPlatform);
 		GMaxTextureSamplers = (int32)FMath::Min<uint32>(MAX_int32, Props.limits.maxPerStageDescriptorSamplers);

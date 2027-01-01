@@ -81,6 +81,9 @@ bool FOpenGLES::bRequiresARMShaderFramebufferFetchDepthStencilUndef = false;
 /** Framebuffer fetch can be used to do programmable blending without running into driver issues */
 bool FOpenGLES::bSupportsShaderFramebufferFetchProgrammableBlending = false;
 
+/** GL_EXT_blend_func_extended */
+bool FOpenGLES::bSupportsDualSrcBlending = false;
+
 /** GL_EXT_buffer_storage */
 bool FOpenGLES::bSupportsBufferStorage = false;
 
@@ -191,6 +194,7 @@ void FOpenGLES::ProcessExtensions(const FString& ExtensionsString)
 	bSupportsPixelLocalStorage = ExtensionsString.Contains(TEXT("GL_EXT_shader_pixel_local_storage"));
 	bSupportsShaderDepthStencilFetch = ExtensionsString.Contains(TEXT("GL_ARM_shader_framebuffer_fetch_depth_stencil"));
 	bSupportsShaderFramebufferFetchProgrammableBlending = bSupportsShaderFramebufferFetch;
+	bSupportsDualSrcBlending = ExtensionsString.Contains(TEXT("GL_EXT_blend_func_extended"));
 
 	// Report shader precision
 	int Range[2];

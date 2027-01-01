@@ -4378,6 +4378,27 @@ void FAssetRegistryImpl::PrioritizeSearchPath(const FString& PathToPrioritize)
 
 }
 
+#if WITH_EDITOR
+static void RemoveStaleAssetPathRedirections(const FSoftObjectPath& AssetPath, bool bIsClassGenerator)
+{
+	GRedirectCollector.RemoveAssetPathRedirection(AssetPath);
+	if (bIsClassGenerator)
+	{
+		// Blueprint renames also register _C and Default__*_C redirections in GRedirectCollector
+		// (see FAssetRenameManager::PerformAssetRename). Clear those too when a Blueprint occupies this path.
+		const FTopLevelAssetPath TopLevel = AssetPath.GetAssetPath();
+		if (TopLevel.IsValid())
+		{
+			const FString AssetNameStr = TopLevel.GetAssetName().ToString();
+			GRedirectCollector.RemoveAssetPathRedirection(
+				FSoftObjectPath(FTopLevelAssetPath(TopLevel.GetPackageName(), FName(*(AssetNameStr + TEXT("_C"))))));
+			GRedirectCollector.RemoveAssetPathRedirection(
+				FSoftObjectPath(FTopLevelAssetPath(TopLevel.GetPackageName(), FName(*(TEXT("Default__") + AssetNameStr + TEXT("_C"))))));
+		}
+	}
+}
+#endif
+
 void UAssetRegistryImpl::AssetCreated(UObject* NewAsset)
 {
 	if (ensure(NewAsset) && NewAsset->IsAsset())
@@ -4393,6 +4414,9 @@ void UAssetRegistryImpl::AssetCreated(UObject* NewAsset)
 		const FString NewPackageName = NewPackage->GetName();
 
 		bool bShouldSkipAssset;
+#if WITH_EDITOR
+		bool bIsClassGenerator = false;
+#endif
 		UE::AssetRegistry::Impl::FEventContext EventContext;
 		{
 			LLM_SCOPE(ELLMTag::AssetRegistry);
@@ -4403,7 +4427,18 @@ void UAssetRegistryImpl::AssetCreated(UObject* NewAsset)
 			// Add the path to the Path Tree, in case it wasn't already there
 			GuardedData.AddAssetPath(EventContext, *FPackageName::GetLongPackagePath(NewPackageName));
 			bShouldSkipAssset = GuardedData.ShouldSkipAsset(NewAsset);
+#if WITH_EDITOR
+			GuardedData.CollectCodeGeneratorClasses();
+			bIsClassGenerator = GuardedData.ClassGeneratorNames.Contains(NewAsset->GetClass()->GetClassPathName());
+#endif
 		}
+
+#if WITH_EDITOR
+		if (!FAssetData::IsRedirector(NewAsset))
+		{
+			RemoveStaleAssetPathRedirections(FSoftObjectPath::ConstructFromObject(NewAsset), bIsClassGenerator);
+		}
+#endif
 
 		Broadcast(EventContext);
 		if (!bShouldSkipAssset)
@@ -4497,6 +4532,9 @@ void UAssetRegistryImpl::AssetRenamed(const UObject* RenamedAsset, const FString
 		bool bOldPackageIsEmpty = OldPackage && UPackage::IsEmptyPackage(OldPackage);
 
 		bool bShouldSkipAsset;
+#if WITH_EDITOR
+		bool bIsClassGenerator = false;
+#endif
 		UE::AssetRegistry::Impl::FEventContext EventContext;
 		{
 			LLM_SCOPE(ELLMTag::AssetRegistry);
@@ -4511,7 +4549,18 @@ void UAssetRegistryImpl::AssetRenamed(const UObject* RenamedAsset, const FString
 			// Add the path to the Path Tree, in case it wasn't already there
 			GuardedData.AddAssetPath(EventContext, *FPackageName::GetLongPackagePath(NewPackageName));
 			bShouldSkipAsset = GuardedData.ShouldSkipAsset(RenamedAsset);
+#if WITH_EDITOR
+			GuardedData.CollectCodeGeneratorClasses();
+			bIsClassGenerator = GuardedData.ClassGeneratorNames.Contains(RenamedAsset->GetClass()->GetClassPathName());
+#endif
 		}
+
+#if WITH_EDITOR
+		if (!FAssetData::IsRedirector(const_cast<UObject*>(RenamedAsset)))
+		{
+			RemoveStaleAssetPathRedirections(FSoftObjectPath::ConstructFromObject(RenamedAsset), bIsClassGenerator);
+		}
+#endif
 
 		Broadcast(EventContext);
 		if (!bShouldSkipAsset)
@@ -4566,7 +4615,14 @@ void FAssetRegistryImpl::AssetsSaved(UE::AssetRegistry::Impl::FEventContext& Eve
 		FCachedAssetKey Key(NewAssetData);
 		FAssetData* DataFromGather = State.GetMutableAssetByObjectPath(Key);
 
-		AssetDataObjectPathsUpdatedOnLoad.Add(NewAssetData.GetSoftObjectPath());
+		const FSoftObjectPath SoftObjectPath = NewAssetData.GetSoftObjectPath();
+		AssetDataObjectPathsUpdatedOnLoad.Add(SoftObjectPath);
+
+		if (!NewAssetData.IsRedirector())
+		{
+			CollectCodeGeneratorClasses();
+			RemoveStaleAssetPathRedirections(SoftObjectPath, ClassGeneratorNames.Contains(NewAssetData.AssetClassPath));
+		}
 
 		if (!DataFromGather)
 		{
@@ -8187,7 +8243,7 @@ void FAssetRegistryImpl::UpdateAssetData(Impl::FEventContext& EventContext, FAss
 			NewAssetData.GetTagValue(UE::AssetRegistry::Impl::DestinationObjectFName, TargetString);
 			NewTarget = TargetString;
 		}
-		if (OldSource != NewSource && OldTarget.IsValid())
+		if ((OldSource != NewSource || !NewTarget.IsValid()) && OldTarget.IsValid())
 		{
 			GRedirectCollector.RemoveAssetPathRedirection(OldSource);
 		}

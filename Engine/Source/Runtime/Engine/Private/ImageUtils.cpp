@@ -22,8 +22,12 @@ ImageUtils.cpp: Image utility functions.
 #include "Misc/ObjectThumbnail.h"
 #include "Modules/ModuleManager.h"
 #include "ImageCoreUtils.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "DDSFile.h"
 #include "TextureResource.h"
+#include "RenderingThread.h"
+#include "Rendering/TextureReadbacks.h"
+#include "UnrealEngine.h"
 
 #ifdef LoadImage // Seems like some windows include is leaking through (LoadImage define can be set to LoadImageW)
 #undef LoadImage
@@ -441,6 +445,40 @@ bool FImageUtils::GetRawData(UTextureRenderTarget2D* TexRT, TArray64<uint8>& Raw
 
 	RawData = MoveTemp(Image.RawData);
 	return true;
+}
+
+TFuture<FImageUtils::FReadbackResult> FImageUtils::GetTextureImageAsync(TUniqueFunction<FRHITexture*()>&& ResolveTexture, const EGammaSpace GammaSpace, const FIntRect& Rect, const ERHIAccess FinalAccess)
+{
+	using namespace UE::TextureReadbacks;
+
+	TPromise<FReadbackResult> Promise;
+	TFuture<FReadbackResult> Future = Promise.GetFuture();
+	if (!FApp::CanEverRender() || GUsingNullRHI || IsOpenGLPlatform(GMaxRHIShaderPlatform))
+	{
+		Promise.SetValue(MakeError(FString(TEXT("textures cannot be read back here"))));
+		return Future;
+	}
+	ENQUEUE_RENDER_COMMAND(TextureReadback)([ResolveTexture = MoveTemp(ResolveTexture), GammaSpace, Rect, FinalAccess, Promise = MoveTemp(Promise)](FRHICommandListImmediate& RHICmdList) mutable
+	{
+		GTextureReadbacks.Start(RHICmdList, ResolveTexture(), GammaSpace, Rect, FinalAccess, MoveTemp(Promise));
+	});
+	return Future;
+}
+
+TFuture<FImageUtils::FReadbackResult> FImageUtils::GetRenderTargetImageAsync(UTextureRenderTarget2D* TexRT, const FIntRect& Rect)
+{
+	using namespace UE::TextureReadbacks;
+
+	FTextureRenderTargetResource* const Resource = TexRT ? TexRT->GameThread_GetRenderTargetResource() : nullptr;
+	const ERawImageFormat::Type ImageFormat = TexRT ? GetImageFormat(TexRT->GetFormat()) : ERawImageFormat::Invalid;
+	if (Resource == nullptr || ImageFormat == ERawImageFormat::Invalid)
+	{
+		return MakeFulfilledPromise<FReadbackResult>(MakeError(FString(TEXT("the render target cannot be read back")))).GetFuture();
+	}
+	// As UTextureRenderTarget::UpdateTexture tags it: only an 8-bit read can be sRGB.
+	const EGammaSpace GammaSpace = (ERawImageFormat::GetFormatNeedsGammaSpace(ImageFormat) && TexRT->IsSRGB()) ? EGammaSpace::sRGB : EGammaSpace::Linear;
+	// The shader resource texture is the resolved one, so a multisampled target reads as the image it shows.
+	return GetTextureImageAsync([Resource]() { return Resource->GetShaderResourceTexture(); }, GammaSpace, Rect);
 }
 
 bool FImageUtils::GetRenderTargetImage(UTextureRenderTarget* TexRT, FImage & Image)
@@ -1272,8 +1310,9 @@ bool FImageUtils::ExportRenderTarget2DAsPNG(UTextureRenderTarget2D* TexRT, FArch
 		return false;
 	}
 
+	// Quality -1 is zlib level 1: about twice as fast to encode as the default level 3, for files about 8% larger.
 	TArray64<uint8> CompressedData;
-	if ( ! CompressImage(CompressedData,TEXT("PNG"),Image) )
+	if ( ! CompressImage(CompressedData,TEXT("PNG"),Image,-1) )
 	{
 		return false;
 	}

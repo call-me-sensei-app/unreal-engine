@@ -34,8 +34,9 @@
 ## Phase 2 — Next Up (Days 4–10)
 
 ### Graphics Fidelity & Lighting (`[UE6 backport]`)
-- [ ] **Lumen Irradiance Gather Spatial Probe Flicker Fix** — Eliminates GI probe filtering flicker with lower ALU cost.
-- [ ] **Mobile Point-Light Shadow Fallback** — Local point-light shadows on mobile GPUs that cannot render cube shadow maps in a single pass. *(Queued behind active primary-branch Renderer build.)*
+- [ ] **Mobile TSR (`mTSR`, `r.Mobile.AntiAliasing 4`)** — Single-pass temporal upscaler for mobile HDR (`-25.7%` GPU time and `-15.7 MiB` vs. Arm ASR, sharper than mobile TAA, Vulkan + GLES3.1; off by default). *(Cached & queued behind active primary-branch Renderer build.)*
+- [ ] **Mobile Multi-Pass Deferred Local-Light Shadow Filtering & Point-Light Shadow Fallback** — Filters local point/spot shadows in the light shader without forcing a shadow mask, plus point-light shadow fallback on GPUs lacking single-pass cube-map layer output. *(Cached & queued behind active primary-branch Renderer build.)*
+- [ ] **Lumen Irradiance Gather Spatial Probe Flicker & Reprojection Fixes** — Eliminates GI probe filtering flicker, OOB reads/writes, and post-camera-cut reprojection artifacts with lower ALU cost. *(Cached & queued behind active primary-branch Renderer build.)*
 - [x] **Mobile Single-Layer Water Colored Transmittance** — Landed on `feat/ue6-tokyo-phase1` (`MobileBasePass*`, supporting both dual-source blending and UE 5.9 framebuffer-fetch programmable blending with grey-alpha fallback).
 - [x] **SkyAtmosphere Distant Skylight Sync Fix** — Landed on `feat/ue6-tokyo-phase1` (`SkyAtmosphere.usf` `GroupMemoryBarrierWithGroupSync` for all GPU wave sizes).
 - [x] **Substrate Haze & Importance-Sampling PDF Fixes** — Landed on `feat/ue6-tokyo-phase1` (`SubstrateEvaluation.ush` Slab/Eye/Toon `TermPDF` + `SpecularHazePDF` MIS weight fixes).
@@ -57,8 +58,8 @@
 ### Ease of Development & Modular Content Pipelines
 - [ ] `[UE6 backport]` **Per-Content-Plugin Zen Shader Libraries & DLC Shader Indexing** — Build, cook, and ship districts, modes, or mini-games modularly.
 - [x] `[Fork]` **Fast Open-World ↔ Mini-Game Memory Handoff** — Landed on `feat/ue6-tokyo-phase1` (`FUnrealEmbedBridge::PurgeMemoryForTransition`, `UUnrealEmbedSubsystem::PurgeMemoryForTransition`, and `__embed.purgeForTransition` with async-load/streaming flush, GPU pool trim, and before/after memory telemetry).
-- [ ] `[UE6 backport]` **Upgraded AI / Agent Editor Toolsets** — `ModelContextProtocol` / `ToolsetRegistry` shutdown use-after-free crash fix (`!IsEngineExitRequested()` + `UObjectInitialized()` guards) and `GenerateClientConfig` drive-root fix landed on `feat/ue6-tokyo-phase1`; async viewport captures, package-save-safe asset/level/NavMesh/ControlRig reads, and upgraded automated UI testing tools remain queued.
-- [x] `[UE6 backport]` **Faster Engine & Material Iteration (Wave 1)** — Landed on `feat/ue6-tokyo-phase1` (`CoreUObject` `NAME_OriginalType` compile-time fix + World Partition `UHLODLayer` `RF_Standalone` subobject duplication fix); worker-thread MIR material translation remains queued.
+- [x] `[UE6 backport]` **Upgraded AI / Agent Editor Toolsets & Async GPU Readback** — Landed on `feat/ue6-tokyo-phase1`: `FImageUtils::GetTextureImageAsync` / `GetRenderTargetImageAsync` + `FTextureReadbacks` non-blocking GPU readback with `r.RenderTargetReadback.MaxMemoryMB` cap & 2x faster zlib-level-1 PNG export, `SceneCaptureToolset` distance-field shader gate (`ShouldCompileDistanceFieldAOShaders`), `SceneCaptureToolset` & `SlateInspectorToolset` PIE debug canvas (`showdebug`/`stat`) capture fix, and `ModelContextProtocol` / `ToolsetRegistry` shutdown use-after-free & drive-root config fixes.
+- [x] `[UE6 backport]` **Faster Engine, Sequencer, World & Asset Iteration** — Landed on `feat/ue6-tokyo-phase1`: `CoreUObject` `NAME_OriginalType` compile-time fix, World Partition `UHLODLayer` `RF_Standalone` subobject duplication fix, `UWorld::EndPlay` unstarted-world component teardown fix, `AssetRegistry`/`FMetaData` rename-reuse metadata tag loss fix, and `MovieScene` / Sequencer setter type validation, null-container guard, and curve-channel padding determinism; worker-thread MIR material translation remains queued.
 
 ---
 

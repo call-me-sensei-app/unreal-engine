@@ -324,7 +324,20 @@ public:
 	/** Finds the property at the end of the given property path. */
 	static MOVIESCENE_API FProperty* FindProperty(const UObject* Object, FStringView InPropertyPath);
 
+	/**
+	 * Finds and validates a name-convention setter function ("Set<PropertyName>") on ObjectClass for the given property.
+	 * Strips a leading 'b' for bool properties. Returns nullptr when Property is null (unresolved), or when the
+	 * function's first input parameter cannot receive the value Sequencer passes for Property.
+	 */
+	static MOVIESCENE_API UFunction* FindSetterFunction(const UClass* ObjectClass, FName PropertyName, const FProperty* Property);
+
 private:
+
+	/**
+	 * Checks whether a UFunction found by name-convention ("Set<PropertyName>") is a valid setter
+	 * for the given property (i.e. its first input parameter matches the property type).
+	 */
+	static bool IsSetterFunctionValidForProperty(const UFunction* SetterFunction, const FProperty* Property);
 
 	/**
 	 * Wrapper for UObject::ProcessEvent that attempts to pass the new property value directly to the function as a parameter,
@@ -422,11 +435,14 @@ void FTrackInstancePropertyBindings::InvokeSetterFunction(UObject* InRuntimeObje
 	uint8* Params = reinterpret_cast<uint8*>(InputParameter);
 
 	check(InRuntimeObject && Setter);
+	bool bIsValid = true;
+	bool bOwnsParams = false;
 	if (Setter->ReturnValueOffset != MAX_uint16 || Setter->NumParms > 0)
 	{
 		// Function has a return value or multiple parameters, we need to initialize memory for the entire parameter pack
 		// We use alloca here (as in UObject::ProcessEvent) to avoid a heap allocation. Alloca memory survives the current function's stack frame.
 		Params = reinterpret_cast<uint8*>(FMemory_Alloca(ParmsSize));
+		bOwnsParams = true;
 
 		bool bFirstProperty = true;
 		for (FProperty* Property = Setter->PropertyLink; Property; Property = Property->PropertyLinkNext)
@@ -439,22 +455,33 @@ void FTrackInstancePropertyBindings::InvokeSetterFunction(UObject* InRuntimeObje
 				// The first encountered property is assumed to be the input value so initialize this with the user-specified value from InPropertyValue
 				if (Property->HasAnyPropertyFlags(CPF_Parm) && !Property->HasAnyPropertyFlags(CPF_ReturnParm) && bFirstProperty)
 				{
-					const bool bIsValid = ensureMsgf(sizeof(T) == Property->GetElementSize(), TEXT("Property type does not match for Sequencer setter function %s::%s (%" SIZE_T_FMT "bytes != %ibytes"), *InRuntimeObject->GetName(), *Setter->GetName(), sizeof(T), Property->GetElementSize());
+					bIsValid = ensureMsgf(sizeof(T) == Property->GetElementSize(), TEXT("Property type does not match for Sequencer setter function %s::%s (%" SIZE_T_FMT "bytes != %ibytes)"), *InRuntimeObject->GetName(), *Setter->GetName(), sizeof(T), Property->GetElementSize());
 					if (bIsValid)
 					{
 						Property->CopyCompleteValue(Property->ContainerPtrToValuePtr<void>(Params), &InPropertyValue);
 					}
-					else
-					{
-						return;
-					}
+					bFirstProperty = false;
 				}
-				bFirstProperty = false;
 			}
 		}
 	}
 
 	// Now we have the parameters set up correctly, call the function
-	InRuntimeObject->ProcessEvent(Setter, Params);
+	if (bIsValid)
+	{
+		InRuntimeObject->ProcessEvent(Setter, Params);
+	}
+
+	// ProcessEvent leaves destruction of the parameter pack to the caller
+	if (bOwnsParams)
+	{
+		for (FProperty* Property = Setter->DestructorLink; Property; Property = Property->DestructorLinkNext)
+		{
+			if (Property->IsInContainer(ParmsSize))
+			{
+				Property->DestroyValue_InContainer(Params);
+			}
+		}
+	}
 }
 

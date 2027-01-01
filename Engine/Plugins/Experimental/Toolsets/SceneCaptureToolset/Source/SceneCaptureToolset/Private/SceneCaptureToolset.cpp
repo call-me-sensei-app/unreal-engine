@@ -45,6 +45,7 @@
 #include "RenderUtils.h"
 #include "RHIShaderPlatform.h"
 #include "SceneInterface.h"
+#include "SceneManagement.h"
 #include "SceneView.h"
 #include "SceneViewExtension.h"
 #include "ShaderCore.h"
@@ -56,6 +57,7 @@
 #include "ToolsetCore/WorldContextResolver.h"
 #include "ToolsetRegistry/ToolsetImage.h"
 #include "UnrealClient.h"
+#include "UnrealEngine.h"
 #include "UObject/Package.h"
 #include "UObject/Stack.h"
 #include "UObject/WeakObjectPtrTemplates.h"
@@ -281,6 +283,7 @@ namespace
 		// Requires the color-grading view extension and SM6 sub-views.
 		ColorGrading,
 		LightingProbes,
+		DistanceFields,
 	};
 
 	// Static modes, including selected buffer-visualization targets. Other targets are enumerated from the registry.
@@ -383,9 +386,9 @@ namespace
 		{ TEXT("VisualizeSSR"),                 TEXT("Screen Space Reflections"),         ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ViewState },
 		{ TEXT("VisualizeSSS"),                 TEXT("Subsurface Scattering (SS)"),       ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
 		{ TEXT("VisualizeShadingModels"),       TEXT("Shading Models"),                   ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
-		{ TEXT("VisualizeMeshDistanceFields"),  TEXT("Mesh Distance Fields"),             ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
-		{ TEXT("VisualizeDistanceFieldAO"),     TEXT("Distance Field Ambient Occlusion"), ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
-		{ TEXT("VisualizeGlobalDistanceField"), TEXT("Global Distance Field"),            ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
+		{ TEXT("VisualizeMeshDistanceFields"),  TEXT("Mesh Distance Fields"),             ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::DistanceFields },
+		{ TEXT("VisualizeDistanceFieldAO"),     TEXT("Distance Field Ambient Occlusion"), ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::DistanceFields },
+		{ TEXT("VisualizeGlobalDistanceField"), TEXT("Global Distance Field"),            ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::DistanceFields },
 		{ TEXT("VisualizeLightingOnProbes"),    TEXT("Debug Lighting on Probes"),         ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::LightingProbes },
 		{ TEXT("PreviewShadowsIndicator"),      TEXT("Preview Shadows Indicator"),        ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
 		{ TEXT("PrecomputedVisibilityCells"),   TEXT("Precomputed Visibility Cells"),     ESceneCaptureModeGroup::ViewModes, EDispatchKind::SfgVisualize, EModeGate::ShowFlagDefined },
@@ -608,6 +611,19 @@ namespace
 			}
 			return GetUnavailableShowFlagReason(Row);
 #endif
+
+		case EModeGate::DistanceFields:
+		{
+			// The compositor skips the diagnostic if the endpoint cannot produce a texture.
+			const EShaderPlatform ShaderPlatform = World && World->Scene ? World->Scene->GetShaderPlatform() : GMaxRHIShaderPlatform;
+			if (!ShouldCompileDistanceFieldAOShaders(ShaderPlatform))
+			{
+				return FString::Printf(
+					TEXT("Capture: mode '%s' requires distance-field AO shaders. Enable mesh distance fields (r.GenerateMeshDistanceFields) and use a shader platform that supports distance-field AO."),
+					Row.Name);
+			}
+			return GetUnavailableShowFlagReason(Row);
+		}
 		}
 
 		return Row.Kind == EDispatchKind::BufferVis
@@ -1601,6 +1617,11 @@ TArray<FColor> USceneCaptureToolset::CaptureGameViewportPixels(
 	const TSharedPtr<SViewport> ViewportWidget = ViewportClient->GetGameViewportWidget();
 	if (bSeparateRenderTarget)
 	{
+		// Slate empties the debug canvas (showdebug, stat text) when it draws it, so refill it with a viewport draw first, as `shot showui` does
+		{
+			FScopedConditionalWorldSwitcher WorldSwitcher(World);
+			SceneViewport->Draw(true);
+		}
 		FIntVector ScreenshotSize = FIntVector::ZeroValue;
 		const bool bScreenshotTaken = ViewportWidget && FSlateApplication::IsInitialized()
 			&& (bHDR

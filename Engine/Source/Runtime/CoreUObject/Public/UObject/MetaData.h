@@ -211,6 +211,19 @@ public:
 
 	friend FArchive& operator<<(FArchive& Ar, FMetaData& MetaData)
 	{
+		if (Ar.IsSaving())
+		{
+			// Serialize a copy of each key so saving archives (e.g. FPackageHarvester) cannot mutate
+			// FSoftObjectPath keys in place inside ObjectMetaDataMap.
+			int32 NumObjectMetaData = MetaData.ObjectMetaDataMap.Num();
+			Ar << NumObjectMetaData;
+			for (TPair<FSoftObjectPath, TMap<FName, FString>>& Pair : MetaData.ObjectMetaDataMap)
+			{
+				FSoftObjectPath KeyCopy = Pair.Key;
+				Ar << KeyCopy << Pair.Value;
+			}
+			return Ar << MetaData.RootMetaDataMap;
+		}
 		return Ar << MetaData.ObjectMetaDataMap << MetaData.RootMetaDataMap;
 	}
 

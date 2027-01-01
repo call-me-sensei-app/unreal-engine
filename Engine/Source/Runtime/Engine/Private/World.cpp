@@ -6202,15 +6202,17 @@ bool UWorld::EndPlay(EEndPlayReason::Type EndPlayReason)
 		BeginTearingDown();
 	}
 
+	for (FActorIterator ActorIt(this); ActorIt; ++ActorIt)
+	{
+		ActorIt->RouteEndPlay(EndPlayReason);
+	}
+
+	// End play is routed above even if the world never began play (e.g. a client that hasn't received begin play),
+	// so initialized components are uninitialized neatly instead of by garbage collection.
 	if (!HasBegunPlay())
 	{
 		// Ignore requests on worlds that did not fully start play, such as test worlds with no game mode
 		return false;
-	}
-
-	for (FActorIterator ActorIt(this); ActorIt; ++ActorIt)
-	{
-		ActorIt->RouteEndPlay(EndPlayReason);
 	}
 
 	SubsystemCollection.ForEachSubsystem([this](UWorldSubsystem* WorldSubsystem)

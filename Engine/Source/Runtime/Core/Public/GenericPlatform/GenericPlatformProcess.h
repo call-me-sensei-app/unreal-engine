@@ -160,6 +160,14 @@ protected:
 
 struct FProcHandle;
 
+/** A process can disappear between enumeration and a memory query. */
+enum class EProcessMemoryQueryResult : uint8
+{
+	Success,
+	Unavailable, // The process could not be opened or no longer has memory counters.
+	Failed       // The process was opened but querying its counters failed.
+};
+
 /** Generic implementation of the per-process memory stats. */
 struct FPlatformProcessMemoryStats
 {
@@ -1006,6 +1014,9 @@ struct FGenericPlatformProcess
 	 * Queries the memory usage of the process. Returns whether the operation is supported and succeeded.
 	 */
 	static bool TryGetMemoryUsage(FProcHandle& ProcessHandle, FPlatformProcessMemoryStats& OutStats) { return false; }
+
+	/** Queries a process by PID without requiring a caller-owned handle. OutStats is set on success. */
+	static EProcessMemoryQueryResult QueryMemoryUsage(uint32 ProcessId, FPlatformProcessMemoryStats& OutStats) { return EProcessMemoryQueryResult::Unavailable; }
 
 	/**
 	 * Applies optional OS resource hints (e.g., low page-list memory priority and/or power-efficiency QoS)

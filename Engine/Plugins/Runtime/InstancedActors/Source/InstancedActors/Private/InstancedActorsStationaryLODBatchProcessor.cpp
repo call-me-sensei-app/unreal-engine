@@ -193,10 +193,10 @@ void UInstancedActorsStationaryLODBatchProcessor::Execute(FMassEntityManager& En
 	// note we're copying the array on purpose since we intend to use parallel-for here (eventually)
 	TArray<FViewerInfo> Viewers = LODSubsystem.GetViewers();
 
-	// we don't care about streaming-sources
+	// we don't care about streaming-sources, nor about the slots no viewer occupies
 	for (int32 ViewerIndex = Viewers.Num() - 1; ViewerIndex >= 0; --ViewerIndex)
 	{
-		if (Viewers[ViewerIndex].StreamingSourceName.IsNone() == false)
+		if (Viewers[ViewerIndex].Handle.IsValid() == false || Viewers[ViewerIndex].StreamingSourceName.IsNone() == false)
 		{
 			Viewers.RemoveAtSwap(ViewerIndex, EAllowShrinking::No);
 		}

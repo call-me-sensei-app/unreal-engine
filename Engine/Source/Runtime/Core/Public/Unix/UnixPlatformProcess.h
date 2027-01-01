@@ -313,6 +313,8 @@ struct FUnixPlatformProcess : public FPosixOSPlatformProcess
 	static CORE_API FProcHandle CreateProc(const TCHAR* URL, const TCHAR* Parms, bool bLaunchDetached, bool bLaunchHidden, bool bLaunchReallyHidden, uint32* OutProcessID, int32 PriorityModifier, const TCHAR* OptionalWorkingDirectory, void* PipeWriteChild, void* PipeReadChild, void* PipeStdErrChild);
 	static CORE_API TTuple<FProcHandle, UE::HAL::EProcessId> CreateProc(const UE::HAL::FProcessStartInfo& StartInfo);
 	static CORE_API FProcHandle OpenProcess(uint32 ProcessID);
+	static CORE_API bool TryGetMemoryUsage(FProcHandle& ProcessHandle, FPlatformProcessMemoryStats& OutStats);
+	static CORE_API EProcessMemoryQueryResult QueryMemoryUsage(uint32 ProcessId, FPlatformProcessMemoryStats& OutStats);
 	static CORE_API bool IsProcRunning( FProcHandle & ProcessHandle );
 	static CORE_API void WaitForProc( FProcHandle & ProcessHandle );
 	static CORE_API void CloseProc( FProcHandle & ProcessHandle );

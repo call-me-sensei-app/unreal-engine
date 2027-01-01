@@ -118,6 +118,7 @@ private:
 	TArray<int32> PermutationIds;
 	TArray<FIntVector> ThreadCounts;
 	TArray<FComputeDataProviderRenderProxy::FReadbackData> ReadbackDatas;
+	TArray<int32> ValidGraphIndices;
 
 	/** Data for tracking active asynchronous readbacks. */
 	struct FAsyncReadback

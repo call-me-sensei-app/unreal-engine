@@ -110,6 +110,12 @@ public:
 	/* Called once before any calls to GatherDispatchData() to allow any RDG resource allocation. */
 	virtual void AllocateResources(FRDGBuilder& GraphBuilder, FAllocationData const& InAllocationData) {}
 
+	/**
+	 * Called once after AllocateResources() has run for every valid graph in the submission, before GatherDispatchData().
+	 * Readers of resources allocated or swapped during AllocateResources() resolve their views here.
+	 */
+	virtual void PostAllocateResources(FRDGBuilder& GraphBuilder, FAllocationData const& InAllocationData) {}
+
 	/** Setup needed to gather dispatch data. */
 	struct FDispatchData
 	{

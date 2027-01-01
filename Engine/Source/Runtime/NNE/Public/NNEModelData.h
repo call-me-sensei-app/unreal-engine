@@ -11,6 +11,8 @@
 
 #include "NNEModelData.generated.h"
 
+class ITargetPlatform;
+
 namespace UE::NNE
 {
 	/**
@@ -106,6 +108,11 @@ public:
 
 	// UObject interface
 	NNE_API virtual void GetAssetRegistryTags(FAssetRegistryTagsContext Context) const override;
+#if WITH_EDITOR
+	NNE_API virtual void BeginCacheForCookedPlatformData(const ITargetPlatform* TargetPlatform) override;
+	NNE_API virtual void ClearCachedCookedPlatformData(const ITargetPlatform* TargetPlatform) override;
+	NNE_API virtual void ClearAllCachedCookedPlatformData() override;
+#endif
 	NNE_API virtual void Serialize(FArchive& Ar) override;
 	// End of UObject interface
 
@@ -265,7 +272,26 @@ private:
 	/**
 	 * The processed / optimized model data for the different runtimes.
 	 */
-	TMap<FString, TSharedPtr<UE::NNE::FSharedModelData>> ModelData;
+	using FModelDataMap = TMap<FString, TSharedPtr<UE::NNE::FSharedModelData>>;
+	FModelDataMap ModelData;
+
+#if WITH_EDITOR
+	/**
+	 * Cooked model data cached per target platform between BeginCacheForCookedPlatformData and ClearCachedCookedPlatformData.
+	 * Not locked: the cooker only changes it on the game thread before and after a save, so a Serialize on a save worker thread never overlaps a write.
+	 */
+	TMap<const ITargetPlatform*, FModelDataMap> CachedCookedPlatformData;
+
+	/**
+	 * Helper method for building cooked model data for all applicable runtimes on a target platform.
+	 */
+	FModelDataMap BuildCookedModelData(const ITargetPlatform* TargetPlatform) const;
+#endif
+
+	/**
+	 * Helper method for dropping the cooked model data cache after the source data or settings changed.
+	 */
+	void InvalidateCachedCookedPlatformData();
 
 	/**
 	* Helper method for creating shared model data

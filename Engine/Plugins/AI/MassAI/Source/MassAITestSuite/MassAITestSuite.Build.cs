@@ -29,10 +29,12 @@ namespace UnrealBuildTool.Rules
 					"MassAIBehavior",
 					"MassCommon",
 					"MassNavigation",
+					"MassZoneGraphNavigation",
 					"MassAIReplication",
 					"MassSmartObjects",
 					"MassSpawner",
-					"MassRepresentation"
+					"MassRepresentation",
+					"ZoneGraph"
 				}
 			);
 

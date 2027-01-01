@@ -49,24 +49,12 @@ UIKRetargeter::UIKRetargeter(const FObjectInitializer& ObjectInitializer)
 
 const UIKRigDefinition* UIKRetargeter::GetIKRig(ERetargetSourceOrTarget SourceOrTarget) const
 {
-	const TSoftObjectPtr<UIKRigDefinition> SoftIKRig = SourceOrTarget == ERetargetSourceOrTarget::Source ? SourceIKRigAsset : TargetIKRigAsset;
-	if (SoftIKRig.IsValid())
-	{
-		return SoftIKRig.Get();
-	}
-	
-	return IsInGameThread() ? SoftIKRig.LoadSynchronous() : nullptr;
+	return SourceOrTarget == ERetargetSourceOrTarget::Source ? SourceIKRigAsset.Get() : TargetIKRigAsset.Get();
 }
 
 UIKRigDefinition* UIKRetargeter::GetIKRigWriteable(ERetargetSourceOrTarget SourceOrTarget) const
 {
-	const TSoftObjectPtr<UIKRigDefinition> SoftIKRig = SourceOrTarget == ERetargetSourceOrTarget::Source ? SourceIKRigAsset : TargetIKRigAsset;
-	if (SoftIKRig.IsValid())
-	{
-		return SoftIKRig.Get();
-	}
-	
-	return IsInGameThread() ? SoftIKRig.LoadSynchronous() : nullptr;
+	return SourceOrTarget == ERetargetSourceOrTarget::Source ? SourceIKRigAsset.Get() : TargetIKRigAsset.Get();
 }
 
 #if WITH_EDITORONLY_DATA

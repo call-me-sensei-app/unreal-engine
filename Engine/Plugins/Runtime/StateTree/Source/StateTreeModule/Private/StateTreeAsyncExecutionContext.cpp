@@ -229,6 +229,26 @@ bool TStateTreeStrongExecutionContext<bWithWriteAccess>::UpdateScheduledTickRequ
 }
 
 template <bool bWithWriteAccess>
+bool TStateTreeStrongExecutionContext<bWithWriteAccess>::NotifyEventConsumed(const FStateTreeSharedEvent& Event) const requires bWithWriteAccess
+{
+	static_assert(bWithWriteAccess);
+
+	// The instance data is enough: a parallel tree can consume while it starts, before the state that runs it is active.
+	if (!IsValidInstanceStorage())
+	{
+		UE_LOGF(LogStateTree, Verbose, "NotifyEventConsumed: the context's instance data is gone, so the consumed event isn't forwarded.");
+		return false;
+	}
+
+	if (FStateTreeExecutionExtension* ExecutionExtension = Storage->GetMutableExecutionState().ExecutionExtension.GetMutablePtr())
+	{
+		ExecutionExtension->OnEventConsumed(FStateTreeExecutionExtension::FContextParameters(*Owner, *StateTree, *Storage), Event);
+	}
+
+	return true;
+}
+
+template <bool bWithWriteAccess>
 bool TStateTreeStrongExecutionContext<bWithWriteAccess>::CopyInputBindings() const requires bWithWriteAccess
 {
 	static_assert(bWithWriteAccess);

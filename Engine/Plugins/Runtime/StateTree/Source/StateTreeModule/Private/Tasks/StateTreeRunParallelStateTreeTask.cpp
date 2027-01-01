@@ -36,6 +36,12 @@ void FStateTreeRunParallelStateTreeExecutionExtension::ScheduleNextTick(const FC
 	WeakExecutionContext.UpdateScheduledTickRequest(ScheduledTickHandle, ScheduledTick);
 }
 
+void FStateTreeRunParallelStateTreeExecutionExtension::OnEventConsumed(const FContextParameters& Context, const FStateTreeSharedEvent& Event)
+{
+	// The parallel tree consumes from its parent's event queue, so the parent's extension hears of it too.
+	WeakExecutionContext.MakeStrongExecutionContext().NotifyEventConsumed(Event);
+}
+
 FStateTreeRunParallelStateTreeTask::FStateTreeRunParallelStateTreeTask()
 {
 	// The flags are updated FStateTreeRunParallelStateTreeTask::PostLoad

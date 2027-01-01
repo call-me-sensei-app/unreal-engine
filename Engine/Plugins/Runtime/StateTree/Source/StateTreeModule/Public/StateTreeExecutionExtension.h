@@ -10,6 +10,7 @@
 class UObject;
 class UStateTree;
 struct FStateTreeInstanceStorage;
+struct FStateTreeSharedEvent;
 struct FStateTreeTransitionDelayedState;
 struct FStateTreeReferenceOverrides;
 struct FStateTreeTransitionResult;
@@ -78,6 +79,11 @@ struct FStateTreeExecutionExtension
 	virtual void OnBeginApplyTransition(const FContextParameters& Context, const FStateTreeTransitionResult& TransitionResult)
 	{
 		
+	}
+
+	/** Callback when a transition or a state selection consumes an event from the event queue (FStateTreeExecutionContext::ConsumeEvent). */
+	virtual void OnEventConsumed(const FContextParameters& Context, const FStateTreeSharedEvent& Event)
+	{
 	}
 };
 

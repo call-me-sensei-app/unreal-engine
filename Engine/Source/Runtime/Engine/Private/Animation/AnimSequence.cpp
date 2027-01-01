@@ -1939,7 +1939,12 @@ static void GetSequencePose(FAnimationPoseData& OutAnimationPoseData, const FAni
 
 void UAnimSequence::GetAdditiveBasePose(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext) const
 {
-	switch (RefPoseType)
+	GetAdditiveBasePoseWithSettings(OutAnimationPoseData, ExtractionContext, RefPoseType, RefFrameIndex, RefPoseSeq.Get());
+}
+
+void UAnimSequence::GetAdditiveBasePoseWithSettings(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext, const EAdditiveBasePoseType InRefPoseType, const int32 InRefFrameIndex, const UAnimSequence* InRefPoseSeq) const
+{
+	switch (InRefPoseType)
 	{
 		// use whole animation as a base pose. Need BasePoseSeq.
 		case ABPT_AnimScaled:
@@ -1947,24 +1952,24 @@ void UAnimSequence::GetAdditiveBasePose(FAnimationPoseData& OutAnimationPoseData
 			// normalize time to fit base seq
 			PRAGMA_DISABLE_DEPRECATION_WARNINGS
 			const double Fraction = (GetPlayLength() > 0.0)? FMath::Clamp<double>(ExtractionContext.CurrentTime / (double)GetPlayLength(), 0.0, 1.0) : 0.0;
-			const double BasePoseTime = (double)RefPoseSeq->GetPlayLength() * Fraction;
+			const double BasePoseTime = (double)InRefPoseSeq->GetPlayLength() * Fraction;
 			PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 			FAnimExtractContext BasePoseExtractionContext(ExtractionContext);
 			BasePoseExtractionContext.CurrentTime = BasePoseTime;
-			RefPoseSeq->GetBonePose(OutAnimationPoseData, BasePoseExtractionContext, CanEvaluateRawAnimationData());
+			InRefPoseSeq->GetBonePose(OutAnimationPoseData, BasePoseExtractionContext, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use animation as a base pose. Need BasePoseSeq and RefFrameIndex (will clamp if outside).
 		case ABPT_AnimFrame:
 		{
-			GetSequencePose(OutAnimationPoseData, ExtractionContext, *RefPoseSeq, RefFrameIndex, CanEvaluateRawAnimationData());
+			GetSequencePose(OutAnimationPoseData, ExtractionContext, *InRefPoseSeq, InRefFrameIndex, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use this animation as a base pose. Need RefFrameIndex (will clamp if outside).
 		case ABPT_LocalAnimFrame:
 		{
-			GetSequencePose(OutAnimationPoseData, ExtractionContext, *this, RefFrameIndex, CanEvaluateRawAnimationData());
+			GetSequencePose(OutAnimationPoseData, ExtractionContext, *this, InRefFrameIndex, CanEvaluateRawAnimationData());
 			break;
 		}
 		// use ref pose of Skeleton as base

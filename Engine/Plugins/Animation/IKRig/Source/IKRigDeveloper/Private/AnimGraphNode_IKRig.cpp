@@ -6,6 +6,7 @@
 #include "Components/SkeletalMeshComponent.h"
 #include "Rig/IKRigDefinition.h"
 #include "Rig/Solvers/IKRigSolverBase.h"
+#include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/CompilerResultsLog.h"
 #include "AnimationGraphSchema.h"
 #include "ScopedTransaction.h"
@@ -344,6 +345,27 @@ FText UAnimGraphNode_IKRig::GetNodeTitle(ENodeTitleType::Type TitleType) const
 void UAnimGraphNode_IKRig::CopyNodeDataToPreviewNode(FAnimNode_Base* InPreviewNode)
 {
 	FAnimNode_IKRig* IKRigNode = static_cast<FAnimNode_IKRig*>(InPreviewNode);
+
+	IKRigNode->bStartFromRefPose = Node.bStartFromRefPose;
+	IKRigNode->bEnableDebugDraw = Node.bEnableDebugDraw;
+	IKRigNode->DebugScale = Node.DebugScale;
+	IKRigNode->AlphaScaleBias = Node.AlphaScaleBias;
+
+	const int32 NumGoals = FMath::Min(IKRigNode->Goals.Num(), Node.Goals.Num());
+	for (int32 GoalIndex = 0; GoalIndex < NumGoals; GoalIndex++)
+	{
+		const FIKRigGoal& NodeGoal = Node.Goals[GoalIndex];
+		FIKRigGoal& PreviewGoal = IKRigNode->Goals[GoalIndex];
+		if (PreviewGoal.Name != NodeGoal.Name)
+		{
+			continue;
+		}
+
+		PreviewGoal.TransformSource = NodeGoal.TransformSource;
+		PreviewGoal.SourceBone = NodeGoal.SourceBone;
+		PreviewGoal.PositionSpace = NodeGoal.PositionSpace;
+		PreviewGoal.RotationSpace = NodeGoal.RotationSpace;
+	}
 }
 
 void UAnimGraphNode_IKRig::ValidateAnimNodeDuringCompilation(USkeleton* ForSkeleton, FCompilerResultsLog& MessageLog)
@@ -529,6 +551,9 @@ void UAnimGraphNode_IKRig::CreateCustomPinsFromUnloadedAsset(TArray<UEdGraphPin*
 		
 		UEdGraphPin* NewPin = CreatePin(EEdGraphPinDirection::EGPD_Input, InOldPin->PinType, PropertyName);
 
+		// a goal pin goes away with its goal, so it is not kept as an orphaned pin
+		NewPin->SetSavePinIfOrphaned(false);
+
 		// pin's pretty name is the "GoalName_InPropertyName"
 		NewPin->PinFriendlyName = InOldPin->PinFriendlyName;
 
@@ -583,6 +608,9 @@ void UAnimGraphNode_IKRig::CreateCustomPinsFromValidAsset()
 		const FName& GoalName = Node.Goals[InGoalIndex].Name;
 				
 		UEdGraphPin* NewPin = CreatePin(EEdGraphPinDirection::EGPD_Input, InPinType, GetGoalSubPropertyPinName(GoalName, InPropertyName));
+
+		// a goal pin goes away with its goal, so it is not kept as an orphaned pin
+		NewPin->SetSavePinIfOrphaned(false);
 		
 		// pin's pretty name is the "GoalName_InPropertyName"
 		NewPin->PinFriendlyName = FText::FromName(GetGoalSubPropertyPinPrettyName(GoalName, InPropertyName));
@@ -891,6 +919,12 @@ void UAnimGraphNode_IKRig::UpdateGoalsFromAsset()
 	}
 	
 	ReconstructNode();
+
+	// the goals compiled into the class no longer match the goals of this node
+	if (UBlueprint* Blueprint = FBlueprintEditorUtils::FindBlueprintForNode(this))
+	{
+		FBlueprintEditorUtils::MarkBlueprintAsModified(Blueprint);
+	}
 }
 
 void UAnimGraphNode_IKRig::SetupGoal(const UIKRigEffectorGoal* InAssetGoal, FIKRigGoal& OutGoal)

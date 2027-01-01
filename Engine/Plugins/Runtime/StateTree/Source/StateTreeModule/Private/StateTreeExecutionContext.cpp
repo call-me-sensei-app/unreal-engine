@@ -2459,9 +2459,16 @@ void FStateTreeExecutionContext::UnbindDelegate(const FStateTreeDelegateListener
 
 void FStateTreeExecutionContext::ConsumeEvent(const FStateTreeSharedEvent& Event)
 {
-	if (EventQueue && EventQueue->ConsumeEvent(Event))
+	// Event can be an element of the queue, which consuming it removes.
+	const FStateTreeSharedEvent ConsumedEvent = Event;
+	if (EventQueue && EventQueue->ConsumeEvent(ConsumedEvent))
 	{
-		UE_STATETREE_DEBUG_EVENT_CONSUMED(this, Event);
+		UE_STATETREE_DEBUG_EVENT_CONSUMED(this, ConsumedEvent);
+
+		if (FStateTreeExecutionExtension* ExecExtension = GetMutableExecutionExtension())
+		{
+			ExecExtension->OnEventConsumed({ Owner, RootStateTree, Storage }, ConsumedEvent);
+		}
 	}
 }
 

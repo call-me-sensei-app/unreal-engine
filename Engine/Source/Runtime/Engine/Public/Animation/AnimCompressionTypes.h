@@ -241,6 +241,12 @@ public:
 	EAdditiveAnimationType AdditiveType = AAT_None;
 	bool bIsValidAdditive;
 
+	// The additive settings of the sequence when compression was requested, which the key of the request includes. The
+	// additive bake uses them, because the settings of the sequence can change while the request is in flight (UE-412814).
+	EAdditiveBasePoseType AdditiveBasePoseType = ABPT_None;
+	int32 AdditiveRefFrameIndex = 0;
+	TWeakObjectPtr<const UAnimSequence> WeakAdditiveBaseSequence;
+
 	float ErrorThresholdScale;
 
 	//For Logging
@@ -321,7 +327,16 @@ public:
 	static int32 GUseHighFidelityAdditiveCurveCompression;
 
 protected:
-	ENGINE_API void BakeOutAdditiveIntoRawData(const FFrameRate& SampleRate, TArray<FBoneAnimationTrack>& ResampledTrackData, TArray<FFloatCurve>& FloatCurves);
+	// Whether the additive settings of the request take the base pose from another sequence
+	bool UsesAdditiveBaseSequence() const
+	{
+		return AdditiveBasePoseType == ABPT_AnimScaled || AdditiveBasePoseType == ABPT_AnimFrame;
+	}
+
+	// AdditiveBaseAnimation is the base pose animation of the request, which FetchData resolves one time. It must be valid
+	// when UsesAdditiveBaseSequence() is true, and the bake ignores it otherwise.
+	ENGINE_API void BakeOutAdditiveIntoRawData(const FFrameRate& SampleRate, TArray<FBoneAnimationTrack>& ResampledTrackData, TArray<FFloatCurve>& FloatCurves,
+		const UAnimSequence* AdditiveBaseAnimation);
 	ENGINE_API void ResampleAnimationTrackData(const FFrameRate& SampleRate, TArray<FBoneAnimationTrack>& ResampledTrackData) const;
 
 private:

@@ -498,6 +498,14 @@ public:
 	*/
 	ENGINE_API void GetAdditiveBasePose(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext) const;
 
+private:
+	// GetAdditiveBasePose with the given additive settings. The additive bake of a compression request uses the settings
+	// of the request, which can differ from the current settings of the sequence. InRefPoseSeq must not be null for
+	// ABPT_AnimScaled and ABPT_AnimFrame. GetSequencePose clamps InRefFrameIndex.
+	void GetAdditiveBasePoseWithSettings(FAnimationPoseData& OutAnimationPoseData, const FAnimExtractContext& ExtractionContext, const EAdditiveBasePoseType InRefPoseType, const int32 InRefFrameIndex, const UAnimSequence* InRefPoseSeq) const;
+
+public:
+
 	/**
 	 * Get Bone Transform of the Time given, relative to Parent for the Track Given
 	 *
@@ -930,6 +938,7 @@ public:
 	friend class FAnimSequenceDeterminismHelper;
 	friend class FAnimSequenceTestBase;
 	friend struct UE::Anim::Compression::FScopedCompressionGuard;
+	friend struct FCompressibleAnimData;
 	friend class FAnimDataControllerTestBase;
 	friend class UE::Anim::FAnimSequenceCompilingManager;
 	friend UE::UAF::FDecompressionTools;

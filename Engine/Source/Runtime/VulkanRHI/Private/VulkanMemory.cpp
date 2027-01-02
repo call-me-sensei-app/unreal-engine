@@ -2598,6 +2598,10 @@ namespace VulkanRHI
 
 	void FMemoryManager::FreeVulkanAllocation(FVulkanAllocation& Allocation, EVulkanFreeFlags FreeFlags)
 	{
+		if (!Allocation.HasAllocation())
+		{
+			return;
+		}
 		//by default, all allocations are implicitly deferred, unless manually handled.
 		if(FreeFlags & EVulkanFreeFlag_DontDefer)
 		{

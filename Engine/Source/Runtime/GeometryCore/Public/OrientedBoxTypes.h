@@ -175,6 +175,10 @@ struct TOrientedBox3
 	 * This is more efficient than calling GetCorner(X) because the Rotation matrix is only computed once.
 	 */
 	template<typename PointFuncType>
+#if PLATFORM_LINUX && defined(__clang__) && __clang_major__ >= 24
+	// Work around Clang 24 SLPVectorizer store-chain ICE in TOrientedBox3::EnumerateCorners on Linux x64 while keeping GeometryCore at full -O3.
+	UE_OPTNONE
+#endif
 	void EnumerateCorners(PointFuncType CornerPointFunc) const
 	{
 		TMatrix3<RealType> RotMatrix = Frame.Rotation.ToRotationMatrix();

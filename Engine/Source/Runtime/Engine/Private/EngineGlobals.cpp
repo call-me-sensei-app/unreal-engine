@@ -14,7 +14,7 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "RendererInterface.h"
 
-#if !UE_BUILD_SHIPPING && PLATFORM_DESKTOP 
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST && PLATFORM_DESKTOP
 #include "ISlateReflectorModule.h"
 #include "TranslationEditorModule.h"
 #endif
@@ -177,7 +177,7 @@ FAutoConsoleCommand ReattachComponentsCmd(
 #endif // !(UE_BUILD_SHIPPING || UE_BUILD_TEST)
 
 
-#if !UE_BUILD_SHIPPING && PLATFORM_DESKTOP
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST && PLATFORM_DESKTOP
 
 static void ShowWidgetReflector()
 {

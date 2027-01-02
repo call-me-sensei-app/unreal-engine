@@ -1112,7 +1112,7 @@ void FVulkanTexture::DestroySurface()
 					CommitReservedResource(0);
 					VulkanTextureDestroyed(GetDesc(), MemoryRequirements.size);
 				}
-				else
+				else if (Allocation.HasAllocation())
 				{
 					Device->GetMemoryManager().FreeVulkanAllocation(Allocation);
 				}

@@ -3,6 +3,7 @@
 
 #include "Apple/ApplePlatformManualResetEvent.h"
 
+#include "Async/Fundamental/Oversubscription.h"
 #include "HAL/PlatformMath.h"
 
 #if UE_APPLE_MANUAL_RESET_EVENT_FALLBACK
@@ -98,6 +99,8 @@ inline static bool AppleWaitOnStateFor(std::atomic<uint32>& State, FMonotonicTim
 
 FORCENOINLINE void FAppleManualResetEvent::WaitSlow()
 {
+	LowLevelTasks::FOversubscriptionScope _;
+
 #if UE_APPLE_MANUAL_RESET_EVENT_FALLBACK
 	if (!IsOsSyncAvailable())
 	{
@@ -128,10 +131,12 @@ FORCENOINLINE bool FAppleManualResetEvent::WaitForSlow(FMonotonicTimeSpan WaitTi
 	if (!IsOsSyncAvailable())
 	{
 		std::unique_lock SelfLock(FallbackLock);
-		if (WaitTime <= FMonotonicTimeSpan::Zero())
+		if (bFallbackNotified || WaitTime <= FMonotonicTimeSpan::Zero())
 		{
 			return bFallbackNotified;
 		}
+
+		LowLevelTasks::FOversubscriptionScope _;
 
 		// Wait without a timeout when the wait time is infinite or large enough to overflow when added to the current time.
 		const double RawWaitNs = WaitTime.ToSeconds() * 1'000'000'000.0;
@@ -151,6 +156,8 @@ FORCENOINLINE bool FAppleManualResetEvent::WaitForSlow(FMonotonicTimeSpan WaitTi
 	{
 		return bNotified;
 	}
+
+	LowLevelTasks::FOversubscriptionScope _;
 
 	const bool bTimedOut = AppleWaitOnStateFor(State, WaitTime);
 	bNotified = !!State.load(std::memory_order_acquire);
@@ -174,24 +181,37 @@ FORCENOINLINE bool FAppleManualResetEvent::WaitUntilSlow(FMonotonicTimePoint Wai
 	}
 #endif
 
+	if (State.load(std::memory_order_acquire))
+	{
+		return true;
+	}
+
+	FMonotonicTimeSpan WaitSpan = WaitTime - FMonotonicTimePoint::Now();
+	if (WaitSpan <= FMonotonicTimeSpan::Zero())
+	{
+		return false;
+	}
+
+	LowLevelTasks::FOversubscriptionScope _;
+
 	// The kernel converts a relative timeout to a mach_absolute_time deadline, which makes this equivalent to
 	// os_sync_wait_on_address_with_deadline without converting from FMonotonicTimePoint to mach_absolute_time.
 	for (;;)
 	{
+		if (AppleWaitOnStateFor(State, WaitSpan))
+		{
+			return !!State.load(std::memory_order_acquire);
+		}
+
 		if (State.load(std::memory_order_acquire))
 		{
 			return true;
 		}
 
-		const FMonotonicTimeSpan WaitSpan = WaitTime - FMonotonicTimePoint::Now();
+		WaitSpan = WaitTime - FMonotonicTimePoint::Now();
 		if (WaitSpan <= FMonotonicTimeSpan::Zero())
 		{
 			return false;
-		}
-
-		if (AppleWaitOnStateFor(State, WaitSpan))
-		{
-			return !!State.load(std::memory_order_acquire);
 		}
 	}
 }

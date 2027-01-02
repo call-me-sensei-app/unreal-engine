@@ -17,7 +17,7 @@ struct FEditorViewportTypeDefinition
 	template<typename T>
 	static FEditorViewportTypeDefinition FromType(const TSharedPtr<FUICommandInfo>& ActivationCommand)
 	{
-		return FViewportTypeDefinition([](const FAssetEditorViewportConstructionArgs& Args) -> TSharedRef<IEditorViewportLayoutEntity> {
+		return FEditorViewportTypeDefinition([](const FAssetEditorViewportConstructionArgs& Args) -> TSharedRef<IEditorViewportLayoutEntity> {
 			return MakeShareable(new T(Args));
 		}, ActivationCommand);
 	}
